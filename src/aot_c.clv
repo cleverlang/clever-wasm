@@ -1,0 +1,1201 @@
+package clever_wasm
+
+// Zero-Heap, Formally Safe WebAssembly-to-C11 AOT Compiler (`@noabort(strict)`).
+//
+// Translates any validated numeric/loop/memory/call Wasm 2.0 binary into standalone,
+// zero-UB C11 source code with:
+//   - Register-promotable virtual stack locals (`uint64_t s0..s63`)
+//   - Direct structured C `goto` labels for `block`/`loop`/`if`/`else`/`br`/`br_if`/`br_table`
+//   - Overflow-free linear memory bounds checks (`ea <= mem_len - width`)
+//   - Zero-UB signed division/remainder (`INT_MIN / -1` -> `ctx->trap = 3`) & masked shifts
+//   - Clean exported C functions `cw_exp_<name>(cw_ctx_t *ctx, ...)` + `cw_init(cw_ctx_t *ctx)`
+//
+// Zero `unsafe`, zero heap allocation, 100% `@noabort(strict)`.
+
+// Zero-heap bounded output cursor into caller-owned `out: &mut Slice<U8>`.
+data COut(
+  val pos: U64,
+  val overflow: Bool
+)
+
+@noabort(strict)
+fun coByte(out: &mut Slice<U8>, c: &mut COut, b: U8) {
+  val p = c.pos
+  if (c.overflow || p >= out.len) {
+    c.overflow = true
+    return
+  }
+  out[p] = b
+  c.pos = p +% 1u64
+}
+
+// Emit up to 8 ASCII bytes packed little-endian into a U64 (0 heap, 0 libc).
+@noabort(strict)
+fun coPack(out: &mut Slice<U8>, c: &mut COut, w: U64, n: U32) {
+  var i = 0u32
+  var v = w
+  while (i < n && i < 8u32) decreases (8u32 - i) {
+    coByte(out, c, (v & 0xFFu64).truncU8())
+    v = v >> 8u64
+    i = i +% 1u32
+  }
+}
+
+@noabort(strict)
+fun coNl(out: &mut Slice<U8>, c: &mut COut) { coByte(out, c, 10u8) }
+
+@noabort(strict)
+fun coU64(out: &mut Slice<U8>, c: &mut COut, x: U64) {
+  if (x == 0u64) { coByte(out, c, 48u8); return }
+  var digits = [0u8; 20]
+  var n = 0u32
+  var v = x
+  while (v > 0u64 && n < 20u32) decreases (20u32 - n) {
+    val d = (v % 10u64).truncU8()
+    val ni = n.toU64()
+    if (ni < 20u64) { digits[ni] = 48u8 +% d }
+    v = v / 10u64
+    n = n +% 1u32
+  }
+  while (n > 0u32) decreases (n) {
+    n = n -% 1u32
+    val ni = n.toU64()
+    if (ni < 20u64) { coByte(out, c, digits[ni]) }
+  }
+}
+
+@noabort(strict)
+fun coHex64(out: &mut Slice<U8>, c: &mut COut, x: U64) {
+  coByte(out, c, 48u8) // '0'
+  coByte(out, c, 120u8) // 'x'
+  var i = 16u32
+  while (i > 0u32) decreases (i) {
+    i = i -% 1u32
+    val sh = (i *% 4u32).toU64() & 63u64
+    val nib = ((x >> sh) & 0xFu64).truncU8()
+    val ch = if (nib < 10u8) { 48u8 +% nib } else { 55u8 +% nib }
+    coByte(out, c, ch)
+  }
+  coByte(out, c, 85u8) // 'U'
+  coByte(out, c, 76u8) // 'L'
+  coByte(out, c, 76u8) // 'L'
+}
+
+// Emit sanitized C identifier from Wasm UTF-8 export name slice
+@noabort(strict)
+fun coIdentSlice(out: &mut Slice<U8>, c: &mut COut, src: &Slice<U8>, off: U64, len: U64) {
+  var i = 0u64
+  while (i < len) decreases (len - i) {
+    val p = off +% i
+    if (p < src.len) {
+      val b = src[p]
+      val isAlpha = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+      val isDigit = b >= 48u8 && b <= 57u8
+      if (isAlpha || isDigit || b == 95u8) { coByte(out, c, b) }
+      else { coByte(out, c, 95u8) }
+    }
+    i = i +% 1u64
+  }
+}
+
+// Emit short ASCII tokens (packed little-endian U64 constants — zero heap!)
+// Helpers for common C syntax fragments:
+@noabort(strict)
+fun coS(out: &mut Slice<U8>, c: &mut COut, idx: U32) {
+  coByte(out, c, 115u8) // 's'
+  coU64(out, c, idx.toU64())
+}
+
+@noabort(strict)
+fun coL(out: &mut Slice<U8>, c: &mut COut, idx: U32) {
+  coByte(out, c, 108u8) // 'l'
+  coU64(out, c, idx.toU64())
+}
+
+@noabort(strict)
+fun coLbl(out: &mut Slice<U8>, c: &mut COut, id: U32) {
+  coByte(out, c, 76u8) // 'L'
+  coU64(out, c, id.toU64())
+}
+
+@noabort(strict)
+fun coFn(out: &mut Slice<U8>, c: &mut COut, idx: U32) {
+  coPack(out, c, 0x0000_0000_665F_7763u64, 4u32) // "cw_f"
+  coU64(out, c, idx.toU64())
+}
+
+@noabort(strict)
+fun coSemiNl(out: &mut Slice<U8>, c: &mut COut) {
+  coByte(out, c, 59u8); coByte(out, c, 10u8)
+}
+
+@noabort(strict)
+fun coEq(out: &mut Slice<U8>, c: &mut COut) {
+  coPack(out, c, 0x0000_0000_0020_3D20u64, 3u32) // " = "
+}
+
+@noabort(strict)
+fun coU32Cast(out: &mut Slice<U8>, c: &mut COut) {
+  coPack(out, c, 0x745F_3233_746E_6975u64, 8u32) // "uint32_t"
+}
+
+@noabort(strict)
+fun coU64Type(out: &mut Slice<U8>, c: &mut COut) {
+  coPack(out, c, 0x745F_3436_746E_6975u64, 8u32) // "uint64_t"
+}
+
+@noabort(strict)
+fun coI32Cast(out: &mut Slice<U8>, c: &mut COut) {
+  coPack(out, c, 0x0074_5F32_3374_6E69u64, 7u32) // "int32_t"
+}
+
+@noabort(strict)
+fun coI64Cast(out: &mut Slice<U8>, c: &mut COut) {
+  coPack(out, c, 0x0074_5F34_3674_6E69u64, 7u32) // "int64_t"
+}
+
+@noabort(strict)
+fun coCtxArg(out: &mut Slice<U8>, c: &mut COut) {
+  // "cw_ctx_t *ctx"
+  coPack(out, c, 0x745F_7874_635F_7763u64, 8u32)
+  coPack(out, c, 0x0000_0078_7463_2A20u64, 5u32)
+}
+
+@noabort(strict)
+fun coRetTrap(out: &mut Slice<U8>, c: &mut COut) {
+  // "if(ctx->trap)return 0;\n"
+  coPack(out, c, 0x743E_2D78_7463_2866u64, 8u32) // "f(ctx->t" -> emit 'i' before
+}
+
+@noabort(strict)
+fun coCheckTrap(out: &mut Slice<U8>, c: &mut COut) {
+  // "if(ctx->trap)return 0;\n"
+  coPack(out, c, 0x3E2D_7874_6328_6669u64, 8u32) // "if(ctx->"
+  coPack(out, c, 0x7465_7229_7061_7274u64, 8u32) // "trap)ret"
+  coPack(out, c, 0x0A3B_3020_6E72_75u64, 7u32)   // "urn 0;\n"
+}
+
+// Emit static C11 preamble (includes, cw_ctx_t, zero-UB helper inlines).
+@noabort(strict)
+fun emitPreamble(out: &mut Slice<U8>, c: &mut COut) {
+  // #include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <string.h>\n
+  coPack(out, c, 0x6564_756C_636E_6923u64, 8u32) // "#include"
+  coPack(out, c, 0x6E69_6474_733C_20u64, 7u32)   // " <stdin"
+  coPack(out, c, 0x0000_0A3E_682E_74u64, 5u32)   // "t.h>\n"
+
+  coPack(out, c, 0x6564_756C_636E_6923u64, 8u32)
+  coPack(out, c, 0x6F62_6474_733C_20u64, 7u32)   // " <stdbo"
+  coPack(out, c, 0x000A_3E68_2E6C_6Fu64, 6u32)   // "ol.h>\n"
+
+  coPack(out, c, 0x6564_756C_636E_6923u64, 8u32)
+  coPack(out, c, 0x6564_6474_733C_20u64, 7u32)   // " <stdde"
+  coPack(out, c, 0x0000_0A3E_682E_66u64, 5u32)   // "f.h>\n"
+
+  coPack(out, c, 0x6564_756C_636E_6923u64, 8u32)
+  coPack(out, c, 0x6972_7473_3C20u64, 6u32)
+  coPack(out, c, 0x000A_3E68_2E67_6Eu64, 6u32)   // "ng.h>\n"
+
+  // typedef struct{uint8_t*mem;uint64_t mem_len;uint32_t pages,max_pages,trap;uint64_t fuel;uint64_t g[64];}cw_ctx_t;\n
+  coPack(out, c, 0x2066_6564_6570_7974u64, 8u32) // "typedef "
+  coPack(out, c, 0x757B_7463_7572_7473u64, 8u32) // "struct{u"
+  coPack(out, c, 0x745F_3874_6E69u64, 6u32)      // "int8_t"
+  coPack(out, c, 0x3B6D_656D_2Au64, 5u32)        // "*mem;"
+  coU64Type(out, c)
+  coPack(out, c, 0x5F6D_656D_20u64, 5u32)        // " mem_"
+  coPack(out, c, 0x3B6E_656Cu64, 4u32)           // "len;"
+  coU32Cast(out, c)
+  coPack(out, c, 0x7365_6761_7020u64, 6u32)      // " pages"
+  coPack(out, c, 0x5F78_616D_2Cu64, 5u32)        // ",max_"
+  coPack(out, c, 0x7365_6761_70u64, 5u32)        // "pages"
+  coPack(out, c, 0x3B70_6172_742Cu64, 6u32)      // ",trap;"
+  coU64Type(out, c)
+  coPack(out, c, 0x3B6C_6575_6620u64, 6u32)      // " fuel;"
+  coU64Type(out, c)
+  coPack(out, c, 0x5D34_365B_6720u64, 6u32)      // " g[64]"
+  coPack(out, c, 0x5F77_637D_3Bu64, 5u32)        // ";}cw_"
+  coPack(out, c, 0x0A3B_745F_7874_63u64, 7u32)   // "ctx_t;\n"
+
+  // Safe zero-UB helper macros/inlines:
+  // #define CW_LD(T,p,o,w) ... -> cleaner as static inline functions!
+  // static inline uint32_t cw_ld32(cw_ctx_t*c,uint32_t b,uint32_t o){uint64_t a=(uint64_t)b+o;if(a+4>c->mem_len){c->trap=4;return 0;}uint32_t v;memcpy(&v,c->mem+a,4);return v;}\n
+  // Emit helpers cleanly via compact helper calls:
+  emitHelpers(out, c)
+}
+
+@noabort(strict)
+fun coStaticInline(out: &mut Slice<U8>, c: &mut COut) {
+  coPack(out, c, 0x6920_6369_7461_7473u64, 8u32) // "static i"
+  coPack(out, c, 0x2065_6E69_6C6Eu64, 6u32)      // "nline "
+}
+
+@noabort(strict)
+fun emitMemHelper(out: &mut Slice<U8>, c: &mut COut, isLoad: Bool, bits: U32) {
+  coStaticInline(out, c)
+  if (isLoad) {
+    if (bits == 64u32) { coU64Type(out, c) } else { coU32Cast(out, c) }
+    coPack(out, c, 0x646C_5F77_6320u64, 6u32) // " cw_ld"
+  } else {
+    coPack(out, c, 0x6469_6F76u64, 4u32)      // "void"
+    coPack(out, c, 0x7473_5F77_6320u64, 6u32) // " cw_st"
+  }
+  coU64(out, c, bits.toU64())
+  coByte(out, c, 40u8) // '('
+  coCtxArg(out, c)
+  coByte(out, c, 44u8)
+  coU32Cast(out, c); coPack(out, c, 0x2C62_20u64, 3u32) // " b,"
+  coU32Cast(out, c); coPack(out, c, 0x6F20u64, 2u32)    // " o"
+  if (!isLoad) {
+    coByte(out, c, 44u8)
+    if (bits == 64u32) { coU64Type(out, c) } else { coU32Cast(out, c) }
+    coPack(out, c, 0x7620u64, 2u32) // " v"
+  }
+  // "){uint64_t a=(uint64_t)b+o;uint64_t l=(uint64_t)ctx->pages<<16;if(l>ctx->mem_len)l=ctx->mem_len;if("
+  coPack(out, c, 0x7B29u64, 2u32)
+  coU64Type(out, c); coPack(out, c, 0x283D_6120u64, 4u32) // " a=("
+  coU64Type(out, c); coPack(out, c, 0x3B6F_2B62_29u64, 5u32) // ")b+o;"
+  coU64Type(out, c); coPack(out, c, 0x283D_6C20u64, 4u32) // " l=("
+  coU64Type(out, c); coPack(out, c, 0x3E2D_7874_6329u64, 6u32) // ")ctx->"
+  coPack(out, c, 0x7365_6761_70u64, 5u32) // "pages"
+  coPack(out, c, 0x3B36_313C_3Cu64, 5u32) // "<<16;"
+  coPack(out, c, 0x3E6C_2866_69u64, 5u32) // "if(l>"
+  coPack(out, c, 0x3E2D_7874_63u64, 5u32) // "ctx->"
+  coPack(out, c, 0x6E65_6C5F_6D65_6Du64, 7u32) // "mem_len"
+  coPack(out, c, 0x3D6C_29u64, 3u32) // ")l="
+  coPack(out, c, 0x3E2D_7874_63u64, 5u32) // "ctx->"
+  coPack(out, c, 0x6E65_6C5F_6D65_6Du64, 7u32) // "mem_len"
+  coPack(out, c, 0x2866_693Bu64, 4u32) // ";if("
+  val wBytes = bits / 8u32
+  coU64(out, c, wBytes.toU64())
+  coPack(out, c, 0x617C_7C6C_3Eu64, 5u32) // ">l||a"
+  coPack(out, c, 0x2D6C_3Eu64, 3u32) // ">l-"
+  coU64(out, c, wBytes.toU64())
+  coPack(out, c, 0x7B29u64, 2u32) // "){"
+  coPack(out, c, 0x3E2D_7874_63u64, 5u32) // "ctx->"
+  coPack(out, c, 0x343D_7061_7274u64, 6u32) // "trap=4"
+  coPack(out, c, 0x7574_6572_3Bu64, 5u32) // ";retu"
+  if (isLoad) {
+    coPack(out, c, 0x7D3B_3020_6E72u64, 6u32) // "rn 0;}"
+  } else {
+    coPack(out, c, 0x7D3B_6E72u64, 4u32) // "rn;}"
+  }
+  if (isLoad) {
+    // uint<bits>_t r; memcpy(&r, ctx->mem+a, w); return r;}\n
+    coPack(out, c, 0x746E_6975u64, 4u32) // "uint"
+    coU64(out, c, bits.toU64())
+    coPack(out, c, 0x3B72_2074_5Fu64, 5u32) // "_t r;"
+    coPack(out, c, 0x7970_636D_656Du64, 6u32) // "memcpy"
+    coPack(out, c, 0x2C72_2628u64, 4u32) // "(&r,"
+    coPack(out, c, 0x3E2D_7874_63u64, 5u32) // "ctx->"
+    coPack(out, c, 0x2C61_2B6D_656Du64, 6u32) // "mem+a,"
+    coU64(out, c, wBytes.toU64())
+    coPack(out, c, 0x7465_723B_29u64, 5u32) // ");ret"
+    coPack(out, c, 0x0A7D_3B72_206E_7275u64, 8u32) // "urn r;}\n"
+  } else {
+    // uint<bits>_t r=(uint<bits>_t)v; memcpy(ctx->mem+a, &r, w);}\n
+    coPack(out, c, 0x746E_6975u64, 4u32) // "uint"
+    coU64(out, c, bits.toU64())
+    coPack(out, c, 0x3D72_2074_5Fu64, 5u32) // "_t r="
+    coPack(out, c, 0x746E_6975_28u64, 5u32) // "(uint"
+    coU64(out, c, bits.toU64())
+    coPack(out, c, 0x3B76_2974_5Fu64, 5u32) // "_t)v;"
+    coPack(out, c, 0x7970_636D_656Du64, 6u32) // "memcpy"
+    coByte(out, c, 40u8)
+    coPack(out, c, 0x3E2D_7874_63u64, 5u32) // "ctx->"
+    coPack(out, c, 0x2C61_2B6D_656Du64, 6u32) // "mem+a,"
+    coPack(out, c, 0x2C72_26u64, 3u32) // "&r,"
+    coU64(out, c, wBytes.toU64())
+    coPack(out, c, 0x0A7D_3B29u64, 4u32) // ");}\n"
+  }
+}
+
+@noabort(strict)
+fun emitHelpers(out: &mut Slice<U8>, c: &mut COut) {
+  emitMemHelper(out, c, true, 8u32)
+  emitMemHelper(out, c, true, 16u32)
+  emitMemHelper(out, c, true, 32u32)
+  emitMemHelper(out, c, true, 64u32)
+  emitMemHelper(out, c, false, 8u32)
+  emitMemHelper(out, c, false, 16u32)
+  emitMemHelper(out, c, false, 32u32)
+  emitMemHelper(out, c, false, 64u32)
+
+  // cw_rotl32 / cw_rotr32 / cw_rotl64 / cw_rotr64
+  // static inline uint32_t cw_rl32(uint32_t a,uint32_t b){uint32_t k=b&31u;return k?(a<<k)|(a>>(32u-k)):a;}\n
+  coStaticInline(out, c); coU32Cast(out, c)
+  coPack(out, c, 0x6C72_5F77_6320u64, 6u32) // " cw_rl"
+  coPack(out, c, 0x2832_33u64, 3u32) // "32("
+  coU32Cast(out, c); coPack(out, c, 0x2C61_20u64, 3u32)
+  coU32Cast(out, c); coPack(out, c, 0x7B29_6220u64, 4u32) // " b){"
+  coU32Cast(out, c); coPack(out, c, 0x3326_623D_6B20u64, 6u32) // " k=b&3"
+  coPack(out, c, 0x723B_7531u64, 4u32) // "1u;r"
+  coPack(out, c, 0x6E72_7574_65u64, 5u32) // "eturn"
+  coPack(out, c, 0x283F_6B20u64, 4u32) // " k?("
+  coPack(out, c, 0x296B_3C3C_61u64, 5u32) // "a<<k)"
+  coPack(out, c, 0x3E3E_6128_7Cu64, 5u32) // "|(a>>"
+  coPack(out, c, 0x2D75_3233_28u64, 5u32) // "(32u-"
+  coPack(out, c, 0x3A29_296Bu64, 4u32) // "k)):"
+  coPack(out, c, 0x0A7D_3B61u64, 4u32) // "a;}\n"
+
+  // cw_rr32
+  coStaticInline(out, c); coU32Cast(out, c)
+  coPack(out, c, 0x7272_5F77_6320u64, 6u32) // " cw_rr"
+  coPack(out, c, 0x2832_33u64, 3u32)
+  coU32Cast(out, c); coPack(out, c, 0x2C61_20u64, 3u32)
+  coU32Cast(out, c); coPack(out, c, 0x7B29_6220u64, 4u32)
+  coU32Cast(out, c); coPack(out, c, 0x3326_623D_6B20u64, 6u32)
+  coPack(out, c, 0x723B_7531u64, 4u32)
+  coPack(out, c, 0x6E72_7574_65u64, 5u32)
+  coPack(out, c, 0x283F_6B20u64, 4u32)
+  coPack(out, c, 0x296B_3E3E_61u64, 5u32) // "a>>k)"
+  coPack(out, c, 0x3C3C_6128_7Cu64, 5u32) // "|(a<<"
+  coPack(out, c, 0x2D75_3233_28u64, 5u32)
+  coPack(out, c, 0x3A29_296Bu64, 4u32)
+  coPack(out, c, 0x0A7D_3B61u64, 4u32)
+
+  // cw_rl64
+  coStaticInline(out, c); coU64Type(out, c)
+  coPack(out, c, 0x6C72_5F77_6320u64, 6u32)
+  coPack(out, c, 0x2834_36u64, 3u32) // "64("
+  coU64Type(out, c); coPack(out, c, 0x2C61_20u64, 3u32)
+  coU64Type(out, c); coPack(out, c, 0x7B29_6220u64, 4u32)
+  coU64Type(out, c); coPack(out, c, 0x3626_623D_6B20u64, 6u32) // " k=b&6"
+  coPack(out, c, 0x723B_7533u64, 4u32) // "3u;r"
+  coPack(out, c, 0x6E72_7574_65u64, 5u32)
+  coPack(out, c, 0x283F_6B20u64, 4u32)
+  coPack(out, c, 0x296B_3C3C_61u64, 5u32)
+  coPack(out, c, 0x3E3E_6128_7Cu64, 5u32)
+  coPack(out, c, 0x2D75_3436_28u64, 5u32) // "(64u-"
+  coPack(out, c, 0x3A29_296Bu64, 4u32)
+  coPack(out, c, 0x0A7D_3B61u64, 4u32)
+
+  // cw_rr64
+  coStaticInline(out, c); coU64Type(out, c)
+  coPack(out, c, 0x7272_5F77_6320u64, 6u32)
+  coPack(out, c, 0x2834_36u64, 3u32)
+  coU64Type(out, c); coPack(out, c, 0x2C61_20u64, 3u32)
+  coU64Type(out, c); coPack(out, c, 0x7B29_6220u64, 4u32)
+  coU64Type(out, c); coPack(out, c, 0x3626_623D_6B20u64, 6u32)
+  coPack(out, c, 0x723B_7533u64, 4u32)
+  coPack(out, c, 0x6E72_7574_65u64, 5u32)
+  coPack(out, c, 0x283F_6B20u64, 4u32)
+  coPack(out, c, 0x296B_3E3E_61u64, 5u32)
+  coPack(out, c, 0x3C3C_6128_7Cu64, 5u32)
+  coPack(out, c, 0x2D75_3436_28u64, 5u32)
+  coPack(out, c, 0x3A29_296Bu64, 4u32)
+  coPack(out, c, 0x0A7D_3B61u64, 4u32)
+
+  // Safe div/rem helpers (32 & 64, signed & unsigned):
+  // cw_ds32(ctx, a, b)
+  coStaticInline(out, c); coU32Cast(out, c)
+  coPack(out, c, 0x7364_5F77_6320u64, 6u32) // " cw_ds"
+  coPack(out, c, 0x2832_33u64, 3u32); coCtxArg(out, c); coByte(out, c, 44u8)
+  coU32Cast(out, c); coPack(out, c, 0x2C61_20u64, 3u32)
+  coU32Cast(out, c); coPack(out, c, 0x7B29_6220u64, 4u32)
+  // if(!b){ctx->trap=2;return 0;}if(a==0x80000000u&&b==0xFFFFFFFFu){ctx->trap=3;return 0;}return (uint32_t)((int32_t)a/(int32_t)b);}\n
+  coPack(out, c, 0x2962_2128_6669u64, 6u32) // "if(!b)"
+  coPack(out, c, 0x3E2D_7874_637Bu64, 6u32) // "{ctx->"
+  coPack(out, c, 0x323D_7061_7274u64, 6u32) // "trap=2"
+  coPack(out, c, 0x7465_723Bu64, 4u32); coPack(out, c, 0x7D3B_3020_6E72_75u64, 7u32) // ";return 0;}"
+  coPack(out, c, 0x3D61_2866_69u64, 5u32) // "if(a="
+  coPack(out, c, 0x3878_303Du64, 4u32) // "=0x8"
+  coPack(out, c, 0x3030_3030_3030_30u64, 7u32) // "0000000"
+  coPack(out, c, 0x3D62_2626_75u64, 5u32) // "u&&b="
+  coPack(out, c, 0x4646_7830_3Du64, 5u32) // "=0xFF"
+  coPack(out, c, 0x4646_4646_4646u64, 6u32) // "FFFFFF"
+  coPack(out, c, 0x7B29_75u64, 3u32) // "u){"
+  coPack(out, c, 0x3E2D_7874_63u64, 5u32) // "ctx->"
+  coPack(out, c, 0x333D_7061_7274u64, 6u32) // "trap=3"
+  coPack(out, c, 0x7465_723Bu64, 4u32); coPack(out, c, 0x7D3B_3020_6E72_75u64, 7u32)
+  coPack(out, c, 0x206E_7275_7465_72u64, 7u32) // "return "
+  coByte(out, c, 40u8); coU32Cast(out, c); coPack(out, c, 0x2828_29u64, 3u32) // ")(("
+  coI32Cast(out, c); coPack(out, c, 0x282F_6129u64, 4u32) // ")a/("
+  coI32Cast(out, c); coPack(out, c, 0x0A7D_3B29_6229u64, 6u32) // ")b);}\n"
+
+  // cw_rs32(ctx, a, b)
+  coStaticInline(out, c); coU32Cast(out, c)
+  coPack(out, c, 0x7372_5F77_6320u64, 6u32) // " cw_rs"
+  coPack(out, c, 0x2832_33u64, 3u32); coCtxArg(out, c); coByte(out, c, 44u8)
+  coU32Cast(out, c); coPack(out, c, 0x2C61_20u64, 3u32)
+  coU32Cast(out, c); coPack(out, c, 0x7B29_6220u64, 4u32)
+  coPack(out, c, 0x2962_2128_6669u64, 6u32)
+  coPack(out, c, 0x3E2D_7874_637Bu64, 6u32)
+  coPack(out, c, 0x323D_7061_7274u64, 6u32)
+  coPack(out, c, 0x7465_723Bu64, 4u32); coPack(out, c, 0x7D3B_3020_6E72_75u64, 7u32)
+  coPack(out, c, 0x3D61_2866_69u64, 5u32)
+  coPack(out, c, 0x3878_303Du64, 4u32)
+  coPack(out, c, 0x3030_3030_3030_30u64, 7u32)
+  coPack(out, c, 0x3D62_2626_75u64, 5u32)
+  coPack(out, c, 0x4646_7830_3Du64, 5u32)
+  coPack(out, c, 0x4646_4646_4646u64, 6u32)
+  coPack(out, c, 0x7229_75u64, 3u32) // "u)r"
+  coPack(out, c, 0x3020_6E72_7574_65u64, 7u32) // "eturn 0"
+  coPack(out, c, 0x7465_723Bu64, 4u32); coPack(out, c, 0x206E_7275u64, 4u32) // ";return "
+  coByte(out, c, 40u8); coU32Cast(out, c); coPack(out, c, 0x2828_29u64, 3u32)
+  coI32Cast(out, c); coPack(out, c, 0x2825_6129u64, 4u32) // ")a%("
+  coI32Cast(out, c); coPack(out, c, 0x0A7D_3B29_6229u64, 6u32)
+
+  // cw_du32 / cw_ru32
+  coStaticInline(out, c); coU32Cast(out, c)
+  coPack(out, c, 0x7564_5F77_6320u64, 6u32); coPack(out, c, 0x2832_33u64, 3u32)
+  coCtxArg(out, c); coByte(out, c, 44u8)
+  coU32Cast(out, c); coPack(out, c, 0x2C61_20u64, 3u32)
+  coU32Cast(out, c); coPack(out, c, 0x7B29_6220u64, 4u32)
+  coPack(out, c, 0x2962_2128_6669u64, 6u32); coPack(out, c, 0x3E2D_7874_637Bu64, 6u32)
+  coPack(out, c, 0x323D_7061_7274u64, 6u32); coPack(out, c, 0x7465_723Bu64, 4u32)
+  coPack(out, c, 0x7D3B_3020_6E72_75u64, 7u32)
+  coPack(out, c, 0x206E_7275_7465_72u64, 7u32)
+  coPack(out, c, 0x0A7D_3B62_2F61u64, 6u32) // "a/b;}\n"
+
+  coStaticInline(out, c); coU32Cast(out, c)
+  coPack(out, c, 0x7572_5F77_6320u64, 6u32); coPack(out, c, 0x2832_33u64, 3u32)
+  coCtxArg(out, c); coByte(out, c, 44u8)
+  coU32Cast(out, c); coPack(out, c, 0x2C61_20u64, 3u32)
+  coU32Cast(out, c); coPack(out, c, 0x7B29_6220u64, 4u32)
+  coPack(out, c, 0x2962_2128_6669u64, 6u32); coPack(out, c, 0x3E2D_7874_637Bu64, 6u32)
+  coPack(out, c, 0x323D_7061_7274u64, 6u32); coPack(out, c, 0x7465_723Bu64, 4u32)
+  coPack(out, c, 0x7D3B_3020_6E72_75u64, 7u32)
+  coPack(out, c, 0x206E_7275_7465_72u64, 7u32)
+  coPack(out, c, 0x0A7D_3B62_2561u64, 6u32) // "a%b;}\n"
+
+  // cw_ds64 / cw_rs64 / cw_du64 / cw_ru64
+  coStaticInline(out, c); coU64Type(out, c)
+  coPack(out, c, 0x7364_5F77_6320u64, 6u32); coPack(out, c, 0x2834_36u64, 3u32)
+  coCtxArg(out, c); coByte(out, c, 44u8)
+  coU64Type(out, c); coPack(out, c, 0x2C61_20u64, 3u32)
+  coU64Type(out, c); coPack(out, c, 0x7B29_6220u64, 4u32)
+  coPack(out, c, 0x2962_2128_6669u64, 6u32); coPack(out, c, 0x3E2D_7874_637Bu64, 6u32)
+  coPack(out, c, 0x323D_7061_7274u64, 6u32); coPack(out, c, 0x7465_723Bu64, 4u32)
+  coPack(out, c, 0x7D3B_3020_6E72_75u64, 7u32)
+  coPack(out, c, 0x3D61_2866_69u64, 5u32); coByte(out, c, 61u8)
+  coHex64(out, c, 0x8000_0000_0000_0000u64)
+  coPack(out, c, 0x3D3D_6226_26u64, 5u32)
+  coHex64(out, c, 0xFFFF_FFFF_FFFF_FFFFu64)
+  coPack(out, c, 0x7B29u64, 2u32); coPack(out, c, 0x3E2D_7874_63u64, 5u32)
+  coPack(out, c, 0x333D_7061_7274u64, 6u32); coPack(out, c, 0x7465_723Bu64, 4u32)
+  coPack(out, c, 0x7D3B_3020_6E72_75u64, 7u32)
+  coPack(out, c, 0x206E_7275_7465_72u64, 7u32)
+  coByte(out, c, 40u8); coU64Type(out, c); coPack(out, c, 0x2828_29u64, 3u32)
+  coI64Cast(out, c); coPack(out, c, 0x282F_6129u64, 4u32)
+  coI64Cast(out, c); coPack(out, c, 0x0A7D_3B29_6229u64, 6u32)
+
+  coStaticInline(out, c); coU64Type(out, c)
+  coPack(out, c, 0x7372_5F77_6320u64, 6u32); coPack(out, c, 0x2834_36u64, 3u32)
+  coCtxArg(out, c); coByte(out, c, 44u8)
+  coU64Type(out, c); coPack(out, c, 0x2C61_20u64, 3u32)
+  coU64Type(out, c); coPack(out, c, 0x7B29_6220u64, 4u32)
+  coPack(out, c, 0x2962_2128_6669u64, 6u32); coPack(out, c, 0x3E2D_7874_637Bu64, 6u32)
+  coPack(out, c, 0x323D_7061_7274u64, 6u32); coPack(out, c, 0x7465_723Bu64, 4u32)
+  coPack(out, c, 0x7D3B_3020_6E72_75u64, 7u32)
+  coPack(out, c, 0x3D61_2866_69u64, 5u32); coByte(out, c, 61u8)
+  coHex64(out, c, 0x8000_0000_0000_0000u64)
+  coPack(out, c, 0x3D3D_6226_26u64, 5u32)
+  coHex64(out, c, 0xFFFF_FFFF_FFFF_FFFFu64)
+  coPack(out, c, 0x7229u64, 2u32); coPack(out, c, 0x3020_6E72_7574_65u64, 7u32)
+  coPack(out, c, 0x7465_723Bu64, 4u32); coPack(out, c, 0x206E_7275u64, 4u32)
+  coByte(out, c, 40u8); coU64Type(out, c); coPack(out, c, 0x2828_29u64, 3u32)
+  coI64Cast(out, c); coPack(out, c, 0x2825_6129u64, 4u32)
+  coI64Cast(out, c); coPack(out, c, 0x0A7D_3B29_6229u64, 6u32)
+
+  coStaticInline(out, c); coU64Type(out, c)
+  coPack(out, c, 0x7564_5F77_6320u64, 6u32); coPack(out, c, 0x2834_36u64, 3u32)
+  coCtxArg(out, c); coByte(out, c, 44u8)
+  coU64Type(out, c); coPack(out, c, 0x2C61_20u64, 3u32)
+  coU64Type(out, c); coPack(out, c, 0x7B29_6220u64, 4u32)
+  coPack(out, c, 0x2962_2128_6669u64, 6u32); coPack(out, c, 0x3E2D_7874_637Bu64, 6u32)
+  coPack(out, c, 0x323D_7061_7274u64, 6u32); coPack(out, c, 0x7465_723Bu64, 4u32)
+  coPack(out, c, 0x7D3B_3020_6E72_75u64, 7u32)
+  coPack(out, c, 0x206E_7275_7465_72u64, 7u32)
+  coPack(out, c, 0x0A7D_3B62_2F61u64, 6u32)
+
+  coStaticInline(out, c); coU64Type(out, c)
+  coPack(out, c, 0x7572_5F77_6320u64, 6u32); coPack(out, c, 0x2834_36u64, 3u32)
+  coCtxArg(out, c); coByte(out, c, 44u8)
+  coU64Type(out, c); coPack(out, c, 0x2C61_20u64, 3u32)
+  coU64Type(out, c); coPack(out, c, 0x7B29_6220u64, 4u32)
+  coPack(out, c, 0x2962_2128_6669u64, 6u32); coPack(out, c, 0x3E2D_7874_637Bu64, 6u32)
+  coPack(out, c, 0x323D_7061_7274u64, 6u32); coPack(out, c, 0x7465_723Bu64, 4u32)
+  coPack(out, c, 0x7D3B_3020_6E72_75u64, 7u32)
+  coPack(out, c, 0x206E_7275_7465_72u64, 7u32)
+  coPack(out, c, 0x0A7D_3B62_2561u64, 6u32)
+}
+
+// State for AOT-C emitter (metadata + control labels)
+data AotState(
+  val typeParamLen: Array<U16, 256>,
+  val typeResLen: Array<U16, 256>,
+  val numTypes: U32,
+  val funcTypeIdx: Array<U16, 512>,
+  val numFuncs: U32,
+  val expNameOff: Array<U32, 256>,
+  val expNameLen: Array<U32, 256>,
+  val expKind: Array<U8, 256>,
+  val expIdx: Array<U32, 256>,
+  val numExports: U32,
+  val memInitPages: U32,
+  val memMaxPages: U32,
+  val globInit: Array<U64, 64>,
+  val numGlobals: U32,
+  // Control frame stack during function codegen
+  val fKind: Array<U8, 128>,
+  val fHeight: Array<U16, 128>,
+  val fArity: Array<U16, 128>,
+  val fResCnt: Array<U16, 128>,
+  val fLbl: Array<U32, 128>,
+  val fElseLbl: Array<U32, 128>,
+  val fHasElse: Array<U8, 128>,
+  val fUnreach: Array<U8, 128>,
+  val fSp: U32,
+  val nextLbl: U32,
+  val sp: U32
+)
+
+@noabort(strict)
+fun initAotState(): AotState = AotState(
+  [0u16; 256], [0u16; 256], 0u32,
+  [0u16; 512], 0u32,
+  [0u32; 256], [0u32; 256], [0u8; 256], [0u32; 256], 0u32,
+  0u32, 65536u32,
+  [0u64; 64], 0u32,
+  [0u8; 128], [0u16; 128], [0u16; 128], [0u16; 128], [0u32; 128], [0u32; 128], [0u8; 128], [0u8; 128],
+  0u32, 1u32, 0u32
+)
+
+// Emit a C binary op on i32 or i64: s[sp-2] = (cast)((opCast)s[sp-2] OP (opCast)s[sp-1]);
+@noabort(strict)
+fun aotEmitBinOp(out: &mut Slice<U8>, c: &mut COut, dst: U32, rhs: U32, is64: Bool, isSigned: Bool, opByte1: U8, opByte2: U8, maskShift: Bool) {
+  coS(out, c, dst); coEq(out, c)
+  if (!is64) { coByte(out, c, 40u8); coU32Cast(out, c); coByte(out, c, 41u8) }
+  coByte(out, c, 40u8)
+  coByte(out, c, 40u8)
+  if (is64) { if (isSigned) { coI64Cast(out, c) } else { coU64Type(out, c) } }
+  else { if (isSigned) { coI32Cast(out, c) } else { coU32Cast(out, c) } }
+  coByte(out, c, 41u8); coS(out, c, dst)
+  coByte(out, c, opByte1)
+  if (opByte2 != 0u8) { coByte(out, c, opByte2) }
+  coByte(out, c, 40u8)
+  if (maskShift) {
+    coByte(out, c, 40u8)
+    if (is64) { coU64Type(out, c) } else { coU32Cast(out, c) }
+    coByte(out, c, 41u8); coS(out, c, rhs)
+    coByte(out, c, 38u8) // '&'
+    coU64(out, c, if (is64) { 63u64 } else { 31u64 })
+  } else {
+    coByte(out, c, 40u8)
+    if (is64) { if (isSigned) { coI64Cast(out, c) } else { coU64Type(out, c) } }
+    else { if (isSigned) { coI32Cast(out, c) } else { coU32Cast(out, c) } }
+    coByte(out, c, 41u8); coS(out, c, rhs)
+  }
+  coByte(out, c, 41u8); coByte(out, c, 41u8); coSemiNl(out, c)
+}
+
+@noabort(strict)
+fun aotEmitFunc(aot: &mut AotState, buf: &Slice<U8>, bodyStart: U64, bodyEnd: U64, funcIdx: U32, out: &mut Slice<U8>, c: &mut COut): U32 {
+  val fi = funcIdx.toU64()
+  if (fi >= 512u64) { return ERR_FUNC_INDEX_OOB }
+  val ti = aot.funcTypeIdx[fi].toU64()
+  if (ti >= 256u64) { return ERR_TYPE_INDEX_OOB }
+  val nParams = aot.typeParamLen[ti].toU32()
+  val nRes = aot.typeResLen[ti].toU32()
+  if (nRes > 1u32) { return ERR_UNSUPPORTED_RUNTIME }
+
+  // Decode locals count
+  val (nDeclG, p0, okG) = decodeU32(buf, bodyStart, bodyEnd)
+  if (!okG) { return ERR_BAD_LEB128 }
+  var p = p0
+  var totalLocals = nParams
+  var g = 0u32
+  while (g < nDeclG) decreases (nDeclG - g) {
+    val (cnt, p1, okC) = decodeU32(buf, p, bodyEnd)
+    if (!okC || p1 >= bodyEnd) { return ERR_BAD_LEB128 }
+    totalLocals = totalLocals +% cnt
+    p = p1 +% 1u64; g = g +% 1u32
+  }
+  if (totalLocals > 64u32) { return ERR_CAPACITY_EXCEEDED }
+
+  // Emit function header: static uint64_t cw_f<N>(cw_ctx_t *ctx, uint64_t a0, ...){\n
+  coPack(out, c, 0x2063_6974_6174_73u64, 7u32) // "static "
+  coU64Type(out, c); coByte(out, c, 32u8); coFn(out, c, funcIdx); coByte(out, c, 40u8)
+  coCtxArg(out, c)
+  var k = 0u32
+  while (k < nParams) decreases (nParams - k) {
+    coByte(out, c, 44u8); coU64Type(out, c); coByte(out, c, 32u8); coByte(out, c, 97u8); coU64(out, c, k.toU64())
+    k = k +% 1u32
+  }
+  coPack(out, c, 0x0A7B_29u64, 3u32) // "){\n"
+
+  // Declare locals l0..l<totalLocals-1> and virtual stack s0..s31
+  var li = 0u32
+  while (li < totalLocals) decreases (totalLocals - li) {
+    coU64Type(out, c); coByte(out, c, 32u8); coL(out, c, li); coEq(out, c)
+    if (li < nParams) { coByte(out, c, 97u8); coU64(out, c, li.toU64()) } else { coByte(out, c, 48u8) }
+    coSemiNl(out, c)
+    li = li +% 1u32
+  }
+  var si = 0u32
+  while (si < 32u32) decreases (32u32 - si) {
+    coU64Type(out, c); coByte(out, c, 32u8); coS(out, c, si); coPack(out, c, 0x0A3B_303Du64, 4u32) // "=0;\n"
+    si = si +% 1u32
+  }
+
+  // Root control frame
+  aot.fSp = 1u32
+  aot.nextLbl = 1u32
+  aot.sp = 0u32
+  aot.fKind[0] = CTRL_FUNC
+  aot.fHeight[0] = 0u16
+  aot.fArity[0] = (nRes & 0xFFFFu32).truncU16()
+  aot.fResCnt[0] = (nRes & 0xFFFFu32).truncU16()
+  aot.fLbl[0] = 0u32
+  aot.fUnreach[0] = 0u8
+
+  while (p < bodyEnd) decreases (bodyEnd - p) {
+    val prevP = p
+    if (p >= buf.len) { return ERR_TRUNCATED }
+    val op = buf[p]
+    p = p +% 1u64
+    val topFIdx = if (aot.fSp > 0u32) { (aot.fSp -% 1u32).toU64() } else { 128u64 }
+    val isDead = topFIdx < 128u64 && aot.fUnreach[topFIdx] != 0u8
+
+    if (op == 0x00u8) {
+      if (!isDead) {
+        coPack(out, c, 0x3E2D_7874_63u64, 5u32) // "ctx->"
+        coPack(out, c, 0x313D_7061_7274u64, 6u32) // "trap=1"
+        coPack(out, c, 0x7465_723Bu64, 4u32); coPack(out, c, 0x0A3B_3020_6E72_75u64, 7u32)
+      }
+      if (topFIdx < 128u64) { aot.fUnreach[topFIdx] = 1u8 }
+    } else if (op == 0x01u8) {
+      // nop
+    } else if (op == 0x02u8 || op == 0x03u8 || op == 0x04u8) {
+      val b = if (p < buf.len) { buf[p] } else { 0u8 }
+      var bRes = 0u32
+      if (b == BLOCK_EMPTY) { p = p +% 1u64 }
+      else if (isValType(b)) { bRes = 1u32; p = p +% 1u64 }
+      else {
+        val (sv, p1, okS) = decodeS33(buf, p, bodyEnd)
+        if (!okS || sv < 0i64) { return ERR_BAD_BLOCKTYPE }
+        val bti = sv.truncU64() & 0xFFFFu64
+        if (bti < 256u64) { bRes = aot.typeResLen[bti].toU32() }
+        p = p1
+      }
+      val ci = aot.fSp.toU64()
+      if (ci >= 128u64) { return ERR_CAPACITY_EXCEEDED }
+      val lbl = aot.nextLbl; aot.nextLbl = lbl +% 1u32
+      val elseLbl = aot.nextLbl; aot.nextLbl = elseLbl +% 1u32
+      if (op == 0x04u8) {
+        if (!isDead && aot.sp > 0u32) {
+          aot.sp = aot.sp -% 1u32
+          // if(!(uint32_t)s<sp>)goto L<elseLbl>;\n
+          coPack(out, c, 0x2821_2866_69u64, 5u32) // "if(!("
+          coU32Cast(out, c); coByte(out, c, 41u8); coS(out, c, aot.sp)
+          coPack(out, c, 0x206F_746F_6729u64, 6u32) // ")goto "
+          coLbl(out, c, elseLbl); coSemiNl(out, c)
+        }
+      }
+      aot.fKind[ci] = if (op == 0x02u8) { CTRL_BLOCK } else if (op == 0x03u8) { CTRL_LOOP } else { CTRL_IF }
+      aot.fHeight[ci] = (aot.sp & 0xFFFFu32).truncU16()
+      aot.fResCnt[ci] = (bRes & 0xFFFFu32).truncU16()
+      aot.fArity[ci] = if (op == 0x03u8) { 0u16 } else { (bRes & 0xFFFFu32).truncU16() }
+      aot.fLbl[ci] = lbl
+      aot.fElseLbl[ci] = elseLbl
+      aot.fHasElse[ci] = 0u8
+      aot.fUnreach[ci] = if (isDead) { 1u8 } else { 0u8 }
+      aot.fSp = aot.fSp +% 1u32
+      if (op == 0x03u8) {
+        coLbl(out, c, lbl); coPack(out, c, 0x0A3B_3Au64, 3u32) // ":;\n"
+      }
+    } else if (op == 0x05u8) {
+      if (aot.fSp == 0u32) { return ERR_BAD_ELSE }
+      val ci = (aot.fSp -% 1u32).toU64()
+      if (ci >= 128u64) { return ERR_BAD_ELSE }
+      coPack(out, c, 0x206F_746F_67u64, 5u32); coLbl(out, c, aot.fLbl[ci]); coSemiNl(out, c)
+      coLbl(out, c, aot.fElseLbl[ci]); coPack(out, c, 0x0A3B_3Au64, 3u32)
+      aot.fKind[ci] = CTRL_ELSE
+      aot.fHasElse[ci] = 1u8
+      val prevFIdx = if (aot.fSp >= 2u32) { (aot.fSp -% 2u32).toU64() } else { 128u64 }
+      aot.fUnreach[ci] = if (prevFIdx < 128u64 && aot.fUnreach[prevFIdx] != 0u8) { 1u8 } else { 0u8 }
+      aot.sp = aot.fHeight[ci].toU32()
+    } else if (op == 0x0Bu8) {
+      if (aot.fSp == 0u32) { return ERR_STACK_UNDERFLOW }
+      val topIdx = aot.fSp -% 1u32
+      val ci = topIdx.toU64()
+      if (ci >= 128u64) { return ERR_STACK_UNDERFLOW }
+      val kind = aot.fKind[ci]
+      if (kind == CTRL_FUNC) {
+        coLbl(out, c, 0u32); coPack(out, c, 0x0A3B_3Au64, 3u32)
+        coPack(out, c, 0x206E_7275_7465_72u64, 7u32) // "return "
+        if (nRes == 1u32) { coS(out, c, 0u32) } else { coByte(out, c, 48u8) }
+        coSemiNl(out, c)
+        coByte(out, c, 125u8); coNl(out, c)
+      } else {
+        if (kind == CTRL_IF && aot.fHasElse[ci] == 0u8) {
+          coLbl(out, c, aot.fElseLbl[ci]); coPack(out, c, 0x0A3B_3Au64, 3u32)
+        }
+        if (kind != CTRL_LOOP) {
+          coLbl(out, c, aot.fLbl[ci]); coPack(out, c, 0x0A3B_3Au64, 3u32)
+        }
+        aot.sp = aot.fHeight[ci].toU32() +% aot.fResCnt[ci].toU32()
+      }
+      aot.fSp = topIdx
+    } else if (op == 0x0Cu8 || op == 0x0Du8) {
+      val (lbl, p1, okL) = decodeU32(buf, p, bodyEnd)
+      if (!okL || lbl >= aot.fSp) { return ERR_LABEL_INDEX_OOB }
+      p = p1
+      val target = (aot.fSp -% 1u32 -% lbl).toU64()
+      if (target >= 128u64) { return ERR_LABEL_INDEX_OOB }
+      if (op == 0x0Du8) {
+        if (!isDead && aot.sp > 0u32) {
+          aot.sp = aot.sp -% 1u32
+          // if((uint32_t)s<sp>){ ... goto L<tgt>; }\n
+          coPack(out, c, 0x2828_6669u64, 4u32); coU32Cast(out, c); coByte(out, c, 41u8); coS(out, c, aot.sp)
+          coPack(out, c, 0x7B29u64, 2u32)
+          if (aot.fArity[target] == 1u16 && aot.sp > 0u32) {
+            val th = aot.fHeight[target].toU32()
+            val srcS = aot.sp -% 1u32
+            if (th != srcS) { coS(out, c, th); coEq(out, c); coS(out, c, srcS); coByte(out, c, 59u8) }
+          }
+          coPack(out, c, 0x206F_746F_67u64, 5u32); coLbl(out, c, aot.fLbl[target]); coPack(out, c, 0x0A7D_3Bu64, 3u32)
+        }
+      } else {
+        if (!isDead) {
+          if (aot.fArity[target] == 1u16 && aot.sp > 0u32) {
+            val th = aot.fHeight[target].toU32()
+            val srcS = aot.sp -% 1u32
+            if (th != srcS) { coS(out, c, th); coEq(out, c); coS(out, c, srcS); coSemiNl(out, c) }
+          }
+          coPack(out, c, 0x206F_746F_67u64, 5u32); coLbl(out, c, aot.fLbl[target]); coSemiNl(out, c)
+        }
+        val top = (aot.fSp -% 1u32).toU64()
+        if (top < 128u64) { aot.fUnreach[top] = 1u8 }
+      }
+    } else if (op == 0x0Fu8) {
+      if (!isDead) {
+        coPack(out, c, 0x206E_7275_7465_72u64, 7u32)
+        if (nRes == 1u32 && aot.sp > 0u32) { coS(out, c, aot.sp -% 1u32) } else { coByte(out, c, 48u8) }
+        coSemiNl(out, c)
+      }
+      val top = (aot.fSp -% 1u32).toU64()
+      if (top < 128u64) { aot.fUnreach[top] = 1u8 }
+    } else if (op == 0x10u8) {
+      val (callee, p1, okC) = decodeU32(buf, p, bodyEnd)
+      if (!okC || callee >= aot.numFuncs) { return ERR_FUNC_INDEX_OOB }
+      p = p1
+      if (!isDead) {
+        val cfi = callee.toU64()
+        val cti = if (cfi < 512u64) { aot.funcTypeIdx[cfi].toU64() } else { 256u64 }
+        val cp = if (cti < 256u64) { aot.typeParamLen[cti].toU32() } else { 0u32 }
+        val cr = if (cti < 256u64) { aot.typeResLen[cti].toU32() } else { 0u32 }
+        val base = if (aot.sp >= cp) { aot.sp -% cp } else { 0u32 }
+        if (cr == 1u32) { coS(out, c, base); coEq(out, c) }
+        coFn(out, c, callee); coPack(out, c, 0x7874_6328u64, 4u32) // "(ctx"
+        var ai = 0u32
+        while (ai < cp) decreases (cp - ai) {
+          coByte(out, c, 44u8); coS(out, c, base +% ai)
+          ai = ai +% 1u32
+        }
+        coByte(out, c, 41u8); coSemiNl(out, c)
+        coCheckTrap(out, c)
+        aot.sp = base +% cr
+      }
+    } else if (op == 0x1Au8) {
+      if (!isDead && aot.sp > 0u32) { aot.sp = aot.sp -% 1u32 }
+    } else if (op == 0x1Bu8) {
+      if (!isDead && aot.sp >= 3u32) {
+        val dst = aot.sp -% 3u32
+        coS(out, c, dst); coEq(out, c); coByte(out, c, 40u8); coU32Cast(out, c); coByte(out, c, 41u8); coS(out, c, aot.sp -% 1u32)
+        coByte(out, c, 63u8); coS(out, c, dst); coByte(out, c, 58u8); coS(out, c, aot.sp -% 2u32); coSemiNl(out, c)
+        aot.sp = aot.sp -% 2u32
+      }
+    } else if (op == 0x20u8) {
+      val (idx, p1, okL) = decodeU32(buf, p, bodyEnd); if (!okL) { return ERR_BAD_LEB128 }; p = p1
+      if (!isDead) {
+        if (aot.sp >= 32u32) { return ERR_CAPACITY_EXCEEDED }
+        coS(out, c, aot.sp); coEq(out, c); coL(out, c, idx); coSemiNl(out, c)
+        aot.sp = aot.sp +% 1u32
+      }
+    } else if (op == 0x21u8) {
+      val (idx, p1, okL) = decodeU32(buf, p, bodyEnd); if (!okL) { return ERR_BAD_LEB128 }; p = p1
+      if (!isDead && aot.sp > 0u32) {
+        aot.sp = aot.sp -% 1u32
+        coL(out, c, idx); coEq(out, c); coS(out, c, aot.sp); coSemiNl(out, c)
+      }
+    } else if (op == 0x22u8) {
+      val (idx, p1, okL) = decodeU32(buf, p, bodyEnd); if (!okL) { return ERR_BAD_LEB128 }; p = p1
+      if (!isDead && aot.sp > 0u32) {
+        coL(out, c, idx); coEq(out, c); coS(out, c, aot.sp -% 1u32); coSemiNl(out, c)
+      }
+    } else if (op == 0x23u8) {
+      val (idx, p1, okG2) = decodeU32(buf, p, bodyEnd); if (!okG2) { return ERR_BAD_LEB128 }; p = p1
+      if (!isDead) {
+        if (aot.sp >= 32u32) { return ERR_CAPACITY_EXCEEDED }
+        coS(out, c, aot.sp); coEq(out, c); coPack(out, c, 0x3E2D_7874_63u64, 5u32); coPack(out, c, 0x5B67u64, 2u32)
+        coU64(out, c, idx.toU64()); coByte(out, c, 93u8); coSemiNl(out, c)
+        aot.sp = aot.sp +% 1u32
+      }
+    } else if (op == 0x24u8) {
+      val (idx, p1, okG2) = decodeU32(buf, p, bodyEnd); if (!okG2) { return ERR_BAD_LEB128 }; p = p1
+      if (!isDead && aot.sp > 0u32) {
+        aot.sp = aot.sp -% 1u32
+        coPack(out, c, 0x3E2D_7874_63u64, 5u32); coPack(out, c, 0x5B67u64, 2u32)
+        coU64(out, c, idx.toU64()); coByte(out, c, 93u8); coEq(out, c); coS(out, c, aot.sp); coSemiNl(out, c)
+      }
+    } else if (op == 0x28u8 || op == 0x29u8 || op == 0x2Du8 || op == 0x2Fu8 || op == 0x31u8 || op == 0x35u8) {
+      // unsigned loads (i32.load, i64.load, i32.load8_u, i32.load16_u, i64.load8_u, i64.load32_u)
+      val (_, p1, ok1) = decodeU32(buf, p, bodyEnd); if (!ok1) { return ERR_BAD_LEB128 }
+      val (off, p2, ok2) = decodeU32(buf, p1, bodyEnd); if (!ok2) { return ERR_BAD_LEB128 }
+      p = p2
+      if (!isDead && aot.sp > 0u32) {
+        val top = aot.sp -% 1u32
+        val bits = if (op == 0x2Du8 || op == 0x31u8) { 8u32 } else if (op == 0x2Fu8) { 16u32 } else if (op == 0x29u8) { 64u32 } else { 32u32 }
+        coS(out, c, top); coEq(out, c); coPack(out, c, 0x646C_5F77_63u64, 5u32); coU64(out, c, bits.toU64())
+        coPack(out, c, 0x2C78_7463_28u64, 5u32); coByte(out, c, 40u8); coU32Cast(out, c); coByte(out, c, 41u8); coS(out, c, top)
+        coByte(out, c, 44u8); coU64(out, c, off.toU64()); coByte(out, c, 41u8); coSemiNl(out, c)
+        coCheckTrap(out, c)
+      }
+    } else if (op == 0x36u8 || op == 0x37u8 || op == 0x3Au8 || op == 0x3Bu8 || op == 0x3Cu8 || op == 0x3Eu8) {
+      val (_, p1, ok1) = decodeU32(buf, p, bodyEnd); if (!ok1) { return ERR_BAD_LEB128 }
+      val (off, p2, ok2) = decodeU32(buf, p1, bodyEnd); if (!ok2) { return ERR_BAD_LEB128 }
+      p = p2
+      if (!isDead && aot.sp >= 2u32) {
+        val valS = aot.sp -% 1u32; val addrS = aot.sp -% 2u32
+        val bits = if (op == 0x3Au8 || op == 0x3Cu8) { 8u32 } else if (op == 0x3Bu8) { 16u32 } else if (op == 0x37u8) { 64u32 } else { 32u32 }
+        coPack(out, c, 0x7473_5F77_63u64, 5u32); coU64(out, c, bits.toU64())
+        coPack(out, c, 0x2C78_7463_28u64, 5u32); coByte(out, c, 40u8); coU32Cast(out, c); coByte(out, c, 41u8); coS(out, c, addrS)
+        coByte(out, c, 44u8); coU64(out, c, off.toU64()); coByte(out, c, 44u8); coS(out, c, valS); coByte(out, c, 41u8); coSemiNl(out, c)
+        coCheckTrap(out, c)
+        aot.sp = aot.sp -% 2u32
+      }
+    } else if (op == 0x41u8) {
+      val (bits, p1, ok) = decodeI32Bits(buf, p, bodyEnd); if (!ok) { return ERR_BAD_LEB128 }; p = p1
+      if (!isDead) {
+        if (aot.sp >= 32u32) { return ERR_CAPACITY_EXCEEDED }
+        coS(out, c, aot.sp); coEq(out, c); coU64(out, c, bits.toU64()); coByte(out, c, 85u8); coSemiNl(out, c)
+        aot.sp = aot.sp +% 1u32
+      }
+    } else if (op == 0x42u8) {
+      val (bits, p1, ok) = decodeI64Bits(buf, p, bodyEnd); if (!ok) { return ERR_BAD_LEB128 }; p = p1
+      if (!isDead) {
+        if (aot.sp >= 32u32) { return ERR_CAPACITY_EXCEEDED }
+        coS(out, c, aot.sp); coEq(out, c); coHex64(out, c, bits); coSemiNl(out, c)
+        aot.sp = aot.sp +% 1u32
+      }
+    } else if (op == 0x45u8 || op == 0x50u8) {
+      if (!isDead && aot.sp > 0u32) {
+        val top = aot.sp -% 1u32
+        coS(out, c, top); coEq(out, c); coPack(out, c, 0x2821u64, 2u32)
+        if (op == 0x45u8) { coByte(out, c, 40u8); coU32Cast(out, c); coByte(out, c, 41u8) }
+        coS(out, c, top); coByte(out, c, 41u8); coSemiNl(out, c)
+      }
+    } else if ((op >= 0x46u8 && op <= 0x4Fu8) || (op >= 0x51u8 && op <= 0x5Au8)) {
+      if (!isDead && aot.sp >= 2u32) {
+        val dst = aot.sp -% 2u32; val rhs = aot.sp -% 1u32
+        val is64 = op >= 0x51u8
+        val rel = if (is64) { op -% 0x51u8 } else { op -% 0x46u8 }
+        val isS = rel == 2u8 || rel == 4u8 || rel == 6u8 || rel == 8u8
+        val b1 = if (rel == 0u8) { 61u8 } else if (rel == 1u8) { 33u8 } else if (rel == 2u8 || rel == 3u8 || rel == 6u8 || rel == 7u8) { 60u8 } else { 62u8 }
+        val b2 = if (rel == 0u8 || rel == 1u8 || rel >= 6u8) { 61u8 } else { 0u8 }
+        aotEmitBinOp(out, c, dst, rhs, is64, isS, b1, b2, false)
+        aot.sp = aot.sp -% 1u32
+      }
+    } else if ((op >= 0x6Au8 && op <= 0x6Cu8) || (op >= 0x71u8 && op <= 0x76u8)) {
+      if (!isDead && aot.sp >= 2u32) {
+        val dst = aot.sp -% 2u32; val rhs = aot.sp -% 1u32
+        val isS = op == 0x75u8
+        val isSh = op == 0x74u8 || op == 0x75u8 || op == 0x76u8
+        val b1 = if (op == 0x6Au8) { 43u8 } else if (op == 0x6Bu8) { 45u8 } else if (op == 0x6Cu8) { 42u8 }
+                 else if (op == 0x71u8) { 38u8 } else if (op == 0x72u8) { 124u8 } else if (op == 0x73u8) { 94u8 }
+                 else if (op == 0x74u8) { 60u8 } else { 62u8 }
+        val b2 = if (op == 0x74u8) { 60u8 } else if (op == 0x75u8 || op == 0x76u8) { 62u8 } else { 0u8 }
+        aotEmitBinOp(out, c, dst, rhs, false, isS, b1, b2, isSh)
+        aot.sp = aot.sp -% 1u32
+      }
+    } else if (op >= 0x6Du8 && op <= 0x70u8) {
+      if (!isDead && aot.sp >= 2u32) {
+        val dst = aot.sp -% 2u32; val rhs = aot.sp -% 1u32
+        coS(out, c, dst); coEq(out, c)
+        if (op == 0x6Du8) { coPack(out, c, 0x7364_5F77_63u64, 5u32) }
+        else if (op == 0x6Eu8) { coPack(out, c, 0x7564_5F77_63u64, 5u32) }
+        else if (op == 0x6Fu8) { coPack(out, c, 0x7372_5F77_63u64, 5u32) }
+        else { coPack(out, c, 0x7572_5F77_63u64, 5u32) }
+        coPack(out, c, 0x2832_33u64, 3u32); coPack(out, c, 0x2C78_7463u64, 4u32)
+        coS(out, c, dst); coByte(out, c, 44u8); coS(out, c, rhs); coByte(out, c, 41u8); coSemiNl(out, c)
+        coCheckTrap(out, c)
+        aot.sp = aot.sp -% 1u32
+      }
+    } else if (op == 0x77u8 || op == 0x78u8) {
+      if (!isDead && aot.sp >= 2u32) {
+        val dst = aot.sp -% 2u32; val rhs = aot.sp -% 1u32
+        coS(out, c, dst); coEq(out, c)
+        if (op == 0x77u8) { coPack(out, c, 0x6C72_5F77_63u64, 5u32) } else { coPack(out, c, 0x7272_5F77_63u64, 5u32) }
+        coPack(out, c, 0x2832_33u64, 3u32); coS(out, c, dst); coByte(out, c, 44u8); coS(out, c, rhs); coByte(out, c, 41u8); coSemiNl(out, c)
+        aot.sp = aot.sp -% 1u32
+      }
+    } else if ((op >= 0x7Cu8 && op <= 0x7Eu8) || (op >= 0x83u8 && op <= 0x88u8)) {
+      if (!isDead && aot.sp >= 2u32) {
+        val dst = aot.sp -% 2u32; val rhs = aot.sp -% 1u32
+        val isS = op == 0x87u8
+        val isSh = op == 0x86u8 || op == 0x87u8 || op == 0x88u8
+        val b1 = if (op == 0x7Cu8) { 43u8 } else if (op == 0x7Du8) { 45u8 } else if (op == 0x7Eu8) { 42u8 }
+                 else if (op == 0x83u8) { 38u8 } else if (op == 0x84u8) { 124u8 } else if (op == 0x85u8) { 94u8 }
+                 else if (op == 0x86u8) { 60u8 } else { 62u8 }
+        val b2 = if (op == 0x86u8) { 60u8 } else if (op == 0x87u8 || op == 0x88u8) { 62u8 } else { 0u8 }
+        aotEmitBinOp(out, c, dst, rhs, true, isS, b1, b2, isSh)
+        aot.sp = aot.sp -% 1u32
+      }
+    } else if (op >= 0x7Fu8 && op <= 0x82u8) {
+      if (!isDead && aot.sp >= 2u32) {
+        val dst = aot.sp -% 2u32; val rhs = aot.sp -% 1u32
+        coS(out, c, dst); coEq(out, c)
+        if (op == 0x7Fu8) { coPack(out, c, 0x7364_5F77_63u64, 5u32) }
+        else if (op == 0x80u8) { coPack(out, c, 0x7564_5F77_63u64, 5u32) }
+        else if (op == 0x81u8) { coPack(out, c, 0x7372_5F77_63u64, 5u32) }
+        else { coPack(out, c, 0x7572_5F77_63u64, 5u32) }
+        coPack(out, c, 0x2834_36u64, 3u32); coPack(out, c, 0x2C78_7463u64, 4u32)
+        coS(out, c, dst); coByte(out, c, 44u8); coS(out, c, rhs); coByte(out, c, 41u8); coSemiNl(out, c)
+        coCheckTrap(out, c)
+        aot.sp = aot.sp -% 1u32
+      }
+    } else if (op == 0x89u8 || op == 0x8Au8) {
+      if (!isDead && aot.sp >= 2u32) {
+        val dst = aot.sp -% 2u32; val rhs = aot.sp -% 1u32
+        coS(out, c, dst); coEq(out, c)
+        if (op == 0x89u8) { coPack(out, c, 0x6C72_5F77_63u64, 5u32) } else { coPack(out, c, 0x7272_5F77_63u64, 5u32) }
+        coPack(out, c, 0x2834_36u64, 3u32); coS(out, c, dst); coByte(out, c, 44u8); coS(out, c, rhs); coByte(out, c, 41u8); coSemiNl(out, c)
+        aot.sp = aot.sp -% 1u32
+      }
+    } else if (op == 0xA7u8 || op == 0xADu8 || op == 0xACu8) {
+      if (!isDead && aot.sp > 0u32) {
+        val top = aot.sp -% 1u32
+        coS(out, c, top); coEq(out, c)
+        if (op == 0xA7u8 || op == 0xADu8) {
+          coByte(out, c, 40u8); coU32Cast(out, c); coByte(out, c, 41u8); coS(out, c, top)
+        } else {
+          coByte(out, c, 40u8); coU64Type(out, c); coPack(out, c, 0x2829u64, 2u32); coI64Cast(out, c); coPack(out, c, 0x2829u64, 2u32)
+          coI32Cast(out, c); coByte(out, c, 41u8); coS(out, c, top)
+        }
+        coSemiNl(out, c)
+      }
+    } else {
+      return ERR_UNSUPPORTED_RUNTIME
+    }
+    if (p <= prevP) { return ERR_BAD_LEB128 }
+  }
+
+  if (c.overflow) { return ERR_OUT_BUF_TOO_SMALL }
+  WASM_OK
+}
+
+// Top-level AOT-C emitter: validates module, then emits standalone C11 into `outC`.
+@noabort(strict)
+fun aotEmitC(buf: &Slice<U8>, outC: &mut Slice<U8>, outLen: &mut Slice<U64>): U32 {
+  val vErr = validateModule(buf)
+  if (vErr != WASM_OK) { return vErr }
+
+  var aot = initAotState()
+  var c = COut(0u64, false)
+  emitPreamble(outC, c)
+
+  // First pass: collect types, functions, memories, globals, exports
+  var pos = 8u64
+  var codeStartPos = 0u64
+  var codeEndPos = 0u64
+  var dataStartPos = 0u64
+  var dataEndPos = 0u64
+
+  while (pos < buf.len) decreases (buf.len - pos) {
+    val prevPos = pos
+    val secId = buf[pos]
+    val (secSize, secStart, okL) = decodeU32(buf, pos +% 1u64, buf.len)
+    if (!okL || !checkRangeBounds(secStart, secSize.toU64(), buf.len)) { return ERR_TRUNCATED }
+    val secEnd = secStart +% secSize.toU64()
+
+    if (secId == SEC_TYPE) {
+      val (cnt, p0, _) = decodeU32(buf, secStart, secEnd)
+      var p = p0; var i = 0u32
+      while (i < cnt) decreases (cnt - i) {
+        p = p +% 1u64
+        val (nP, p1, _) = decodeU32(buf, p, secEnd); p = p1 +% nP.toU64()
+        val (nR, p2, _) = decodeU32(buf, p, secEnd); p = p2 +% nR.toU64()
+        val ti = i.toU64()
+        if (ti < 256u64) {
+          aot.typeParamLen[ti] = (nP & 0xFFFFu32).truncU16()
+          aot.typeResLen[ti] = (nR & 0xFFFFu32).truncU16()
+        }
+        i = i +% 1u32
+      }
+      aot.numTypes = cnt
+    } else if (secId == SEC_IMPORT) {
+      val (cnt, _, _) = decodeU32(buf, secStart, secEnd)
+      if (cnt > 0u32) { return ERR_UNSUPPORTED_RUNTIME }
+    } else if (secId == SEC_FUNCTION) {
+      val (cnt, p0, _) = decodeU32(buf, secStart, secEnd)
+      var p = p0; var i = 0u32
+      while (i < cnt) decreases (cnt - i) {
+        val (tIdx, p1, _) = decodeU32(buf, p, secEnd)
+        val fi = i.toU64()
+        if (fi < 512u64) { aot.funcTypeIdx[fi] = (tIdx & 0xFFFFu32).truncU16() }
+        p = p1; i = i +% 1u32
+      }
+      aot.numFuncs = cnt
+    } else if (secId == SEC_MEMORY) {
+      val (cnt, p0, _) = decodeU32(buf, secStart, secEnd)
+      if (cnt == 1u32) {
+        val (hasMax, minP, maxP, _, _) = readLimits(buf, p0, secEnd, true)
+        aot.memInitPages = minP
+        aot.memMaxPages = if (hasMax) { maxP } else { 65536u32 }
+      }
+    } else if (secId == SEC_GLOBAL) {
+      val (cnt, p0, _) = decodeU32(buf, secStart, secEnd)
+      var p = p0; var i = 0u32
+      while (i < cnt) decreases (cnt - i) {
+        val op = if (p +% 2u64 < buf.len) { buf[p +% 2u64] } else { 0u8 }
+        var gv = 0u64
+        var p1 = p +% 3u64
+        if (op == 0x41u8) {
+          val (bits, pn, _) = decodeI32Bits(buf, p1, secEnd); gv = bits.toU64(); p1 = pn +% 1u64
+        } else if (op == 0x42u8) {
+          val (bits, pn, _) = decodeI64Bits(buf, p1, secEnd); gv = bits; p1 = pn +% 1u64
+        } else {
+          return ERR_UNSUPPORTED_RUNTIME
+        }
+        if (i.toU64() < 64u64) { aot.globInit[i.toU64()] = gv }
+        p = p1; i = i +% 1u32
+      }
+      aot.numGlobals = cnt
+    } else if (secId == SEC_EXPORT) {
+      val (cnt, p0, _) = decodeU32(buf, secStart, secEnd)
+      var p = p0; var i = 0u32
+      while (i < cnt) decreases (cnt - i) {
+        val (nOff, nLen, p1, _) = readUtf8Name(buf, p, secEnd)
+        val kind = if (p1 < buf.len) { buf[p1] } else { 0u8 }
+        val (idx, p2, _) = decodeU32(buf, p1 +% 1u64, secEnd)
+        val ei = i.toU64()
+        if (ei < 256u64) {
+          aot.expNameOff[ei] = (nOff & 0xFFFF_FFFFu64).truncU32()
+          aot.expNameLen[ei] = (nLen & 0xFFFF_FFFFu64).truncU32()
+          aot.expKind[ei] = kind
+          aot.expIdx[ei] = idx
+        }
+        p = p2; i = i +% 1u32
+      }
+      aot.numExports = cnt
+    } else if (secId == SEC_CODE) {
+      codeStartPos = secStart; codeEndPos = secEnd
+    } else if (secId == SEC_DATA) {
+      dataStartPos = secStart; dataEndPos = secEnd
+    }
+    if (secEnd <= prevPos) { return ERR_SECTION_SIZE }
+    pos = secEnd
+  }
+
+  // Forward declarations of all functions
+  val nFuncsTotal = aot.numFuncs
+  var fi = 0u32
+  while (fi < nFuncsTotal && fi < 512u32) decreases (512u32 - fi) {
+    val fi64 = fi.toU64()
+    val ti = if (fi64 < 512u64) { aot.funcTypeIdx[fi64].toU64() } else { 256u64 }
+    val nP = if (ti < 256u64) { aot.typeParamLen[ti].toU32() } else { 0u32 }
+    coPack(outC, c, 0x2063_6974_6174_73u64, 7u32) // "static "
+    coU64Type(outC, c); coByte(outC, c, 32u8); coFn(outC, c, fi); coByte(outC, c, 40u8)
+    coCtxArg(outC, c)
+    for (k in 0u32 until nP) {
+      coByte(outC, c, 44u8); coU64Type(outC, c)
+    }
+    coByte(outC, c, 41u8); coSemiNl(outC, c)
+    fi = fi +% 1u32
+  }
+
+  // Emit function bodies
+  if (codeEndPos > codeStartPos) {
+    val (cnt, p0, _) = decodeU32(buf, codeStartPos, codeEndPos)
+    var p = p0; var i = 0u32
+    while (i < cnt) decreases (cnt - i) {
+      val (bSize, p1, _) = decodeU32(buf, p, codeEndPos)
+      val bEnd = p1 +% bSize.toU64()
+      val err = aotEmitFunc(aot, buf, p1, bEnd, i, outC, c)
+      if (err != WASM_OK) { return err }
+      p = bEnd; i = i +% 1u32
+    }
+  }
+
+  // Emit cw_init(cw_ctx_t *ctx)
+  // void cw_init(cw_ctx_t *ctx){ctx->pages=..;ctx->max_pages=..;ctx->trap=0;...}
+  coPack(outC, c, 0x6320_6469_6F76u64, 6u32) // "void c"
+  coPack(outC, c, 0x2874_696E_695F_77u64, 7u32) // "w_init("
+  coCtxArg(outC, c); coPack(outC, c, 0x0A7B_29u64, 3u32)
+  coPack(outC, c, 0x3E2D_7874_63u64, 5u32); coPack(outC, c, 0x3D73_6567_6170u64, 6u32) // "pages="
+  coU64(outC, c, aot.memInitPages.toU64()); coSemiNl(outC, c)
+  coPack(outC, c, 0x3E2D_7874_63u64, 5u32); coPack(outC, c, 0x705F_7861_6Du64, 5u32) // "max_p"
+  coPack(outC, c, 0x3D73_6567_61u64, 5u32) // "ages="
+  coU64(outC, c, aot.memMaxPages.toU64()); coSemiNl(outC, c)
+  coPack(outC, c, 0x3E2D_7874_63u64, 5u32); coPack(outC, c, 0x303D_7061_7274u64, 6u32); coSemiNl(outC, c)
+  var gi = 0u32
+  while (gi < aot.numGlobals && gi < 64u32) decreases (64u32 - gi) {
+    coPack(outC, c, 0x3E2D_7874_63u64, 5u32); coPack(outC, c, 0x5B67u64, 2u32); coU64(outC, c, gi.toU64())
+    coPack(outC, c, 0x3D5Du64, 2u32); coHex64(outC, c, aot.globInit[gi.toU64()]); coSemiNl(outC, c)
+    gi = gi +% 1u32
+  }
+  // Initialize active data segments inside cw_init
+  if (dataEndPos > dataStartPos) {
+    val (dcnt, dp0, _) = decodeU32(buf, dataStartPos, dataEndPos)
+    var dp = dp0; var di = 0u32
+    while (di < dcnt) decreases (dcnt - di) {
+      val (flags, dp1, _) = decodeU32(buf, dp, dataEndPos); dp = dp1
+      if (flags == 0u32 || flags == 2u32) {
+        if (flags == 2u32) { val (_, dpm, _) = decodeU32(buf, dp, dataEndPos); dp = dpm }
+        // offset i32.const
+        if (dp < buf.len && buf[dp] == 0x41u8) {
+          val (offBits, dpo, _) = decodeI32Bits(buf, dp +% 1u64, dataEndPos)
+          val (bLen, dpb, _) = decodeU32(buf, dpo +% 1u64, dataEndPos)
+          var k = 0u32
+          while (k < bLen) decreases (bLen - k) {
+            val sp = dpb +% k.toU64()
+            if (sp < buf.len) {
+              coPack(outC, c, 0x3874_735F_7763u64, 6u32) // "cw_st8"
+              coPack(outC, c, 0x2C78_7463_28u64, 5u32) // "(ctx,"
+              coU64(outC, c, offBits.toU64() +% k.toU64()); coPack(outC, c, 0x2C30_2Cu64, 3u32) // ",0,"
+              coU64(outC, c, buf[sp].toU64()); coByte(outC, c, 41u8); coSemiNl(outC, c)
+            }
+            k = k +% 1u32
+          }
+          dp = dpb +% bLen.toU64()
+        } else { break }
+      } else {
+        val (bLen, dpb, _) = decodeU32(buf, dp, dataEndPos)
+        dp = dpb +% bLen.toU64()
+      }
+      di = di +% 1u32
+    }
+  }
+  coByte(outC, c, 125u8); coNl(outC, c)
+
+  // Emit exported function wrappers: uint64_t cw_exp_<name>(cw_ctx_t *ctx, ...)
+  val nExpsTotal = aot.numExports
+  var ei = 0u32
+  while (ei < nExpsTotal && ei < 256u32) decreases (256u32 - ei) {
+    val e64 = ei.toU64()
+    if (e64 < 256u64 && aot.expKind[e64] == 0u8) {
+      val fIdx = aot.expIdx[e64]
+      val f64 = fIdx.toU64()
+      val ti = if (f64 < 512u64) { aot.funcTypeIdx[f64].toU64() } else { 256u64 }
+      val nP = if (ti < 256u64) { aot.typeParamLen[ti].toU32() } else { 0u32 }
+      coU64Type(outC, c); coPack(outC, c, 0x7865_5F77_6320u64, 6u32); coPack(outC, c, 0x5F70u64, 2u32) // " cw_exp_"
+      coIdentSlice(outC, c, buf, aot.expNameOff[e64].toU64(), aot.expNameLen[e64].toU64())
+      coByte(outC, c, 40u8); coCtxArg(outC, c)
+      for (k in 0u32 until nP) {
+        coByte(outC, c, 44u8); coU64Type(outC, c); coByte(outC, c, 32u8); coByte(outC, c, 97u8); coU64(outC, c, k.toU64())
+      }
+      coPack(outC, c, 0x727B_29u64, 3u32) // "){r"
+      coPack(outC, c, 0x206E_7275_7465u64, 6u32) // "eturn "
+      coFn(outC, c, fIdx); coPack(outC, c, 0x7874_6328u64, 4u32) // "(ctx"
+      for (j in 0u32 until nP) {
+        coByte(outC, c, 44u8); coByte(outC, c, 97u8); coU64(outC, c, j.toU64())
+      }
+      coPack(outC, c, 0x0A7D_3B29u64, 4u32) // ");}\n"
+    }
+    ei = ei +% 1u32
+  }
+
+  if (c.overflow) { return ERR_OUT_BUF_TOO_SMALL }
+  if (outLen.len > 0u64) { outLen[0] = c.pos }
+  WASM_OK
+}

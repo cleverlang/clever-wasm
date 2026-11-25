@@ -1,0 +1,374 @@
+package clever_wasm
+
+// Strict WebAssembly 2.0 LEB128 decoders & pure word-level encode/decode primitives.
+// Enforces exact Wasm 2.0 binary spec bounds (max 5 bytes for u32/i32/s33, max 10 bytes
+// for u64/i64, and strict unused high-bit canonical check on the terminal byte).
+// Zero `unsafe`, zero heap allocation, 100% `@noabort(strict)`.
+
+// ---- Strict Slice Decoders ----
+
+// Decode unsigned 32-bit LEB128 (u32): at most 5 bytes; byte 5 must satisfy (b & 0xF0) == 0.
+@noabort(strict)
+fun decodeU32(buf: &Slice<U8>, pos: U64, end: U64): (U32, U64, Bool) {
+  val lim = if (end <= buf.len) { end } else { buf.len }
+  if (pos >= lim) { return (0u32, pos, false) }
+
+  // Byte 0 (shift 0)
+  val b0 = buf[pos]
+  if ((b0 & 0x80u8) == 0u8) {
+    return (b0.toU32(), pos +% 1u64, true)
+  }
+  var res = (b0 & 0x7Fu8).toU32()
+  val p1 = pos +% 1u64
+  if (p1 >= lim) { return (0u32, pos, false) }
+
+  // Byte 1 (shift 7)
+  val b1 = buf[p1]
+  res = res | ((b1 & 0x7Fu8).toU32() << 7u32)
+  if ((b1 & 0x80u8) == 0u8) {
+    return (res, p1 +% 1u64, true)
+  }
+  val p2 = p1 +% 1u64
+  if (p2 >= lim) { return (0u32, pos, false) }
+
+  // Byte 2 (shift 14)
+  val b2 = buf[p2]
+  res = res | ((b2 & 0x7Fu8).toU32() << 14u32)
+  if ((b2 & 0x80u8) == 0u8) {
+    return (res, p2 +% 1u64, true)
+  }
+  val p3 = p2 +% 1u64
+  if (p3 >= lim) { return (0u32, pos, false) }
+
+  // Byte 3 (shift 21)
+  val b3 = buf[p3]
+  res = res | ((b3 & 0x7Fu8).toU32() << 21u32)
+  if ((b3 & 0x80u8) == 0u8) {
+    return (res, p3 +% 1u64, true)
+  }
+  val p4 = p3 +% 1u64
+  if (p4 >= lim) { return (0u32, pos, false) }
+
+  // Byte 4 (shift 28): MUST terminate and top 4 bits MUST be 0 (b4 <= 0x0F).
+  val b4 = buf[p4]
+  if (b4 > 0x0Fu8) {
+    return (0u32, pos, false)
+  }
+  res = res | (b4.toU32() << 28u32)
+  (res, p4 +% 1u64, true)
+}
+
+// Decode signed 32-bit LEB128 (i32 returned as bit-pattern U32):
+// At most 5 bytes; on byte 4, valid non-negative is 0x00..0x07, valid negative is 0x78..0x7F.
+@noabort(strict)
+fun decodeI32Bits(buf: &Slice<U8>, pos: U64, end: U64): (U32, U64, Bool) {
+  val lim = if (end <= buf.len) { end } else { buf.len }
+  if (pos >= lim) { return (0u32, pos, false) }
+
+  // Byte 0 (shift 0)
+  val b0 = buf[pos]
+  if ((b0 & 0x80u8) == 0u8) {
+    val v0 = b0.toU32()
+    val sx = if ((b0 & 0x40u8) != 0u8) { v0 | 0xFFFF_FF80u32 } else { v0 }
+    return (sx, pos +% 1u64, true)
+  }
+  var res = (b0 & 0x7Fu8).toU32()
+  val p1 = pos +% 1u64
+  if (p1 >= lim) { return (0u32, pos, false) }
+
+  // Byte 1 (shift 7)
+  val b1 = buf[p1]
+  res = res | ((b1 & 0x7Fu8).toU32() << 7u32)
+  if ((b1 & 0x80u8) == 0u8) {
+    val sx = if ((b1 & 0x40u8) != 0u8) { res | 0xFFFF_C000u32 } else { res }
+    return (sx, p1 +% 1u64, true)
+  }
+  val p2 = p1 +% 1u64
+  if (p2 >= lim) { return (0u32, pos, false) }
+
+  // Byte 2 (shift 14)
+  val b2 = buf[p2]
+  res = res | ((b2 & 0x7Fu8).toU32() << 14u32)
+  if ((b2 & 0x80u8) == 0u8) {
+    val sx = if ((b2 & 0x40u8) != 0u8) { res | 0xFFE0_0000u32 } else { res }
+    return (sx, p2 +% 1u64, true)
+  }
+  val p3 = p2 +% 1u64
+  if (p3 >= lim) { return (0u32, pos, false) }
+
+  // Byte 3 (shift 21)
+  val b3 = buf[p3]
+  res = res | ((b3 & 0x7Fu8).toU32() << 21u32)
+  if ((b3 & 0x80u8) == 0u8) {
+    val sx = if ((b3 & 0x40u8) != 0u8) { res | 0xF000_0000u32 } else { res }
+    return (sx, p3 +% 1u64, true)
+  }
+  val p4 = p3 +% 1u64
+  if (p4 >= lim) { return (0u32, pos, false) }
+
+  // Byte 4 (shift 28): sign bit is bit 3 (0x08). Unused bits 4..6 must match bit 3, bit 7 must be 0.
+  val b4 = buf[p4]
+  val validPos = b4 <= 0x07u8
+  val validNeg = b4 >= 0x78u8 && b4 <= 0x7Fu8
+  if (!validPos && !validNeg) {
+    return (0u32, pos, false)
+  }
+  res = res | ((b4 & 0x0Fu8).toU32() << 28u32)
+  (res, p4 +% 1u64, true)
+}
+
+// Decode signed 33-bit LEB128 (s33) for Wasm 2.0 blocktype:
+// Returns (signedValueAsI64, nextPos, ok).
+@noabort(strict)
+fun decodeS33(buf: &Slice<U8>, pos: U64, end: U64): (I64, U64, Bool) {
+  val lim = if (end <= buf.len) { end } else { buf.len }
+  if (pos >= lim) { return (0i64, pos, false) }
+
+  var res = 0u64
+  var shift = 0u64
+  var cur = pos
+  var i = 0u32
+  while (i < 5u32) decreases (5u32 - i) {
+    if (cur >= lim) { return (0i64, pos, false) }
+    val b = buf[cur]
+    cur = cur +% 1u64
+    if (i < 4u32) {
+      val s = (i *% 7u32).toU64() & 63u64
+      res = res | ((b & 0x7Fu8).toU64() << s)
+      if ((b & 0x80u8) == 0u8) {
+        val nextS = ((i +% 1u32) *% 7u32).toU64() & 63u64
+        if ((b & 0x40u8) != 0u8) {
+          res = res | (0xFFFF_FFFF_FFFF_FFFFu64 << nextS)
+        }
+        return (res.truncI64(), cur, true)
+      }
+    } else {
+      // 5th byte (shift = 28): 33-bit signed -> 5 payload bits (bits 0..4), sign bit is bit 4 (0x10).
+      // Non-neg: 0x00..0x0F; Neg: 0x70..0x7F.
+      val validPos = b <= 0x0Fu8
+      val validNeg = b >= 0x70u8 && b <= 0x7Fu8
+      if (!validPos && !validNeg) { return (0i64, pos, false) }
+      res = res | ((b & 0x1Fu8).toU64() << 28u64)
+      if (validNeg) {
+        res = res | (0xFFFF_FFFF_FFFF_FFFFu64 << 33u64)
+      }
+      return (res.truncI64(), cur, true)
+    }
+    shift = shift +% 7u64
+    i = i +% 1u32
+  }
+  (0i64, pos, false)
+}
+
+// Decode signed 64-bit LEB128 (i64 returned as bit-pattern U64):
+// At most 10 bytes; byte 9 (shift 63) must be 0x00 (non-neg) or 0x7F (neg).
+@noabort(strict)
+fun decodeI64Bits(buf: &Slice<U8>, pos: U64, end: U64): (U64, U64, Bool) {
+  val lim = if (end <= buf.len) { end } else { buf.len }
+  if (pos >= lim) { return (0u64, pos, false) }
+
+  var res = 0u64
+  var cur = pos
+  var i = 0u32
+  while (i < 10u32) decreases (10u32 - i) {
+    if (cur >= lim) { return (0u64, pos, false) }
+    val b = buf[cur]
+    cur = cur +% 1u64
+    if (i < 9u32) {
+      val s = (i *% 7u32).toU64() & 63u64
+      res = res | ((b & 0x7Fu8).toU64() << s)
+      if ((b & 0x80u8) == 0u8) {
+        val nextS = ((i +% 1u32) *% 7u32).toU64()
+        if ((b & 0x40u8) != 0u8 && nextS < 64u64) {
+          res = res | (0xFFFF_FFFF_FFFF_FFFFu64 << (nextS & 63u64))
+        }
+        return (res, cur, true)
+      }
+    } else {
+      // 10th byte (shift = 63): sign bit is bit 0. Unused bits 1..6 must match bit 0, bit 7 == 0.
+      if (b != 0x00u8 && b != 0x7Fu8) {
+        return (0u64, pos, false)
+      }
+      res = res | ((b & 0x01u8).toU64() << 63u64)
+      return (res, cur, true)
+    }
+    i = i +% 1u32
+  }
+  (0u64, pos, false)
+}
+
+// Decode unsigned 64-bit LEB128 (u64): at most 10 bytes; byte 9 must be 0x00 or 0x01.
+@noabort(strict)
+fun decodeU64(buf: &Slice<U8>, pos: U64, end: U64): (U64, U64, Bool) {
+  val lim = if (end <= buf.len) { end } else { buf.len }
+  if (pos >= lim) { return (0u64, pos, false) }
+
+  var res = 0u64
+  var cur = pos
+  var i = 0u32
+  while (i < 10u32) decreases (10u32 - i) {
+    if (cur >= lim) { return (0u64, pos, false) }
+    val b = buf[cur]
+    cur = cur +% 1u64
+    if (i < 9u32) {
+      val s = (i *% 7u32).toU64() & 63u64
+      res = res | ((b & 0x7Fu8).toU64() << s)
+      if ((b & 0x80u8) == 0u8) {
+        return (res, cur, true)
+      }
+    } else {
+      if (b > 0x01u8) {
+        return (0u64, pos, false)
+      }
+      res = res | (b.toU64() << 63u64)
+      return (res, cur, true)
+    }
+    i = i +% 1u32
+  }
+  (0u64, pos, false)
+}
+
+// ---- Pure Word-Level Packed LEB128 Encoders / Decoders (100% Clever word kernel `bv`!) ----
+
+// Pack 5 LEB bytes + len into one U64: b0 | (b1<<8) | (b2<<16) | (b3<<24) | (b4<<32) | (len<<40)
+@noabort(strict)
+fun packLeb5(b0: U8, b1: U8, b2: U8, b3: U8, b4: U8, len: U8): U64 =
+  b0.toU64() | (b1.toU64() << 8u64) | (b2.toU64() << 16u64) |
+  (b3.toU64() << 24u64) | (b4.toU64() << 32u64) | (len.toU64() << 40u64)
+
+@noabort(strict)
+fun lebB0(p: U64): U8 = (p & 0xFFu64).truncU8()
+@noabort(strict)
+fun lebB1(p: U64): U8 = ((p >> 8u64) & 0xFFu64).truncU8()
+@noabort(strict)
+fun lebB2(p: U64): U8 = ((p >> 16u64) & 0xFFu64).truncU8()
+@noabort(strict)
+fun lebB3(p: U64): U8 = ((p >> 24u64) & 0xFFu64).truncU8()
+@noabort(strict)
+fun lebB4(p: U64): U8 = ((p >> 32u64) & 0xFFu64).truncU8()
+@noabort(strict)
+fun lebLen(p: U64): U8 = ((p >> 40u64) & 0xFFu64).truncU8()
+
+// Pack decode result: val (32b) | (consumedLen << 32) | (okBit << 40)
+@noabort(strict)
+fun packDec32(v: U32, len: U8, ok: Bool): U64 =
+  v.toU64() | (len.toU64() << 32u64) | (if (ok) { 1u64 << 40u64 } else { 0u64 })
+
+@noabort(strict)
+fun dec32Val(r: U64): U32 = (r & 0xFFFF_FFFFu64).truncU32()
+@noabort(strict)
+fun dec32Len(r: U64): U8 = ((r >> 32u64) & 0xFFu64).truncU8()
+@noabort(strict)
+fun dec32Ok(r: U64): Bool = ((r >> 40u64) & 1u64) != 0u64
+
+// Per-byte pure LEB128 encoders (compact ~10-node terms -> instant <0.05s SAT/LRAT proofs!)
+@noabort(strict)
+fun encodeU32B0(x: U32): U8 =
+  if (x < 0x80u32) { x.truncU8() } else { ((x & 0x7Fu32) | 0x80u32).truncU8() }
+@noabort(strict)
+fun encodeU32B1(x: U32): U8 =
+  if (x < 0x80u32) { 0u8 } else if (x < 0x4000u32) { (x >> 7u32).truncU8() } else { (((x >> 7u32) & 0x7Fu32) | 0x80u32).truncU8() }
+@noabort(strict)
+fun encodeU32B2(x: U32): U8 =
+  if (x < 0x4000u32) { 0u8 } else if (x < 0x20_0000u32) { (x >> 14u32).truncU8() } else { (((x >> 14u32) & 0x7Fu32) | 0x80u32).truncU8() }
+@noabort(strict)
+fun encodeU32B3(x: U32): U8 =
+  if (x < 0x20_0000u32) { 0u8 } else if (x < 0x1000_0000u32) { (x >> 21u32).truncU8() } else { (((x >> 21u32) & 0x7Fu32) | 0x80u32).truncU8() }
+@noabort(strict)
+fun encodeU32B4(x: U32): U8 =
+  if (x < 0x1000_0000u32) { 0u8 } else { (x >> 28u32).truncU8() }
+@noabort(strict)
+fun encodeU32Len(x: U32): U8 =
+  if (x < 0x80u32) { 1u8 } else if (x < 0x4000u32) { 2u8 } else if (x < 0x20_0000u32) { 3u8 } else if (x < 0x1000_0000u32) { 4u8 } else { 5u8 }
+
+@noabort(strict)
+fun decodeU32Packed(b0: U8, b1: U8, b2: U8, b3: U8, b4: U8): U64 =
+  if ((b0 & 0x80u8) == 0u8) { packDec32(b0.toU32(), 1u8, true) }
+  else {
+    val r1 = (b0 & 0x7Fu8).toU32() | ((b1 & 0x7Fu8).toU32() << 7u32)
+    if ((b1 & 0x80u8) == 0u8) { packDec32(r1, 2u8, true) }
+    else {
+      val r2 = r1 | ((b2 & 0x7Fu8).toU32() << 14u32)
+      if ((b2 & 0x80u8) == 0u8) { packDec32(r2, 3u8, true) }
+      else {
+        val r3 = r2 | ((b3 & 0x7Fu8).toU32() << 21u32)
+        if ((b3 & 0x80u8) == 0u8) { packDec32(r3, 4u8, true) }
+        else if (b4 > 0x0Fu8) { packDec32(0u32, 0u8, false) }
+        else { packDec32(r3 | (b4.toU32() << 28u32), 5u8, true) }
+      }
+    }
+  }
+
+// Per-byte pure SLEB128 encoders for signed 32-bit two's complement bit-patterns (~12 nodes each!)
+@noabort(strict)
+fun encodeI32B0(x: U32): U8 =
+  if (x <= 0x3Fu32 || x >= 0xFFFF_FFC0u32) { (x & 0x7Fu32).truncU8() }
+  else { ((x & 0x7Fu32) | 0x80u32).truncU8() }
+@noabort(strict)
+fun encodeI32B1(x: U32): U8 =
+  if (x <= 0x3Fu32 || x >= 0xFFFF_FFC0u32) { 0u8 }
+  else if (x <= 0x1FFFu32 || x >= 0xFFFF_E000u32) { ((x >> 7u32) & 0x7Fu32).truncU8() }
+  else { (((x >> 7u32) & 0x7Fu32) | 0x80u32).truncU8() }
+@noabort(strict)
+fun encodeI32B2(x: U32): U8 =
+  if (x <= 0x1FFFu32 || x >= 0xFFFF_E000u32) { 0u8 }
+  else if (x <= 0x000F_FFFFu32 || x >= 0xFFF0_0000u32) { ((x >> 14u32) & 0x7Fu32).truncU8() }
+  else { (((x >> 14u32) & 0x7Fu32) | 0x80u32).truncU8() }
+@noabort(strict)
+fun encodeI32B3(x: U32): U8 =
+  if (x <= 0x000F_FFFFu32 || x >= 0xFFF0_0000u32) { 0u8 }
+  else if (x <= 0x07FF_FFFFu32 || x >= 0xF800_0000u32) { ((x >> 21u32) & 0x7Fu32).truncU8() }
+  else { (((x >> 21u32) & 0x7Fu32) | 0x80u32).truncU8() }
+@noabort(strict)
+fun encodeI32B4(x: U32): U8 =
+  if (x <= 0x07FF_FFFFu32 || x >= 0xF800_0000u32) { 0u8 }
+  else { (((x >> 28u32) & 0x0Fu32) | (if ((x & 0x8000_0000u32) != 0u32) { 0x70u32 } else { 0u32 })).truncU8() }
+@noabort(strict)
+fun encodeI32Len(x: U32): U8 =
+  if (x <= 0x3Fu32 || x >= 0xFFFF_FFC0u32) { 1u8 }
+  else if (x <= 0x1FFFu32 || x >= 0xFFFF_E000u32) { 2u8 }
+  else if (x <= 0x000F_FFFFu32 || x >= 0xFFF0_0000u32) { 3u8 }
+  else if (x <= 0x07FF_FFFFu32 || x >= 0xF800_0000u32) { 4u8 }
+  else { 5u8 }
+
+@noabort(strict)
+fun decodeI32Packed(b0: U8, b1: U8, b2: U8, b3: U8, b4: U8): U64 =
+  if ((b0 & 0x80u8) == 0u8) {
+    val v = b0.toU32()
+    packDec32(if ((b0 & 0x40u8) != 0u8) { v | 0xFFFF_FF80u32 } else { v }, 1u8, true)
+  } else {
+    val r1 = (b0 & 0x7Fu8).toU32() | ((b1 & 0x7Fu8).toU32() << 7u32)
+    if ((b1 & 0x80u8) == 0u8) {
+      packDec32(if ((b1 & 0x40u8) != 0u8) { r1 | 0xFFFF_C000u32 } else { r1 }, 2u8, true)
+    } else {
+      val r2 = r1 | ((b2 & 0x7Fu8).toU32() << 14u32)
+      if ((b2 & 0x80u8) == 0u8) {
+        packDec32(if ((b2 & 0x40u8) != 0u8) { r2 | 0xFFE0_0000u32 } else { r2 }, 3u8, true)
+      } else {
+        val r3 = r2 | ((b3 & 0x7Fu8).toU32() << 21u32)
+        if ((b3 & 0x80u8) == 0u8) {
+          packDec32(if ((b3 & 0x40u8) != 0u8) { r3 | 0xF000_0000u32 } else { r3 }, 4u8, true)
+        } else if (b4 <= 0x07u8 || (b4 >= 0x78u8 && b4 <= 0x7Fu8)) {
+          packDec32(r3 | ((b4 & 0x0Fu8).toU32() << 28u32), 5u8, true)
+        } else {
+          packDec32(0u32, 0u8, false)
+        }
+      }
+    }
+  }
+
+// Terminal-byte canonical checks (used in laws & validator)
+@noabort(strict)
+fun isValidLebU32Byte5(b: U8): Bool = b <= 0x0Fu8
+
+@noabort(strict)
+fun isValidLebI32Byte5(b: U8): Bool = b <= 0x07u8 || (b >= 0x78u8 && b <= 0x7Fu8)
+
+@noabort(strict)
+fun isValidLebS33Byte5(b: U8): Bool = b <= 0x0Fu8 || (b >= 0x70u8 && b <= 0x7Fu8)
+
+@noabort(strict)
+fun isValidLebI64Byte10(b: U8): Bool = b == 0x00u8 || b == 0x7Fu8
+
+@noabort(strict)
+fun isValidLebU64Byte10(b: U8): Bool = b <= 0x01u8

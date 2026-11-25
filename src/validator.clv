@@ -1,0 +1,1725 @@
+package clever_wasm
+
+// WebAssembly 2.0 Binary Decoder & Strict Control-Flow / Operand-Stack Type Validator.
+// Implements the full Wasm 2.0 validation algorithm (Appendix A polymorphic unreachable
+// stack, multi-value block types, strict LEB128, strict section ordering, strict RFC 3629
+// UTF-8, duplicate export detection, alignment 2^align <= width, limits, const expressions,
+// element/data/datacount sections, reference types, bulk memory, sign-extension, and
+// saturating float-to-int ops).
+// Zero `unsafe`, zero heap allocation, 100% `@noabort(strict)`.
+
+const MAX_TYPES: U32      = 256u32
+const MAX_SIG_POOL: U32   = 2048u32
+const MAX_FUNCS: U32      = 512u32
+const MAX_GLOBALS: U32    = 256u32
+const MAX_TABLES: U32     = 64u32
+const MAX_EXPORTS: U32    = 256u32
+const MAX_ELEMS: U32      = 128u32
+const MAX_LOCALS: U32     = 1024u32
+const MAX_VAL_STACK: U32  = 2048u32
+const MAX_CTRL_STACK: U32 = 256u32
+const MAX_BR_ARITY: U32   = 32u32
+
+// Control frame op kinds
+const CTRL_FUNC: U8  = 0u8
+const CTRL_BLOCK: U8 = 1u8
+const CTRL_LOOP: U8  = 2u8
+const CTRL_IF: U8    = 3u8
+const CTRL_ELSE: U8  = 4u8
+
+// Block type representation kinds
+const BTYPE_EMPTY: U8  = 0u8
+const BTYPE_SINGLE: U8 = 1u8
+const BTYPE_INDEX: U8  = 2u8
+
+data ValState(
+  // Type section
+  val typeParamOff: Array<U16, 256>,
+  val typeParamLen: Array<U16, 256>,
+  val typeResOff: Array<U16, 256>,
+  val typeResLen: Array<U16, 256>,
+  val sigPool: Array<U8, 2048>,
+  val numTypes: U32,
+  val sigUsed: U32,
+
+  // Functions (imported + defined)
+  val funcTypeIdx: Array<U16, 512>,
+  val funcDeclared: Array<U8, 512>,
+  val numImportedFuncs: U32,
+  val numFuncs: U32,
+
+  // Globals (imported + defined)
+  val globType: Array<U8, 256>,
+  val globMut: Array<U8, 256>,
+  val numImportedGlobals: U32,
+  val numGlobals: U32,
+
+  // Tables
+  val tableRefType: Array<U8, 64>,
+  val numTables: U32,
+
+  // Memories (max 1 in Wasm 2.0)
+  val numMems: U32,
+
+  // Exports (offsets into input module bytes for duplicate detection)
+  val expNameOff: Array<U32, 256>,
+  val expNameLen: Array<U32, 256>,
+  val numExports: U32,
+
+  // Elements
+  val elemRefType: Array<U8, 128>,
+  val numElems: U32,
+
+  // DataCount & Data
+  val hasDataCount: Bool,
+  val dataCount: U32,
+  val hasCodeSec: Bool,
+  val hasDataSec: Bool,
+
+  // Per-function locals
+  val localTypes: Array<U8, 1024>,
+  val numLocals: U32,
+
+  // Operand value stack
+  val valStack: Array<U8, 2048>,
+  val valSp: U32,
+
+  // Control frame stack
+  val ctrlOp: Array<U8, 256>,
+  val ctrlHeight: Array<U16, 256>,
+  val ctrlUnreach: Array<U8, 256>,
+  val ctrlBlockKind: Array<U8, 256>,
+  val ctrlSingleType: Array<U8, 256>,
+  val ctrlTypeIdx: Array<U16, 256>,
+  val ctrlSp: U32
+)
+
+@noabort(strict)
+fun initValState(): ValState = ValState(
+  [0u16; 256], [0u16; 256], [0u16; 256], [0u16; 256],
+  [0u8; 2048], 0u32, 0u32,
+  [0u16; 512], [0u8; 512], 0u32, 0u32,
+  [0u8; 256], [0u8; 256], 0u32, 0u32,
+  [0u8; 64], 0u32,
+  0u32,
+  [0u32; 256], [0u32; 256], 0u32,
+  [0u8; 128], 0u32,
+  false, 0u32, false, false,
+  [0u8; 1024], 0u32,
+  [0u8; 2048], 0u32,
+  [0u8; 256], [0u16; 256], [0u8; 256], [0u8; 256], [0u8; 256], [0u16; 256], 0u32
+)
+
+// ---- Operand Stack & Control Stack Primitives (Wasm 2.0 Appendix A) ----
+
+@noabort(strict)
+fun vPushVal(st: &mut ValState, t: U8): U32 {
+  if (st.valSp >= MAX_VAL_STACK) { return ERR_CAPACITY_EXCEEDED }
+  val idx = st.valSp.toU64()
+  if (idx >= 2048u64) { return ERR_CAPACITY_EXCEEDED }
+  st.valStack[idx] = t
+  st.valSp = st.valSp +% 1u32
+  WASM_OK
+}
+
+// Pop any value from current control frame. Returns (actualType, errCode).
+@noabort(strict)
+fun vPopValAny(st: &mut ValState): (U8, U32) {
+  if (st.ctrlSp == 0u32) { return (VAL_UNKNOWN, ERR_STACK_UNDERFLOW) }
+  val cIdx = (st.ctrlSp -% 1u32).toU64()
+  if (cIdx >= 256u64) { return (VAL_UNKNOWN, ERR_STACK_UNDERFLOW) }
+  val h = st.ctrlHeight[cIdx].toU32()
+  if (st.valSp == h) {
+    if (st.ctrlUnreach[cIdx] != 0u8) {
+      return (VAL_UNKNOWN, WASM_OK)
+    }
+    return (VAL_UNKNOWN, ERR_STACK_UNDERFLOW)
+  }
+  if (st.valSp < h) { return (VAL_UNKNOWN, ERR_STACK_UNDERFLOW) }
+  st.valSp = st.valSp -% 1u32
+  val sIdx = st.valSp.toU64()
+  if (sIdx >= 2048u64) { return (VAL_UNKNOWN, ERR_STACK_UNDERFLOW) }
+  (st.valStack[sIdx], WASM_OK)
+}
+
+// Pop a value expecting `expect` (which may be VAL_UNKNOWN). Returns (narrowedType, errCode).
+@noabort(strict)
+fun vPopValExpect(st: &mut ValState, expect: U8): (U8, U32) {
+  val (actual, err) = vPopValAny(st)
+  if (err != WASM_OK) { return (VAL_UNKNOWN, err) }
+  if (actual == VAL_UNKNOWN) { return (expect, WASM_OK) }
+  if (expect == VAL_UNKNOWN) { return (actual, WASM_OK) }
+  if (actual != expect) { return (VAL_UNKNOWN, ERR_TYPE_MISMATCH) }
+  (actual, WASM_OK)
+}
+
+// Mark top control frame unreachable and reset operand stack to its height.
+@noabort(strict)
+fun vSetUnreachable(st: &mut ValState): U32 {
+  if (st.ctrlSp == 0u32) { return ERR_STACK_UNDERFLOW }
+  val cIdx = (st.ctrlSp -% 1u32).toU64()
+  if (cIdx >= 256u64) { return ERR_STACK_UNDERFLOW }
+  st.valSp = st.ctrlHeight[cIdx].toU32()
+  st.ctrlUnreach[cIdx] = 1u8
+  WASM_OK
+}
+
+// Query param count / result count of a control frame at index `cIdx`.
+@noabort(strict)
+fun frameParamCount(st: &ValState, cIdx: U32): U32 {
+  val i = cIdx.toU64()
+  if (i >= 256u64) { return 0u32 }
+  val bk = st.ctrlBlockKind[i]
+  if (bk == BTYPE_INDEX) {
+    val ti = st.ctrlTypeIdx[i].toU64()
+    if (ti < 256u64) { return st.typeParamLen[ti].toU32() }
+  }
+  0u32
+}
+
+@noabort(strict)
+fun frameResultCount(st: &ValState, cIdx: U32): U32 {
+  val i = cIdx.toU64()
+  if (i >= 256u64) { return 0u32 }
+  val bk = st.ctrlBlockKind[i]
+  if (bk == BTYPE_EMPTY) { return 0u32 }
+  if (bk == BTYPE_SINGLE) { return 1u32 }
+  val ti = st.ctrlTypeIdx[i].toU64()
+  if (ti < 256u64) { return st.typeResLen[ti].toU32() }
+  0u32
+}
+
+@noabort(strict)
+fun frameParamAt(st: &ValState, cIdx: U32, k: U32): U8 {
+  val i = cIdx.toU64()
+  if (i >= 256u64) { return VAL_UNKNOWN }
+  val ti = st.ctrlTypeIdx[i].toU64()
+  if (ti >= 256u64) { return VAL_UNKNOWN }
+  val off = st.typeParamOff[ti].toU32() +% k
+  val po = off.toU64()
+  if (po >= 2048u64) { return VAL_UNKNOWN }
+  st.sigPool[po]
+}
+
+@noabort(strict)
+fun frameResultAt(st: &ValState, cIdx: U32, k: U32): U8 {
+  val i = cIdx.toU64()
+  if (i >= 256u64) { return VAL_UNKNOWN }
+  val bk = st.ctrlBlockKind[i]
+  if (bk == BTYPE_SINGLE) { return st.ctrlSingleType[i] }
+  val ti = st.ctrlTypeIdx[i].toU64()
+  if (ti >= 256u64) { return VAL_UNKNOWN }
+  val off = st.typeResOff[ti].toU32() +% k
+  val po = off.toU64()
+  if (po >= 2048u64) { return VAL_UNKNOWN }
+  st.sigPool[po]
+}
+
+// Label arity & type for `br` targeting frame `cIdx` (loop -> params, others -> results).
+@noabort(strict)
+fun frameLabelCount(st: &ValState, cIdx: U32): U32 {
+  val i = cIdx.toU64()
+  if (i >= 256u64) { return 0u32 }
+  if (st.ctrlOp[i] == CTRL_LOOP) { frameParamCount(st, cIdx) } else { frameResultCount(st, cIdx) }
+}
+
+@noabort(strict)
+fun frameLabelAt(st: &ValState, cIdx: U32, k: U32): U8 {
+  val i = cIdx.toU64()
+  if (i >= 256u64) { return VAL_UNKNOWN }
+  if (st.ctrlOp[i] == CTRL_LOOP) { frameParamAt(st, cIdx, k) } else { frameResultAt(st, cIdx, k) }
+}
+
+// Pop the params of a block/type (in reverse order, since top of stack is last param).
+@noabort(strict)
+fun vPopTypeParams(st: &mut ValState, typeIdx: U32): U32 {
+  val ti = typeIdx.toU64()
+  if (ti >= 256u64) { return ERR_TYPE_INDEX_OOB }
+  val n = st.typeParamLen[ti].toU32()
+  val off = st.typeParamOff[ti].toU32()
+  var rem = n
+  while (rem > 0u32) decreases (rem) {
+    rem = rem -% 1u32
+    val po = (off +% rem).toU64()
+    if (po >= 2048u64) { return ERR_CAPACITY_EXCEEDED }
+    val exp = st.sigPool[po]
+    val (_, err) = vPopValExpect(st, exp)
+    if (err != WASM_OK) { return err }
+  }
+  WASM_OK
+}
+
+@noabort(strict)
+fun vPushTypeParams(st: &mut ValState, typeIdx: U32): U32 {
+  val ti = typeIdx.toU64()
+  if (ti >= 256u64) { return ERR_TYPE_INDEX_OOB }
+  val n = st.typeParamLen[ti].toU32()
+  val off = st.typeParamOff[ti].toU32()
+  var k = 0u32
+  while (k < n) decreases (n - k) {
+    val po = (off +% k).toU64()
+    if (po >= 2048u64) { return ERR_CAPACITY_EXCEEDED }
+    val err = vPushVal(st, st.sigPool[po])
+    if (err != WASM_OK) { return err }
+    k = k +% 1u32
+  }
+  WASM_OK
+}
+
+@noabort(strict)
+fun vPushTypeResults(st: &mut ValState, typeIdx: U32): U32 {
+  val ti = typeIdx.toU64()
+  if (ti >= 256u64) { return ERR_TYPE_INDEX_OOB }
+  val n = st.typeResLen[ti].toU32()
+  val off = st.typeResOff[ti].toU32()
+  var k = 0u32
+  while (k < n) decreases (n - k) {
+    val po = (off +% k).toU64()
+    if (po >= 2048u64) { return ERR_CAPACITY_EXCEEDED }
+    val err = vPushVal(st, st.sigPool[po])
+    if (err != WASM_OK) { return err }
+    k = k +% 1u32
+  }
+  WASM_OK
+}
+
+@noabort(strict)
+fun vPushCtrl(st: &mut ValState, op: U8, bk: U8, singleT: U8, typeIdx: U32): U32 {
+  if (st.ctrlSp >= MAX_CTRL_STACK) { return ERR_CAPACITY_EXCEEDED }
+  val ci = st.ctrlSp.toU64()
+  if (ci >= 256u64) { return ERR_CAPACITY_EXCEEDED }
+  st.ctrlOp[ci] = op
+  st.ctrlHeight[ci] = (st.valSp & 0xFFFFu32).truncU16()
+  st.ctrlUnreach[ci] = 0u8
+  st.ctrlBlockKind[ci] = bk
+  st.ctrlSingleType[ci] = singleT
+  st.ctrlTypeIdx[ci] = (typeIdx & 0xFFFFu32).truncU16()
+  st.ctrlSp = st.ctrlSp +% 1u32
+  // Push block params onto operand stack (for non-func frames)
+  if (op != CTRL_FUNC && bk == BTYPE_INDEX) {
+    return vPushTypeParams(st, typeIdx)
+  }
+  WASM_OK
+}
+
+@noabort(strict)
+fun vPopFrameResults(st: &mut ValState, cIdx: U32): U32 {
+  val n = frameResultCount(st, cIdx)
+  var rem = n
+  while (rem > 0u32) decreases (rem) {
+    rem = rem -% 1u32
+    val exp = frameResultAt(st, cIdx, rem)
+    val (_, err) = vPopValExpect(st, exp)
+    if (err != WASM_OK) { return err }
+  }
+  WASM_OK
+}
+
+@noabort(strict)
+fun vPushFrameResults(st: &mut ValState, cIdx: U32): U32 {
+  val n = frameResultCount(st, cIdx)
+  var k = 0u32
+  while (k < n) decreases (n - k) {
+    val t = frameResultAt(st, cIdx, k)
+    val err = vPushVal(st, t)
+    if (err != WASM_OK) { return err }
+    k = k +% 1u32
+  }
+  WASM_OK
+}
+
+@noabort(strict)
+fun vPopFrameLabel(st: &mut ValState, cIdx: U32): U32 {
+  val n = frameLabelCount(st, cIdx)
+  var rem = n
+  while (rem > 0u32) decreases (rem) {
+    rem = rem -% 1u32
+    val exp = frameLabelAt(st, cIdx, rem)
+    val (_, err) = vPopValExpect(st, exp)
+    if (err != WASM_OK) { return err }
+  }
+  WASM_OK
+}
+
+// Check label compatibility without mutating polymorphic stack slots (Wasm 2.0 `br_table`).
+@noabort(strict)
+fun vCheckFrameLabelCompat(st: &ValState, cIdx: U32): U32 {
+  if (st.ctrlSp == 0u32) { return ERR_STACK_UNDERFLOW }
+  val topC = (st.ctrlSp -% 1u32).toU64()
+  if (topC >= 256u64) { return ERR_STACK_UNDERFLOW }
+  val h = st.ctrlHeight[topC].toU32()
+  val unreach = st.ctrlUnreach[topC] != 0u8
+  val avail = if (st.valSp >= h) { st.valSp -% h } else { 0u32 }
+  val n = frameLabelCount(st, cIdx)
+  if (!unreach && avail < n) { return ERR_STACK_UNDERFLOW }
+  var rem = n
+  var offsetFromTop = 0u32
+  while (rem > 0u32) decreases (rem) {
+    rem = rem -% 1u32
+    val exp = frameLabelAt(st, cIdx, rem)
+    if (offsetFromTop < avail) {
+      val sIdx = (st.valSp -% 1u32 -% offsetFromTop).toU64()
+      val actual = if (sIdx < 2048u64) { st.valStack[sIdx] } else { VAL_UNKNOWN }
+      if (actual != VAL_UNKNOWN && exp != VAL_UNKNOWN && actual != exp) {
+        return ERR_TYPE_MISMATCH
+      }
+    }
+    offsetFromTop = offsetFromTop +% 1u32
+  }
+  WASM_OK
+}
+
+// Pop and re-push label types (preserving polymorphic narrowing) for br_if.
+@noabort(strict)
+fun vPeekAndNarrowLabel(st: &mut ValState, cIdx: U32): U32 {
+  val n = frameLabelCount(st, cIdx)
+  if (n > MAX_BR_ARITY) { return ERR_CAPACITY_EXCEEDED }
+  var saved = [0u8; 32]
+  var rem = n
+  while (rem > 0u32) decreases (rem) {
+    rem = rem -% 1u32
+    val exp = frameLabelAt(st, cIdx, rem)
+    val (actual, err) = vPopValExpect(st, exp)
+    if (err != WASM_OK) { return err }
+    val si = rem.toU64()
+    if (si < 32u64) { saved[si] = actual }
+  }
+  var k = 0u32
+  while (k < n) decreases (n - k) {
+    val si = k.toU64()
+    val t = if (si < 32u64) { saved[si] } else { VAL_UNKNOWN }
+    val err = vPushVal(st, t)
+    if (err != WASM_OK) { return err }
+    k = k +% 1u32
+  }
+  WASM_OK
+}
+
+// ---- Section Sub-Parsers ----
+
+// Read a UTF-8 name vector `(len: u32, bytes[len])`. Returns (nameOff, nameLen, nextPos, err).
+@noabort(strict)
+fun readUtf8Name(buf: &Slice<U8>, pos: U64, end: U64): (U64, U64, U64, U32) {
+  val (len32, p1, ok) = decodeU32(buf, pos, end)
+  if (!ok) { return (0u64, 0u64, pos, ERR_BAD_LEB128) }
+  val n = len32.toU64()
+  if (!checkRangeBounds(p1, n, end)) { return (0u64, 0u64, pos, ERR_TRUNCATED) }
+  if (!validateUtf8Slice(buf, p1, n)) { return (0u64, 0u64, pos, ERR_BAD_UTF8) }
+  (p1, n, p1 +% n, WASM_OK)
+}
+
+// Read limits (`0x00 min` or `0x01 min max`). Returns (hasMax, min, max, nextPos, err).
+@noabort(strict)
+fun readLimits(buf: &Slice<U8>, pos: U64, end: U64, isMem: Bool): (Bool, U32, U32, U64, U32) {
+  if (pos >= end || pos >= buf.len) { return (false, 0u32, 0u32, pos, ERR_TRUNCATED) }
+  val flags = buf[pos]
+  if (flags != 0x00u8 && flags != 0x01u8) { return (false, 0u32, 0u32, pos, ERR_BAD_LIMITS) }
+  val (minV, p1, ok1) = decodeU32(buf, pos +% 1u64, end)
+  if (!ok1) { return (false, 0u32, 0u32, pos, ERR_BAD_LEB128) }
+  var maxV = 0u32
+  var p2 = p1
+  val hasMax = flags == 0x01u8
+  if (hasMax) {
+    val (mv, pm, ok2) = decodeU32(buf, p1, end)
+    if (!ok2) { return (false, 0u32, 0u32, pos, ERR_BAD_LEB128) }
+    maxV = mv
+    p2 = pm
+  }
+  val okLim = if (isMem) { checkMemLimits(hasMax, minV, maxV) } else { checkTableLimits(hasMax, minV, maxV) }
+  if (!okLim) { return (false, 0u32, 0u32, pos, ERR_BAD_LIMITS) }
+  (hasMax, minV, maxV, p2, WASM_OK)
+}
+
+// Validate a Wasm 2.0 constant expression expecting `expectType`, ending with `0x0B`.
+// Returns (nextPos, err).
+@noabort(strict)
+fun validateConstExpr(st: &mut ValState, buf: &Slice<U8>, pos: U64, end: U64, expectType: U8): (U64, U32) {
+  if (pos >= end || pos >= buf.len) { return (pos, ERR_TRUNCATED) }
+  val op = buf[pos]
+  var p = pos +% 1u64
+  var gotType = VAL_UNKNOWN
+
+  if (op == 0x41u8) {
+    // i32.const
+    val (_, p1, ok) = decodeI32Bits(buf, p, end)
+    if (!ok) { return (pos, ERR_BAD_LEB128) }
+    p = p1; gotType = VAL_I32
+  } else if (op == 0x42u8) {
+    // i64.const
+    val (_, p1, ok) = decodeI64Bits(buf, p, end)
+    if (!ok) { return (pos, ERR_BAD_LEB128) }
+    p = p1; gotType = VAL_I64
+  } else if (op == 0x43u8) {
+    // f32.const (4 bytes)
+    if (!checkRangeBounds(p, 4u64, end)) { return (pos, ERR_TRUNCATED) }
+    p = p +% 4u64; gotType = VAL_F32
+  } else if (op == 0x44u8) {
+    // f64.const (8 bytes)
+    if (!checkRangeBounds(p, 8u64, end)) { return (pos, ERR_TRUNCATED) }
+    p = p +% 8u64; gotType = VAL_F64
+  } else if (op == 0xD0u8) {
+    // ref.null reftype
+    if (p >= end || p >= buf.len) { return (pos, ERR_TRUNCATED) }
+    val rt = buf[p]
+    if (!isRefType(rt)) { return (pos, ERR_BAD_REFTYPE) }
+    p = p +% 1u64; gotType = rt
+  } else if (op == 0xD2u8) {
+    // ref.func funcidx
+    val (fIdx, p1, ok) = decodeU32(buf, p, end)
+    if (!ok) { return (pos, ERR_BAD_LEB128) }
+    if (fIdx >= st.numFuncs) { return (pos, ERR_FUNC_INDEX_OOB) }
+    val fi = fIdx.toU64()
+    if (fi < 512u64) { st.funcDeclared[fi] = 1u8 }
+    p = p1; gotType = VAL_FUNCREF
+  } else if (op == 0x23u8) {
+    // global.get: MUST be an imported immutable global in Wasm 2.0 const exprs!
+    val (gIdx, p1, ok) = decodeU32(buf, p, end)
+    if (!ok) { return (pos, ERR_BAD_LEB128) }
+    if (gIdx >= st.numImportedGlobals) { return (pos, ERR_BAD_CONST_EXPR) }
+    val gi = gIdx.toU64()
+    if (gi >= 256u64) { return (pos, ERR_GLOBAL_INDEX_OOB) }
+    if (st.globMut[gi] != 0u8) { return (pos, ERR_BAD_CONST_EXPR) }
+    p = p1; gotType = st.globType[gi]
+  } else if (op == 0xFDu8) {
+    // v128.const (0xFD 0x0C + 16 bytes)
+    val (subOp, p1, ok) = decodeU32(buf, p, end)
+    if (!ok || subOp != 12u32) { return (pos, ERR_BAD_CONST_EXPR) }
+    if (!checkRangeBounds(p1, 16u64, end)) { return (pos, ERR_TRUNCATED) }
+    p = p1 +% 16u64; gotType = VAL_V128
+  } else {
+    return (pos, ERR_BAD_CONST_EXPR)
+  }
+
+  if (gotType != expectType) { return (pos, ERR_TYPE_MISMATCH) }
+  if (p >= end || p >= buf.len) { return (pos, ERR_TRUNCATED) }
+  if (buf[p] != 0x0Bu8) { return (pos, ERR_BAD_CONST_EXPR) }
+  (p +% 1u64, WASM_OK)
+}
+
+// Validate Type Section (id = 1)
+@noabort(strict)
+fun validateTypeSection(st: &mut ValState, buf: &Slice<U8>, pos: U64, end: U64): U32 {
+  val (cnt, p0, ok) = decodeU32(buf, pos, end)
+  if (!ok) { return ERR_BAD_LEB128 }
+  if (cnt > MAX_TYPES) { return ERR_CAPACITY_EXCEEDED }
+  var p = p0
+  var i = 0u32
+  while (i < cnt) decreases (cnt - i) {
+    if (p >= end || p >= buf.len) { return ERR_TRUNCATED }
+    if (buf[p] != FUNC_TYPE_TAG) { return ERR_BAD_FUNCTYPE }
+    p = p +% 1u64
+
+    // Params
+    val (nParam, p1, ok1) = decodeU32(buf, p, end)
+    if (!ok1) { return ERR_BAD_LEB128 }
+    p = p1
+    if (nParam > MAX_SIG_POOL || st.sigUsed > MAX_SIG_POOL -% nParam) { return ERR_CAPACITY_EXCEEDED }
+    val pOff = st.sigUsed
+    var k = 0u32
+    while (k < nParam) decreases (nParam - k) {
+      if (p >= end || p >= buf.len) { return ERR_TRUNCATED }
+      val vt = buf[p]
+      if (!isValType(vt)) { return ERR_BAD_VALTYPE }
+      val si = st.sigUsed.toU64()
+      if (si >= 2048u64) { return ERR_CAPACITY_EXCEEDED }
+      st.sigPool[si] = vt
+      st.sigUsed = st.sigUsed +% 1u32
+      p = p +% 1u64
+      k = k +% 1u32
+    }
+
+    // Results
+    val (nRes, p2, ok2) = decodeU32(buf, p, end)
+    if (!ok2) { return ERR_BAD_LEB128 }
+    p = p2
+    if (nRes > MAX_SIG_POOL || st.sigUsed > MAX_SIG_POOL -% nRes) { return ERR_CAPACITY_EXCEEDED }
+    val rOff = st.sigUsed
+    var r = 0u32
+    while (r < nRes) decreases (nRes - r) {
+      if (p >= end || p >= buf.len) { return ERR_TRUNCATED }
+      val vt = buf[p]
+      if (!isValType(vt)) { return ERR_BAD_VALTYPE }
+      val si = st.sigUsed.toU64()
+      if (si >= 2048u64) { return ERR_CAPACITY_EXCEEDED }
+      st.sigPool[si] = vt
+      st.sigUsed = st.sigUsed +% 1u32
+      p = p +% 1u64
+      r = r +% 1u32
+    }
+
+    val ti = i.toU64()
+    if (ti < 256u64) {
+      st.typeParamOff[ti] = (pOff & 0xFFFFu32).truncU16()
+      st.typeParamLen[ti] = (nParam & 0xFFFFu32).truncU16()
+      st.typeResOff[ti] = (rOff & 0xFFFFu32).truncU16()
+      st.typeResLen[ti] = (nRes & 0xFFFFu32).truncU16()
+    }
+    i = i +% 1u32
+  }
+  st.numTypes = cnt
+  if (p != end) { return ERR_TRAILING_BYTES }
+  WASM_OK
+}
+
+// Validate Import Section (id = 2)
+@noabort(strict)
+fun validateImportSection(st: &mut ValState, buf: &Slice<U8>, pos: U64, end: U64): U32 {
+  val (cnt, p0, ok) = decodeU32(buf, pos, end)
+  if (!ok) { return ERR_BAD_LEB128 }
+  var p = p0
+  var i = 0u32
+  while (i < cnt) decreases (cnt - i) {
+    val (_, _, p1, e1) = readUtf8Name(buf, p, end)
+    if (e1 != WASM_OK) { return e1 }
+    val (_, _, p2, e2) = readUtf8Name(buf, p1, end)
+    if (e2 != WASM_OK) { return e2 }
+    if (p2 >= end || p2 >= buf.len) { return ERR_TRUNCATED }
+    val kind = buf[p2]
+    p = p2 +% 1u64
+    if (kind == 0x00u8) {
+      // func import
+      val (tIdx, p3, okT) = decodeU32(buf, p, end)
+      if (!okT) { return ERR_BAD_LEB128 }
+      if (tIdx >= st.numTypes) { return ERR_TYPE_INDEX_OOB }
+      if (st.numFuncs >= MAX_FUNCS) { return ERR_CAPACITY_EXCEEDED }
+      val fi = st.numFuncs.toU64()
+      if (fi < 512u64) { st.funcTypeIdx[fi] = (tIdx & 0xFFFFu32).truncU16() }
+      st.numFuncs = st.numFuncs +% 1u32
+      st.numImportedFuncs = st.numImportedFuncs +% 1u32
+      p = p3
+    } else if (kind == 0x01u8) {
+      // table import
+      if (p >= end || p >= buf.len) { return ERR_TRUNCATED }
+      val rt = buf[p]
+      if (!isRefType(rt)) { return ERR_BAD_REFTYPE }
+      val (_, _, _, p3, eLim) = readLimits(buf, p +% 1u64, end, false)
+      if (eLim != WASM_OK) { return eLim }
+      if (st.numTables >= MAX_TABLES) { return ERR_CAPACITY_EXCEEDED }
+      val ti = st.numTables.toU64()
+      if (ti < 64u64) { st.tableRefType[ti] = rt }
+      st.numTables = st.numTables +% 1u32
+      p = p3
+    } else if (kind == 0x02u8) {
+      // memory import
+      val (_, _, _, p3, eLim) = readLimits(buf, p, end, true)
+      if (eLim != WASM_OK) { return eLim }
+      if (st.numMems >= 1u32) { return ERR_TOO_MANY_MEMORIES }
+      st.numMems = st.numMems +% 1u32
+      p = p3
+    } else if (kind == 0x03u8) {
+      // global import
+      val p1 = p +% 1u64
+      if (p >= end || p >= buf.len || p1 >= end || p1 >= buf.len) { return ERR_TRUNCATED }
+      val vt = buf[p]
+      val mutF = buf[p1]
+      if (!isValType(vt)) { return ERR_BAD_VALTYPE }
+      if (mutF != 0x00u8 && mutF != 0x01u8) { return ERR_BAD_MUTABILITY }
+      if (st.numGlobals >= MAX_GLOBALS) { return ERR_CAPACITY_EXCEEDED }
+      val gi = st.numGlobals.toU64()
+      if (gi < 256u64) {
+        st.globType[gi] = vt
+        st.globMut[gi] = mutF
+      }
+      st.numGlobals = st.numGlobals +% 1u32
+      st.numImportedGlobals = st.numImportedGlobals +% 1u32
+      p = p +% 2u64
+    } else {
+      return ERR_BAD_IMPORT_KIND
+    }
+    i = i +% 1u32
+  }
+  if (p != end) { return ERR_TRAILING_BYTES }
+  WASM_OK
+}
+
+// Validate Function Section (id = 3)
+@noabort(strict)
+fun validateFunctionSection(st: &mut ValState, buf: &Slice<U8>, pos: U64, end: U64): U32 {
+  val (cnt, p0, ok) = decodeU32(buf, pos, end)
+  if (!ok) { return ERR_BAD_LEB128 }
+  if (cnt > MAX_FUNCS || st.numFuncs > MAX_FUNCS -% cnt) { return ERR_CAPACITY_EXCEEDED }
+  var p = p0
+  var i = 0u32
+  while (i < cnt) decreases (cnt - i) {
+    val (tIdx, p1, okT) = decodeU32(buf, p, end)
+    if (!okT) { return ERR_BAD_LEB128 }
+    if (tIdx >= st.numTypes) { return ERR_TYPE_INDEX_OOB }
+    val fi = st.numFuncs.toU64()
+    if (fi < 512u64) { st.funcTypeIdx[fi] = (tIdx & 0xFFFFu32).truncU16() }
+    st.numFuncs = st.numFuncs +% 1u32
+    p = p1
+    i = i +% 1u32
+  }
+  if (p != end) { return ERR_TRAILING_BYTES }
+  WASM_OK
+}
+
+// Validate Table Section (id = 4)
+@noabort(strict)
+fun validateTableSection(st: &mut ValState, buf: &Slice<U8>, pos: U64, end: U64): U32 {
+  val (cnt, p0, ok) = decodeU32(buf, pos, end)
+  if (!ok) { return ERR_BAD_LEB128 }
+  if (cnt > MAX_TABLES || st.numTables > MAX_TABLES -% cnt) { return ERR_CAPACITY_EXCEEDED }
+  var p = p0
+  var i = 0u32
+  while (i < cnt) decreases (cnt - i) {
+    if (p >= end || p >= buf.len) { return ERR_TRUNCATED }
+    val rt = buf[p]
+    if (!isRefType(rt)) { return ERR_BAD_REFTYPE }
+    val (_, _, _, p1, eLim) = readLimits(buf, p +% 1u64, end, false)
+    if (eLim != WASM_OK) { return eLim }
+    val ti = st.numTables.toU64()
+    if (ti < 64u64) { st.tableRefType[ti] = rt }
+    st.numTables = st.numTables +% 1u32
+    p = p1
+    i = i +% 1u32
+  }
+  if (p != end) { return ERR_TRAILING_BYTES }
+  WASM_OK
+}
+
+// Validate Memory Section (id = 5)
+@noabort(strict)
+fun validateMemorySection(st: &mut ValState, buf: &Slice<U8>, pos: U64, end: U64): U32 {
+  val (cnt, p0, ok) = decodeU32(buf, pos, end)
+  if (!ok) { return ERR_BAD_LEB128 }
+  if (cnt > 1u32 || st.numMems +% cnt > 1u32) { return ERR_TOO_MANY_MEMORIES }
+  var p = p0
+  var i = 0u32
+  while (i < cnt) decreases (cnt - i) {
+    val (_, _, _, p1, eLim) = readLimits(buf, p, end, true)
+    if (eLim != WASM_OK) { return eLim }
+    st.numMems = st.numMems +% 1u32
+    p = p1
+    i = i +% 1u32
+  }
+  if (p != end) { return ERR_TRAILING_BYTES }
+  WASM_OK
+}
+
+// Validate Global Section (id = 6)
+@noabort(strict)
+fun validateGlobalSection(st: &mut ValState, buf: &Slice<U8>, pos: U64, end: U64): U32 {
+  val (cnt, p0, ok) = decodeU32(buf, pos, end)
+  if (!ok) { return ERR_BAD_LEB128 }
+  if (cnt > MAX_GLOBALS || st.numGlobals > MAX_GLOBALS -% cnt) { return ERR_CAPACITY_EXCEEDED }
+  var p = p0
+  var i = 0u32
+  while (i < cnt) decreases (cnt - i) {
+    val p1b = p +% 1u64
+    if (p >= end || p >= buf.len || p1b >= end || p1b >= buf.len) { return ERR_TRUNCATED }
+    val vt = buf[p]
+    val mutF = buf[p1b]
+    if (!isValType(vt)) { return ERR_BAD_VALTYPE }
+    if (mutF != 0x00u8 && mutF != 0x01u8) { return ERR_BAD_MUTABILITY }
+    val (p1, err) = validateConstExpr(st, buf, p +% 2u64, end, vt)
+    if (err != WASM_OK) { return err }
+    val gi = st.numGlobals.toU64()
+    if (gi < 256u64) {
+      st.globType[gi] = vt
+      st.globMut[gi] = mutF
+    }
+    st.numGlobals = st.numGlobals +% 1u32
+    p = p1
+    i = i +% 1u32
+  }
+  if (p != end) { return ERR_TRAILING_BYTES }
+  WASM_OK
+}
+
+// Validate Export Section (id = 7) — checks UTF-8, duplicate names, and index bounds!
+@noabort(strict)
+fun validateExportSection(st: &mut ValState, buf: &Slice<U8>, pos: U64, end: U64): U32 {
+  val (cnt, p0, ok) = decodeU32(buf, pos, end)
+  if (!ok) { return ERR_BAD_LEB128 }
+  if (cnt > MAX_EXPORTS) { return ERR_CAPACITY_EXCEEDED }
+  var p = p0
+  var i = 0u32
+  while (i < cnt) decreases (cnt - i) {
+    val (nOff, nLen, p1, eName) = readUtf8Name(buf, p, end)
+    if (eName != WASM_OK) { return eName }
+    // Duplicate export name check
+    val curExp = st.numExports
+    var j = 0u32
+    while (j < curExp) decreases (curExp - j) {
+      val ji = j.toU64()
+      if (ji < 256u64) {
+        if (slicesEqualInBuf(buf, nOff, nLen, st.expNameOff[ji].toU64(), st.expNameLen[ji].toU64())) {
+          return ERR_DUP_EXPORT
+        }
+      }
+      j = j +% 1u32
+    }
+    val ei = st.numExports.toU64()
+    if (ei < 256u64) {
+      st.expNameOff[ei] = (nOff & 0xFFFF_FFFFu64).truncU32()
+      st.expNameLen[ei] = (nLen & 0xFFFF_FFFFu64).truncU32()
+    }
+    st.numExports = st.numExports +% 1u32
+
+    if (p1 >= end || p1 >= buf.len) { return ERR_TRUNCATED }
+    val kind = buf[p1]
+    val (idx, p2, okIdx) = decodeU32(buf, p1 +% 1u64, end)
+    if (!okIdx) { return ERR_BAD_LEB128 }
+    if (kind == 0x00u8) {
+      if (idx >= st.numFuncs) { return ERR_FUNC_INDEX_OOB }
+      val fi = idx.toU64()
+      if (fi < 512u64) { st.funcDeclared[fi] = 1u8 }
+    } else if (kind == 0x01u8) {
+      if (idx >= st.numTables) { return ERR_TABLE_INDEX_OOB }
+    } else if (kind == 0x02u8) {
+      if (idx >= st.numMems) { return ERR_MEM_INDEX_OOB }
+    } else if (kind == 0x03u8) {
+      if (idx >= st.numGlobals) { return ERR_GLOBAL_INDEX_OOB }
+    } else {
+      return ERR_BAD_EXPORT_KIND
+    }
+    p = p2
+    i = i +% 1u32
+  }
+  if (p != end) { return ERR_TRAILING_BYTES }
+  WASM_OK
+}
+
+// Validate Start Section (id = 8): funcIdx must exist and have signature [] -> [].
+@noabort(strict)
+fun validateStartSection(st: &ValState, buf: &Slice<U8>, pos: U64, end: U64): U32 {
+  val (fIdx, p1, ok) = decodeU32(buf, pos, end)
+  if (!ok) { return ERR_BAD_LEB128 }
+  if (p1 != end) { return ERR_TRAILING_BYTES }
+  if (fIdx >= st.numFuncs) { return ERR_FUNC_INDEX_OOB }
+  val fi = fIdx.toU64()
+  if (fi >= 512u64) { return ERR_FUNC_INDEX_OOB }
+  val ti = st.funcTypeIdx[fi].toU64()
+  if (ti >= 256u64) { return ERR_TYPE_INDEX_OOB }
+  if (st.typeParamLen[ti] != 0u16 || st.typeResLen[ti] != 0u16) {
+    return ERR_BAD_START_SIG
+  }
+  WASM_OK
+}
+
+// Validate Element Section (id = 9): all 8 Wasm 2.0 segment flags 0..7.
+@noabort(strict)
+fun validateElementSection(st: &mut ValState, buf: &Slice<U8>, pos: U64, end: U64): U32 {
+  val (cnt, p0, ok) = decodeU32(buf, pos, end)
+  if (!ok) { return ERR_BAD_LEB128 }
+  if (cnt > MAX_ELEMS) { return ERR_CAPACITY_EXCEEDED }
+  var p = p0
+  var i = 0u32
+  while (i < cnt) decreases (cnt - i) {
+    val (flags, p1, okF) = decodeU32(buf, p, end)
+    if (!okF) { return ERR_BAD_LEB128 }
+    if (flags > 7u32) { return ERR_BAD_ELEM_FLAGS }
+    p = p1
+
+    var tableIdx = 0u32
+    val isActive = (flags & 1u32) == 0u32
+    val hasExplicitTable = flags == 2u32 || flags == 6u32
+    val hasExprs = flags >= 4u32
+
+    if (hasExplicitTable) {
+      val (tIdx, pt, okT) = decodeU32(buf, p, end)
+      if (!okT) { return ERR_BAD_LEB128 }
+      tableIdx = tIdx
+      p = pt
+    }
+    if (isActive) {
+      if (tableIdx >= st.numTables) { return ERR_TABLE_INDEX_OOB }
+      val (po, errO) = validateConstExpr(st, buf, p, end, VAL_I32)
+      if (errO != WASM_OK) { return errO }
+      p = po
+    }
+
+    var elemRt = VAL_FUNCREF
+    if (flags == 1u32 || flags == 2u32 || flags == 3u32) {
+      // elemkind: must be 0x00 (funcref)
+      if (p >= end || p >= buf.len) { return ERR_TRUNCATED }
+      if (buf[p] != 0x00u8) { return ERR_BAD_ELEM_FLAGS }
+      p = p +% 1u64
+      elemRt = VAL_FUNCREF
+    } else if (flags == 5u32 || flags == 6u32 || flags == 7u32) {
+      if (p >= end || p >= buf.len) { return ERR_TRUNCATED }
+      val rt = buf[p]
+      if (!isRefType(rt)) { return ERR_BAD_REFTYPE }
+      p = p +% 1u64
+      elemRt = rt
+    }
+
+    if (isActive) {
+      val ti = tableIdx.toU64()
+      if (ti >= 64u64 || st.tableRefType[ti] != elemRt) { return ERR_TYPE_MISMATCH }
+    }
+
+    val ei = st.numElems.toU64()
+    if (ei < 128u64) { st.elemRefType[ei] = elemRt }
+    st.numElems = st.numElems +% 1u32
+
+    val (vecLen, pv, okV) = decodeU32(buf, p, end)
+    if (!okV) { return ERR_BAD_LEB128 }
+    p = pv
+
+    if (!hasExprs) {
+      var k = 0u32
+      while (k < vecLen) decreases (vecLen - k) {
+        val (fIdx, pf, okFi) = decodeU32(buf, p, end)
+        if (!okFi) { return ERR_BAD_LEB128 }
+        if (fIdx >= st.numFuncs) { return ERR_FUNC_INDEX_OOB }
+        val fi = fIdx.toU64()
+        if (fi < 512u64) { st.funcDeclared[fi] = 1u8 }
+        p = pf
+        k = k +% 1u32
+      }
+    } else {
+      var k = 0u32
+      while (k < vecLen) decreases (vecLen - k) {
+        val (pe, errE) = validateConstExpr(st, buf, p, end, elemRt)
+        if (errE != WASM_OK) { return errE }
+        p = pe
+        k = k +% 1u32
+      }
+    }
+    i = i +% 1u32
+  }
+  if (p != end) { return ERR_TRAILING_BYTES }
+  WASM_OK
+}
+
+// Validate DataCount Section (id = 12)
+@noabort(strict)
+fun validateDataCountSection(st: &mut ValState, buf: &Slice<U8>, pos: U64, end: U64): U32 {
+  val (cnt, p1, ok) = decodeU32(buf, pos, end)
+  if (!ok) { return ERR_BAD_LEB128 }
+  if (p1 != end) { return ERR_TRAILING_BYTES }
+  st.hasDataCount = true
+  st.dataCount = cnt
+  WASM_OK
+}
+
+// Validate Data Section (id = 11)
+@noabort(strict)
+fun validateDataSection(st: &mut ValState, buf: &Slice<U8>, pos: U64, end: U64): U32 {
+  val (cnt, p0, ok) = decodeU32(buf, pos, end)
+  if (!ok) { return ERR_BAD_LEB128 }
+  if (st.hasDataCount && cnt != st.dataCount) { return ERR_DATACOUNT_MISMATCH }
+  st.hasDataSec = true
+  var p = p0
+  var i = 0u32
+  while (i < cnt) decreases (cnt - i) {
+    val (flags, p1, okF) = decodeU32(buf, p, end)
+    if (!okF) { return ERR_BAD_LEB128 }
+    p = p1
+    if (flags == 0u32) {
+      // active, mem 0
+      if (st.numMems == 0u32) { return ERR_MEM_INDEX_OOB }
+      val (po, errO) = validateConstExpr(st, buf, p, end, VAL_I32)
+      if (errO != WASM_OK) { return errO }
+      p = po
+    } else if (flags == 1u32) {
+      // passive
+    } else if (flags == 2u32) {
+      // active, explicit memidx
+      val (mIdx, pm, okM) = decodeU32(buf, p, end)
+      if (!okM) { return ERR_BAD_LEB128 }
+      if (mIdx >= st.numMems) { return ERR_MEM_INDEX_OOB }
+      val (po, errO) = validateConstExpr(st, buf, pm, end, VAL_I32)
+      if (errO != WASM_OK) { return errO }
+      p = po
+    } else {
+      return ERR_BAD_DATA_FLAGS
+    }
+    val (bLen, pb, okB) = decodeU32(buf, p, end)
+    if (!okB) { return ERR_BAD_LEB128 }
+    if (!checkRangeBounds(pb, bLen.toU64(), end)) { return ERR_TRUNCATED }
+    p = pb +% bLen.toU64()
+    i = i +% 1u32
+  }
+  if (p != end) { return ERR_TRAILING_BYTES }
+  WASM_OK
+}
+
+// ---- Instruction & Function Body Validator ----
+
+// Validate memory immediate `(align: u32, offset: u32)` with strict `2^align <= widthBytes`.
+@noabort(strict)
+fun readMemArg(st: &ValState, buf: &Slice<U8>, pos: U64, end: U64, widthBytes: U32): (U64, U32) {
+  if (st.numMems == 0u32) { return (pos, ERR_MEM_INDEX_OOB) }
+  val (align, p1, ok1) = decodeU32(buf, pos, end)
+  if (!ok1) { return (pos, ERR_BAD_LEB128) }
+  val (_, p2, ok2) = decodeU32(buf, p1, end)
+  if (!ok2) { return (pos, ERR_BAD_LEB128) }
+  if (!checkAlign(align, widthBytes)) { return (pos, ERR_BAD_ALIGNMENT) }
+  (p2, WASM_OK)
+}
+
+// Read blocktype (`0x40`, valtype, or non-negative `s33` type index).
+// Returns (blockKind, singleType, typeIdx, nextPos, err).
+@noabort(strict)
+fun readBlockType(st: &ValState, buf: &Slice<U8>, pos: U64, end: U64): (U8, U8, U32, U64, U32) {
+  if (pos >= end || pos >= buf.len) { return (0u8, 0u8, 0u32, pos, ERR_TRUNCATED) }
+  val b = buf[pos]
+  if (b == BLOCK_EMPTY) {
+    return (BTYPE_EMPTY, 0u8, 0u32, pos +% 1u64, WASM_OK)
+  }
+  if (isValType(b)) {
+    return (BTYPE_SINGLE, b, 0u32, pos +% 1u64, WASM_OK)
+  }
+  val (sVal, p1, ok) = decodeS33(buf, pos, end)
+  if (!ok) { return (0u8, 0u8, 0u32, pos, ERR_BAD_BLOCKTYPE) }
+  if (sVal < 0i64) { return (0u8, 0u8, 0u32, pos, ERR_BAD_BLOCKTYPE) }
+  val tIdx = (sVal.truncU64() & 0xFFFF_FFFFu64).truncU32()
+  if (tIdx >= st.numTypes) { return (0u8, 0u8, 0u32, pos, ERR_TYPE_INDEX_OOB) }
+  (BTYPE_INDEX, 0u8, tIdx, p1, WASM_OK)
+}
+
+// Helper: validate unary op `t -> r`
+@noabort(strict)
+fun vUnOp(st: &mut ValState, t: U8, r: U8): U32 {
+  val (_, err) = vPopValExpect(st, t)
+  if (err != WASM_OK) { return err }
+  vPushVal(st, r)
+}
+
+// Helper: validate binary op `(t, t) -> r`
+@noabort(strict)
+fun vBinOp(st: &mut ValState, t: U8, r: U8): U32 {
+  val (_, e1) = vPopValExpect(st, t)
+  if (e1 != WASM_OK) { return e1 }
+  val (_, e2) = vPopValExpect(st, t)
+  if (e2 != WASM_OK) { return e2 }
+  vPushVal(st, r)
+}
+
+// Validate a single function body `buf[bodyStart .. bodyEnd)`.
+@noabort(strict)
+fun validateFunctionBody(st: &mut ValState, buf: &Slice<U8>, bodyStart: U64, bodyEnd: U64, funcIdx: U32): U32 {
+  val fi = funcIdx.toU64()
+  if (fi >= 512u64) { return ERR_FUNC_INDEX_OOB }
+  val fTypeIdx = st.funcTypeIdx[fi].toU32()
+  val ti = fTypeIdx.toU64()
+  if (ti >= 256u64) { return ERR_TYPE_INDEX_OOB }
+
+  // Reset per-function stacks & locals
+  st.valSp = 0u32
+  st.ctrlSp = 0u32
+  st.numLocals = 0u32
+
+  // Populate parameter locals
+  val nParam = st.typeParamLen[ti].toU32()
+  val pOff = st.typeParamOff[ti].toU32()
+  if (nParam > MAX_LOCALS) { return ERR_CAPACITY_EXCEEDED }
+  var k = 0u32
+  while (k < nParam) decreases (nParam - k) {
+    val po = (pOff +% k).toU64()
+    val li = k.toU64()
+    if (po < 2048u64 && li < 1024u64) {
+      st.localTypes[li] = st.sigPool[po]
+    }
+    k = k +% 1u32
+  }
+  st.numLocals = nParam
+
+  // Decode local declarations
+  val (nDeclGroups, p0, okG) = decodeU32(buf, bodyStart, bodyEnd)
+  if (!okG) { return ERR_BAD_LEB128 }
+  var p = p0
+  var totalLocals64 = nParam.toU64()
+  var g = 0u32
+  while (g < nDeclGroups) decreases (nDeclGroups - g) {
+    val (cnt, p1, okC) = decodeU32(buf, p, bodyEnd)
+    if (!okC) { return ERR_BAD_LEB128 }
+    if (p1 >= bodyEnd || p1 >= buf.len) { return ERR_TRUNCATED }
+    val vt = buf[p1]
+    if (!isValType(vt)) { return ERR_BAD_VALTYPE }
+    totalLocals64 = totalLocals64 +% cnt.toU64()
+    if (totalLocals64 > 0xFFFF_FFFFu64) { return ERR_TOO_MANY_LOCALS }
+    if (totalLocals64 > MAX_LOCALS.toU64()) { return ERR_CAPACITY_EXCEEDED }
+    var j = 0u32
+    while (j < cnt) decreases (cnt - j) {
+      val li = st.numLocals.toU64()
+      if (li < 1024u64) { st.localTypes[li] = vt }
+      st.numLocals = st.numLocals +% 1u32
+      j = j +% 1u32
+    }
+    p = p1 +% 1u64
+    g = g +% 1u32
+  }
+
+  // Push root function control frame
+  val errPush = vPushCtrl(st, CTRL_FUNC, BTYPE_INDEX, 0u8, fTypeIdx)
+  if (errPush != WASM_OK) { return errPush }
+
+  // Main instruction validation loop
+  while (p < bodyEnd) decreases (bodyEnd - p) {
+    val prevP = p
+    if (st.ctrlSp == 0u32) {
+      // Extra bytes after function-level `end`
+      return ERR_TRAILING_BYTES
+    }
+    if (p >= buf.len) { return ERR_TRUNCATED }
+    val op = buf[p]
+    p = p +% 1u64
+
+    if (op == 0x00u8) {
+      // unreachable
+      val err = vSetUnreachable(st)
+      if (err != WASM_OK) { return err }
+    } else if (op == 0x01u8) {
+      // nop
+    } else if (op == 0x02u8 || op == 0x03u8 || op == 0x04u8) {
+      // block (0x02), loop (0x03), if (0x04)
+      val (bk, singleT, btIdx, p1, errBt) = readBlockType(st, buf, p, bodyEnd)
+      if (errBt != WASM_OK) { return errBt }
+      p = p1
+      if (op == 0x04u8) {
+        val (_, eCond) = vPopValExpect(st, VAL_I32)
+        if (eCond != WASM_OK) { return eCond }
+      }
+      if (bk == BTYPE_INDEX) {
+        val ePop = vPopTypeParams(st, btIdx)
+        if (ePop != WASM_OK) { return ePop }
+      }
+      val cKind = if (op == 0x02u8) { CTRL_BLOCK } else if (op == 0x03u8) { CTRL_LOOP } else { CTRL_IF }
+      val eC = vPushCtrl(st, cKind, bk, singleT, btIdx)
+      if (eC != WASM_OK) { return eC }
+    } else if (op == 0x05u8) {
+      // else
+      if (st.ctrlSp == 0u32) { return ERR_BAD_ELSE }
+      val topIdx = st.ctrlSp -% 1u32
+      val ti64 = topIdx.toU64()
+      if (ti64 >= 256u64 || st.ctrlOp[ti64] != CTRL_IF) { return ERR_BAD_ELSE }
+      val eRes = vPopFrameResults(st, topIdx)
+      if (eRes != WASM_OK) { return eRes }
+      val h = st.ctrlHeight[ti64].toU32()
+      if (st.valSp != h) { return ERR_STACK_LEFTOVER }
+      // Switch frame to CTRL_ELSE, clear unreachable, re-push block params
+      st.ctrlOp[ti64] = CTRL_ELSE
+      st.ctrlUnreach[ti64] = 0u8
+      if (st.ctrlBlockKind[ti64] == BTYPE_INDEX) {
+        val eP = vPushTypeParams(st, st.ctrlTypeIdx[ti64].toU32())
+        if (eP != WASM_OK) { return eP }
+      }
+    } else if (op == 0x0Bu8) {
+      // end
+      if (st.ctrlSp == 0u32) { return ERR_STACK_UNDERFLOW }
+      val topIdx = st.ctrlSp -% 1u32
+      val ti64 = topIdx.toU64()
+      if (ti64 >= 256u64) { return ERR_STACK_UNDERFLOW }
+      val cKind = st.ctrlOp[ti64]
+      // Check `if` without `else`: param types MUST equal result types!
+      if (cKind == CTRL_IF) {
+        val nP = frameParamCount(st, topIdx)
+        val nR = frameResultCount(st, topIdx)
+        if (nP != nR) { return ERR_TYPE_MISMATCH }
+        var j = 0u32
+        while (j < nP) decreases (nP - j) {
+          if (frameParamAt(st, topIdx, j) != frameResultAt(st, topIdx, j)) {
+            return ERR_TYPE_MISMATCH
+          }
+          j = j +% 1u32
+        }
+      }
+      val eRes = vPopFrameResults(st, topIdx)
+      if (eRes != WASM_OK) { return eRes }
+      val h = st.ctrlHeight[ti64].toU32()
+      if (st.valSp != h) { return ERR_STACK_LEFTOVER }
+      st.ctrlSp = topIdx
+      // Push frame results to enclosing frame (if not exiting root function frame)
+      if (st.ctrlSp > 0u32) {
+        val ePush = vPushFrameResults(st, topIdx)
+        if (ePush != WASM_OK) { return ePush }
+      }
+    } else if (op == 0x0Cu8) {
+      // br labelidx
+      val (lbl, p1, okL) = decodeU32(buf, p, bodyEnd)
+      if (!okL) { return ERR_BAD_LEB128 }
+      p = p1
+      if (lbl >= st.ctrlSp) { return ERR_LABEL_INDEX_OOB }
+      val target = st.ctrlSp -% 1u32 -% lbl
+      val eLbl = vPopFrameLabel(st, target)
+      if (eLbl != WASM_OK) { return eLbl }
+      val eU = vSetUnreachable(st)
+      if (eU != WASM_OK) { return eU }
+    } else if (op == 0x0Du8) {
+      // br_if labelidx
+      val (lbl, p1, okL) = decodeU32(buf, p, bodyEnd)
+      if (!okL) { return ERR_BAD_LEB128 }
+      p = p1
+      if (lbl >= st.ctrlSp) { return ERR_LABEL_INDEX_OOB }
+      val (_, eCond) = vPopValExpect(st, VAL_I32)
+      if (eCond != WASM_OK) { return eCond }
+      val target = st.ctrlSp -% 1u32 -% lbl
+      val eLbl = vPeekAndNarrowLabel(st, target)
+      if (eLbl != WASM_OK) { return eLbl }
+    } else if (op == 0x0Eu8) {
+      // br_table l_0..l_{n-1} l_N (exact Wasm 2.0 Appendix A algorithm)
+      val (nTargets, p1, okN) = decodeU32(buf, p, bodyEnd)
+      if (!okN) { return ERR_BAD_LEB128 }
+      val (_, eCond) = vPopValExpect(st, VAL_I32)
+      if (eCond != WASM_OK) { return eCond }
+      // First pass: scan past nTargets labels to read default label l_N
+      var scanP = p1
+      var s = 0u32
+      while (s < nTargets) decreases (nTargets - s) {
+        val (lbl, nextP, okS) = decodeU32(buf, scanP, bodyEnd)
+        if (!okS) { return ERR_BAD_LEB128 }
+        if (lbl >= st.ctrlSp) { return ERR_LABEL_INDEX_OOB }
+        scanP = nextP
+        s = s +% 1u32
+      }
+      val (defLbl, pAfter, okDef) = decodeU32(buf, scanP, bodyEnd)
+      if (!okDef) { return ERR_BAD_LEB128 }
+      if (defLbl >= st.ctrlSp) { return ERR_LABEL_INDEX_OOB }
+      val defTarget = st.ctrlSp -% 1u32 -% defLbl
+      val arity = frameLabelCount(st, defTarget)
+      // Second pass: verify each target has matching arity & compatible stack types
+      var checkP = p1
+      var t = 0u32
+      while (t < nTargets) decreases (nTargets - t) {
+        val (lbl, nextP, okT) = decodeU32(buf, checkP, bodyEnd)
+        if (!okT) { return ERR_BAD_LEB128 }
+        val target = st.ctrlSp -% 1u32 -% lbl
+        if (frameLabelCount(st, target) != arity) { return ERR_BR_TABLE_MISMATCH }
+        val eN = vCheckFrameLabelCompat(st, target)
+        if (eN != WASM_OK) { return eN }
+        checkP = nextP
+        t = t +% 1u32
+      }
+      val eDef = vPopFrameLabel(st, defTarget)
+      if (eDef != WASM_OK) { return eDef }
+      val eU = vSetUnreachable(st)
+      if (eU != WASM_OK) { return eU }
+      p = pAfter
+    } else if (op == 0x0Fu8) {
+      // return (branches to root frame 0)
+      val eRet = vPopFrameLabel(st, 0u32)
+      if (eRet != WASM_OK) { return eRet }
+      val eU = vSetUnreachable(st)
+      if (eU != WASM_OK) { return eU }
+    } else if (op == 0x10u8) {
+      // call funcidx
+      val (callee, p1, okC) = decodeU32(buf, p, bodyEnd)
+      if (!okC) { return ERR_BAD_LEB128 }
+      p = p1
+      if (callee >= st.numFuncs) { return ERR_FUNC_INDEX_OOB }
+      val cfi = callee.toU64()
+      if (cfi >= 512u64) { return ERR_FUNC_INDEX_OOB }
+      val ctIdx = st.funcTypeIdx[cfi].toU32()
+      val ePop = vPopTypeParams(st, ctIdx)
+      if (ePop != WASM_OK) { return ePop }
+      val ePush = vPushTypeResults(st, ctIdx)
+      if (ePush != WASM_OK) { return ePush }
+    } else if (op == 0x11u8) {
+      // call_indirect typeidx tableidx
+      val (ctIdx, p1, okT) = decodeU32(buf, p, bodyEnd)
+      if (!okT) { return ERR_BAD_LEB128 }
+      val (tblIdx, p2, okTbl) = decodeU32(buf, p1, bodyEnd)
+      if (!okTbl) { return ERR_BAD_LEB128 }
+      p = p2
+      if (tblIdx >= st.numTables) { return ERR_TABLE_INDEX_OOB }
+      val tbi = tblIdx.toU64()
+      if (tbi >= 64u64 || st.tableRefType[tbi] != VAL_FUNCREF) { return ERR_TYPE_MISMATCH }
+      if (ctIdx >= st.numTypes) { return ERR_TYPE_INDEX_OOB }
+      val (_, eIdx) = vPopValExpect(st, VAL_I32)
+      if (eIdx != WASM_OK) { return eIdx }
+      val ePop = vPopTypeParams(st, ctIdx)
+      if (ePop != WASM_OK) { return ePop }
+      val ePush = vPushTypeResults(st, ctIdx)
+      if (ePush != WASM_OK) { return ePush }
+    } else if (op == 0x1Au8) {
+      // drop
+      val (_, err) = vPopValAny(st)
+      if (err != WASM_OK) { return err }
+    } else if (op == 0x1Bu8) {
+      // select (untyped: numeric or vec only, NOT reference types!)
+      val (_, eC) = vPopValExpect(st, VAL_I32)
+      if (eC != WASM_OK) { return eC }
+      val (t1, e1) = vPopValAny(st)
+      if (e1 != WASM_OK) { return e1 }
+      val (t2, e2) = vPopValAny(st)
+      if (e2 != WASM_OK) { return e2 }
+      if (t1 != VAL_UNKNOWN && !isNumType(t1) && !isVecType(t1)) { return ERR_TYPE_MISMATCH }
+      if (t2 != VAL_UNKNOWN && !isNumType(t2) && !isVecType(t2)) { return ERR_TYPE_MISMATCH }
+      if (t1 != VAL_UNKNOWN && t2 != VAL_UNKNOWN && t1 != t2) { return ERR_TYPE_MISMATCH }
+      val resT = if (t1 == VAL_UNKNOWN) { t2 } else { t1 }
+      val eP = vPushVal(st, resT)
+      if (eP != WASM_OK) { return eP }
+    } else if (op == 0x1Cu8) {
+      // select t* (typed select: Wasm 2.0 requires arity == 1)
+      val (nSel, p1, okS) = decodeU32(buf, p, bodyEnd)
+      if (!okS) { return ERR_BAD_LEB128 }
+      if (nSel != 1u32) { return ERR_BAD_SELECT_ARITY }
+      if (p1 >= bodyEnd || p1 >= buf.len) { return ERR_TRUNCATED }
+      val vt = buf[p1]
+      if (!isValType(vt)) { return ERR_BAD_VALTYPE }
+      p = p1 +% 1u64
+      val (_, eC) = vPopValExpect(st, VAL_I32)
+      if (eC != WASM_OK) { return eC }
+      val (_, e1) = vPopValExpect(st, vt)
+      if (e1 != WASM_OK) { return e1 }
+      val (_, e2) = vPopValExpect(st, vt)
+      if (e2 != WASM_OK) { return e2 }
+      val eP = vPushVal(st, vt)
+      if (eP != WASM_OK) { return eP }
+    } else if (op == 0x20u8) {
+      // local.get
+      val (lIdx, p1, okL) = decodeU32(buf, p, bodyEnd)
+      if (!okL) { return ERR_BAD_LEB128 }
+      p = p1
+      if (lIdx >= st.numLocals) { return ERR_LOCAL_INDEX_OOB }
+      val li = lIdx.toU64()
+      if (li >= 1024u64) { return ERR_LOCAL_INDEX_OOB }
+      val eP = vPushVal(st, st.localTypes[li])
+      if (eP != WASM_OK) { return eP }
+    } else if (op == 0x21u8) {
+      // local.set
+      val (lIdx, p1, okL) = decodeU32(buf, p, bodyEnd)
+      if (!okL) { return ERR_BAD_LEB128 }
+      p = p1
+      if (lIdx >= st.numLocals) { return ERR_LOCAL_INDEX_OOB }
+      val li = lIdx.toU64()
+      if (li >= 1024u64) { return ERR_LOCAL_INDEX_OOB }
+      val (_, ePop) = vPopValExpect(st, st.localTypes[li])
+      if (ePop != WASM_OK) { return ePop }
+    } else if (op == 0x22u8) {
+      // local.tee
+      val (lIdx, p1, okL) = decodeU32(buf, p, bodyEnd)
+      if (!okL) { return ERR_BAD_LEB128 }
+      p = p1
+      if (lIdx >= st.numLocals) { return ERR_LOCAL_INDEX_OOB }
+      val li = lIdx.toU64()
+      if (li >= 1024u64) { return ERR_LOCAL_INDEX_OOB }
+      val lt = st.localTypes[li]
+      val (_, ePop) = vPopValExpect(st, lt)
+      if (ePop != WASM_OK) { return ePop }
+      val eP = vPushVal(st, lt)
+      if (eP != WASM_OK) { return eP }
+    } else if (op == 0x23u8) {
+      // global.get
+      val (gIdx, p1, okG2) = decodeU32(buf, p, bodyEnd)
+      if (!okG2) { return ERR_BAD_LEB128 }
+      p = p1
+      if (gIdx >= st.numGlobals) { return ERR_GLOBAL_INDEX_OOB }
+      val gi = gIdx.toU64()
+      if (gi >= 256u64) { return ERR_GLOBAL_INDEX_OOB }
+      val eP = vPushVal(st, st.globType[gi])
+      if (eP != WASM_OK) { return eP }
+    } else if (op == 0x24u8) {
+      // global.set
+      val (gIdx, p1, okG2) = decodeU32(buf, p, bodyEnd)
+      if (!okG2) { return ERR_BAD_LEB128 }
+      p = p1
+      if (gIdx >= st.numGlobals) { return ERR_GLOBAL_INDEX_OOB }
+      val gi = gIdx.toU64()
+      if (gi >= 256u64) { return ERR_GLOBAL_INDEX_OOB }
+      if (st.globMut[gi] == 0u8) { return ERR_IMMUTABLE_GLOBAL }
+      val (_, ePop) = vPopValExpect(st, st.globType[gi])
+      if (ePop != WASM_OK) { return ePop }
+    } else if (op == 0x25u8) {
+      // table.get
+      val (tIdx, p1, okT) = decodeU32(buf, p, bodyEnd)
+      if (!okT) { return ERR_BAD_LEB128 }
+      p = p1
+      if (tIdx >= st.numTables) { return ERR_TABLE_INDEX_OOB }
+      val tbi = tIdx.toU64()
+      if (tbi >= 64u64) { return ERR_TABLE_INDEX_OOB }
+      val eOp = vUnOp(st, VAL_I32, st.tableRefType[tbi])
+      if (eOp != WASM_OK) { return eOp }
+    } else if (op == 0x26u8) {
+      // table.set
+      val (tIdx, p1, okT) = decodeU32(buf, p, bodyEnd)
+      if (!okT) { return ERR_BAD_LEB128 }
+      p = p1
+      if (tIdx >= st.numTables) { return ERR_TABLE_INDEX_OOB }
+      val tbi = tIdx.toU64()
+      if (tbi >= 64u64) { return ERR_TABLE_INDEX_OOB }
+      val (_, e1) = vPopValExpect(st, st.tableRefType[tbi])
+      if (e1 != WASM_OK) { return e1 }
+      val (_, e2) = vPopValExpect(st, VAL_I32)
+      if (e2 != WASM_OK) { return e2 }
+    } else if (op >= 0x28u8 && op <= 0x35u8) {
+      // Memory loads: width & result type
+      val width =
+        if (op == 0x2Cu8 || op == 0x2Du8 || op == 0x30u8 || op == 0x31u8) { 1u32 }
+        else if (op == 0x2Eu8 || op == 0x2Fu8 || op == 0x32u8 || op == 0x33u8) { 2u32 }
+        else if (op == 0x28u8 || op == 0x2Au8 || op == 0x34u8 || op == 0x35u8) { 4u32 }
+        else { 8u32 }
+      val resT =
+        if (op == 0x28u8 || (op >= 0x2Cu8 && op <= 0x2Fu8)) { VAL_I32 }
+        else if (op == 0x29u8 || (op >= 0x30u8 && op <= 0x35u8)) { VAL_I64 }
+        else if (op == 0x2Au8) { VAL_F32 }
+        else { VAL_F64 }
+      val (p1, errM) = readMemArg(st, buf, p, bodyEnd, width)
+      if (errM != WASM_OK) { return errM }
+      p = p1
+      val eOp = vUnOp(st, VAL_I32, resT)
+      if (eOp != WASM_OK) { return eOp }
+    } else if (op >= 0x36u8 && op <= 0x3Eu8) {
+      // Memory stores
+      val width =
+        if (op == 0x3Au8 || op == 0x3Cu8) { 1u32 }
+        else if (op == 0x3Bu8 || op == 0x3Du8) { 2u32 }
+        else if (op == 0x36u8 || op == 0x38u8 || op == 0x3Eu8) { 4u32 }
+        else { 8u32 }
+      val valT =
+        if (op == 0x36u8 || op == 0x3Au8 || op == 0x3Bu8) { VAL_I32 }
+        else if (op == 0x37u8 || op == 0x3Cu8 || op == 0x3Du8 || op == 0x3Eu8) { VAL_I64 }
+        else if (op == 0x38u8) { VAL_F32 }
+        else { VAL_F64 }
+      val (p1, errM) = readMemArg(st, buf, p, bodyEnd, width)
+      if (errM != WASM_OK) { return errM }
+      p = p1
+      val (_, e1) = vPopValExpect(st, valT)
+      if (e1 != WASM_OK) { return e1 }
+      val (_, e2) = vPopValExpect(st, VAL_I32)
+      if (e2 != WASM_OK) { return e2 }
+    } else if (op == 0x3Fu8) {
+      // memory.size 0x00
+      if (st.numMems == 0u32) { return ERR_MEM_INDEX_OOB }
+      if (p >= bodyEnd || p >= buf.len) { return ERR_TRUNCATED }
+      if (buf[p] != 0x00u8) { return ERR_BAD_RESERVED_BYTE }
+      p = p +% 1u64
+      val eP = vPushVal(st, VAL_I32)
+      if (eP != WASM_OK) { return eP }
+    } else if (op == 0x40u8) {
+      // memory.grow 0x00
+      if (st.numMems == 0u32) { return ERR_MEM_INDEX_OOB }
+      if (p >= bodyEnd || p >= buf.len) { return ERR_TRUNCATED }
+      if (buf[p] != 0x00u8) { return ERR_BAD_RESERVED_BYTE }
+      p = p +% 1u64
+      val eOp = vUnOp(st, VAL_I32, VAL_I32)
+      if (eOp != WASM_OK) { return eOp }
+    } else if (op == 0x41u8) {
+      // i32.const
+      val (_, p1, ok) = decodeI32Bits(buf, p, bodyEnd)
+      if (!ok) { return ERR_BAD_LEB128 }
+      p = p1
+      val eP = vPushVal(st, VAL_I32)
+      if (eP != WASM_OK) { return eP }
+    } else if (op == 0x42u8) {
+      // i64.const
+      val (_, p1, ok) = decodeI64Bits(buf, p, bodyEnd)
+      if (!ok) { return ERR_BAD_LEB128 }
+      p = p1
+      val eP = vPushVal(st, VAL_I64)
+      if (eP != WASM_OK) { return eP }
+    } else if (op == 0x43u8) {
+      // f32.const
+      if (!checkRangeBounds(p, 4u64, bodyEnd)) { return ERR_TRUNCATED }
+      p = p +% 4u64
+      val eP = vPushVal(st, VAL_F32)
+      if (eP != WASM_OK) { return eP }
+    } else if (op == 0x44u8) {
+      // f64.const
+      if (!checkRangeBounds(p, 8u64, bodyEnd)) { return ERR_TRUNCATED }
+      p = p +% 8u64
+      val eP = vPushVal(st, VAL_F64)
+      if (eP != WASM_OK) { return eP }
+    } else if (op == 0x45u8) {
+      val e = vUnOp(st, VAL_I32, VAL_I32); if (e != WASM_OK) { return e }
+    } else if (op >= 0x46u8 && op <= 0x4Fu8) {
+      val e = vBinOp(st, VAL_I32, VAL_I32); if (e != WASM_OK) { return e }
+    } else if (op == 0x50u8) {
+      val e = vUnOp(st, VAL_I64, VAL_I32); if (e != WASM_OK) { return e }
+    } else if (op >= 0x51u8 && op <= 0x5Au8) {
+      val e = vBinOp(st, VAL_I64, VAL_I32); if (e != WASM_OK) { return e }
+    } else if (op >= 0x5Bu8 && op <= 0x60u8) {
+      val e = vBinOp(st, VAL_F32, VAL_I32); if (e != WASM_OK) { return e }
+    } else if (op >= 0x61u8 && op <= 0x66u8) {
+      val e = vBinOp(st, VAL_F64, VAL_I32); if (e != WASM_OK) { return e }
+    } else if (op >= 0x67u8 && op <= 0x69u8) {
+      val e = vUnOp(st, VAL_I32, VAL_I32); if (e != WASM_OK) { return e }
+    } else if (op >= 0x6Au8 && op <= 0x78u8) {
+      val e = vBinOp(st, VAL_I32, VAL_I32); if (e != WASM_OK) { return e }
+    } else if (op >= 0x79u8 && op <= 0x7Bu8) {
+      val e = vUnOp(st, VAL_I64, VAL_I64); if (e != WASM_OK) { return e }
+    } else if (op >= 0x7Cu8 && op <= 0x8Au8) {
+      val e = vBinOp(st, VAL_I64, VAL_I64); if (e != WASM_OK) { return e }
+    } else if (op >= 0x8Bu8 && op <= 0x91u8) {
+      val e = vUnOp(st, VAL_F32, VAL_F32); if (e != WASM_OK) { return e }
+    } else if (op >= 0x92u8 && op <= 0x98u8) {
+      val e = vBinOp(st, VAL_F32, VAL_F32); if (e != WASM_OK) { return e }
+    } else if (op >= 0x99u8 && op <= 0x9Fu8) {
+      val e = vUnOp(st, VAL_F64, VAL_F64); if (e != WASM_OK) { return e }
+    } else if (op >= 0xA0u8 && op <= 0xA6u8) {
+      val e = vBinOp(st, VAL_F64, VAL_F64); if (e != WASM_OK) { return e }
+    } else if (op == 0xA7u8) {
+      val e = vUnOp(st, VAL_I64, VAL_I32); if (e != WASM_OK) { return e }
+    } else if (op == 0xA8u8 || op == 0xA9u8 || op == 0xBCu8) {
+      val e = vUnOp(st, VAL_F32, VAL_I32); if (e != WASM_OK) { return e }
+    } else if (op == 0xAAu8 || op == 0xABu8) {
+      val e = vUnOp(st, VAL_F64, VAL_I32); if (e != WASM_OK) { return e }
+    } else if (op == 0xACu8 || op == 0xADu8) {
+      val e = vUnOp(st, VAL_I32, VAL_I64); if (e != WASM_OK) { return e }
+    } else if (op == 0xAEu8 || op == 0xAFu8) {
+      val e = vUnOp(st, VAL_F32, VAL_I64); if (e != WASM_OK) { return e }
+    } else if (op == 0xB0u8 || op == 0xB1u8 || op == 0xBDu8) {
+      val e = vUnOp(st, VAL_F64, VAL_I64); if (e != WASM_OK) { return e }
+    } else if (op == 0xB2u8 || op == 0xB3u8 || op == 0xBEu8) {
+      val e = vUnOp(st, VAL_I32, VAL_F32); if (e != WASM_OK) { return e }
+    } else if (op == 0xB4u8 || op == 0xB5u8) {
+      val e = vUnOp(st, VAL_I64, VAL_F32); if (e != WASM_OK) { return e }
+    } else if (op == 0xB6u8) {
+      val e = vUnOp(st, VAL_F64, VAL_F32); if (e != WASM_OK) { return e }
+    } else if (op == 0xB7u8 || op == 0xB8u8) {
+      val e = vUnOp(st, VAL_I32, VAL_F64); if (e != WASM_OK) { return e }
+    } else if (op == 0xB9u8 || op == 0xBAu8 || op == 0xBFu8) {
+      val e = vUnOp(st, VAL_I64, VAL_F64); if (e != WASM_OK) { return e }
+    } else if (op == 0xBBu8) {
+      val e = vUnOp(st, VAL_F32, VAL_F64); if (e != WASM_OK) { return e }
+    } else if (op == 0xC0u8 || op == 0xC1u8) {
+      // i32.extend8_s, i32.extend16_s
+      val e = vUnOp(st, VAL_I32, VAL_I32); if (e != WASM_OK) { return e }
+    } else if (op >= 0xC2u8 && op <= 0xC4u8) {
+      // i64.extend8_s, i64.extend16_s, i64.extend32_s
+      val e = vUnOp(st, VAL_I64, VAL_I64); if (e != WASM_OK) { return e }
+    } else if (op == 0xD0u8) {
+      // ref.null reftype
+      if (p >= bodyEnd || p >= buf.len) { return ERR_TRUNCATED }
+      val rt = buf[p]
+      if (!isRefType(rt)) { return ERR_BAD_REFTYPE }
+      p = p +% 1u64
+      val e = vPushVal(st, rt); if (e != WASM_OK) { return e }
+    } else if (op == 0xD1u8) {
+      // ref.is_null
+      val (t, err) = vPopValAny(st)
+      if (err != WASM_OK) { return err }
+      if (t != VAL_UNKNOWN && !isRefType(t)) { return ERR_TYPE_MISMATCH }
+      val e = vPushVal(st, VAL_I32); if (e != WASM_OK) { return e }
+    } else if (op == 0xD2u8) {
+      // ref.func funcidx (must be declared in module outside code!)
+      val (fIdx, p1, okF) = decodeU32(buf, p, bodyEnd)
+      if (!okF) { return ERR_BAD_LEB128 }
+      p = p1
+      if (fIdx >= st.numFuncs) { return ERR_FUNC_INDEX_OOB }
+      val fdi = fIdx.toU64()
+      if (fdi >= 512u64 || st.funcDeclared[fdi] == 0u8) { return ERR_UNDECLARED_FUNC_REF }
+      val e = vPushVal(st, VAL_FUNCREF); if (e != WASM_OK) { return e }
+    } else if (op == 0xFCu8) {
+      // 0xFC prefix: saturating truncations (0..7), bulk memory (8..11), table ops (12..17)
+      val (sub, p1, okSub) = decodeU32(buf, p, bodyEnd)
+      if (!okSub) { return ERR_BAD_LEB128 }
+      p = p1
+      if (sub == 0u32 || sub == 1u32) {
+        val e = vUnOp(st, VAL_F32, VAL_I32); if (e != WASM_OK) { return e }
+      } else if (sub == 2u32 || sub == 3u32) {
+        val e = vUnOp(st, VAL_F64, VAL_I32); if (e != WASM_OK) { return e }
+      } else if (sub == 4u32 || sub == 5u32) {
+        val e = vUnOp(st, VAL_F32, VAL_I64); if (e != WASM_OK) { return e }
+      } else if (sub == 6u32 || sub == 7u32) {
+        val e = vUnOp(st, VAL_F64, VAL_I64); if (e != WASM_OK) { return e }
+      } else if (sub == 8u32) {
+        // memory.init dataidx 0x00
+        if (!st.hasDataCount) { return ERR_MISSING_DATACOUNT }
+        if (st.numMems == 0u32) { return ERR_MEM_INDEX_OOB }
+        val (dIdx, p2, okD) = decodeU32(buf, p, bodyEnd)
+        if (!okD) { return ERR_BAD_LEB128 }
+        if (dIdx >= st.dataCount) { return ERR_DATA_INDEX_OOB }
+        if (p2 >= bodyEnd || p2 >= buf.len) { return ERR_TRUNCATED }
+        if (buf[p2] != 0x00u8) { return ERR_BAD_RESERVED_BYTE }
+        p = p2 +% 1u64
+        val (_, e1) = vPopValExpect(st, VAL_I32); if (e1 != WASM_OK) { return e1 }
+        val (_, e2) = vPopValExpect(st, VAL_I32); if (e2 != WASM_OK) { return e2 }
+        val (_, e3) = vPopValExpect(st, VAL_I32); if (e3 != WASM_OK) { return e3 }
+      } else if (sub == 9u32) {
+        // data.drop dataidx
+        if (!st.hasDataCount) { return ERR_MISSING_DATACOUNT }
+        val (dIdx, p2, okD) = decodeU32(buf, p, bodyEnd)
+        if (!okD) { return ERR_BAD_LEB128 }
+        if (dIdx >= st.dataCount) { return ERR_DATA_INDEX_OOB }
+        p = p2
+      } else if (sub == 10u32) {
+        // memory.copy 0x00 0x00
+        if (st.numMems == 0u32) { return ERR_MEM_INDEX_OOB }
+        if (!checkRangeBounds(p, 2u64, bodyEnd)) { return ERR_TRUNCATED }
+        if (p >= buf.len || p +% 1u64 >= buf.len) { return ERR_TRUNCATED }
+        if (buf[p] != 0x00u8 || buf[p +% 1u64] != 0x00u8) { return ERR_BAD_RESERVED_BYTE }
+        p = p +% 2u64
+        val (_, e1) = vPopValExpect(st, VAL_I32); if (e1 != WASM_OK) { return e1 }
+        val (_, e2) = vPopValExpect(st, VAL_I32); if (e2 != WASM_OK) { return e2 }
+        val (_, e3) = vPopValExpect(st, VAL_I32); if (e3 != WASM_OK) { return e3 }
+      } else if (sub == 11u32) {
+        // memory.fill 0x00
+        if (st.numMems == 0u32) { return ERR_MEM_INDEX_OOB }
+        if (p >= bodyEnd || p >= buf.len) { return ERR_TRUNCATED }
+        if (buf[p] != 0x00u8) { return ERR_BAD_RESERVED_BYTE }
+        p = p +% 1u64
+        val (_, e1) = vPopValExpect(st, VAL_I32); if (e1 != WASM_OK) { return e1 }
+        val (_, e2) = vPopValExpect(st, VAL_I32); if (e2 != WASM_OK) { return e2 }
+        val (_, e3) = vPopValExpect(st, VAL_I32); if (e3 != WASM_OK) { return e3 }
+      } else if (sub == 12u32) {
+        // table.init elemidx tableidx
+        val (eIdx, p2, okE) = decodeU32(buf, p, bodyEnd)
+        if (!okE) { return ERR_BAD_LEB128 }
+        val (tIdx, p3, okT) = decodeU32(buf, p2, bodyEnd)
+        if (!okT) { return ERR_BAD_LEB128 }
+        p = p3
+        if (eIdx >= st.numElems) { return ERR_ELEM_INDEX_OOB }
+        if (tIdx >= st.numTables) { return ERR_TABLE_INDEX_OOB }
+        val ei64 = eIdx.toU64(); val ti64 = tIdx.toU64()
+        if (ei64 >= 128u64 || ti64 >= 64u64 || st.elemRefType[ei64] != st.tableRefType[ti64]) {
+          return ERR_TYPE_MISMATCH
+        }
+        val (_, e1) = vPopValExpect(st, VAL_I32); if (e1 != WASM_OK) { return e1 }
+        val (_, e2) = vPopValExpect(st, VAL_I32); if (e2 != WASM_OK) { return e2 }
+        val (_, e3) = vPopValExpect(st, VAL_I32); if (e3 != WASM_OK) { return e3 }
+      } else if (sub == 13u32) {
+        // elem.drop elemidx
+        val (eIdx, p2, okE) = decodeU32(buf, p, bodyEnd)
+        if (!okE) { return ERR_BAD_LEB128 }
+        if (eIdx >= st.numElems) { return ERR_ELEM_INDEX_OOB }
+        p = p2
+      } else if (sub == 14u32) {
+        // table.copy dstTable srcTable
+        val (dstT, p2, ok1) = decodeU32(buf, p, bodyEnd)
+        if (!ok1) { return ERR_BAD_LEB128 }
+        val (srcT, p3, ok2) = decodeU32(buf, p2, bodyEnd)
+        if (!ok2) { return ERR_BAD_LEB128 }
+        p = p3
+        if (dstT >= st.numTables || srcT >= st.numTables) { return ERR_TABLE_INDEX_OOB }
+        val di64 = dstT.toU64(); val si64 = srcT.toU64()
+        if (di64 >= 64u64 || si64 >= 64u64 || st.tableRefType[di64] != st.tableRefType[si64]) {
+          return ERR_TYPE_MISMATCH
+        }
+        val (_, e1) = vPopValExpect(st, VAL_I32); if (e1 != WASM_OK) { return e1 }
+        val (_, e2) = vPopValExpect(st, VAL_I32); if (e2 != WASM_OK) { return e2 }
+        val (_, e3) = vPopValExpect(st, VAL_I32); if (e3 != WASM_OK) { return e3 }
+      } else if (sub == 15u32) {
+        // table.grow tableidx
+        val (tIdx, p2, okT) = decodeU32(buf, p, bodyEnd)
+        if (!okT) { return ERR_BAD_LEB128 }
+        p = p2
+        if (tIdx >= st.numTables) { return ERR_TABLE_INDEX_OOB }
+        val ti64 = tIdx.toU64()
+        if (ti64 >= 64u64) { return ERR_TABLE_INDEX_OOB }
+        val (_, e1) = vPopValExpect(st, VAL_I32); if (e1 != WASM_OK) { return e1 }
+        val (_, e2) = vPopValExpect(st, st.tableRefType[ti64]); if (e2 != WASM_OK) { return e2 }
+        val eP = vPushVal(st, VAL_I32); if (eP != WASM_OK) { return eP }
+      } else if (sub == 16u32) {
+        // table.size tableidx
+        val (tIdx, p2, okT) = decodeU32(buf, p, bodyEnd)
+        if (!okT) { return ERR_BAD_LEB128 }
+        p = p2
+        if (tIdx >= st.numTables) { return ERR_TABLE_INDEX_OOB }
+        val eP = vPushVal(st, VAL_I32); if (eP != WASM_OK) { return eP }
+      } else if (sub == 17u32) {
+        // table.fill tableidx
+        val (tIdx, p2, okT) = decodeU32(buf, p, bodyEnd)
+        if (!okT) { return ERR_BAD_LEB128 }
+        p = p2
+        if (tIdx >= st.numTables) { return ERR_TABLE_INDEX_OOB }
+        val ti64 = tIdx.toU64()
+        if (ti64 >= 64u64) { return ERR_TABLE_INDEX_OOB }
+        val (_, e1) = vPopValExpect(st, VAL_I32); if (e1 != WASM_OK) { return e1 }
+        val (_, e2) = vPopValExpect(st, st.tableRefType[ti64]); if (e2 != WASM_OK) { return e2 }
+        val (_, e3) = vPopValExpect(st, VAL_I32); if (e3 != WASM_OK) { return e3 }
+      } else {
+        return ERR_BAD_OPCODE
+      }
+    } else {
+      return ERR_BAD_OPCODE
+    }
+    if (p <= prevP) { return ERR_BAD_LEB128 }
+  }
+
+  // Must have closed the root function frame cleanly at exact bodyEnd!
+  if (st.ctrlSp != 0u32) { return ERR_TRUNCATED }
+  WASM_OK
+}
+
+// Validate Code Section (id = 10)
+@noabort(strict)
+fun validateCodeSection(st: &mut ValState, buf: &Slice<U8>, pos: U64, end: U64): U32 {
+  val (cnt, p0, ok) = decodeU32(buf, pos, end)
+  if (!ok) { return ERR_BAD_LEB128 }
+  val expectedDefined = st.numFuncs -% st.numImportedFuncs
+  if (cnt != expectedDefined) { return ERR_FUNC_CODE_MISMATCH }
+  st.hasCodeSec = true
+  var p = p0
+  var i = 0u32
+  while (i < cnt) decreases (cnt - i) {
+    val (bodySize, p1, okS) = decodeU32(buf, p, end)
+    if (!okS) { return ERR_BAD_LEB128 }
+    if (!checkRangeBounds(p1, bodySize.toU64(), end)) { return ERR_TRUNCATED }
+    val bodyEnd = p1 +% bodySize.toU64()
+    val err = validateFunctionBody(st, buf, p1, bodyEnd, st.numImportedFuncs +% i)
+    if (err != WASM_OK) { return err }
+    p = bodyEnd
+    i = i +% 1u32
+  }
+  if (p != end) { return ERR_TRAILING_BYTES }
+  WASM_OK
+}
+
+// ---- Top-Level Wasm 2.0 Module Validator ----
+
+@noabort(strict)
+fun validateModule(buf: &Slice<U8>): U32 {
+  if (buf.len < 8u64) { return ERR_TRUNCATED }
+  if (!checkMagic(buf[0], buf[1], buf[2], buf[3])) { return ERR_BAD_MAGIC }
+  if (!checkVersion(buf[4], buf[5], buf[6], buf[7])) { return ERR_BAD_VERSION }
+
+  var st = initValState()
+  var pos = 8u64
+  var lastRank = 0u8
+
+  while (pos < buf.len) decreases (buf.len - pos) {
+    val prevPos = pos
+    val secId = buf[pos]
+    val (ordOk, newRank) = checkSectionOrder(secId, lastRank)
+    if (!ordOk) {
+      if (sectionRank(secId) == 255u8) { return ERR_BAD_SECTION_ID }
+      return ERR_SECTION_ORDER
+    }
+    lastRank = newRank
+
+    val (secSize, secStart, okLen) = decodeU32(buf, pos +% 1u64, buf.len)
+    if (!okLen) { return ERR_BAD_LEB128 }
+    if (!checkRangeBounds(secStart, secSize.toU64(), buf.len)) { return ERR_SECTION_SIZE }
+    val secEnd = secStart +% secSize.toU64()
+
+    var err = WASM_OK
+    if (secId == SEC_CUSTOM) {
+      // Custom section MUST begin with a valid UTF-8 name within section bounds!
+      val (_, _, _, eCustom) = readUtf8Name(buf, secStart, secEnd)
+      err = eCustom
+    } else if (secId == SEC_TYPE) {
+      err = validateTypeSection(st, buf, secStart, secEnd)
+    } else if (secId == SEC_IMPORT) {
+      err = validateImportSection(st, buf, secStart, secEnd)
+    } else if (secId == SEC_FUNCTION) {
+      err = validateFunctionSection(st, buf, secStart, secEnd)
+    } else if (secId == SEC_TABLE) {
+      err = validateTableSection(st, buf, secStart, secEnd)
+    } else if (secId == SEC_MEMORY) {
+      err = validateMemorySection(st, buf, secStart, secEnd)
+    } else if (secId == SEC_GLOBAL) {
+      err = validateGlobalSection(st, buf, secStart, secEnd)
+    } else if (secId == SEC_EXPORT) {
+      err = validateExportSection(st, buf, secStart, secEnd)
+    } else if (secId == SEC_START) {
+      err = validateStartSection(st, buf, secStart, secEnd)
+    } else if (secId == SEC_ELEMENT) {
+      err = validateElementSection(st, buf, secStart, secEnd)
+    } else if (secId == SEC_DATACOUNT) {
+      err = validateDataCountSection(st, buf, secStart, secEnd)
+    } else if (secId == SEC_CODE) {
+      err = validateCodeSection(st, buf, secStart, secEnd)
+    } else if (secId == SEC_DATA) {
+      err = validateDataSection(st, buf, secStart, secEnd)
+    } else {
+      err = ERR_BAD_SECTION_ID
+    }
+    if (err != WASM_OK) { return err }
+    if (secEnd <= prevPos) { return ERR_SECTION_SIZE }
+    pos = secEnd
+  }
+
+  // Final cross-section invariants:
+  // 1. If defined functions > 0, Code section must have appeared.
+  val definedFuncs = st.numFuncs -% st.numImportedFuncs
+  if (definedFuncs > 0u32 && !st.hasCodeSec) { return ERR_FUNC_CODE_MISMATCH }
+  // 2. If DataCount > 0, Data section must have appeared with matching count.
+  if (st.hasDataCount && !st.hasDataSec && st.dataCount > 0u32) { return ERR_DATACOUNT_MISMATCH }
+
+  WASM_OK
+}

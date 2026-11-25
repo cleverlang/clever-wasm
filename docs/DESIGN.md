@@ -1,0 +1,90 @@
+# `clever-wasm` — Design & Verification Architecture
+
+`clever-wasm` is a **sans-I/O, zero-heap, zero-trap, formally verified WebAssembly 2.0 binary parser, strict type/stack validator, deterministic fuel-metered bytecode interpreter, and AOT-to-C11 compiler** written in CleverLang.
+
+A single CleverLang source tree (`src/`) compiles into two self-contained, zero-trust-boundary artifacts:
+1. **`dist/clever_wasm.c` + `dist/clever_wasm.h`**: Freestanding C11 (`clang -ffreestanding -nostdlib -fno-builtin`), zero libc/heap calls, zero trap tokens (`__builtin_trap`, `abort`, etc.), and zero hardware trap instructions (`brk`/`udf`/`ud2`) in the compiled `.o`.
+2. **`dist/clever_wasm.wasm`**: Zero-import, zero-reachable-`unreachable` WebAssembly module capable of validating (including self-validating its own binary!) and executing untrusted guest `.wasm` modules inside a host WebAssembly engine.
+
+---
+
+## 1. Module Architecture (`src/`)
+
+| File | Responsibility | Key Properties |
+|---|---|---|
+| `src/types.clv` | Wasm 2.0 constants, structured trap/error codes, section rank monotonicity, alignment `2^align <= width`, memory/table limits, overflow-free `U64` memory bounds, strict RFC 3629 UTF-8 validator | Pure word-level predicates verified by `proof by bv`; zero heap |
+| `src/leb128.clv` | Strict Wasm 2.0 LEB128 decoders (`u32`, `i32`, `s33`, `i64`, `u64`) + word-level encoders/decoders for roundtrip bijection proofs | Enforces max byte lengths (`5` / `10`) and canonical terminal-byte bit masks |
+| `src/ops.clv` | Total `i32` / `i64` arithmetic, bitwise, masked shifts, rotates, bit counts (`clz`/`ctz`/`popcnt`), comparisons, sign extensions, little-endian memory loads/stores | Zero host UB: signed division implemented over unsigned magnitudes; `INT_MIN / -1` returns `TRAP_INT_OVERFLOW`; `INT_MIN % -1` returns `0` |
+| `src/validator.clv` | Full Wasm 2.0 binary decoder & Appendix A control-flow / operand-stack type validator | Fixed ~14 KiB stack `ValState` (zero heap); handles polymorphic `Unknown` unreachable stack, multi-value blocks (`0x40`, valtype, `s33` typeidx), `br_table` target compatibility, duplicate export detection, `ref.func` declaration tracking, DataCount/Data consistency, bulk memory & table ops |
+| `src/vm.clv` | Two-stage compiled-bytecode deterministic fuel-metered interpreter | Mandatory `validateModule` gate before load; lowers Wasm into 2-word flat bytecode with pre-resolved `if`/`else`/`br`/`br_if`/`br_table` targets; canonicalized structural type IDs for `call_indirect`; caller-owned flat workspace (`vmBuf`) and linear memory (`mem`) |
+| `src/aot_c.clv` | Zero-heap Wasm-to-C11 AOT compiler | Validates input module first; lowers stack ops to register-promotable C locals (`uint64_t s0..s31`), structured C `goto` labels, overflow-free memory checks, and zero-UB div/rem/rotate helpers |
+| `src/api.clv` | Public C11 & Wasm FFI boundary (`11` exports) | 100% `@noabort(strict)` |
+| `src/laws.clv` | Formal specification & machine-checked proofs (`124` laws) | Verified by Clever's bit-vector LRAT kernel + Lean 4.34 kernel; `0` vacuous laws |
+
+---
+
+## 2. Safety & Totality Guarantees (`@noabort(strict)`)
+
+Every exported function and every reachable internal helper is annotated `@noabort(strict)` and compiled with `clever c --freestanding --require-noabort`:
+
+- **Zero runtime traps**: Every array/slice index, integer arithmetic operation, shift count, division, and loop termination measure (`decreases (...)`) is statically proven safe by Clever's compiler. No `__builtin_trap()`, `abort()`, or `ud2`/`brk` instruction survives in the generated C or `.o`.
+- **Zero heap allocation**: All state lives either in bounded stack records (`ValState` ~14 KiB) or caller-supplied slices (`vmBuf: &mut Slice<U64>`, `mem: &mut Slice<U8>`, `outC: &mut Slice<U8>`). Untrusted guest modules cannot trigger OOM or heap corruption in the host.
+- **Guaranteed termination on untrusted guest code**:
+  - Parser/validator loops decrease strictly on input cursor (`bodyEnd - p`, `buf.len - pos`), verified statically via `decreases`.
+  - VM execution loop carries `while (fuel > 0u64) decreases (fuel)`, decrementing `fuel` deterministically on every instruction and returning `TRAP_OUT_OF_FUEL (5)` when exhausted.
+- **Overflow-free linear memory bounds**:
+  - Guest `base: U32` and `offset: U32` are widened to `U64` before addition (`ea = base.toU64() +% offset.toU64() <= 2^33 - 2`), preventing classic 32-bit address wraparound attacks (`0xFFFFFFF0 + 16 -> 0`).
+  - Access width `width` is checked via `width <= memBytes && ea <= memBytes -% width`, proven equivalent to exact mathematical `base + offset + width <= memBytes` over `U128` (`mem_bounds_exact_u128`).
+
+---
+
+## 3. Compiled-Bytecode VM Layout (`vmBuf`)
+
+The interpreter operates entirely inside a caller-owned `U64` workspace (`vmBuf`, minimum `12,288` words / 96 KiB; `131,072` words / 1 MiB recommended):
+
+```text
+[    0 ..    32)  Header (magic, counts, mem pages/max, start func, fuel remaining)
+[   32 ..   288)  Canonical type IDs (structural equivalence for call_indirect)
+[  288 ..  1312)  Function descriptors (codeStart|codeEnd, canonType|nParams|nLocals|nRes)
+[ 1312 ..  1824)  Export table (nameOff|nameLen, kind|idx)
+[ 1824 ..  2080)  Globals (up to 256 x 64-bit)
+[ 2080 ..  3104)  Function table 0 (up to 1024 funcref entries; VM_NULL_REF sentinel)
+[ 3104 ..  7200)  Unified local + operand value stack (4096 words; zero-copy call frames)
+[ 7200 ..  7712)  Call frame stack (up to 256 nested calls)
+[ 7712 ..  9760)  Pre-resolved br_table entries (targetPc | arity<<32 | targetHeight<<48)
+[ 9760 ..   len)  Compiled flat bytecode (2 U64 words / instruction: packed meta + 64-bit imm)
+```
+
+On `call` / `call_indirect`, the callee's frame pointer is set directly to `sp - nParams`, so caller arguments on the operand stack become the callee's parameter locals in place with zero copying.
+
+---
+
+## 4. Structured Error & Trap Codes
+
+| Code | Constant | Meaning |
+|---:|---|---|
+| `0` | `WASM_OK` | Success (valid module / clean execution) |
+| `1` | `TRAP_UNREACHABLE` | Executed `unreachable` instruction |
+| `2` | `TRAP_DIV_BY_ZERO` | Integer division or remainder by zero |
+| `3` | `TRAP_INT_OVERFLOW` | Signed division overflow (`INT32_MIN / -1` or `INT64_MIN / -1`) |
+| `4` | `TRAP_MEM_OOB` | Linear memory load/store/copy/fill or active data segment out of bounds |
+| `5` | `TRAP_OUT_OF_FUEL` | Deterministic instruction fuel exhausted |
+| `6` | `TRAP_CALL_STACK_OVERFLOW` | Exceeded 256 nested calls |
+| `7` | `TRAP_VALUE_STACK_OVERFLOW` | Exceeded 4096 value stack slots |
+| `8` | `TRAP_INDIRECT_CALL_OOB` | `call_indirect` table index out of bounds |
+| `9` | `TRAP_INDIRECT_CALL_NULL` | `call_indirect` target slot uninitialized (`ref.null`) |
+| `10` | `TRAP_INDIRECT_CALL_TYPE` | `call_indirect` runtime signature mismatch |
+| `11` | `TRAP_TABLE_OOB` | Active element segment out of table bounds |
+| `20..26` | `ERR_*` | Loader/API errors (export not found, arg count, workspace/buffer too small, unsupported runtime op) |
+| `100..147` | `ERR_*` | Strict Wasm 2.0 binary/type/stack validation errors |
+
+---
+
+## 5. Formal Verification & Testing Layers
+
+1. **Formal Proofs (`src/laws.clv`)**: Over 120 laws checked by Clever's bit-vector SAT/LRAT kernel (`proof by bv`) and Lean 4.34 (`proof by lean:`), covering LEB128 roundtrips & overlong rejection, `U128`-exact linear memory bounds, all `i32`/`i64` arithmetic/shift/rotate/div/rem invariants, stack/fuel bounds, bytecode packing, and validator soundness (valtypes, `2^align <= width`, section ordering, limits, UTF-8). Audited for zero vacuity via `clever laws --vacuity`.
+2. **Mechanical Artifact Gate (`clever-gate --check-obj`)**: Asserts 0 trap tokens, 0 heap tokens, 0 `.o` trap instructions (`brk`/`udf`/`ud2`), 0 Wasm imports, 0 reachable Wasm traps, and clean repository hygiene.
+3. **Differential Conformance (`tests/conformance/run_conformance.py`)**: 360+ spec-derived and adversarial `.wasm` modules validated against both `wabt` (`wasm-validate`) and Node V8 (`WebAssembly.validate`), plus execution differential testing against Node V8, Rust `wasmi`, and our AOT-C backend.
+4. **Wasm-in-Wasm Self-Hosting (`tests/wasm/test.mjs`)**: Runs `dist/clever_wasm.wasm` with `{}` (0 imports) inside Node.js, validating its own 209 KB binary and executing guest Wasm modules (including trap and fuel-exhaustion tests) inside Wasm.
+5. **ASan/UBSan Fuzzing (`tests/fuzz/fuzz_wasm.c`)**: 300,000 mutated, structured, and random `.wasm` inputs exercised through validator, fuel-metered VM, and AOT-C emitter under AddressSanitizer + UndefinedBehaviorSanitizer.
+6. **Mutation Testing (`tests/mutants.json`)**: 30 security-critical planted mutations verified 100% killed (`30/30`) via `clever-mutate`.

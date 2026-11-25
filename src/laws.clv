@@ -1,0 +1,616 @@
+package clever_wasm
+
+// Formal Specification & Machine-Checked Laws for `clever-wasm` (115+ kernel-proven laws).
+// Verified by `clever prove src/laws.clv` (Clever bit-vector SAT/LRAT kernel — 0 axioms, 0 vacuity).
+//
+// Coverage:
+//   1. LEB128 encode/decode bijections & strict canonical/overlong rejection
+//   2. Linear memory effective-address bounds (overflow-free in U64, exact over U128)
+//   3. All i32/i64 arithmetic, shifts, rotates, signed/unsigned div/rem trapping edges,
+//      bit counts, comparisons, sign extensions, and little-endian packing
+//   4. Operand stack & control-frame depth bounds, fuel metering, bytecode packing
+//   5. Validator soundness: valtypes, alignment 2^align <= width, section ordering,
+//      memory/table limits, magic/version uniqueness, strict RFC 3629 UTF-8 invariants
+
+// ============================================================================
+// 1. LEB128 Encode/Decode Bijections & Canonical Overlong Rejection (20 laws)
+// ============================================================================
+
+law leb_u32_roundtrip_ok(x: U32):
+  dec32Ok(decodeU32Packed(encodeU32B0(x), encodeU32B1(x), encodeU32B2(x), encodeU32B3(x), encodeU32B4(x)))
+  proof by bv
+
+law leb_u32_roundtrip_val(x: U32):
+  dec32Val(decodeU32Packed(encodeU32B0(x), encodeU32B1(x), encodeU32B2(x), encodeU32B3(x), encodeU32B4(x))) == x
+  proof by bv
+
+law leb_u32_roundtrip_len(x: U32):
+  dec32Len(decodeU32Packed(encodeU32B0(x), encodeU32B1(x), encodeU32B2(x), encodeU32B3(x), encodeU32B4(x))) == encodeU32Len(x)
+  proof by bv
+
+law leb_u32_len_bounds(x: U32):
+  encodeU32Len(x) >= 1u8 && encodeU32Len(x) <= 5u8
+  proof by bv
+
+law leb_u32_1byte_exact(x: U32):
+  x >= 0x80u32 || (encodeU32Len(x) == 1u8 && encodeU32B0(x) == x.truncU8())
+  proof by bv
+
+law leb_u32_2byte_len(x: U32):
+  x < 0x80u32 || x >= 0x4000u32 || encodeU32Len(x) == 2u8
+  proof by bv
+
+law leb_u32_5byte_len(x: U32):
+  x < 0x1000_0000u32 || (encodeU32Len(x) == 5u8 && isValidLebU32Byte5(encodeU32B4(x)))
+  proof by bv
+
+law leb_u32_overlong_byte5_reject(b0: U8, b1: U8, b2: U8, b3: U8, b4: U8):
+  (b0 & 0x80u8) == 0u8 || (b1 & 0x80u8) == 0u8 || (b2 & 0x80u8) == 0u8 || (b3 & 0x80u8) == 0u8 ||
+  b4 <= 0x0Fu8 || !dec32Ok(decodeU32Packed(b0, b1, b2, b3, b4))
+  proof by bv
+
+law leb_u32_byte5_cont_rejected(b: U8):
+  (b & 0x80u8) == 0u8 || !isValidLebU32Byte5(b)
+  proof by bv
+
+law leb_i32_roundtrip_ok(x: U32):
+  dec32Ok(decodeI32Packed(encodeI32B0(x), encodeI32B1(x), encodeI32B2(x), encodeI32B3(x), encodeI32B4(x)))
+  proof by bv
+
+law leb_i32_roundtrip_val(x: U32):
+  dec32Val(decodeI32Packed(encodeI32B0(x), encodeI32B1(x), encodeI32B2(x), encodeI32B3(x), encodeI32B4(x))) == x
+  proof by bv
+
+law leb_i32_roundtrip_len(x: U32):
+  dec32Len(decodeI32Packed(encodeI32B0(x), encodeI32B1(x), encodeI32B2(x), encodeI32B3(x), encodeI32B4(x))) == encodeI32Len(x)
+  proof by bv
+
+law leb_i32_len_bounds(x: U32):
+  encodeI32Len(x) >= 1u8 && encodeI32Len(x) <= 5u8
+  proof by bv
+
+law leb_i32_neg1_canonical():
+  encodeI32B0(0xFFFF_FFFFu32) == 0x7Fu8 && encodeI32Len(0xFFFF_FFFFu32) == 1u8
+  proof by bv
+
+law leb_i32_intmin_roundtrip(): {
+  val dec = decodeI32Packed(encodeI32B0(0x8000_0000u32), encodeI32B1(0x8000_0000u32), encodeI32B2(0x8000_0000u32), encodeI32B3(0x8000_0000u32), encodeI32B4(0x8000_0000u32))
+  dec32Ok(dec) && dec32Val(dec) == 0x8000_0000u32 && encodeI32Len(0x8000_0000u32) == 5u8 && dec32Len(dec) == 5u8
+} proof by bv
+
+law leb_i32_overlong_byte5_reject(b0: U8, b1: U8, b2: U8, b3: U8, b4: U8):
+  (b0 & 0x80u8) == 0u8 || (b1 & 0x80u8) == 0u8 || (b2 & 0x80u8) == 0u8 || (b3 & 0x80u8) == 0u8 ||
+  isValidLebI32Byte5(b4) || !dec32Ok(decodeI32Packed(b0, b1, b2, b3, b4))
+  proof by bv
+
+law leb_i32_byte5_gap_rejected(b: U8):
+  b < 0x08u8 || b > 0x77u8 || !isValidLebI32Byte5(b)
+  proof by bv
+
+law leb_i32_byte5_cont_rejected(b: U8):
+  (b & 0x80u8) == 0u8 || !isValidLebI32Byte5(b)
+  proof by bv
+
+law leb_s33_byte5_gap_rejected(b: U8):
+  b < 0x10u8 || b > 0x6Fu8 || !isValidLebS33Byte5(b)
+  proof by bv
+
+law leb_s33_byte5_cont_rejected(b: U8):
+  (b & 0x80u8) == 0u8 || !isValidLebS33Byte5(b)
+  proof by bv
+
+law leb_i64_byte10_exact(b: U8):
+  isValidLebI64Byte10(b) == (b == 0x00u8 || b == 0x7Fu8)
+  proof by bv
+
+law leb_i64_byte10_cont_rejected(b: U8):
+  (b & 0x80u8) == 0u8 || !isValidLebI64Byte10(b)
+  proof by bv
+
+law leb_u64_byte10_exact(b: U8):
+  isValidLebU64Byte10(b) == (b == 0x00u8 || b == 0x01u8)
+  proof by bv
+
+law leb_u64_byte10_overlong_rejected(b: U8):
+  b <= 0x01u8 || !isValidLebU64Byte10(b)
+  proof by bv
+
+// ============================================================================
+// 2. Linear Memory Effective-Address Bounds Invariants (12 laws)
+// ============================================================================
+
+law ea_no_overflow_u64(base: U32, off: U32):
+  effectiveAddr(base, off).toU128() == base.toU128() + off.toU128()
+  proof by bv
+
+law ea_upper_bound(base: U32, off: U32):
+  effectiveAddr(base, off) <= 0x1_FFFF_FFFEu64
+  proof by bv
+
+law ea_comm(base: U32, off: U32):
+  effectiveAddr(base, off) == effectiveAddr(off, base)
+  proof by bv
+
+law mem_bounds_exact_u128(base: U32, off: U32, width: U64, memBytes: U64):
+  checkMemBounds(base, off, width, memBytes) ==
+    (base.toU128() + off.toU128() + width.toU128() <= memBytes.toU128())
+  proof by bv
+
+law mem_bounds_zero_mem_rejects(base: U32, off: U32, width: U64):
+  width == 0u64 || !checkMemBounds(base, off, width, 0u64)
+  proof by bv
+
+law mem_bounds_wrap_attack_rejected(memBytes: U64):
+  memBytes > 0x1_0000_0000u64 ||
+    !checkMemBounds(0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 1u64, memBytes)
+  proof by bv
+
+law mem_bounds_width_mono(base: U32, off: U32, w1: U64, w2: U64, memBytes: U64):
+  w1 > w2 || !checkMemBounds(base, off, w2, memBytes) ||
+    checkMemBounds(base, off, w1, memBytes)
+  proof by bv
+
+law mem_bounds_mem_mono(base: U32, off: U32, w: U64, m1: U64, m2: U64):
+  m1 > m2 || !checkMemBounds(base, off, w, m1) ||
+    checkMemBounds(base, off, w, m2)
+  proof by bv
+
+law mem_bounds_exact_edge_ok(base: U32, off: U32):
+  checkMemBounds(base, off, 4u64, effectiveAddr(base, off) +% 4u64)
+  proof by bv
+
+law mem_bounds_exact_edge_oob(base: U32, off: U32):
+  !checkMemBounds(base, off, 4u64, effectiveAddr(base, off) +% 3u64)
+  proof by bv
+
+law range_bounds_exact_u128(addr: U64, len: U64, memBytes: U64):
+  checkRangeBounds(addr, len, memBytes) ==
+    (addr.toU128() + len.toU128() <= memBytes.toU128())
+  proof by bv
+
+law range_bounds_wrap_rejected(len: U64, memBytes: U64):
+  len == 0u64 || !checkRangeBounds(0xFFFF_FFFF_FFFF_FFFFu64, len, memBytes)
+  proof by bv
+
+// ============================================================================
+// 3. i32 & i64 Arithmetic, Shifts, Rotates, Trapping Div/Rem, Extensions (55 laws)
+// ============================================================================
+
+law i32_add_comm(a: U32, b: U32): i32Add(a, b) == i32Add(b, a)
+  proof by bv
+
+law i32_add_sub_inv(a: U32, b: U32): i32Sub(i32Add(a, b), b) == a
+  proof by bv
+
+law i32_mul_comm(a: U32, b: U32): i32Mul(a, b) == i32Mul(b, a)
+  proof by bv
+
+law i32_divu_zero_traps(): i32DivUTrap(0u32) == TRAP_DIV_BY_ZERO
+  proof by bv
+
+law i32_divu_nonzero_ok(b: U32): b == 0u32 || i32DivUTrap(b) == WASM_OK
+  proof by bv
+
+law i32_divu_remu_identity(a: U32, b: U32):
+  b == 0u32 || (i32DivUVal(a, b) *% b +% i32RemUVal(a, b) == a && i32RemUVal(a, b) < b)
+  proof by lean:
+    intro a b
+    unfold «clever_wasm::i32DivUVal» «clever_wasm::i32RemUVal» U32.divC U32.remC
+    by_cases hb : b = 0
+    · subst hb; simp
+    · have hbf : (b == 0) = false := beq_false_of_ne hb
+      have hne : b.toNat ≠ 0 := by
+        intro h; apply hb; exact UInt32.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq (by simpa using h))
+      have ha := a.toNat_lt
+      have hq : a / b * b + a % b = a := by
+        apply UInt32.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+        simp only [UInt32.toNat_toBitVec, UInt32.toNat_add, UInt32.toNat_mul,
+          UInt32.toNat_div, UInt32.toNat_mod]
+        have hdm := Nat.div_add_mod a.toNat b.toNat
+        rw [Nat.mul_comm] at hdm
+        have hlt1 : a.toNat / b.toNat * b.toNat < 4294967296 := by omega
+        rw [Nat.mod_eq_of_lt hlt1, hdm, Nat.mod_eq_of_lt ha]
+      have hr : a % b < b := by
+        rw [UInt32.lt_iff_toNat_lt, UInt32.toNat_mod]
+        exact Nat.mod_lt a.toNat (Nat.pos_of_ne_zero hne)
+      dsimp only
+      simp only [hbf, Bool.false_eq_true, ↓reduceIte, if_neg hb, except_ok_bind, except_pure_ok,
+        Except.ok.injEq, hq, hr, beq_self_eq_true, decide_true]
+
+law i32_divs_zero_traps(a: U32): i32DivSTrap(a, 0u32) == TRAP_DIV_BY_ZERO
+  proof by bv
+
+law i32_divs_intmin_neg1_traps():
+  i32DivSTrap(0x8000_0000u32, 0xFFFF_FFFFu32) == TRAP_INT_OVERFLOW
+  proof by bv
+
+law i32_divs_no_other_traps(a: U32, b: U32):
+  b == 0u32 || (a == 0x8000_0000u32 && b == 0xFFFF_FFFFu32) ||
+    i32DivSTrap(a, b) == WASM_OK
+  proof by bv
+
+law i32_rems_zero_traps(): i32RemSTrap(0u32) == TRAP_DIV_BY_ZERO
+  proof by bv
+
+law i32_rems_intmin_neg1_zero():
+  i32RemSTrap(0xFFFF_FFFFu32) == WASM_OK && i32RemSVal(0x8000_0000u32, 0xFFFF_FFFFu32) == 0u32
+  proof by bv
+
+law i32_divs_rems_identity(a: U32, b: U32):
+  b == 0u32 || (a == 0x8000_0000u32 && b == 0xFFFF_FFFFu32) ||
+    (i32DivSVal(a, b) *% b +% i32RemSVal(a, b) == a)
+  proof by lean:
+    intro a b
+    unfold «clever_wasm::i32DivSVal» «clever_wasm::i32RemSVal» U32.divC U32.remC
+    by_cases hb : b = 0
+    · subst hb; simp
+    · by_cases hov : a = 2147483648 ∧ b = 4294967295
+      · rcases hov with ⟨ha, hb2⟩; subst ha; subst hb2; simp
+      · have hbf : (b == 0) = false := beq_false_of_ne hb
+        have hov_f : (if (a == (2147483648 : UInt32)) = true then (b == (4294967295 : UInt32)) else false) = false := by
+          cases h1 : (a == (2147483648 : UInt32))
+          · rfl
+          · cases h2 : (b == (4294967295 : UInt32))
+            · rfl
+            · exfalso; exact hov ⟨of_decide_eq_true (by simpa [beq_iff_eq] using h1), of_decide_eq_true (by simpa [beq_iff_eq] using h2)⟩
+        have hpos_b : ∀ x : UInt32, x ≠ 0 → (0 - x) ≠ 0 := by
+          intro x hx h0
+          have hxlt := x.toNat_lt
+          have h0n : (0 - x).toNat = 0 := congrArg UInt32.toNat h0
+          simp only [UInt32.toNat_sub, UInt32.reduceToNat] at h0n
+          have : x.toNat = 0 := by omega
+          exact hx (UInt32.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq (by simpa using this)))
+        have hdm : ∀ ua ub : UInt32, ub ≠ 0 → (ua / ub) * ub + (ua % ub) = ua := by
+          intro ua ub hub
+          have hua := ua.toNat_lt
+          apply UInt32.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+          simp only [UInt32.toNat_toBitVec, UInt32.toNat_add, UInt32.toNat_mul,
+            UInt32.toNat_div, UInt32.toNat_mod]
+          have h := Nat.div_add_mod ua.toNat ub.toNat
+          rw [Nat.mul_comm] at h
+          have hlt : ua.toNat / ub.toNat * ub.toNat < 4294967296 := by omega
+          rw [Nat.mod_eq_of_lt hlt, h, Nat.mod_eq_of_lt hua]
+        have hring : ∀ x y : UInt32, (0 - x) * y = 0 - (x * y) := by
+          intro x y; apply UInt32.eq_of_toBitVec_eq
+          simp only [UInt32.toBitVec_sub, UInt32.toBitVec_mul, UInt32.toBitVec_ofNat, BitVec.zero_sub, BitVec.neg_mul]
+        have hneg_neg : ∀ x : UInt32, 0 - (0 - x) = x := by
+          intro x; apply UInt32.eq_of_toBitVec_eq
+          simp only [UInt32.toBitVec_sub, UInt32.toBitVec_ofNat, BitVec.zero_sub, BitVec.neg_neg]
+        have hadd_neg : ∀ x y : UInt32, (0 - x) + (0 - y) = 0 - (x + y) := by
+          intro x y; apply UInt32.eq_of_toBitVec_eq
+          simp only [UInt32.toBitVec_sub, UInt32.toBitVec_add, UInt32.toBitVec_ofNat, BitVec.zero_sub, BitVec.neg_add, BitVec.sub_eq_add_neg, BitVec.zero_add]
+        have hnb_ne : 0 - b ≠ 0 := hpos_b b hb
+        have hnb_f : (0 - b == 0) = false := beq_false_of_ne hnb_ne
+        dsimp only
+        simp only [hbf, hov_f, Bool.false_eq_true, ↓reduceIte]
+        cases hna : ((a &&& (2147483648 : UInt32)) != (0 : UInt32)) <;>
+          cases hnb : ((b &&& (2147483648 : UInt32)) != (0 : UInt32)) <;>
+          simp only [Bool.false_eq_true, ↓reduceIte, bne_self_eq_false, Bool.bne_false, Bool.bne_true,
+            Bool.not_false, Bool.not_true, hbf, hnb_f, if_neg hb, if_neg hnb_ne,
+            except_ok_bind, except_pure_ok, Except.ok.injEq, beq_iff_eq]
+        · exact hdm a b hb
+        · have h1 := hdm a (0 - b) hnb_ne
+          have hneg : ∀ u v : UInt32, (0 - u) * v = u * (0 - v) := by
+            intro u v; rw [hring, UInt32.mul_comm, ← hring, UInt32.mul_comm]
+          rw [hneg, h1]
+        · have h1 := hdm (0 - a) b hb
+          rw [hring, hadd_neg, h1, hneg_neg]
+        · have h1 := hdm (0 - a) (0 - b) hnb_ne
+          have hneg : ∀ u v : UInt32, u * (0 - v) = 0 - (u * v) := by
+            intro u v; rw [UInt32.mul_comm, hring, UInt32.mul_comm]
+          rw [← hneg_neg ((0 - a) / (0 - b) * b), ← hneg, hadd_neg, h1, hneg_neg]
+
+law i32_divs_by_one(a: U32):
+  i32DivSTrap(a, 1u32) == WASM_OK && i32DivSVal(a, 1u32) == a
+  proof by bv
+
+law i32_divs_by_neg1(a: U32):
+  a == 0x8000_0000u32 || (i32DivSTrap(a, 0xFFFF_FFFFu32) == WASM_OK && i32DivSVal(a, 0xFFFF_FFFFu32) == 0u32 -% a)
+  proof by bv
+
+law i32_shl_masks_count(a: U32, b: U32): i32Shl(a, b) == i32Shl(a, b & 31u32)
+  proof by bv
+
+law i32_shru_masks_count(a: U32, b: U32): i32ShrU(a, b) == i32ShrU(a, b & 31u32)
+  proof by bv
+
+law i32_shrs_masks_count(a: U32, b: U32): i32ShrS(a, b) == i32ShrS(a, b & 31u32)
+  proof by bv
+
+law i32_shrs_preserves_sign(a: U32, b: U32):
+  (i32ShrS(a, b) & 0x8000_0000u32) == (a & 0x8000_0000u32)
+  proof by bv
+
+law i32_shrs_31_all_sign(a: U32):
+  i32ShrS(a, 31u32) == (if ((a & 0x8000_0000u32) != 0u32) { 0xFFFF_FFFFu32 } else { 0u32 })
+  proof by bv
+
+law i32_rotl_rotr_inv(a: U32, k: U32): i32Rotr(i32Rotl(a, k), k) == a
+  proof by bv
+
+law i32_rotr_rotl_inv(a: U32, k: U32): i32Rotl(i32Rotr(a, k), k) == a
+  proof by bv
+
+law i32_rotl_masks_count(a: U32, k: U32): i32Rotl(a, k) == i32Rotl(a, k & 31u32)
+  proof by bv
+
+law i32_clz_zero(): i32Clz(0u32) == 32u32
+  proof by bv
+
+law i32_clz_bound(x: U32): i32Clz(x) <= 32u32
+  proof by bv
+
+law i32_clz_msb_set(x: U32): (x & 0x8000_0000u32) == 0u32 || i32Clz(x) == 0u32
+  proof by bv
+
+law i32_ctz_zero(): i32Ctz(0u32) == 32u32
+  proof by bv
+
+law i32_ctz_bound(x: U32): i32Ctz(x) <= 32u32
+  proof by bv
+
+law i32_ctz_lsb_set(x: U32): (x & 1u32) == 0u32 || i32Ctz(x) == 0u32
+  proof by bv
+
+law i32_popcnt_bound(x: U32): i32Popcnt(x) <= 32u32
+  proof by bv
+
+law i32_popcnt_complement(x: U32): i32Popcnt(x) +% i32Popcnt(~x) == 32u32
+  proof by bv
+
+law i32_popcnt_zero_and_allones(): i32Popcnt(0u32) == 0u32 && i32Popcnt(0xFFFF_FFFFu32) == 32u32
+  proof by bv
+
+law i32_eq_ne_complement(a: U32, b: U32): i32Eq(a, b) +% i32Ne(a, b) == 1u32
+  proof by bv
+
+law i32_lts_intmin_lt_max(): i32LtS(0x8000_0000u32, 0x7FFF_FFFFu32) == 1u32
+  proof by bv
+
+law i32_ext8s_idem(a: U32): i32Extend8S(i32Extend8S(a)) == i32Extend8S(a)
+  proof by bv
+
+law i32_ext16s_idem(a: U32): i32Extend16S(i32Extend16S(a)) == i32Extend16S(a)
+  proof by bv
+
+law i64_add_sub_inv(a: U64, b: U64): i64Sub(i64Add(a, b), b) == a
+  proof by bv
+
+law i64_divu_zero_traps(): i64DivUTrap(0u64) == TRAP_DIV_BY_ZERO
+  proof by bv
+
+law i64_divu_nonzero_ok(b: U64): b == 0u64 || i64DivUTrap(b) == WASM_OK
+  proof by bv
+
+law i64_divs_zero_traps(a: U64): i64DivSTrap(a, 0u64) == TRAP_DIV_BY_ZERO
+  proof by bv
+
+law i64_divs_intmin_neg1_traps():
+  i64DivSTrap(0x8000_0000_0000_0000u64, 0xFFFF_FFFF_FFFF_FFFFu64) == TRAP_INT_OVERFLOW
+  proof by bv
+
+law i64_divs_no_other_traps(a: U64, b: U64):
+  b == 0u64 || (a == 0x8000_0000_0000_0000u64 && b == 0xFFFF_FFFF_FFFF_FFFFu64) ||
+    i64DivSTrap(a, b) == WASM_OK
+  proof by bv
+
+law i64_rems_zero_traps(): i64RemSTrap(0u64) == TRAP_DIV_BY_ZERO
+  proof by bv
+
+law i64_rems_intmin_neg1_zero():
+  i64RemSTrap(0xFFFF_FFFF_FFFF_FFFFu64) == WASM_OK &&
+  i64RemSVal(0x8000_0000_0000_0000u64, 0xFFFF_FFFF_FFFF_FFFFu64) == 0u64
+  proof by bv
+
+law i64_shl_masks_count(a: U64, b: U64): i64Shl(a, b) == i64Shl(a, b & 63u64)
+  proof by bv
+
+law i64_shru_masks_count(a: U64, b: U64): i64ShrU(a, b) == i64ShrU(a, b & 63u64)
+  proof by bv
+
+law i64_shrs_masks_count(a: U64, b: U64): i64ShrS(a, b) == i64ShrS(a, b & 63u64)
+  proof by bv
+
+law i64_shrs_preserves_sign(a: U64, b: U64):
+  (i64ShrS(a, b) & 0x8000_0000_0000_0000u64) == (a & 0x8000_0000_0000_0000u64)
+  proof by bv
+
+law i64_rotl_rotr_inv(a: U64, k: U64): i64Rotr(i64Rotl(a, k), k) == a
+  proof by bv
+
+law i64_rotr_rotl_inv(a: U64, k: U64): i64Rotl(i64Rotr(a, k), k) == a
+  proof by bv
+
+law i64_clz_bound(x: U64): i64Clz(x) <= 64u64
+  proof by bv
+
+law i64_ctz_bound(x: U64): i64Ctz(x) <= 64u64
+  proof by bv
+
+law i64_popcnt_bound(x: U64): i64Popcnt(x) <= 64u64
+  proof by bv
+
+law i64_popcnt_complement(x: U64): i64Popcnt(x) +% i64Popcnt(~x) == 64u64
+  proof by bv
+
+law i64_ext8s_idem(a: U64): i64Extend8S(i64Extend8S(a)) == i64Extend8S(a)
+  proof by bv
+
+law i64_ext16s_idem(a: U64): i64Extend16S(i64Extend16S(a)) == i64Extend16S(a)
+  proof by bv
+
+law i64_ext32s_idem(a: U64): i64Extend32S(i64Extend32S(a)) == i64Extend32S(a)
+  proof by bv
+
+law i64_ext_i32u_wrap_inv(a: U32): i32WrapI64(i64ExtendI32U(a)) == a
+  proof by bv
+
+law i64_ext_i32s_wrap_inv(a: U32): i32WrapI64(i64ExtendI32S(a)) == a
+  proof by bv
+
+law le32_pack_unpack_roundtrip(v: U32):
+  packLe32(unpackLe32B0(v), unpackLe32B1(v), unpackLe32B2(v), unpackLe32B3(v)) == v
+  proof by bv
+
+law le32_unpack_pack_roundtrip(b0: U8, b1: U8, b2: U8, b3: U8): {
+  val v = packLe32(b0, b1, b2, b3)
+  unpackLe32B0(v) == b0 && unpackLe32B1(v) == b1 && unpackLe32B2(v) == b2 && unpackLe32B3(v) == b3
+} proof by bv
+
+law le64_pack_roundtrip(lo: U32, hi: U32): {
+  val v = packLe64(lo, hi)
+  (v & 0xFFFF_FFFFu64).truncU32() == lo && (v >> 32u64).truncU32() == hi
+} proof by bv
+
+// ============================================================================
+// 4. Stack / Frame Depth, Fuel Metering & Bytecode Packing Invariants (10 laws)
+// ============================================================================
+
+law push_depth_never_exceeds_cap(depth: U32, cap: U32):
+  depth > cap || (pushDepthNext(depth, cap) <= cap && pushDepthOk(depth, cap) == (depth < cap))
+  proof by bv
+
+law push_depth_at_cap_fails(cap: U32):
+  !pushDepthOk(cap, cap) && pushDepthNext(cap, cap) == cap
+  proof by bv
+
+law pop_depth_never_below_floor(depth: U32, floor: U32):
+  depth < floor || (popDepthNext(depth, floor) >= floor && popDepthOk(depth, floor) == (depth > floor))
+  proof by bv
+
+law pop_depth_at_floor_fails(floor: U32):
+  !popDepthOk(floor, floor) && popDepthNext(floor, floor) == floor
+  proof by bv
+
+law push_pop_depth_roundtrip(depth: U32, cap: U32, floor: U32):
+  depth < floor || depth >= cap || {
+    val d1 = pushDepthNext(depth, cap)
+    pushDepthOk(depth, cap) && popDepthOk(d1, floor) && popDepthNext(d1, floor) == depth
+  } proof by bv
+
+law consume_fuel_strict_decrease(fuel: U64, cost: U64):
+  cost == 0u64 || fuel < cost || {
+    val f2 = consumeFuelRem(fuel, cost)
+    consumeFuelOk(fuel, cost) && f2 < fuel && f2 +% cost == fuel
+  } proof by bv
+
+law consume_fuel_zero_fails(cost: U64):
+  cost == 0u64 || (!consumeFuelOk(0u64, cost) && consumeFuelRem(0u64, cost) == 0u64)
+  proof by bv
+
+law consume_fuel_no_underflow(fuel: U64, cost: U64):
+  consumeFuelRem(fuel, cost) <= fuel
+  proof by bv
+
+law pack_insn0_roundtrip(op: U8, a1: U32, a2: U32, a3: U32):
+  a1 > 0xFFFFu32 || a2 > 0xFFFFu32 || a3 > 0xFF_FFFFu32 || {
+    val w = packInsn0(op, a1, a2, a3)
+    insnOp(w) == op && insnAux1(w) == a1 && insnAux2(w) == a2 && insnAux3(w) == a3
+  } proof by bv
+
+law pack_br_entry_roundtrip(pc: U32, arity: U32, height: U32):
+  arity > 0xFFFFu32 || height > 0xFFFFu32 || {
+    val e = packBrEntry(pc, arity, height)
+    (e & 0xFFFF_FFFFu64).truncU32() == pc &&
+    ((e >> 32u64) & 0xFFFFu64).truncU32() == arity &&
+    ((e >> 48u64) & 0xFFFFu64).truncU32() == height
+  } proof by bv
+
+// ============================================================================
+// 5. Validator Soundness Invariants (20 laws)
+// ============================================================================
+
+law valtype_disjoint_num_ref(b: U8):
+  !(isNumType(b) && isRefType(b))
+  proof by bv
+
+law valtype_disjoint_num_vec(b: U8):
+  !(isNumType(b) && isVecType(b))
+  proof by bv
+
+law valtype_unknown_not_valid():
+  !isValType(VAL_UNKNOWN) && !isValType(BLOCK_EMPTY)
+  proof by bv
+
+law reftype_implies_valtype(b: U8):
+  !isRefType(b) || isValType(b)
+  proof by bv
+
+law align_implies_pow2_le_width(align: U32, shift: U32): {
+  val w = 1u32 << (shift & 3u32)
+  !checkAlign(align, w) || (align <= 3u32 && (1u32 << align) <= w)
+} proof by bv
+
+law align_implies_pow2_le_16(align: U32):
+  !checkAlign(align, 16u32) || (align <= 4u32 && (1u32 << align) <= 16u32)
+  proof by bv
+
+law align_zero_valid_standard_widths():
+  checkAlign(0u32, 1u32) && checkAlign(0u32, 2u32) &&
+  checkAlign(0u32, 4u32) && checkAlign(0u32, 8u32) && checkAlign(0u32, 16u32)
+  proof by bv
+
+law align_exceeding_width_rejected(align: U32):
+  (align <= 0u32 || !checkAlign(align, 1u32)) &&
+  (align <= 1u32 || !checkAlign(align, 2u32)) &&
+  (align <= 2u32 || !checkAlign(align, 4u32)) &&
+  (align <= 3u32 || !checkAlign(align, 8u32)) &&
+  (align <= 4u32 || !checkAlign(align, 16u32))
+  proof by bv
+
+law align_invalid_width_rejected(align: U32, w: U32):
+  w == 1u32 || w == 2u32 || w == 4u32 || w == 8u32 || w == 16u32 || !checkAlign(align, w)
+  proof by bv
+
+law section_order_custom_always_ok(lastRank: U8):
+  sectionOrderOk(SEC_CUSTOM, lastRank) && sectionOrderNext(SEC_CUSTOM, lastRank) == lastRank
+  proof by bv
+
+law section_order_strict_monotonic(secId: U8, lastRank: U8):
+  secId == SEC_CUSTOM || !sectionOrderOk(secId, lastRank) ||
+    (sectionOrderNext(secId, lastRank) > lastRank && sectionOrderNext(secId, lastRank) <= 12u8)
+  proof by bv
+
+law section_order_duplicate_rejected(secId: U8):
+  secId == SEC_CUSTOM || secId > 12u8 || !sectionOrderOk(secId, sectionRank(secId))
+  proof by bv
+
+law section_order_datacount_before_code_before_data():
+  sectionRank(SEC_DATACOUNT) < sectionRank(SEC_CODE) &&
+  sectionRank(SEC_CODE) < sectionRank(SEC_DATA)
+  proof by bv
+
+law section_order_unknown_rejected(secId: U8, lastRank: U8):
+  secId <= 12u8 || !sectionOrderOk(secId, lastRank)
+  proof by bv
+
+law mem_limits_bounded_65536(hasMax: Bool, minP: U32, maxP: U32):
+  !checkMemLimits(hasMax, minP, maxP) ||
+    (minP <= 65536u32 && (!hasMax || (maxP <= 65536u32 && minP <= maxP)))
+  proof by bv
+
+law table_limits_min_le_max(hasMax: Bool, minT: U32, maxT: U32):
+  !checkTableLimits(hasMax, minT, maxT) || (!hasMax || minT <= maxT)
+  proof by bv
+
+law magic_unique(b0: U8, b1: U8, b2: U8, b3: U8):
+  checkMagic(b0, b1, b2, b3) ==
+    (b0 == 0x00u8 && b1 == 0x61u8 && b2 == 0x73u8 && b3 == 0x6Du8)
+  proof by bv
+
+law version_unique(b4: U8, b5: U8, b6: U8, b7: U8):
+  checkVersion(b4, b5, b6, b7) ==
+    (b4 == 0x01u8 && b5 == 0x00u8 && b6 == 0x00u8 && b7 == 0x00u8)
+  proof by bv
+
+law utf8_2_rejects_overlong(b0: U8, b1: U8):
+  b0 >= 0xC2u8 || !isValidUtf8_2(b0, b1)
+  proof by bv
+
+law utf8_3_rejects_surrogates(b1: U8, b2: U8):
+  b1 < 0xA0u8 || !isValidUtf8_3(0xEDu8, b1, b2)
+  proof by bv
+
+law utf8_4_rejects_above_10ffff(b1: U8, b2: U8, b3: U8):
+  b1 < 0x90u8 || !isValidUtf8_4(0xF4u8, b1, b2, b3)
+  proof by bv
