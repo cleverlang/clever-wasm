@@ -19,7 +19,7 @@ A single CleverLang source tree (`src/`) compiles into two self-contained, zero-
 | `src/vm.clv` | Two-stage compiled-bytecode deterministic fuel-metered interpreter | Mandatory `validateModule` gate before load; lowers Wasm into 2-word flat bytecode with pre-resolved `if`/`else`/`br`/`br_if`/`br_table` targets; canonicalized structural type IDs for `call_indirect`; caller-owned flat workspace (`vmBuf`) and linear memory (`mem`) |
 | `src/aot_c.clv` | Zero-heap Wasm-to-C11 AOT compiler | Validates input module first; lowers stack ops to register-promotable C locals (`uint64_t s0..s31`), structured C `goto` labels, overflow-free memory checks, and zero-UB div/rem/rotate helpers |
 | `src/api.clv` | Public C11 & Wasm FFI boundary (`11` exports) | 100% `@noabort(strict)` |
-| `src/laws.clv` | Formal specification & machine-checked proofs (`124` laws) | Verified by Clever's bit-vector LRAT kernel + Lean 4.34 kernel; `0` vacuous laws |
+| `src/laws.clv` | Formal specification & machine-checked proofs (`128` laws) | Verified by Clever's bit-vector LRAT kernel + Lean 4.34 kernel; `0` vacuous laws |
 
 ---
 

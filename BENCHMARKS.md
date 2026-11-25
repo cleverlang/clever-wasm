@@ -30,7 +30,7 @@ Compares `clever_wasm_validate` (zero-heap stack state, full Wasm 2.0 type/stack
 |---|---:|---:|---:|---:|---:|---:|---:|---|
 | `small_fib` | 61 B | 2,000 | **2.19 us** | 3.05 us | **0.72x** | 2.27 us | **0.96x** | **Win** / Tie |
 | `medium_sha256` | 852 B | 1,000 | 20.96 us | **8.18 us** | 2.56x | **5.29 us** | 3.96x | **Loss** |
-| `large_clever_wasm` (`dist/clever_wasm.wasm`, 200 funcs) | 213,920 B | 100 | 7,153.25 us | **3,283.26 us** | 2.18x | **1,317.88 us** | 5.43x | **Loss** |
+| `large_clever_wasm` (`dist/clever_wasm.wasm`, 217 funcs) | 213,920 B | 100 | 7,153.25 us | **3,283.26 us** | 2.18x | **1,317.88 us** | 5.43x | **Loss** |
 
 **Analysis:**
 - On tiny modules (`61 B`), `clever-wasm`'s zero-heap stack allocation avoids `malloc`/Vec setup and beats `wasmi` (`0.72x`) while tying `wasmtime` (`0.96x`).
