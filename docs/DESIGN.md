@@ -12,14 +12,14 @@ A single CleverLang source tree (`src/`) compiles into two self-contained, zero-
 
 | File | Responsibility | Key Properties |
 |---|---|---|
-| `src/types.clv` | Wasm 2.0 constants, structured trap/error codes, section rank monotonicity, alignment `2^align <= width`, memory/table limits, overflow-free `U64` memory bounds, strict RFC 3629 UTF-8 validator | Pure word-level predicates verified by `proof by bv`; zero heap |
-| `src/leb128.clv` | Strict Wasm 2.0 LEB128 decoders (`u32`, `i32`, `s33`, `i64`, `u64`) + word-level encoders/decoders for roundtrip bijection proofs | Enforces max byte lengths (`5` / `10`) and canonical terminal-byte bit masks |
-| `src/ops.clv` | Total `i32` / `i64` arithmetic, bitwise, masked shifts, rotates, bit counts (`clz`/`ctz`/`popcnt`), comparisons, sign extensions, little-endian memory loads/stores | Zero host UB: signed division implemented over unsigned magnitudes; `INT_MIN / -1` returns `TRAP_INT_OVERFLOW`; `INT_MIN % -1` returns `0` |
-| `src/validator.clv` | Full Wasm 2.0 binary decoder & Appendix A control-flow / operand-stack type validator | Fixed ~14 KiB stack `ValState` (zero heap); handles polymorphic `Unknown` unreachable stack, multi-value blocks (`0x40`, valtype, `s33` typeidx), `br_table` target compatibility, duplicate export detection, `ref.func` declaration tracking, DataCount/Data consistency, bulk memory & table ops |
-| `src/vm.clv` | Two-stage compiled-bytecode deterministic fuel-metered interpreter | Mandatory `validateModule` gate before load; lowers Wasm into 2-word flat bytecode with pre-resolved `if`/`else`/`br`/`br_if`/`br_table` targets; canonicalized structural type IDs for `call_indirect`; caller-owned flat workspace (`vmBuf`) and linear memory (`mem`) |
-| `src/aot_c.clv` | Zero-heap Wasm-to-C11 AOT compiler | Validates input module first; lowers stack ops to register-promotable C locals (`uint64_t s0..s31`), structured C `goto` labels, overflow-free memory checks, and zero-UB div/rem/rotate helpers |
-| `src/api.clv` | Public C11 & Wasm FFI boundary (`11` exports) | 100% `@noabort(strict)` |
-| `src/laws.clv` | Formal specification & machine-checked proofs (`128` laws) | Verified by Clever's bit-vector LRAT kernel + Lean 4.34 kernel; `0` vacuous laws |
+| `src/types.clvr` | Wasm 2.0 constants, structured trap/error codes, section rank monotonicity, alignment `2^align <= width`, memory/table limits, overflow-free `U64` memory bounds, strict RFC 3629 UTF-8 validator | Pure word-level predicates verified by `proof by bv`; zero heap |
+| `src/leb128.clvr` | Strict Wasm 2.0 LEB128 decoders (`u32`, `i32`, `s33`, `i64`, `u64`) + word-level encoders/decoders for roundtrip bijection proofs | Enforces max byte lengths (`5` / `10`) and canonical terminal-byte bit masks |
+| `src/ops.clvr` | Total `i32` / `i64` arithmetic, bitwise, masked shifts, rotates, bit counts (`clz`/`ctz`/`popcnt`), comparisons, sign extensions, little-endian memory loads/stores | Zero host UB: signed division implemented over unsigned magnitudes; `INT_MIN / -1` returns `TRAP_INT_OVERFLOW`; `INT_MIN % -1` returns `0` |
+| `src/validator.clvr` | Full Wasm 2.0 binary decoder & Appendix A control-flow / operand-stack type validator | Fixed ~14 KiB stack `ValState` (zero heap); handles polymorphic `Unknown` unreachable stack, multi-value blocks (`0x40`, valtype, `s33` typeidx), `br_table` target compatibility, duplicate export detection, `ref.func` declaration tracking, DataCount/Data consistency, bulk memory & table ops |
+| `src/vm.clvr` | Two-stage compiled-bytecode deterministic fuel-metered interpreter | Mandatory `validateModule` gate before load; lowers Wasm into 2-word flat bytecode with pre-resolved `if`/`else`/`br`/`br_if`/`br_table` targets; canonicalized structural type IDs for `call_indirect`; caller-owned flat workspace (`vmBuf`) and linear memory (`mem`) |
+| `src/aot_c.clvr` | Zero-heap Wasm-to-C11 AOT compiler | Validates input module first; lowers stack ops to register-promotable C locals (`uint64_t s0..s31`), structured C `goto` labels, overflow-free memory checks, and zero-UB div/rem/rotate helpers |
+| `src/api.clvr` | Public C11 & Wasm FFI boundary (`11` exports) | 100% `@noabort(strict)` |
+| `src/laws.clvr` | Formal specification & machine-checked proofs (`128` laws) | Verified by Clever's bit-vector LRAT kernel + Lean 4.34 kernel; `0` vacuous laws |
 
 ---
 
@@ -82,7 +82,7 @@ On `call` / `call_indirect`, the callee's frame pointer is set directly to `sp -
 
 ## 5. Formal Verification & Testing Layers
 
-1. **Formal Proofs (`src/laws.clv`)**: Over 120 laws checked by Clever's bit-vector SAT/LRAT kernel (`proof by bv`) and Lean 4.34 (`proof by lean:`), covering LEB128 roundtrips & overlong rejection, `U128`-exact linear memory bounds, all `i32`/`i64` arithmetic/shift/rotate/div/rem invariants, stack/fuel bounds, bytecode packing, and validator soundness (valtypes, `2^align <= width`, section ordering, limits, UTF-8). Audited for zero vacuity via `clever laws --vacuity`.
+1. **Formal Proofs (`src/laws.clvr`)**: Over 120 laws checked by Clever's bit-vector SAT/LRAT kernel (`proof by bv`) and Lean 4.34 (`proof by lean:`), covering LEB128 roundtrips & overlong rejection, `U128`-exact linear memory bounds, all `i32`/`i64` arithmetic/shift/rotate/div/rem invariants, stack/fuel bounds, bytecode packing, and validator soundness (valtypes, `2^align <= width`, section ordering, limits, UTF-8). Audited for zero vacuity via `clever laws --vacuity`.
 2. **Mechanical Artifact Gate (`clever-gate --check-obj`)**: Asserts 0 trap tokens, 0 heap tokens, 0 `.o` trap instructions (`brk`/`udf`/`ud2`), 0 Wasm imports, 0 reachable Wasm traps, and clean repository hygiene.
 3. **Differential Conformance (`tests/conformance/run_conformance.py`)**: 360+ spec-derived and adversarial `.wasm` modules validated against both `wabt` (`wasm-validate`) and Node V8 (`WebAssembly.validate`), plus execution differential testing against Node V8, Rust `wasmi`, and our AOT-C backend.
 4. **Wasm-in-Wasm Self-Hosting (`tests/wasm/test.mjs`)**: Runs `dist/clever_wasm.wasm` with `{}` (0 imports) inside Node.js, validating its own 209 KB binary and executing guest Wasm modules (including trap and fuel-exhaustion tests) inside Wasm.

@@ -10,16 +10,16 @@ From one verified CleverLang source tree (`src/`), `clever-wasm` compiles to:
 
 ## Core Capabilities
 
-- **Strict WebAssembly 2.0 Binary Decoder & Type/Stack Validator (`src/validator.clv`, `src/leb128.clv`, `src/types.clv`):**
+- **Strict WebAssembly 2.0 Binary Decoder & Type/Stack Validator (`src/validator.clvr`, `src/leb128.clvr`, `src/types.clvr`):**
   - Magic/version validation, strict canonical/overlong LEB128 decoding (`u32`, `i32`, `s33`, `i64`, `u64`), strict RFC 3629 UTF-8 validation (rejects overlong sequences, UTF-16 surrogates, `> U+10FFFF`).
   - Strict Wasm 2.0 section ordering (Type, Import, Function, Table, Memory, Global, Export, Start, Element, DataCount, Code, Data, plus Custom anywhere), duplicate export rejection, limits checks (`min <= max <= 65536`, max 1 memory), start signature check (`[] -> []`), constant expression validation, and DataCount/Data consistency.
   - Full Wasm 2.0 Appendix A operand-stack & control-flow type validator: polymorphic `Unknown` unreachable stack, multi-value block types (`0x40`, valtype, `s33` type index), `block`/`loop`/`if`/`else`/`end`, `br`/`br_if`/`br_table`, `call`/`call_indirect`, `return`, typed/untyped `select`, locals, global mutability, `ref.null`/`ref.is_null`/`ref.func` declaration checks, strict memory alignment (`2^align <= width`), and `0xFC` saturating-truncation / bulk-memory / table opcodes.
-- **Deterministic Fuel-Metered Compiled-Bytecode VM (`src/vm.clv`, `src/ops.clv`):**
+- **Deterministic Fuel-Metered Compiled-Bytecode VM (`src/vm.clvr`, `src/ops.clvr`):**
   - Mandatory validation gate before loading — untrusted bytecode never runs unvalidated.
   - Zero-heap execution inside caller-owned `vmBuf` workspace and `mem` linear memory slices.
   - Full `i32`/`i64` arithmetic, bitwise, masked shifts, rotations, `clz`/`ctz`/`popcnt`, comparisons, conversions, sign extensions, all narrow/wide linear memory loads/stores, `memory.size`/`grow`/`copy`/`fill`, globals, locals, active data/element segments, `start` functions, and `call_indirect` with canonical structural type matching.
   - **Per-instruction deterministic fuel metering** guarantees termination on infinite loops (`TRAP_OUT_OF_FUEL`). All runtime traps (`div_by_zero`, `INT_MIN / -1`, OOB memory, stack overflow, indirect call errors) return structured `U32` status codes without ever crashing the host.
-- **Zero-Heap Wasm-to-C11 AOT Compiler (`src/aot_c.clv`):**
+- **Zero-Heap Wasm-to-C11 AOT Compiler (`src/aot_c.clvr`):**
   - Translates validated numeric/loop/memory/call Wasm modules into standalone, zero-UB C11 with inline overflow-free memory bounds checks and safe division/rotation helpers.
 
 ---
@@ -30,7 +30,7 @@ From one verified CleverLang source tree (`src/`), `clever-wasm` compiles to:
 |---|---|---|
 | **Mechanical Artifact Gate** (`clever-gate --check-obj`) | `dist/clever_wasm.c` + `dist/clever_wasm.wasm` + repo hygiene | **PASS** (`0` trap tokens, `0` heap tokens, `0` `.o` `brk`/`udf`/`ud2`, `0` Wasm imports, `0` reachable Wasm traps, `0` `unsafe`) |
 | **Freestanding C11 Audit** | `clang -std=c11 -ffreestanding -nostdlib -fno-builtin -O2 -c` | **PASS** (`0` warnings, `0` undefined symbols) |
-| **Formal Proofs** (`clever prove src/laws.clv`) | LEB128 roundtrips/overlong, `U128`-exact memory bounds, `i32`/`i64` ops & `INT_MIN/-1` trapping edges, stack/fuel bounds, validator soundness | **128/128 PROVEN** (`126` Clever SAT/LRAT kernel + `2` Lean 4.34 standard-axiom proofs, `0` vacuous) |
+| **Formal Proofs** (`clever prove src/laws.clvr`) | LEB128 roundtrips/overlong, `U128`-exact memory bounds, `i32`/`i64` ops & `INT_MIN/-1` trapping edges, stack/fuel bounds, validator soundness | **128/128 PROVEN** (`126` Clever SAT/LRAT kernel + `2` Lean 4.34 standard-axiom proofs, `0` vacuous) |
 | **Validation Conformance** (`tests/conformance/run_conformance.py`) | 362 valid & adversarial `.wasm` modules vs `wabt` (`wasm-validate`) & Node V8 | **100.00%** (`359/359` vs `wabt` excl. 3 known `wabt 1.0.34` spec quirks; `357/357` vs V8 Wasm 2.0) |
 | **Execution Conformance** | 64 interpreter cases vs V8 & Rust `wasmi 0.40` + 27 AOT-C cases (`clang -O3`) + fuel exhaustion | **100.00% PASS** (`64/64` interp, `27/27` AOT-C) |
 | **Wasm-in-Wasm Self-Host** (`tests/wasm/test.mjs`) | `dist/clever_wasm.wasm` (`0` imports) inside Node.js validating itself & running guest Wasm | **PASS** (self-validates its own 213 KB binary + runs `fib`, memory, OOB, `INT_MIN/-1`, fuel halt) |
