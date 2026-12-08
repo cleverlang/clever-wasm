@@ -1,0 +1,1207 @@
+package clever_wasm
+
+// Machine-checked laws for the clever-wasm ARM64 JIT (src/jit_arm64.clvr, src/jit_cfg.clvr).
+//
+// Every law is stated over the SHIPPED encoders / helpers the emitter calls, and, where it is a
+// semantic statement, it executes the emitted instruction word with a model of the Arm
+// Architecture Reference Manual pseudocode (NZCV flags, ConditionHolds, DecodeBitMasks +
+// SBFM/UBFM, EXTR, the variable shifts, LDR*/STR* extension rules) and compares the result with
+// the verified interpreter's own semantics in src/ops.clvr / src/types.clvr.
+//
+//   1. ARM64 encoding roundtrips (decode(encode(fields)) == fields, fixed opcode bits exact):
+//      add/sub (reg, imm), cmp/cmn, logical, mul/madd/msub, udiv/sdiv, lslv/lsrv/asrv/rorv,
+//      ubfm/sbfm (lsl/lsr/asr imm), extr (ror imm), ldr/str (reg offset, unsigned imm, pair),
+//      csel/csinc/ccmp, movz/movn/movk, adr, b/bl/b.cond/cbz/cbnz/tbz/br/blr/ret
+//   2. CVE-2026-34971: the bounds check and the access use the same 64-bit effective address
+//      register (no 32-bit extension, no scaling), the checked width is the accessed width, and
+//      the machine bounds check (signed fast path + exact slow path) == the interpreter's
+//      checkMemBounds == exact U128 `base + off + width <= min(curBytes, memLen)`
+//   3. CVE-2026-115889: bit-packed work records (patch, slow stub, analysis info), label / slot /
+//      context offsets and code positions never overflow their fields (no silent wraparound)
+//   4. CVE-2026-115893: br_table clamp == interpreter pick (<= default), dispatch stays inside
+//      the jump table, and PC-relative branch patching never truncates a displacement
+//   5. Division guards (div_by_zero / INT_MIN / -1, exact trap codes and their order, constant
+//      divisor guard elision) and shift-amount masking (register and immediate forms)
+//   6. Compare fusion: condition mapping, operand swap, inversion, cset, cbz/cbnz, select
+
+// ==== ARM64 semantic models (Arm ARM pseudocode) ===============================================
+
+// NZCV packed as N<<3 | Z<<2 | C<<1 | V
+inline fun lmFlags(n: Bool, z: Bool, c: Bool, v: Bool): U64 =
+  (if (n) { 8u64 } else { 0u64 }) | (if (z) { 4u64 } else { 0u64 }) |
+    (if (c) { 2u64 } else { 0u64 }) | (if (v) { 1u64 } else { 0u64 })
+
+// SUBS / CMP: AddWithCarry(a, NOT(b), 1)
+inline fun lmSubs64(a: U64, b: U64): U64 {
+  val r = a -% b
+  lmFlags((r >> 63u64) != 0u64, r == 0u64, a >= b, (((a ^ b) & (a ^ r)) >> 63u64) != 0u64)
+}
+
+inline fun lmSubs32(a: U32, b: U32): U64 {
+  val r = a -% b
+  lmFlags((r >> 31u32) != 0u32, r == 0u32, a >= b, (((a ^ b) & (a ^ r)) >> 31u32) != 0u32)
+}
+
+// ADDS / CMN: AddWithCarry(a, b, 0)
+inline fun lmAdds64(a: U64, b: U64): U64 {
+  val r = a +% b
+  lmFlags((r >> 63u64) != 0u64, r == 0u64, r < a, (((a ^ r) & (b ^ r)) >> 63u64) != 0u64)
+}
+
+inline fun lmAdds32(a: U32, b: U32): U64 {
+  val r = a +% b
+  lmFlags((r >> 31u32) != 0u32, r == 0u32, r < a, (((a ^ r) & (b ^ r)) >> 31u32) != 0u32)
+}
+
+// ConditionHolds(cond, NZCV), literally as the Arm ARM pseudocode.
+inline fun lmCondSpec(cond: U64, f: U64): Bool {
+  val n = (f & 8u64) != 0u64
+  val z = (f & 4u64) != 0u64
+  val c = (f & 2u64) != 0u64
+  val v = (f & 1u64) != 0u64
+  val base = (cond >> 1u64) & 7u64
+  val r = if (base == 0u64) { z }
+    else if (base == 1u64) { c }
+    else if (base == 2u64) { n }
+    else if (base == 3u64) { v }
+    else if (base == 4u64) { c && !z }
+    else if (base == 5u64) { n == v }
+    else if (base == 6u64) { n == v && !z }
+    else { true }
+  if ((cond & 1u64) == 1u64 && (cond & 15u64) != 15u64) { !r } else { r }
+}
+
+// The same predicate read from its truth table: bit (16 * cond<3:1> + NZCV) of LM_COND_TABLE is
+// ConditionHolds for the even condition of the pair (EQ, CS, MI, VS, HI, GE, GT, AL); the odd one
+// is its negation (except NV). It reads the flags once, which keeps the laws' terms small (the
+// pseudocode reads them up to ten times); law lm_cond_table_is_condition_holds proves the two
+// equal for every condition and every flag word.
+const LM_COND_TABLE: U128 = 0xFFFF_0A05_AA55_0C0C_AAAA_FF00_CCCC_F0F0u128
+
+inline fun lmCond(cond: U64, f: U64): Bool {
+  val bit = (((cond >> 1u64) & 7u64) << 4u64) | (f & 15u64)
+  val r = ((LM_COND_TABLE >> bit.toU128()) & 1u128) != 0u128
+  if ((cond & 1u64) == 1u64 && (cond & 15u64) != 15u64) { !r } else { r }
+}
+
+// Signed order on two's complement bit patterns
+inline fun lmSle64(a: U64, b: U64): Bool = (a ^ 0x8000_0000_0000_0000u64) <= (b ^ 0x8000_0000_0000_0000u64)
+inline fun lmSlt64(a: U64, b: U64): Bool = (a ^ 0x8000_0000_0000_0000u64) < (b ^ 0x8000_0000_0000_0000u64)
+
+inline fun lmRor32(x: U32, r: U32): U32 {
+  val k = r & 31u32
+  if (k == 0u32) { x } else { (x >> k) | (x << ((32u32 -% k) & 31u32)) }
+}
+
+inline fun lmRor64(x: U64, r: U64): U64 {
+  val k = r & 63u64
+  if (k == 0u64) { x } else { (x >> k) | (x << ((64u64 -% k) & 63u64)) }
+}
+
+// Arithmetic shift right as NOT(NOT(x) >> k) for negative x (ASR's sign-fill definition)
+inline fun lmAsr32(x: U32, k: U32): U32 =
+  if ((x >> 31u32) != 0u32) { ((x ^ 0xFFFF_FFFFu32) >> (k & 31u32)) ^ 0xFFFF_FFFFu32 } else { x >> (k & 31u32) }
+
+inline fun lmAsr64(x: U64, k: U64): U64 =
+  if ((x >> 63u64) != 0u64) {
+    ((x ^ 0xFFFF_FFFF_FFFF_FFFFu64) >> (k & 63u64)) ^ 0xFFFF_FFFF_FFFF_FFFFu64
+  } else { x >> (k & 63u64) }
+
+inline fun lmOnes32(k: U32): U32 = if (k >= 32u32) { 0xFFFF_FFFFu32 } else { (1u32 << k) -% 1u32 }
+inline fun lmOnes64(k: U64): U64 = if (k >= 64u64) { 0xFFFF_FFFF_FFFF_FFFFu64 } else { (1u64 << k) -% 1u64 }
+
+// SBFM / UBFM with N == sf (esize == datasize): DecodeBitMasks gives R = immr, S = imms,
+// wmask = ROR(Ones(S+1), R), tmask = Ones(((S - R) mod esize) + 1); then
+// bot = ROR(src, R) AND wmask; top = signed ? Replicate(src<S>) : 0;
+// result = (top AND NOT tmask) OR (bot AND tmask).
+inline fun lmBfm32(signed: Bool, src: U32, immr: U32, imms: U32): U32 {
+  val r = immr & 31u32
+  val s = imms & 31u32
+  val d = (s -% r) & 31u32
+  val wmask = lmRor32(lmOnes32(s +% 1u32), r)
+  val tmask = lmOnes32(d +% 1u32)
+  val bot = lmRor32(src, r) & wmask
+  val top = if (signed && ((src >> s) & 1u32) != 0u32) { 0xFFFF_FFFFu32 } else { 0u32 }
+  (top & (tmask ^ 0xFFFF_FFFFu32)) | (bot & tmask)
+}
+
+inline fun lmBfm64(signed: Bool, src: U64, immr: U64, imms: U64): U64 {
+  val r = immr & 63u64
+  val s = imms & 63u64
+  val d = (s -% r) & 63u64
+  val wmask = lmRor64(lmOnes64(s +% 1u64), r)
+  val tmask = lmOnes64(d +% 1u64)
+  val bot = lmRor64(src, r) & wmask
+  val top = if (signed && ((src >> s) & 1u64) != 0u64) { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0u64 }
+  (top & (tmask ^ 0xFFFF_FFFF_FFFF_FFFFu64)) | (bot & tmask)
+}
+
+// Execute a decoded bitfield word (SBFM opc=00 / UBFM opc=10) on a W / X register value.
+inline fun lmExecBfm32(w: U64, src: U32): U32 =
+  lmBfm32(((w >> 29u64) & 3u64) == 0u64, src, ((w >> 16u64) & 63u64).truncU32(), ((w >> 10u64) & 63u64).truncU32())
+
+inline fun lmExecBfm64(w: U64, src: U64): U64 =
+  lmBfm64(((w >> 29u64) & 3u64) == 0u64, src, (w >> 16u64) & 63u64, (w >> 10u64) & 63u64)
+
+// EXTR: (Rn:Rm)<lsb + datasize - 1 : lsb>
+inline fun lmExtr32(n: U32, m: U32, lsb: U32): U32 {
+  val l = lsb & 31u32
+  if (l == 0u32) { m } else { (m >> l) | (n << ((32u32 -% l) & 31u32)) }
+}
+
+inline fun lmExtr64(n: U64, m: U64, lsb: U64): U64 {
+  val l = lsb & 63u64
+  if (l == 0u64) { m } else { (m >> l) | (n << ((64u64 -% l) & 63u64)) }
+}
+
+// Data-processing (2 source) by decoded opcode field: shift amount = UInt(Rm) MOD datasize.
+inline fun lmExecDp2_32(w: U64, a: U32, b: U32): U32 {
+  val opc = (w >> 10u64) & 63u64
+  if (opc == 2u64) { if (b == 0u32) { 0u32 } else { a / b } }
+  else if (opc == 8u64) { a << (b & 31u32) }
+  else if (opc == 9u64) { a >> (b & 31u32) }
+  else if (opc == 10u64) { lmAsr32(a, b & 31u32) }
+  else if (opc == 11u64) { lmRor32(a, b & 31u32) }
+  else { 0u32 }
+}
+
+inline fun lmExecDp2_64(w: U64, a: U64, b: U64): U64 {
+  val opc = (w >> 10u64) & 63u64
+  if (opc == 2u64) { if (b == 0u64) { 0u64 } else { a / b } }
+  else if (opc == 8u64) { a << (b & 63u64) }
+  else if (opc == 9u64) { a >> (b & 63u64) }
+  else if (opc == 10u64) { lmAsr64(a, b & 63u64) }
+  else if (opc == 11u64) { lmRor64(a, b & 63u64) }
+  else { 0u64 }
+}
+
+// SDIV: RoundTowardsZero(SInt(a) / SInt(b)) truncated to the register width, 0 when b == 0
+// (the magnitude |INT_MIN| = 2^(N-1) wraps back to INT_MIN, as on the hardware).
+inline fun lmSdiv32(a: U32, b: U32): U32 {
+  val negA = (a & 0x8000_0000u32) != 0u32
+  val negB = (b & 0x8000_0000u32) != 0u32
+  val ua = if (negA) { 0u32 -% a } else { a }
+  val ub = if (negB) { 0u32 -% b } else { b }
+  val q = if (ub == 0u32) { 0u32 } else { ua / ub }
+  if (b == 0u32) { 0u32 } else if (negA != negB) { 0u32 -% q } else { q }
+}
+
+inline fun lmSdiv64(a: U64, b: U64): U64 {
+  val negA = (a & 0x8000_0000_0000_0000u64) != 0u64
+  val negB = (b & 0x8000_0000_0000_0000u64) != 0u64
+  val ua = if (negA) { 0u64 -% a } else { a }
+  val ub = if (negB) { 0u64 -% b } else { b }
+  val q = if (ub == 0u64) { 0u64 } else { ua / ub }
+  if (b == 0u64) { 0u64 } else if (negA != negB) { 0u64 -% q } else { q }
+}
+
+// MADD / MSUB (o0 = bit 15): Ra + Rn * Rm / Ra - Rn * Rm, truncated to the register width.
+inline fun lmExecDp3_32(w: U64, n: U32, m: U32, a: U32): U32 =
+  if (((w >> 15u64) & 1u64) == 1u64) { a -% n *% m } else { a +% n *% m }
+
+inline fun lmExecDp3_64(w: U64, n: U64, m: U64, a: U64): U64 =
+  if (((w >> 15u64) & 1u64) == 1u64) { a -% n *% m } else { a +% n *% m }
+
+// MOVZ / MOVN / MOVK on a register (W forms zero the upper 32 bits)
+inline fun lmMovWide(w: U64, old: U64): U64 {
+  val sf = (w >> 31u64) & 1u64
+  val opc = (w >> 29u64) & 3u64
+  val pos = ((w >> 21u64) & 3u64) *% 16u64
+  val imm = ((w >> 5u64) & 0xFFFFu64) << pos
+  val r = if (opc == 2u64) { imm }
+    else if (opc == 0u64) { imm ^ 0xFFFF_FFFF_FFFF_FFFFu64 }
+    else { (old & ((0xFFFFu64 << pos) ^ 0xFFFF_FFFF_FFFF_FFFFu64)) | imm }
+  if (sf == 1u64) { r } else { r & 0xFFFF_FFFFu64 }
+}
+
+// LDR* (register offset) result from the little-endian bytes at the effective address:
+// size = log2(bytes), opc 01 = zero-extend, 10 = sign-extend to 64, 11 = sign-extend to 32.
+inline fun lmLoad(w: U64, raw: U64): U64 {
+  val size = (w >> 30u64) & 3u64
+  val opc = (w >> 22u64) & 3u64
+  val bits = 8u64 << size
+  val v = if (size == 3u64) { raw } else { raw & ((1u64 << (bits & 63u64)) -% 1u64) }
+  val neg = size != 3u64 && ((v >> ((bits -% 1u64) & 63u64)) & 1u64) != 0u64
+  val sx = if (neg) { v | (0xFFFF_FFFF_FFFF_FFFFu64 << (bits & 63u64)) } else { v }
+  if (opc == 1u64) { v } else if (opc == 2u64) { sx } else if (opc == 3u64) { sx & 0xFFFF_FFFFu64 } else { 0u64 }
+}
+
+// Wasm load semantics (zero-extended i32 results), via the interpreter's conversion functions.
+inline fun lmWasmLoad(op: U64, raw: U64): U64 {
+  val b8 = raw & 0xFFu64
+  val b16 = raw & 0xFFFFu64
+  val b32 = raw & 0xFFFF_FFFFu64
+  if (op == 0x28u64) { b32 }
+  else if (op == 0x29u64) { raw }
+  else if (op == 0x2Cu64) { i32Extend8S(b8.truncU32()).toU64() }
+  else if (op == 0x2Du64) { b8 }
+  else if (op == 0x2Eu64) { i32Extend16S(b16.truncU32()).toU64() }
+  else if (op == 0x2Fu64) { b16 }
+  else if (op == 0x30u64) { i64Extend8S(b8) }
+  else if (op == 0x31u64) { b8 }
+  else if (op == 0x32u64) { i64Extend16S(b16) }
+  else if (op == 0x33u64) { b16 }
+  else if (op == 0x34u64) { i64Extend32S(b32) }
+  else { b32 }
+}
+
+// The 12 load opcodes (k = 0..11) and 7 store opcodes (k = 0..6)
+inline fun lmLoadOp(k: U64): U64 = if (k < 2u64) { 0x28u64 +% k } else { 0x2Au64 +% k }
+inline fun lmStoreOp(k: U64): U64 = if (k < 2u64) { 0x36u64 +% k } else { 0x38u64 +% k }
+
+// Interpreter comparison semantics by Wasm opcode order (eq ne lt_s lt_u gt_s gt_u le_s le_u ge_s ge_u)
+inline fun lmCmp32(k: U64, a: U32, b: U32): U32 =
+  if (k == 0u64) { i32Eq(a, b) } else if (k == 1u64) { i32Ne(a, b) } else if (k == 2u64) { i32LtS(a, b) }
+  else if (k == 3u64) { i32LtU(a, b) } else if (k == 4u64) { i32GtS(a, b) } else if (k == 5u64) { i32GtU(a, b) }
+  else if (k == 6u64) { i32LeS(a, b) } else if (k == 7u64) { i32LeU(a, b) } else if (k == 8u64) { i32GeS(a, b) }
+  else { i32GeU(a, b) }
+
+inline fun lmCmp64(k: U64, a: U64, b: U64): U32 =
+  if (k == 0u64) { i64Eq(a, b) } else if (k == 1u64) { i64Ne(a, b) } else if (k == 2u64) { i64LtS(a, b) }
+  else if (k == 3u64) { i64LtU(a, b) } else if (k == 4u64) { i64GtS(a, b) } else if (k == 5u64) { i64GtU(a, b) }
+  else if (k == 6u64) { i64LeS(a, b) } else if (k == 7u64) { i64LeU(a, b) } else if (k == 8u64) { i64GeS(a, b) }
+  else { i64GeU(a, b) }
+
+// Register fields
+inline fun lmRd(w: U64): U64 = w & 31u64
+inline fun lmRn(w: U64): U64 = (w >> 5u64) & 31u64
+inline fun lmRm(w: U64): U64 = (w >> 16u64) & 31u64
+inline fun lmSf(w: U64): Bool = ((w >> 31u64) & 1u64) == 1u64
+
+// Decoded ADD/SUB (immediate) value: imm12 << (sh ? 12 : 0)
+inline fun lmAddSubImm(w: U64): U64 =
+  ((w >> 10u64) & 0xFFFu64) << (if (((w >> 22u64) & 1u64) == 1u64) { 12u64 } else { 0u64 })
+
+// Sign-extended ADR byte displacement
+inline fun lmAdrDisp(w: U64): U64 {
+  val imm = (((w >> 5u64) & 0x7FFFFu64) << 2u64) | ((w >> 29u64) & 3u64)
+  if ((imm & 0x10_0000u64) != 0u64) { imm | 0xFFFF_FFFF_FFE0_0000u64 } else { imm }
+}
+
+// CBZ/CBNZ taken on a register value (W form tests the low 32 bits)
+inline fun lmCbzTaken(w: U64, x: U64): Bool {
+  val v = if (lmSf(w)) { x } else { x & 0xFFFF_FFFFu64 }
+  val nz = ((w >> 24u64) & 1u64) == 1u64
+  if (nz) { v != 0u64 } else { v == 0u64 }
+}
+
+// ---- 1. encoding roundtrip predicates --------------------------------------------------------
+
+inline fun lmRRROk(base: U64, fixed: U64, is64: Bool, d: U64, n: U64, m: U64, sh: U64, amt: U64): Bool {
+  val w = jitEncRRR(base, is64, d, n, m, sh, amt)
+  (w & 0x7F20_0000u64) == fixed && lmSf(w) == is64 && ((w >> 22u64) & 3u64) == sh &&
+    lmRm(w) == m && ((w >> 10u64) & 63u64) == amt && lmRn(w) == n && lmRd(w) == d && w <= 0xFFFF_FFFFu64
+}
+
+inline fun lmAddSubImmOk(base: U64, fixed: U64, is64: Bool, d: U64, n: U64, v: U64): Bool {
+  val w = jitEncAddSubImm(base, is64, d, n, jitImmField(v), v >= 4096u64)
+  (w & 0x7F80_0000u64) == fixed && lmSf(w) == is64 && lmAddSubImm(w) == v && lmRn(w) == n && lmRd(w) == d
+}
+
+inline fun lmDp2Ok(base: U64, fixed: U64, is64: Bool, d: U64, n: U64, m: U64): Bool {
+  val w = jitEncDp2(base, is64, d, n, m)
+  (w & 0x7FE0_FC00u64) == fixed && lmSf(w) == is64 && lmRm(w) == m && lmRn(w) == n && lmRd(w) == d
+}
+
+inline fun lmDp3Ok(base: U64, fixed: U64, is64: Bool, d: U64, n: U64, m: U64, a: U64): Bool {
+  val w = jitEncDp3(base, is64, d, n, m, a)
+  (w & 0x7FE0_8000u64) == fixed && lmSf(w) == is64 && lmRm(w) == m && ((w >> 10u64) & 31u64) == a &&
+    lmRn(w) == n && lmRd(w) == d
+}
+
+inline fun lmLdStRegOk(base: U64, t: U64, n: U64, m: U64): Bool {
+  val w = jitEncLdStReg(base, t, n, m)
+  // size 111 V=0 00 opc 1 Rm option=011 (LSL/UXTX: 64-bit index) S=0 10 Rn Rt
+  ((w >> 27u64) & 7u64) == 7u64 && ((w >> 24u64) & 7u64) == 0u64 && ((w >> 21u64) & 1u64) == 1u64 &&
+    ((w >> 13u64) & 7u64) == 3u64 && ((w >> 12u64) & 1u64) == 0u64 && ((w >> 10u64) & 3u64) == 2u64 &&
+    lmRm(w) == m && lmRn(w) == n && lmRd(w) == t && (w >> 30u64) == (base >> 30u64) &&
+    ((w >> 22u64) & 3u64) == ((base >> 22u64) & 3u64)
+}
+
+inline fun lmLdStImmOk(base: U64, t: U64, n: U64, imm12: U64): Bool {
+  val w = jitEncLdStImm(base, t, n, imm12)
+  // size 111 V=0 01 opc imm12 Rn Rt
+  ((w >> 24u64) & 0x3Fu64) == 0x39u64 && ((w >> 10u64) & 0xFFFu64) == imm12 && lmRn(w) == n && lmRd(w) == t &&
+    (w >> 22u64) == (base >> 22u64)
+}
+
+// Patching soundness for one branch class: the emitter's fit test is exactly "the displacement is
+// representable in the class's field", and when it holds the patched word is the same instruction
+// (class, opcode, condition / register / bit number kept) with exactly that displacement, still a
+// 32-bit word. (When it fails, jPatchAt / jHardPatch / jEmitFallbackStub write nothing and fail
+// the function or the module.)
+inline fun lmPatchOk(word: U64, delta: U64, cls: U64, bits: U64, keepMask: U64): Bool {
+  val ok = jitPatchFits(word, delta)
+  val pw = jitPatchField(word, delta)
+  jitBranchClass(word) == cls && ok == jitDispFits(delta, bits) && pw <= 0xFFFF_FFFFu64 &&
+    (!ok || (jitBranchClass(pw) == cls && jitBranchDisp(pw) == delta && (pw & keepMask) == (word & keepMask)))
+}
+
+// ==== 0. The condition model =====================================================================
+
+law lm_cond_table_is_condition_holds(cond: U64, f: U64):
+  lmCond(cond, f) == lmCondSpec(cond, f)
+  proof by bv
+
+// ==== 1. ARM64 encoding roundtrips ==============================================================
+
+// (Register numbers and immediate fields range over every encodable value: x & 31 is any of
+// the 32 registers, and so on, so these roundtrips are unconditional.)
+law jit_enc_add_sub_cmp_reg(is64: Bool, d: U64, n: U64, m: U64, sh: U64, amt: U64):
+  sh >= 3u64 || {
+    val w = if (is64) { 63u64 } else { 31u64 }
+    lmRRROk(JO_ADD_R, 0x0B00_0000u64, is64, d & 31u64, n & 31u64, m & 31u64, sh, amt & w) &&
+      lmRRROk(JO_ADDS_R, 0x2B00_0000u64, is64, d & 31u64, n & 31u64, m & 31u64, sh, amt & w) &&
+      lmRRROk(JO_SUB_R, 0x4B00_0000u64, is64, d & 31u64, n & 31u64, m & 31u64, sh, amt & w) &&
+      lmRRROk(JO_SUBS_R, 0x6B00_0000u64, is64, d & 31u64, n & 31u64, m & 31u64, sh, amt & w)
+  }
+  proof by bv
+
+law jit_enc_logical_reg(is64: Bool, d: U64, n: U64, m: U64, sh: U64, amt: U64):
+  {
+    val w = if (is64) { 63u64 } else { 31u64 }
+    lmRRROk(JO_AND_R, 0x0A00_0000u64, is64, d & 31u64, n & 31u64, m & 31u64, sh & 3u64, amt & w) &&
+      lmRRROk(JO_ORR_R, 0x2A00_0000u64, is64, d & 31u64, n & 31u64, m & 31u64, sh & 3u64, amt & w) &&
+      lmRRROk(JO_EOR_R, 0x4A00_0000u64, is64, d & 31u64, n & 31u64, m & 31u64, sh & 3u64, amt & w)
+  }
+  proof by bv
+
+law jit_enc_add_sub_cmp_imm(is64: Bool, d: U64, n: U64, v: U64):
+  d >= 32u64 || n >= 32u64 || !jitImm12Ok(v) ||
+    (lmAddSubImmOk(JO_ADD_I, 0x1100_0000u64, is64, d, n, v) &&
+     lmAddSubImmOk(JO_ADDS_I, 0x3100_0000u64, is64, d, n, v) &&
+     lmAddSubImmOk(JO_SUB_I, 0x5100_0000u64, is64, d, n, v) &&
+     lmAddSubImmOk(JO_SUBS_I, 0x7100_0000u64, is64, d, n, v))
+  proof by bv
+
+law jit_imm12_predicate_exact(v: U64):
+  jitImm12Ok(v) == (v < 4096u64 || ((v & 0xFFFu64) == 0u64 && (v >> 12u64) < 4096u64))
+  proof by bv
+
+law jit_enc_mul_madd_msub(is64: Bool, d: U64, n: U64, m: U64, a: U64):
+  d >= 32u64 || n >= 32u64 || m >= 32u64 || a >= 32u64 ||
+    (lmDp3Ok(JO_MADD, 0x1B00_0000u64, is64, d, n, m, a) && lmDp3Ok(JO_MSUB, 0x1B00_8000u64, is64, d, n, m, a))
+  proof by bv
+
+law jit_enc_div_shift_reg(is64: Bool, d: U64, n: U64, m: U64):
+  d >= 32u64 || n >= 32u64 || m >= 32u64 ||
+    (lmDp2Ok(JO_UDIV, 0x1AC0_0800u64, is64, d, n, m) && lmDp2Ok(JO_SDIV, 0x1AC0_0C00u64, is64, d, n, m) &&
+     lmDp2Ok(JO_LSLV, 0x1AC0_2000u64, is64, d, n, m) && lmDp2Ok(JO_LSRV, 0x1AC0_2400u64, is64, d, n, m) &&
+     lmDp2Ok(JO_ASRV, 0x1AC0_2800u64, is64, d, n, m) && lmDp2Ok(JO_RORV, 0x1AC0_2C00u64, is64, d, n, m))
+  proof by bv
+
+law jit_enc_clz_rbit(is64: Bool, d: U64, n: U64):
+  d >= 32u64 || n >= 32u64 || {
+    val wc = jitEncDp1(JO_CLZ, is64, d, n)
+    val wr = jitEncDp1(JO_RBIT, is64, d, n)
+    (wc & 0x7FFF_FC00u64) == 0x5AC0_1000u64 && (wr & 0x7FFF_FC00u64) == 0x5AC0_0000u64 &&
+      lmSf(wc) == is64 && lmSf(wr) == is64 && lmRn(wc) == n && lmRd(wc) == d && lmRn(wr) == n && lmRd(wr) == d
+  }
+  proof by bv
+
+law jit_enc_bitfield(is64: Bool, d: U64, n: U64, immr: U64, imms: U64):
+  d >= 32u64 || n >= 32u64 || immr >= 64u64 || imms >= 64u64 || {
+    val wu = jitEncBitfield(JO_UBFM, is64, d, n, immr, imms)
+    val ws = jitEncBitfield(JO_SBFM, is64, d, n, immr, imms)
+    (wu & 0x7F80_0000u64) == 0x5300_0000u64 && (ws & 0x7F80_0000u64) == 0x1300_0000u64 &&
+      lmSf(wu) == is64 && (((wu >> 22u64) & 1u64) == 1u64) == is64 && (((ws >> 22u64) & 1u64) == 1u64) == is64 &&
+      ((wu >> 16u64) & 63u64) == immr && ((wu >> 10u64) & 63u64) == imms && lmRn(wu) == n && lmRd(wu) == d &&
+      ((ws >> 16u64) & 63u64) == immr && ((ws >> 10u64) & 63u64) == imms && lmRn(ws) == n && lmRd(ws) == d
+  }
+  proof by bv
+
+law jit_enc_extr_ror(is64: Bool, d: U64, n: U64, m: U64, lsb: U64):
+  d >= 32u64 || n >= 32u64 || m >= 32u64 || lsb >= (if (is64) { 64u64 } else { 32u64 }) || {
+    val w = jitEncExtr(is64, d, n, m, lsb)
+    (w & 0x7FA0_0000u64) == 0x1380_0000u64 && lmSf(w) == is64 && (((w >> 22u64) & 1u64) == 1u64) == is64 &&
+      lmRm(w) == m && ((w >> 10u64) & 63u64) == lsb && lmRn(w) == n && lmRd(w) == d
+  }
+  proof by bv
+
+law jit_enc_csel_csinc_ccmp(is64: Bool, d0: U64, n0: U64, m0: U64, cond0: U64, imm50: U64, nzcv0: U64):
+  {
+    val d = d0 & 31u64
+    val n = n0 & 31u64
+    val m = m0 & 31u64
+    val cond = cond0 & 15u64
+    val imm5 = imm50 & 31u64
+    val nzcv = nzcv0 & 15u64
+    val ws = jitEncCsel(JO_CSEL, is64, d, n, m, cond)
+    val wi = jitEncCsel(JO_CSINC, is64, d, n, m, cond)
+    val wc = jitEncCcmpImm(JO_CCMP_I, is64, n, imm5, nzcv, cond)
+    val wn = jitEncCcmpImm(JO_CCMN_I, is64, n, imm5, nzcv, cond)
+    (ws & 0x7FE0_0C00u64) == 0x1A80_0000u64 && (wi & 0x7FE0_0C00u64) == 0x1A80_0400u64 &&
+      (wc & 0x7FE0_0C10u64) == 0x7A40_0800u64 && (wn & 0x7FE0_0C10u64) == 0x3A40_0800u64 &&
+      lmSf(ws) == is64 && lmRm(ws) == m && ((ws >> 12u64) & 15u64) == cond && lmRn(ws) == n && lmRd(ws) == d &&
+      lmRm(wi) == m && ((wi >> 12u64) & 15u64) == cond && lmRn(wi) == n && lmRd(wi) == d &&
+      lmSf(wc) == is64 && ((wc >> 16u64) & 31u64) == imm5 && ((wc >> 12u64) & 15u64) == cond &&
+      lmRn(wc) == n && (wc & 15u64) == nzcv && ((wn >> 16u64) & 31u64) == imm5 && (wn & 15u64) == nzcv
+  }
+  proof by bv
+
+law jit_enc_mov_wide(is64: Bool, d0: U64, imm160: U64, hw0: U64):
+  {
+    val d = d0 & 31u64
+    val imm16 = imm160 & 0xFFFFu64
+    val hw = hw0 & (if (is64) { 3u64 } else { 1u64 })
+    val wz = jitEncMovWide(JO_MOVZ, is64, d, imm16, hw)
+    val wn = jitEncMovWide(JO_MOVN, is64, d, imm16, hw)
+    val wk = jitEncMovWide(JO_MOVK, is64, d, imm16, hw)
+    (wz & 0x7F80_0000u64) == 0x5280_0000u64 && (wn & 0x7F80_0000u64) == 0x1280_0000u64 &&
+      (wk & 0x7F80_0000u64) == 0x7280_0000u64 && lmSf(wz) == is64 && ((wz >> 21u64) & 3u64) == hw &&
+      ((wz >> 5u64) & 0xFFFFu64) == imm16 && lmRd(wz) == d && ((wn >> 5u64) & 0xFFFFu64) == imm16 &&
+      ((wk >> 5u64) & 0xFFFFu64) == imm16 && ((wk >> 21u64) & 3u64) == hw && lmRd(wk) == d
+  }
+  proof by bv
+
+law jit_enc_ldr_str_reg(t: U64, n: U64, m: U64):
+  t >= 32u64 || n >= 32u64 || m >= 32u64 ||
+    (lmLdStRegOk(JO_LDRX_R, t, n, m) && lmLdStRegOk(JO_STRX_R, t, n, m) && lmLdStRegOk(JO_LDRW_R, t, n, m) &&
+     lmLdStRegOk(JO_STRW_R, t, n, m) && lmLdStRegOk(JO_LDRB_R, t, n, m) && lmLdStRegOk(JO_STRB_R, t, n, m) &&
+     lmLdStRegOk(JO_LDRH_R, t, n, m) && lmLdStRegOk(JO_STRH_R, t, n, m) && lmLdStRegOk(JO_LDRSBW_R, t, n, m) &&
+     lmLdStRegOk(JO_LDRSBX_R, t, n, m) && lmLdStRegOk(JO_LDRSHW_R, t, n, m) && lmLdStRegOk(JO_LDRSHX_R, t, n, m) &&
+     lmLdStRegOk(JO_LDRSW_R, t, n, m))
+  proof by bv
+
+law jit_enc_ldr_str_imm(t: U64, n: U64, imm12: U64):
+  t >= 32u64 || n >= 32u64 || imm12 >= 4096u64 ||
+    (lmLdStImmOk(JO_LDR_X, t, n, imm12) && lmLdStImmOk(JO_STR_X, t, n, imm12) &&
+     lmLdStImmOk(JO_LDR_W, t, n, imm12) && lmLdStImmOk(JO_STR_W, t, n, imm12) &&
+     (JO_LDR_X >> 22u64) == 0x3E5u64 && (JO_STR_X >> 22u64) == 0x3E4u64 &&
+     (JO_LDR_W >> 22u64) == 0x2E5u64 && (JO_STR_W >> 22u64) == 0x2E4u64)
+  proof by bv
+
+law jit_enc_ldp_stp(t1: U64, t2: U64, n: U64, imm7: U64):
+  t1 >= 32u64 || t2 >= 32u64 || n >= 32u64 || imm7 >= 128u64 || {
+    val ws = jitEncPair(JO_STP_X, t1, t2, n, imm7)
+    val wl = jitEncPair(JO_LDP_X, t1, t2, n, imm7)
+    (ws & 0xFFC0_0000u64) == 0xA900_0000u64 && (wl & 0xFFC0_0000u64) == 0xA940_0000u64 &&
+      ((ws >> 15u64) & 0x7Fu64) == imm7 && ((ws >> 10u64) & 31u64) == t2 && lmRn(ws) == n && lmRd(ws) == t1 &&
+      ((wl >> 15u64) & 0x7Fu64) == imm7 && ((wl >> 10u64) & 31u64) == t2 && lmRn(wl) == n && lmRd(wl) == t1
+  }
+  proof by bv
+
+law jit_enc_branches(cond: U64, nz: Bool, is64: Bool, t: U64):
+  cond >= 16u64 || t >= 32u64 || {
+    val bc = jitEncBcond(cond)
+    val cb = jitEncCbz(nz, is64, t)
+    val br = jitEncBr(t)
+    val bl = jitEncBlr(t)
+    (JO_B >> 26u64) == 0x05u64 && (JO_BL >> 26u64) == 0x25u64 &&
+      jitBranchClass(JO_B) == 1u64 && jitBranchClass(JO_BL) == 1u64 &&
+      (bc & 0xFF00_0010u64) == 0x5400_0000u64 && (bc & 15u64) == cond && jitBranchClass(bc) == 2u64 &&
+      (cb & 0x7E00_0000u64) == 0x3400_0000u64 && (((cb >> 24u64) & 1u64) == 1u64) == nz && lmSf(cb) == is64 &&
+      lmRd(cb) == t && jitBranchClass(cb) == 2u64 &&
+      (br & 0xFFFF_FC1Fu64) == 0xD61F_0000u64 && lmRn(br) == t &&
+      (bl & 0xFFFF_FC1Fu64) == 0xD63F_0000u64 && lmRn(bl) == t &&
+      JO_RET == 0xD65F_03C0u64 && jitBranchClass(br) == 0u64 && jitBranchClass(bl) == 0u64
+  }
+  proof by bv
+
+law jit_enc_adr(d: U64, delta: U64):
+  d >= 32u64 || !jitDispFits(delta, 21u64) || {
+    val w = jitEncAdr(d, delta)
+    (w & 0x9F00_0000u64) == 0x1000_0000u64 && lmAdrDisp(w) == delta && lmRd(w) == d
+  }
+  proof by bv
+
+law jit_enc_add_ext_uxtw(d: U64, n: U64, m: U64, imm3: U64):
+  d >= 32u64 || n >= 32u64 || m >= 32u64 || imm3 > 4u64 || {
+    val w = jitEncAddExt(d, n, m, 2u64, imm3)
+    // ADD (extended register), 64-bit, option = 010 (UXTW: the index is zero-extended from 32 bits)
+    (w & 0xFFE0_0000u64) == 0x8B20_0000u64 && ((w >> 13u64) & 7u64) == 2u64 && ((w >> 10u64) & 7u64) == imm3 &&
+      lmRm(w) == m && lmRn(w) == n && lmRd(w) == d
+  }
+  proof by bv
+
+// jMovImm's 32-bit path: movz/movn (+ movk) W-form words leave exactly v in Xd (whatever Xd held).
+law jit_movimm32_plan_exact(d: U64, v: U64, old: U64):
+  d >= 31u64 || v > 0xFFFF_FFFFu64 || {
+    val w1 = jitMovImm32First(d, v)
+    val w2 = jitMovImm32Second(d, v)
+    val r1 = lmMovWide(w1, old)
+    val r = if (w2 == 0u64) { r1 } else { lmMovWide(w2, r1) }
+    r == v && lmRd(w1) == d &&
+      ((w1 & 0xFF80_0000u64) == 0x5280_0000u64 || (w1 & 0xFF80_0000u64) == 0x1280_0000u64) &&
+      (w2 == 0u64 || (lmRd(w2) == d && (w2 & 0xFF80_0000u64) == 0x7280_0000u64))
+  }
+  proof by bv
+
+// ==== 2. CVE-2026-34971: exact widened bounds check on the very address that is accessed =========
+
+// The effective address is the full 64-bit sum (both operands < 2^32: never wraps) and is the
+// interpreter's own effectiveAddr.
+law cve_34971_ea_widened(base: U32, off: U32):
+  jitEffAddr(base, off).toU128() == base.toU128() + off.toU128() &&
+    jitEffAddr(base, off) == effectiveAddr(base, off) && jitEffAddr(base, off) < 0x2_0000_0000u64
+  proof by bv
+
+// `add x16, xb, #off` (imm path of jEA) is a 64-bit add of exactly `off`.
+law cve_34971_ea_add_imm(rb: U64, off: U64, base: U32):
+  rb >= 31u64 || !jitImm12Ok(off) || off > 0xFFFF_FFFFu64 || {
+    val w = jitEncAddSubImm(JO_ADD_I, true, JR_S0, rb, jitImmField(off), off >= 4096u64)
+    lmSf(w) && lmRn(w) == rb && lmRd(w) == JR_S0 && (w & 0x7F80_0000u64) == 0x1100_0000u64 &&
+      base.toU64() +% lmAddSubImm(w) == jitEffAddr(base, off.truncU32())
+  }
+  proof by bv
+
+// movz/movk x17, #off ; add x16, xb, x17 (register path of jEA) is a 64-bit add of exactly `off`.
+law cve_34971_ea_add_reg(rb: U64, off: U64, base: U32, old: U64):
+  rb >= 31u64 || off > 0xFFFF_FFFFu64 || {
+    val w1 = jitMovImm32First(JR_S1, off)
+    val w2 = jitMovImm32Second(JR_S1, off)
+    val r1 = lmMovWide(w1, old)
+    val x17 = if (w2 == 0u64) { r1 } else { lmMovWide(w2, r1) }
+    val wa = jitEncRRR(JO_ADD_R, true, JR_S0, rb, JR_S1, 0u64, 0u64)
+    lmSf(wa) && lmRm(wa) == JR_S1 && lmRn(wa) == rb && ((wa >> 10u64) & 63u64) == 0u64 &&
+      base.toU64() +% x17 == jitEffAddr(base, off.truncU32())
+  }
+  proof by bv
+
+// The access instruction addresses [MEMBASE + ea] with the SAME ea register the bounds check
+// compared, as a 64-bit unscaled index (option LSL/UXTX, S = 0): no 32-bit extension, no shift-mask.
+law cve_34971_access_uses_checked_ea(k: U64, t: U64, ea: U64):
+  k > 11u64 || t >= 31u64 || ea >= 31u64 || {
+    val wl = jitEncLdStReg(jitLoadOpc(lmLoadOp(k)), t, JR_MEMBASE, ea)
+    val wc = jitEncRRR(JO_SUBS_R, true, JR_ZR, ea, JR_MEMLIM, 0u64, 0u64)
+    lmRm(wl) == ea && lmRn(wl) == JR_MEMBASE && ((wl >> 13u64) & 7u64) == 3u64 && ((wl >> 12u64) & 1u64) == 0u64 &&
+      lmRn(wc) == ea && lmRm(wc) == JR_MEMLIM && lmSf(wc) && lmRd(wc) == JR_ZR && ((wc >> 10u64) & 63u64) == 0u64 &&
+      lmLdStRegOk(jitLoadOpc(lmLoadOp(k)), t, JR_MEMBASE, ea)
+  }
+  proof by bv
+
+law cve_34971_store_uses_checked_ea(k: U64, t: U64, ea: U64):
+  k > 6u64 || t >= 32u64 || ea >= 31u64 || {
+    val ws = jitEncLdStReg(jitStoreOpc(lmStoreOp(k)), t, JR_MEMBASE, ea)
+    lmRm(ws) == ea && lmRn(ws) == JR_MEMBASE && ((ws >> 13u64) & 7u64) == 3u64 && ((ws >> 12u64) & 1u64) == 0u64 &&
+      lmLdStRegOk(jitStoreOpc(lmStoreOp(k)), t, JR_MEMBASE, ea)
+  }
+  proof by bv
+
+// The checked width is the accessed width: 2^size(opcode) == jitLoadWidth / jitStoreWidth, loads
+// read (opc != 00) and stores write (opc == 00).
+law cve_34971_checked_width_is_access_width(k: U64):
+  k > 11u64 || {
+    val w = jitLoadOpc(lmLoadOp(k))
+    (1u64 << ((w >> 30u64) & 3u64)) == jitLoadWidth(lmLoadOp(k)) && ((w >> 22u64) & 3u64) != 0u64 &&
+      (k > 6u64 || {
+        val s = jitStoreOpc(lmStoreOp(k))
+        (1u64 << ((s >> 30u64) & 3u64)) == jitStoreWidth(lmStoreOp(k)) && ((s >> 22u64) & 3u64) == 0u64
+      })
+  }
+  proof by bv
+
+// Each load opcode's ARM extension rule is exactly the Wasm load semantics (i32 results stay
+// zero-extended in the X register).
+law jit_load_extension_exact(k: U64, raw: U64):
+  k > 11u64 || lmLoad(jitLoadOpc(lmLoadOp(k)), raw) == lmWasmLoad(lmLoadOp(k), raw)
+  proof by bv
+
+// `cmp ea, MEMLIM; b.gt` is taken exactly when ea > MEMLIM (signed): the fast check.
+law cve_34971_fast_check_machine(ea: U64, lim: U64):
+  lmCond(JC_GT, lmSubs64(ea, lim)) == !jitFastBoundsOk(ea, lim)
+  proof by bv
+
+// Slow stub: `add x15, MEMLIM, #(8 - width); cmp ea, x15; b.gt trap` is taken exactly when
+// the exact width-adjusted check fails.
+law cve_34971_slow_check_machine(ea: U64, lim: U64, width: U64):
+  !(width == 1u64 || width == 2u64 || width == 4u64) || {
+    val wa = jitEncAddSubImm(JO_ADD_I, true, JR_S2, JR_MEMLIM, jitImmField(jitSlowAddImm(width)), false)
+    val x15 = lim +% lmAddSubImm(wa)
+    lmSf(wa) && lmRn(wa) == JR_MEMLIM && lmRd(wa) == JR_S2 &&
+      lmCond(JC_GT, lmSubs64(ea, x15)) == !jitSlowBoundsOk(ea, lim, width)
+  }
+  proof by bv
+
+// End to end: the generated check passes iff the interpreter's checkMemBounds passes iff the exact
+// U128 condition `base + off + width <= min(curBytes, memLen)` holds (curBytes <= 4 GiB: 65536 pages).
+law cve_34971_bounds_exact(base: U32, off: U32, width: U64, curBytes: U64, memLen: U64):
+  !(width == 1u64 || width == 2u64 || width == 4u64 || width == 8u64) || curBytes > 0x1_0000_0000u64 || {
+    val ea = jitEffAddr(base, off)
+    val lim = jitMemLim(curBytes, memLen)
+    val fastOk = !lmCond(JC_GT, lmSubs64(ea, lim))
+    val slowOk = width < 8u64 && !lmCond(JC_GT, lmSubs64(ea, lim +% jitSlowAddImm(width)))
+    val machine = fastOk || slowOk
+    val bytes = if (curBytes <= memLen) { curBytes } else { memLen }
+    machine == jitBoundsOk(ea, lim, width) &&
+      machine == checkMemBounds(base, off, width, bytes) &&
+      machine == (base.toU128() + off.toU128() + width.toU128() <= bytes.toU128())
+  }
+  proof by bv
+
+// The 32-bit wrap attack (base + off >= 2^32) is rejected for every width whenever memory < 4 GiB.
+law cve_34971_wrap_attack_rejected(base: U32, off: U32, width: U64, curBytes: U64, memLen: U64):
+  !(width == 1u64 || width == 2u64 || width == 4u64 || width == 8u64) || curBytes >= 0x1_0000_0000u64 ||
+    base.toU64() +% off.toU64() < 0x1_0000_0000u64 ||
+    !jitBoundsOk(jitEffAddr(base, off), jitMemLim(curBytes, memLen), width)
+  proof by bv
+
+// ==== 3. CVE-2026-115889: packed indices / slots / labels never overflow their fields ============
+
+law cve_115889_patch_record_roundtrip(kind: U64, target: U64):
+  !jitPatchPackOk(kind, target) || {
+    val w = jitPatchPack(kind, target) & 0xFFFF_FFFFu64
+    jitPatchKind(w) == kind && jitPatchTarget(w) == target && jitPatchPack(kind, target) <= 0xFFFF_FFFFu64
+  }
+  proof by bv
+
+// Distinct accepted records never collide (every (kind < 4, target < 2^24) is accepted).
+law cve_115889_patch_record_injective(k1: U64, t1: U64, k2: U64, t2: U64):
+  {
+    val a = k1 & 3u64
+    val b = t1 & 0xFF_FFFFu64
+    val c = k2 & 3u64
+    val e = t2 & 0xFF_FFFFu64
+    jitPatchPackOk(a, b) && jitPatchPackOk(c, e) && ((jitPatchPack(a, b) == jitPatchPack(c, e)) == (a == c && b == e))
+  }
+  proof by bv
+
+// Every bytecode index of a compilable function, every trap code and every patch kind is
+// representable (so the emitter's guard never rejects a well-formed record).
+law cve_115889_labels_traps_packable(i: U64, tc: U64):
+  i >= JIT_MAX_FN_INSNS ||
+    (jitPatchPackOk(JP_LABEL, i) && jitPatchPackOk(JP_TRAP, tc & 15u64) && jitPatchPackOk(JP_EPI, i) &&
+     jitPatchPackOk(JP_FALLBACK, i))
+  proof by bv
+
+law cve_115889_slow_record_roundtrip(reg: U64, width: U64):
+  reg >= 32u64 || !(width == 1u64 || width == 2u64 || width == 4u64) || {
+    val w = jitSlowPack(reg, width) & 0xFFFF_FFFFu64
+    jitSlowReg(w) == reg && jitSlowWidth(w) == width && jitSlowAddImm(width) == 8u64 -% width &&
+      jitImm12Ok(jitSlowAddImm(width))
+  }
+  proof by bv
+
+law cve_115889_info_roundtrip(join: Bool, h: U64):
+  h > JI_HMASK || {
+    val w = jitInfoPack(join, h)
+    jitInfoHeight(w) == h && (w & JI_REACHED) != 0u64 && ((w & JI_JOIN) != 0u64) == join && w <= 0xFFFF_FFFFu64
+  }
+  proof by bv
+
+law cve_115889_capacities_fit():
+  JIT_VSTACK_CAP <= JI_HMASK && JIT_MAX_FN_INSNS -% 1u64 <= 0xFF_FFFFu64 &&
+    JW_CALLP +% (2u64 *% JW_CALLP_CAP) <= JW_INFO && JW_INFO +% JIT_MAX_FN_INSNS <= JW_LABEL &&
+    JW_LABEL +% JIT_MAX_FN_INSNS <= JW_PATCH && JW_PATCH +% (2u64 *% JW_PATCH_CAP) <= JW_SLOW &&
+    JW_SLOW +% (2u64 *% JW_SLOW_CAP) <= JW_WORDS && JIT_MAX_CODE_WORDS <= 0x1_0000_0000u64 &&
+    JIT_MAX_SLOTS *% 8u64 <= 4096u64
+  proof by bv
+
+// Code positions are < JIT_MAX_CODE_WORDS, so recording them in U32 work words is exact.
+law cve_115889_code_positions_exact(pos: U64):
+  pos >= JIT_MAX_CODE_WORDS || ((pos & 0xFFFF_FFFFu64) == pos && (pos +% 1u64) <= JIT_MAX_CODE_WORDS)
+  proof by bv
+
+// Frame slots (spills, memory-homed locals, deep operand-stack positions) are addressed with the
+// scaled unsigned imm12 field: every slot < JIT_MAX_SLOTS is encoded exactly.
+law cve_115889_frame_slot_exact(slot: U64, t: U64):
+  slot >= JIT_MAX_SLOTS || t >= 32u64 ||
+    (lmLdStImmOk(JO_LDR_X, t, JR_SP, slot) && lmLdStImmOk(JO_STR_X, t, JR_SP, slot))
+  proof by bv
+
+// Context / vmBuf words addressed from x28 with a scaled imm12 (globals, table base, function
+// descriptors, memory page count) and the call_indirect limits used as cmp immediates.
+law cve_115889_ctx_offsets_exact(g: U64, f: U64, tableLim: U64, nFuncs: U64):
+  g >= 256u64 || f >= 512u64 || tableLim > 1024u64 || nFuncs > 512u64 ||
+    (JCTX_VMWORDS +% OFF_GLOBALS +% g < 4096u64 && JCTX_VMWORDS +% OFF_TABLE < 4096u64 &&
+     JCTX_VMWORDS +% OFF_FUNCS +% 1u64 +% (2u64 *% f) < 4096u64 && JCTX_VMWORDS +% HDR_MEM_PAGES < 4096u64 &&
+     (tableLim & 0xFFFu64) == tableLim && (nFuncs & 0xFFFu64) == nFuncs &&
+     JCTX_RESULTS +% 64u64 <= JCTX_VMWORDS *% 8u64 && JCTX_ARGS +% 64u64 <= JCTX_RESULTS)
+  proof by bv
+
+// The interpreter-fallback stub passes the function index in w17 exactly.
+law cve_115889_fallback_index_exact(f: U64):
+  f >= 512u64 || {
+    val w = jitEncMovWide(JO_MOVZ, false, JR_S1, f & 0xFFFFu64, 0u64)
+    lmMovWide(w, 0xDEAD_BEEFu64) == f && lmRd(w) == JR_S1
+  }
+  proof by bv
+
+// ==== 4. CVE-2026-115893: br_table clamp and branch immediate range =============================
+
+// `cmp wsel, wn ; csel w16, wsel, wn, lo` computes the interpreter's pick, which is <= n (the
+// default entry): no index can select past the jump table.
+law cve_115893_brtable_clamp(sel: U32, n: U32):
+  {
+    val wc = jitEncRRR(JO_SUBS_R, false, JR_ZR, 0u64, JR_S1, 0u64, 0u64)
+    val ws = jitEncCsel(JO_CSEL, false, JR_S0, 0u64, JR_S1, JC_LO)
+    val idx = if (lmCond((ws >> 12u64) & 15u64, lmSubs32(sel, n))) { sel } else { n }
+    !lmSf(wc) && !lmSf(ws) && idx == jitBrTableIndex(sel, n) && idx <= n &&
+      idx == (if (sel < n) { sel } else { n })
+  }
+  proof by bv
+
+// `adr x17, table ; add x17, x17, w16, uxtw #2 ; br x17`: the target is entry idx of the n + 1
+// table entries (word aligned, inside the table).
+law cve_115893_brtable_dispatch_in_table(sel: U32, n: U32, tab: U64):
+  n > 0xFFFFu32 || tab > 0xFFFF_FFFFu64 || {
+    val w = jitEncAddExt(JR_S1, JR_S1, JR_S0, 2u64, 2u64)
+    val idx = jitBrTableIndex(sel, n)
+    val target = tab +% ((idx.toU64() & 0xFFFF_FFFFu64) << ((w >> 10u64) & 7u64))
+    ((w >> 13u64) & 7u64) == 2u64 && target >= tab && target <= tab +% (n.toU64() *% 4u64) &&
+      ((target -% tab) & 3u64) == 0u64 && lmAdrDisp(jitEncAdr(JR_S1, 12u64)) == 12u64
+  }
+  proof by bv
+
+law cve_115893_disp_fits_exact(delta: U64, bits: U64):
+  bits == 0u64 || bits >= 64u64 || {
+    val half = 1u64 << (bits -% 1u64)
+    jitDispFits(delta, bits) == (lmSle64(0u64 -% half, delta) && lmSlt64(delta, half))
+  }
+  proof by bv
+
+law cve_115893_patch_b_bl(isBl: Bool, imm: U64, delta: U64):
+  lmPatchOk((if (isBl) { JO_BL } else { JO_B }) | (imm & 0x3FF_FFFFu64), delta, 1u64, 26u64, 0xFC00_0000u64)
+  proof by bv
+
+law cve_115893_patch_bcond(cond: U64, imm: U64, delta: U64):
+  cond >= 16u64 || lmPatchOk(jitEncBcond(cond) | ((imm & 0x7_FFFFu64) << 5u64), delta, 2u64, 19u64, 0xFF00_001Fu64)
+  proof by bv
+
+law cve_115893_patch_cbz_cbnz(nz: Bool, is64: Bool, t: U64, imm: U64, delta: U64):
+  t >= 32u64 || lmPatchOk(jitEncCbz(nz, is64, t) | ((imm & 0x7_FFFFu64) << 5u64), delta, 2u64, 19u64, 0xFF00_001Fu64)
+  proof by bv
+
+law cve_115893_patch_tbz(nz: Bool, bit: U64, t: U64, imm: U64, delta: U64):
+  bit >= 64u64 || t >= 32u64 ||
+    lmPatchOk((if (nz) { JO_TBNZ } else { JO_TBZ }) | ((bit >> 5u64) << 31u64) | ((bit & 31u64) << 19u64) |
+      ((imm & 0x3FFFu64) << 5u64) | t, delta, 3u64, 14u64, 0xFFF8_001Fu64)
+  proof by bv
+
+// Inverting a fused branch flips exactly its condition (b.cond) or CBZ <-> CBNZ, keeping the class.
+law cve_115893_invert_branch_word(cond: U64, nz: Bool, is64: Bool, t: U64, f: U64, x: U64):
+  cond >= 14u64 || t >= 32u64 || f >= 16u64 || {
+    val bc = jitEncBcond(cond)
+    val cb = jitEncCbz(nz, is64, t)
+    val ibc = bc ^ 1u64
+    val icb = cb ^ 0x0100_0000u64
+    jitBranchClass(ibc) == 2u64 && jitBranchClass(icb) == 2u64 &&
+      lmCond(ibc & 15u64, f) == !lmCond(cond, f) && lmCbzTaken(icb, x) == !lmCbzTaken(cb, x)
+  }
+  proof by bv
+
+// ==== 5. Division guards and shift-amount masking ===============================================
+
+// i32.div_s: `cbz wb -> trap 2 ; cmn wb, #1 ; ccmp wa, #1, #0, eq ; b.vs -> trap 3` raises exactly
+// the interpreter's trap, in the interpreter's order.
+law jit_divs32_guards_exact(a: U32, b: U32):
+  {
+    val wCmn = jitEncAddSubImm(JO_ADDS_I, false, JR_ZR, 1u64, 1u64, false)
+    val wCcmp = jitEncCcmpImm(JO_CCMP_I, false, 0u64, 1u64, 0u64, JC_EQ)
+    val f1 = lmAdds32(b, lmAddSubImm(wCmn).truncU32())
+    val f2 = if (lmCond((wCcmp >> 12u64) & 15u64, f1)) {
+      lmSubs32(a, ((wCcmp >> 16u64) & 31u64).truncU32())
+    } else { wCcmp & 15u64 }
+    val trap = if (b == 0u32) { TRAP_DIV_BY_ZERO } else if (lmCond(JC_VS, f2)) { TRAP_INT_OVERFLOW } else { WASM_OK }
+    trap == i32DivSTrap(a, b) && lmRd(wCmn) == JR_ZR && !lmSf(wCcmp)
+  }
+  proof by bv
+
+law jit_divs64_guards_exact(a: U64, b: U64):
+  {
+    val wCmn = jitEncAddSubImm(JO_ADDS_I, true, JR_ZR, 1u64, 1u64, false)
+    val wCcmp = jitEncCcmpImm(JO_CCMP_I, true, 0u64, 1u64, 0u64, JC_EQ)
+    val f1 = lmAdds64(b, lmAddSubImm(wCmn))
+    val f2 = if (lmCond((wCcmp >> 12u64) & 15u64, f1)) { lmSubs64(a, (wCcmp >> 16u64) & 31u64) } else { wCcmp & 15u64 }
+    val trap = if (b == 0u64) { TRAP_DIV_BY_ZERO } else if (lmCond(JC_VS, f2)) { TRAP_INT_OVERFLOW } else { WASM_OK }
+    trap == i64DivSTrap(a, b) && lmSf(wCcmp)
+  }
+  proof by bv
+
+// rem_s, div_u, rem_u: only the `cbz` guard, which is exactly the interpreter's trap.
+law jit_div_rem_zero_guards_exact(a: U32, b: U32, a64: U64, b64: U64):
+  (if (b == 0u32) { TRAP_DIV_BY_ZERO } else { WASM_OK }) == i32RemSTrap(b) &&
+    (if (b == 0u32) { TRAP_DIV_BY_ZERO } else { WASM_OK }) == i32DivUTrap(b) &&
+    (if (b64 == 0u64) { TRAP_DIV_BY_ZERO } else { WASM_OK }) == i64RemSTrap(b64) &&
+    (if (b64 == 0u64) { TRAP_DIV_BY_ZERO } else { WASM_OK }) == i64DivUTrap(b64) &&
+    lmCbzTaken(jitEncCbz(false, false, 1u64), b.toU64()) == (b == 0u32) &&
+    lmCbzTaken(jitEncCbz(false, true, 1u64), b64) == (b64 == 0u64)
+  proof by bv
+
+// Guard elision for constant divisors: a nonzero constant never traps DIV_BY_ZERO and a
+// constant other than -1 never traps INT_OVERFLOW (so dropping those guards is exact).
+law jit_div_const_guard_elision(a: U32, c: U32, a64: U64, c64: U64):
+  (c == 0u32 || i32DivSTrap(a, c) != TRAP_DIV_BY_ZERO) && (c == 0xFFFF_FFFFu32 || i32DivSTrap(a, c) != TRAP_INT_OVERFLOW) &&
+    (c64 == 0u64 || i64DivSTrap(a64, c64) != TRAP_DIV_BY_ZERO) &&
+    (c64 == 0xFFFF_FFFF_FFFF_FFFFu64 || i64DivSTrap(a64, c64) != TRAP_INT_OVERFLOW) &&
+    (c == 0u32 || i32RemSTrap(c) == WASM_OK) && (c64 == 0u64 || i64RemSTrap(c64) == WASM_OK)
+  proof by bv
+
+// When no guard fires, SDIV / UDIV compute the interpreter's quotient.
+law jit_sdiv32_value_exact(a: U32, b: U32):
+  i32DivSTrap(a, b) != WASM_OK || lmSdiv32(a, b) == i32DivSVal(a, b)
+  proof by bv
+
+law jit_udiv32_value_exact(a: U32, b: U32):
+  b == 0u32 || lmExecDp2_32(jitEncDp2(JO_UDIV, false, 0u64, 1u64, 2u64), a, b) == i32DivUVal(a, b)
+  proof by bv
+
+law jit_sdiv64_value_exact(a: U64, b: U64):
+  i64DivSTrap(a, b) != WASM_OK || lmSdiv64(a, b) == i64DivSVal(a, b)
+  proof by bv
+
+law jit_udiv64_value_exact(a: U64, b: U64):
+  b == 0u64 || lmExecDp2_64(jitEncDp2(JO_UDIV, true, 0u64, 1u64, 2u64), a, b) == i64DivUVal(a, b)
+  proof by bv
+
+// rem_s / rem_u are lowered to `sdiv|udiv x15, xa, xb ; msub xd, x15, xb, xa` after the cbz guard
+// (W forms for i32). A remainder is not a bit-blasting problem (multiplier against divider), so
+// these four are proven in Lean, adapting the proofs of i32_divu_remu_identity /
+// i32_divs_rems_identity in src/laws.clvr: the claim executes the emitted MSUB word (and the UDIV
+// word, decoded) on the machine quotient and equates it with the interpreter's remainder. b == 0
+// never reaches the MSUB: the cbz guard has trapped (jit_div_rem_zero_guards_exact).
+
+law jit_remu32_msub_exact(a: U32, b: U32):
+  i32RemUVal(a, b) ==
+    (if (b == 0u32) { 0u32 } else {
+      lmExecDp3_32(jitEncDp3(JO_MSUB, false, 2u64, JR_S2, 1u64, 0u64),
+        lmExecDp2_32(jitEncDp2(JO_UDIV, false, JR_S2, 0u64, 1u64), a, b), b, a)
+    })
+  proof by lean:
+    intro a b
+    have hw : ((«clever_wasm::jitEncDp3» «clever_wasm::JO_MSUB» false (2 : UInt64) «clever_wasm::JR_S2» (1 : UInt64) (0 : UInt64) >>> 15) &&& 1) = 1 := by decide
+    have hop : ((«clever_wasm::jitEncDp2» «clever_wasm::JO_UDIV» false «clever_wasm::JR_S2» (0 : UInt64) (1 : UInt64) >>> 10) &&& 63) = 2 := by decide
+    unfold «clever_wasm::i32RemUVal» lmExecDp2_32 lmExecDp3_32 U32.divC U32.remC
+    simp only [hw, hop, beq_self_eq_true, ↓reduceIte]
+    by_cases hb : b = 0
+    · subst hb; simp
+    · have hbf : (b == 0) = false := beq_false_of_ne hb
+      have ha := a.toNat_lt
+      have hq : a % b = a - a / b * b := by
+        apply UInt32.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+        simp only [UInt32.toNat_toBitVec, UInt32.toNat_sub, UInt32.toNat_mul,
+          UInt32.toNat_div, UInt32.toNat_mod]
+        have hdm := Nat.div_add_mod a.toNat b.toNat
+        rw [Nat.mul_comm] at hdm
+        have hlt1 : a.toNat / b.toNat * b.toNat < 4294967296 := by omega
+        rw [Nat.mod_eq_of_lt hlt1]
+        omega
+      try dsimp only
+      simp only [hbf, Bool.false_eq_true, ↓reduceIte, if_neg hb, except_ok_bind, except_pure_ok,
+        Except.ok.injEq, hq, beq_self_eq_true, decide_true]
+
+// Includes INT_MIN rem -1 == 0: SDIV gives INT_MIN and INT_MIN - INT_MIN * -1 wraps to 0 (no trap).
+law jit_rems32_msub_exact(a: U32, b: U32):
+  i32RemSVal(a, b) ==
+    (if (b == 0u32) { 0u32 } else { lmExecDp3_32(jitEncDp3(JO_MSUB, false, 2u64, JR_S2, 1u64, 0u64), lmSdiv32(a, b), b, a) })
+  proof by lean:
+    intro a b
+    have hw : ((«clever_wasm::jitEncDp3» «clever_wasm::JO_MSUB» false (2 : UInt64) «clever_wasm::JR_S2» (1 : UInt64) (0 : UInt64) >>> 15) &&& 1) = 1 := by decide
+    unfold «clever_wasm::i32RemSVal» lmSdiv32 lmExecDp3_32 U32.divC U32.remC
+    simp only [hw, beq_self_eq_true, ↓reduceIte]
+    by_cases hb : b = 0
+    · subst hb; simp
+    · by_cases hov : a = 2147483648 ∧ b = 4294967295
+      · rcases hov with ⟨ha, hb2⟩; subst ha; subst hb2; simp; rfl
+      · have hbf : (b == 0) = false := beq_false_of_ne hb
+        have hov_f : (if (a == (2147483648 : UInt32)) = true then (b == (4294967295 : UInt32)) else false) = false := by
+          cases h1 : (a == (2147483648 : UInt32))
+          · rfl
+          · cases h2 : (b == (4294967295 : UInt32))
+            · rfl
+            · exfalso; exact hov ⟨of_decide_eq_true (by simpa [beq_iff_eq] using h1), of_decide_eq_true (by simpa [beq_iff_eq] using h2)⟩
+        have hpos_b : ∀ x : UInt32, x ≠ 0 → (0 - x) ≠ 0 := by
+          intro x hx h0
+          have hxlt := x.toNat_lt
+          have h0n : (0 - x).toNat = 0 := congrArg UInt32.toNat h0
+          simp only [UInt32.toNat_sub, UInt32.reduceToNat] at h0n
+          have : x.toNat = 0 := by omega
+          exact hx (UInt32.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq (by simpa using this)))
+        have hdm : ∀ ua ub : UInt32, ub ≠ 0 → (ua / ub) * ub + (ua % ub) = ua := by
+          intro ua ub hub
+          have hua := ua.toNat_lt
+          apply UInt32.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+          simp only [UInt32.toNat_toBitVec, UInt32.toNat_add, UInt32.toNat_mul,
+            UInt32.toNat_div, UInt32.toNat_mod]
+          have h := Nat.div_add_mod ua.toNat ub.toNat
+          rw [Nat.mul_comm] at h
+          have hlt : ua.toNat / ub.toNat * ub.toNat < 4294967296 := by omega
+          rw [Nat.mod_eq_of_lt hlt, h, Nat.mod_eq_of_lt hua]
+        have hring : ∀ x y : UInt32, (0 - x) * y = 0 - (x * y) := by
+          intro x y; apply UInt32.eq_of_toBitVec_eq
+          simp only [UInt32.toBitVec_sub, UInt32.toBitVec_mul, UInt32.toBitVec_ofNat, BitVec.zero_sub, BitVec.neg_mul]
+        have hneg_neg : ∀ x : UInt32, 0 - (0 - x) = x := by
+          intro x; apply UInt32.eq_of_toBitVec_eq
+          simp only [UInt32.toBitVec_sub, UInt32.toBitVec_ofNat, BitVec.zero_sub, BitVec.neg_neg]
+        have hadd_neg : ∀ x y : UInt32, (0 - x) + (0 - y) = 0 - (x + y) := by
+          intro x y; apply UInt32.eq_of_toBitVec_eq
+          simp only [UInt32.toBitVec_sub, UInt32.toBitVec_add, UInt32.toBitVec_ofNat, BitVec.zero_sub, BitVec.neg_add, BitVec.sub_eq_add_neg, BitVec.zero_add]
+        have hsw : ∀ x w z : UInt32, w + x = z → x = z - w := by
+          intro x w z h
+          subst h
+          have hx := x.toNat_lt
+          have hw := w.toNat_lt
+          apply UInt32.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+          simp only [UInt32.toNat_toBitVec, UInt32.toNat_sub, UInt32.toNat_add]
+          omega
+        have hnb_ne : 0 - b ≠ 0 := hpos_b b hb
+        have hnb_f : (0 - b == 0) = false := beq_false_of_ne hnb_ne
+        try dsimp only
+        simp only [hbf, hov_f, Bool.false_eq_true, ↓reduceIte]
+        cases hna : ((a &&& (2147483648 : UInt32)) != (0 : UInt32)) <;>
+          cases hnb : ((b &&& (2147483648 : UInt32)) != (0 : UInt32)) <;>
+          simp only [Bool.false_eq_true, ↓reduceIte, bne_self_eq_false, Bool.bne_false, Bool.bne_true,
+            Bool.not_false, Bool.not_true, hbf, hnb_f, if_neg hb, if_neg hnb_ne,
+            except_ok_bind, except_pure_ok, Except.ok.injEq, beq_iff_eq]
+        all_goals apply hsw
+        · exact hdm a b hb
+        · have h1 := hdm a (0 - b) hnb_ne
+          have hneg : ∀ u v : UInt32, (0 - u) * v = u * (0 - v) := by
+            intro u v; rw [hring, UInt32.mul_comm, ← hring, UInt32.mul_comm]
+          rw [hneg, h1]
+        · have h1 := hdm (0 - a) b hb
+          rw [hring, hadd_neg, h1, hneg_neg]
+        · have h1 := hdm (0 - a) (0 - b) hnb_ne
+          have hneg : ∀ u v : UInt32, u * (0 - v) = 0 - (u * v) := by
+            intro u v; rw [UInt32.mul_comm, hring, UInt32.mul_comm]
+          rw [← hneg_neg ((0 - a) / (0 - b) * b), ← hneg, hadd_neg, h1, hneg_neg]
+
+law jit_remu64_msub_exact(a: U64, b: U64):
+  i64RemUVal(a, b) ==
+    (if (b == 0u64) { 0u64 } else {
+      lmExecDp3_64(jitEncDp3(JO_MSUB, true, 2u64, JR_S2, 1u64, 0u64),
+        lmExecDp2_64(jitEncDp2(JO_UDIV, true, JR_S2, 0u64, 1u64), a, b), b, a)
+    })
+  proof by lean:
+    intro a b
+    have hw : ((«clever_wasm::jitEncDp3» «clever_wasm::JO_MSUB» true (2 : UInt64) «clever_wasm::JR_S2» (1 : UInt64) (0 : UInt64) >>> 15) &&& 1) = 1 := by decide
+    have hop : ((«clever_wasm::jitEncDp2» «clever_wasm::JO_UDIV» true «clever_wasm::JR_S2» (0 : UInt64) (1 : UInt64) >>> 10) &&& 63) = 2 := by decide
+    unfold «clever_wasm::i64RemUVal» lmExecDp2_64 lmExecDp3_64 U64.divC U64.remC
+    simp only [hw, hop, beq_self_eq_true, ↓reduceIte]
+    by_cases hb : b = 0
+    · subst hb; simp
+    · have hbf : (b == 0) = false := beq_false_of_ne hb
+      have ha := a.toNat_lt
+      have hq : a % b = a - a / b * b := by
+        apply UInt64.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+        simp only [UInt64.toNat_toBitVec, UInt64.toNat_sub, UInt64.toNat_mul,
+          UInt64.toNat_div, UInt64.toNat_mod]
+        have hdm := Nat.div_add_mod a.toNat b.toNat
+        rw [Nat.mul_comm] at hdm
+        have hlt1 : a.toNat / b.toNat * b.toNat < 18446744073709551616 := by omega
+        rw [Nat.mod_eq_of_lt hlt1]
+        omega
+      try dsimp only
+      simp only [hbf, Bool.false_eq_true, ↓reduceIte, if_neg hb, except_ok_bind, except_pure_ok,
+        Except.ok.injEq, hq, beq_self_eq_true, decide_true]
+
+law jit_rems64_msub_exact(a: U64, b: U64):
+  i64RemSVal(a, b) ==
+    (if (b == 0u64) { 0u64 } else { lmExecDp3_64(jitEncDp3(JO_MSUB, true, 2u64, JR_S2, 1u64, 0u64), lmSdiv64(a, b), b, a) })
+  proof by lean:
+    intro a b
+    have hw : ((«clever_wasm::jitEncDp3» «clever_wasm::JO_MSUB» true (2 : UInt64) «clever_wasm::JR_S2» (1 : UInt64) (0 : UInt64) >>> 15) &&& 1) = 1 := by decide
+    unfold «clever_wasm::i64RemSVal» lmSdiv64 lmExecDp3_64 U64.divC U64.remC
+    simp only [hw, beq_self_eq_true, ↓reduceIte]
+    by_cases hb : b = 0
+    · subst hb; simp
+    · by_cases hov : a = 9223372036854775808 ∧ b = 18446744073709551615
+      · rcases hov with ⟨ha, hb2⟩; subst ha; subst hb2; simp; rfl
+      · have hbf : (b == 0) = false := beq_false_of_ne hb
+        have hov_f : (if (a == (9223372036854775808 : UInt64)) = true then (b == (18446744073709551615 : UInt64)) else false) = false := by
+          cases h1 : (a == (9223372036854775808 : UInt64))
+          · rfl
+          · cases h2 : (b == (18446744073709551615 : UInt64))
+            · rfl
+            · exfalso; exact hov ⟨of_decide_eq_true (by simpa [beq_iff_eq] using h1), of_decide_eq_true (by simpa [beq_iff_eq] using h2)⟩
+        have hpos_b : ∀ x : UInt64, x ≠ 0 → (0 - x) ≠ 0 := by
+          intro x hx h0
+          have hxlt := x.toNat_lt
+          have h0n : (0 - x).toNat = 0 := congrArg UInt64.toNat h0
+          simp only [UInt64.toNat_sub, UInt64.reduceToNat] at h0n
+          have : x.toNat = 0 := by omega
+          exact hx (UInt64.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq (by simpa using this)))
+        have hdm : ∀ ua ub : UInt64, ub ≠ 0 → (ua / ub) * ub + (ua % ub) = ua := by
+          intro ua ub hub
+          have hua := ua.toNat_lt
+          apply UInt64.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+          simp only [UInt64.toNat_toBitVec, UInt64.toNat_add, UInt64.toNat_mul,
+            UInt64.toNat_div, UInt64.toNat_mod]
+          have h := Nat.div_add_mod ua.toNat ub.toNat
+          rw [Nat.mul_comm] at h
+          have hlt : ua.toNat / ub.toNat * ub.toNat < 18446744073709551616 := by omega
+          rw [Nat.mod_eq_of_lt hlt, h, Nat.mod_eq_of_lt hua]
+        have hring : ∀ x y : UInt64, (0 - x) * y = 0 - (x * y) := by
+          intro x y; apply UInt64.eq_of_toBitVec_eq
+          simp only [UInt64.toBitVec_sub, UInt64.toBitVec_mul, UInt64.toBitVec_ofNat, BitVec.zero_sub, BitVec.neg_mul]
+        have hneg_neg : ∀ x : UInt64, 0 - (0 - x) = x := by
+          intro x; apply UInt64.eq_of_toBitVec_eq
+          simp only [UInt64.toBitVec_sub, UInt64.toBitVec_ofNat, BitVec.zero_sub, BitVec.neg_neg]
+        have hadd_neg : ∀ x y : UInt64, (0 - x) + (0 - y) = 0 - (x + y) := by
+          intro x y; apply UInt64.eq_of_toBitVec_eq
+          simp only [UInt64.toBitVec_sub, UInt64.toBitVec_add, UInt64.toBitVec_ofNat, BitVec.zero_sub, BitVec.neg_add, BitVec.sub_eq_add_neg, BitVec.zero_add]
+        have hsw : ∀ x w z : UInt64, w + x = z → x = z - w := by
+          intro x w z h
+          subst h
+          have hx := x.toNat_lt
+          have hw := w.toNat_lt
+          apply UInt64.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+          simp only [UInt64.toNat_toBitVec, UInt64.toNat_sub, UInt64.toNat_add]
+          omega
+        have hnb_ne : 0 - b ≠ 0 := hpos_b b hb
+        have hnb_f : (0 - b == 0) = false := beq_false_of_ne hnb_ne
+        try dsimp only
+        simp only [hbf, hov_f, Bool.false_eq_true, ↓reduceIte]
+        cases hna : ((a &&& (9223372036854775808 : UInt64)) != (0 : UInt64)) <;>
+          cases hnb : ((b &&& (9223372036854775808 : UInt64)) != (0 : UInt64)) <;>
+          simp only [Bool.false_eq_true, ↓reduceIte, bne_self_eq_false, Bool.bne_false, Bool.bne_true,
+            Bool.not_false, Bool.not_true, hbf, hnb_f, if_neg hb, if_neg hnb_ne,
+            except_ok_bind, except_pure_ok, Except.ok.injEq, beq_iff_eq]
+        all_goals apply hsw
+        · exact hdm a b hb
+        · have h1 := hdm a (0 - b) hnb_ne
+          have hneg : ∀ u v : UInt64, (0 - u) * v = u * (0 - v) := by
+            intro u v; rw [hring, UInt64.mul_comm, ← hring, UInt64.mul_comm]
+          rw [hneg, h1]
+        · have h1 := hdm (0 - a) b hb
+          rw [hring, hadd_neg, h1, hneg_neg]
+        · have h1 := hdm (0 - a) (0 - b) hnb_ne
+          have hneg : ∀ u v : UInt64, u * (0 - v) = 0 - (u * v) := by
+            intro u v; rw [UInt64.mul_comm, hring, UInt64.mul_comm]
+          rw [← hneg_neg ((0 - a) / (0 - b) * b), ← hneg, hadd_neg, h1, hneg_neg]
+
+// Variable shifts / rotates (W forms for i32): the ARM `UInt(Rm) MOD datasize` masking is exactly
+// Wasm's `count & 31` / `count & 63`; rotl is `neg w15, wb ; rorv`.
+law jit_shift32_reg_exact(a: U32, b: U32):
+  lmExecDp2_32(jitEncDp2(JO_LSLV, false, 0u64, 1u64, 2u64), a, b) == i32Shl(a, b) &&
+    lmExecDp2_32(jitEncDp2(JO_LSRV, false, 0u64, 1u64, 2u64), a, b) == i32ShrU(a, b) &&
+    lmExecDp2_32(jitEncDp2(JO_ASRV, false, 0u64, 1u64, 2u64), a, b) == i32ShrS(a, b) &&
+    lmExecDp2_32(jitEncDp2(JO_RORV, false, 0u64, 1u64, 2u64), a, b) == i32Rotr(a, b) &&
+    lmExecDp2_32(jitEncDp2(JO_RORV, false, 0u64, 1u64, JR_S2), a, 0u32 -% b) == i32Rotl(a, b) &&
+    !lmSf(jitEncDp2(JO_LSLV, false, 0u64, 1u64, 2u64))
+  proof by bv
+
+law jit_shift64_reg_exact(a: U64, b: U64):
+  lmExecDp2_64(jitEncDp2(JO_LSLV, true, 0u64, 1u64, 2u64), a, b) == i64Shl(a, b) &&
+    lmExecDp2_64(jitEncDp2(JO_LSRV, true, 0u64, 1u64, 2u64), a, b) == i64ShrU(a, b) &&
+    lmExecDp2_64(jitEncDp2(JO_ASRV, true, 0u64, 1u64, 2u64), a, b) == i64ShrS(a, b) &&
+    lmExecDp2_64(jitEncDp2(JO_RORV, true, 0u64, 1u64, 2u64), a, b) == i64Rotr(a, b) &&
+    lmExecDp2_64(jitEncDp2(JO_RORV, true, 0u64, 1u64, JR_S2), a, 0u64 -% b) == i64Rotl(a, b) &&
+    lmSf(jitEncDp2(JO_LSLV, true, 0u64, 1u64, 2u64))
+  proof by bv
+
+// Constant shifts / rotates: the UBFM / SBFM / EXTR fields the emitter computes from the masked
+// count execute exactly Wasm's shl / shr_u / shr_s / rotl / rotr.
+law jit_shift32_imm_exact(a: U32, c: U32):
+  {
+    val sh = jitShiftAmt(c.toU64(), 32u64)
+    val wl = jitEncBitfield(JO_UBFM, false, 0u64, 1u64, jitLslImmr(sh, 32u64), jitLslImms(sh, 32u64))
+    val wr = jitEncBitfield(JO_UBFM, false, 0u64, 1u64, sh, 31u64)
+    val ws = jitEncBitfield(JO_SBFM, false, 0u64, 1u64, sh, 31u64)
+    val wrl = jitEncExtr(false, 0u64, 1u64, 1u64, jitRotlLsb(sh, 32u64))
+    val wrr = jitEncExtr(false, 0u64, 1u64, 1u64, sh)
+    lmExecBfm32(wl, a) == i32Shl(a, c) && lmExecBfm32(wr, a) == i32ShrU(a, c) &&
+      lmExecBfm32(ws, a) == i32ShrS(a, c) &&
+      lmExtr32(a, a, ((wrl >> 10u64) & 63u64).truncU32()) == i32Rotl(a, c) &&
+      lmExtr32(a, a, ((wrr >> 10u64) & 63u64).truncU32()) == i32Rotr(a, c) &&
+      ((wl >> 16u64) & 63u64) < 32u64 && ((wl >> 10u64) & 63u64) < 32u64 && ((wrl >> 10u64) & 63u64) < 32u64
+  }
+  proof by bv
+
+law jit_shift64_imm_exact(a: U64, c: U64):
+  {
+    val sh = jitShiftAmt(c, 64u64)
+    val wl = jitEncBitfield(JO_UBFM, true, 0u64, 1u64, jitLslImmr(sh, 64u64), jitLslImms(sh, 64u64))
+    val wr = jitEncBitfield(JO_UBFM, true, 0u64, 1u64, sh, 63u64)
+    val ws = jitEncBitfield(JO_SBFM, true, 0u64, 1u64, sh, 63u64)
+    val wrl = jitEncExtr(true, 0u64, 1u64, 1u64, jitRotlLsb(sh, 64u64))
+    val wrr = jitEncExtr(true, 0u64, 1u64, 1u64, sh)
+    lmExecBfm64(wl, a) == i64Shl(a, c) && lmExecBfm64(wr, a) == i64ShrU(a, c) &&
+      lmExecBfm64(ws, a) == i64ShrS(a, c) &&
+      lmExtr64(a, a, (wrl >> 10u64) & 63u64) == i64Rotl(a, c) &&
+      lmExtr64(a, a, (wrr >> 10u64) & 63u64) == i64Rotr(a, c)
+  }
+  proof by bv
+
+// Conversions: wrap = `orr wd, wzr, wa` (W write zero-extends); extend_i32_u is the identity on
+// the zero-extended i32 representation; sign extensions are SBFM #0, #7/#15/#31.
+law jit_conversions_exact(x: U64, a: U32):
+  (x & 0xFFFF_FFFFu64) == i32WrapI64(x).toU64() &&
+    a.toU64() == i64ExtendI32U(a) &&
+    lmExecBfm64(jitEncBitfield(JO_SBFM, true, 0u64, 1u64, 0u64, 31u64), a.toU64()) == i64ExtendI32S(a) &&
+    lmExecBfm32(jitEncBitfield(JO_SBFM, false, 0u64, 1u64, 0u64, 7u64), a) == i32Extend8S(a) &&
+    lmExecBfm32(jitEncBitfield(JO_SBFM, false, 0u64, 1u64, 0u64, 15u64), a) == i32Extend16S(a) &&
+    lmExecBfm64(jitEncBitfield(JO_SBFM, true, 0u64, 1u64, 0u64, 7u64), x) == i64Extend8S(x) &&
+    lmExecBfm64(jitEncBitfield(JO_SBFM, true, 0u64, 1u64, 0u64, 15u64), x) == i64Extend16S(x) &&
+    lmExecBfm64(jitEncBitfield(JO_SBFM, true, 0u64, 1u64, 0u64, 31u64), x) == i64Extend32S(x)
+  proof by bv
+
+// ==== 6. Compare fusion ========================================================================
+
+// The condition chosen for each Wasm comparison holds after `cmp a, b` exactly when the
+// interpreter's comparison returns 1 (32-bit W compare for i32, X compare for i64).
+law jit_cmp32_condition_exact(k: U64, a: U32, b: U32):
+  k > 9u64 || lmCond(jitCondFor(0x46u64 +% k), lmSubs32(a, b)) == (lmCmp32(k, a, b) == 1u32)
+  proof by bv
+
+law jit_cmp64_condition_exact(k: U64, a: U64, b: U64):
+  k > 9u64 || lmCond(jitCondFor(0x51u64 +% k), lmSubs64(a, b)) == (lmCmp64(k, a, b) == 1u32)
+  proof by bv
+
+// Constant on the left: `cmp b, #a` with the swapped condition decides `a <op> b`.
+law jit_cond_swap_exact(k: U64, a: U64, b: U64, a32: U32, b32: U32):
+  k > 9u64 ||
+    (lmCond(jitSwapCond(jitCondFor(0x51u64 +% k)), lmSubs64(b, a)) == lmCond(jitCondFor(0x51u64 +% k), lmSubs64(a, b)) &&
+     lmCond(jitSwapCond(jitCondFor(0x46u64 +% k)), lmSubs32(b32, a32)) == lmCond(jitCondFor(0x46u64 +% k), lmSubs32(a32, b32)))
+  proof by bv
+
+law jit_cond_invert_exact(c: U64, f: U64):
+  c >= 14u64 || f >= 16u64 || lmCond(jitInvertCond(c), f) == !lmCond(c, f)
+  proof by bv
+
+// `cmp x, #v` decodes to exactly v; `cmn x, #-v` (used only when v is not encodable but -v is)
+// sets the very same NZCV as `cmp x, #v` (v is then neither 0 nor INT_MIN).
+law jit_cmp_imm_flags_exact(a: U64, v: U64, a32: U32, v32: U32):
+  {
+    val nv = 0u64 -% v
+    val nv32 = (0u64 -% v32.toU64()) & 0xFFFF_FFFFu64
+    val w64 = jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, 0u64, jitImmField(v), v >= 4096u64)
+    val n64 = jitEncAddSubImm(JO_ADDS_I, true, JR_ZR, 0u64, jitImmField(nv), nv >= 4096u64)
+    val n32 = jitEncAddSubImm(JO_ADDS_I, false, JR_ZR, 0u64, jitImmField(nv32), nv32 >= 4096u64)
+    (!jitImm12Ok(v) || lmSubs64(a, lmAddSubImm(w64)) == lmSubs64(a, v)) &&
+      (jitImm12Ok(v) || !jitImm12Ok(nv) || lmAdds64(a, lmAddSubImm(n64)) == lmSubs64(a, v)) &&
+      (jitImm12Ok(v32.toU64()) || !jitImm12Ok(nv32) || lmAdds32(a32, lmAddSubImm(n32).truncU32()) == lmSubs32(a32, v32))
+  }
+  proof by bv
+
+// cset: `csinc wd, wzr, wzr, invert(c)` yields 1 when c holds and 0 otherwise.
+law jit_cset_exact(c: U64, f: U64):
+  c >= 14u64 || f >= 16u64 || {
+    val w = jitEncCsel(JO_CSINC, false, 0u64, JR_ZR, JR_ZR, jitInvertCond(c))
+    val r = if (lmCond((w >> 12u64) & 15u64, f)) { 0u64 } else { 0u64 +% 1u64 }
+    r == (if (lmCond(c, f)) { 1u64 } else { 0u64 }) && lmRn(w) == JR_ZR && lmRm(w) == JR_ZR
+  }
+  proof by bv
+
+// eqz fused into br_if (cbz) / if (cbnz): branch taken exactly when Wasm would branch.
+law jit_eqz_branch_exact(ifJz: Bool, is64: Bool, x: U64, t: U64):
+  t >= 32u64 || {
+    val w = jitEncCbz(ifJz, is64, t)
+    val v = if (is64) { x } else { x & 0xFFFF_FFFFu64 }
+    val eqz = if (is64) { i64Eqz(v) } else { i32Eqz(v.truncU32()) }
+    lmCbzTaken(w, x) == (if (ifJz) { eqz == 0u32 } else { eqz == 1u32 })
+  }
+  proof by bv
+
+// compare fused into br_if (b.c) / if (b.!c) / select (csel c): exact Wasm semantics.
+law jit_cmp_branch_select_exact(k: U64, ifJz: Bool, a: U32, b: U32, v1: U64, v2: U64):
+  k > 9u64 || {
+    val c = jitCondFor(0x46u64 +% k)
+    val wb = jitEncBcond(if (ifJz) { jitInvertCond(c) } else { c })
+    val taken = lmCond(wb & 15u64, lmSubs32(a, b))
+    val ws = jitEncCsel(JO_CSEL, true, 0u64, 1u64, 2u64, c)
+    val sel = if (lmCond((ws >> 12u64) & 15u64, lmSubs32(a, b))) { v1 } else { v2 }
+    val r = lmCmp32(k, a, b)
+    taken == (if (ifJz) { r == 0u32 } else { r == 1u32 }) && sel == (if (r != 0u32) { v1 } else { v2 })
+  }
+  proof by bv
+
+// select on an i32 condition: `cmp wc, #0 ; csel xd, x1, x2, ne`.
+law jit_select_exact(cnd: U32, v1: U64, v2: U64):
+  {
+    val wc = jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, 0u64, 0u64, false)
+    val ws = jitEncCsel(JO_CSEL, true, 0u64, 1u64, 2u64, JC_NE)
+    val r = if (lmCond((ws >> 12u64) & 15u64, lmSubs32(cnd, lmAddSubImm(wc).truncU32()))) { v1 } else { v2 }
+    r == (if (cnd != 0u32) { v1 } else { v2 }) && lmSf(ws) && !lmSf(wc)
+  }
+  proof by bv
