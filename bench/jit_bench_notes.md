@@ -29,6 +29,6 @@
     and wasmtime both pay for stack-exhaustion checks.
   - *crc32:* clang also fully unrolls the 8-step bit loop and hoists the bounds check out of the byte
     loop.
-- **Machine load.** Other work was running on this machine; its load average at the start and end of
+- **Machine load.** The machine is shared with other work; the load average at the start and end of
   the run is printed above. The statistic is the minimum over launches of each launch's median, which
   removes most interference, and the spread table shows how much remained.

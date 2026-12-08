@@ -32,6 +32,12 @@ ADV_GROUPS = {
     "control": "br_table with out-of-range indices (0x7FFFFFFF, 0x80000000, 2^32-1 -> default), nested blocks, unreachable, if/else, select",
     "calls": "call_indirect OOB / null / signature traps, call-stack and value-stack exhaustion, interpreter fallback",
     "upper_bits": "i32 arguments with garbage upper bits, multi-value results, deep operand stacks, many locals, globals",
+    "leafregs": "leaf functions with locals in the free operand registers x_k: every params / results / operand-depth bound, "
+                "the deepest operand register written, early returns",
+    "ifconv": "if/else turned into csel and the shapes that must not be (an arm trapping only when taken, run with the other "
+              "arm), single / two locals, fused compares, frame-slot operands, memory-homed locals, joins",
+    "notfuse": "x ^ -1 as mvn and and-not as bic: both widths and operand orders, all-ones look-alikes, fused local.set / tee "
+               "over a pending read, frame slots, memory-homed locals, if-converted arms, joins",
 }
 
 
@@ -345,7 +351,7 @@ def receipts():
         sys.path.insert(0, os.path.join(ROOT, "bench"))
         import bench_jit  # noqa: E402
         w(f"`python3 bench/bench_jit.py` — {bench['cpu']}, {bench['os']}; {bench['cc']}. Load average "
-          f"{bench['load1_start']} → {bench['load1_end']} (other work was running on the machine).")
+          f"(1 minute) {bench['load1_start']} → {bench['load1_end']} at the start and end of the run.")
         w("")
         w(f"Method: one instance per engine, state kept across calls. Each engine process is launched {bench['launches']} times")
         w(f"per workload, interleaved; inside a launch the C harnesses warm up for {bench['warmup_ms']} ms (wasmtime: one warm-up call")
