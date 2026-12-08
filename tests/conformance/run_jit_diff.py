@@ -82,18 +82,23 @@ def run_batch(jit_test, wasm_path, calls, require_native):
 class Tally:
     def __init__(self):
         self.suites = {}
+        self.groups = {}
         self.failures = []
 
-    def add(self, suite, results):
-        s = self.suites.setdefault(suite, {"calls": 0, "agree": 0, "native": 0, "traps": 0, "skipped": 0, "status": {}})
+    def add(self, suite, results, group=None):
+        new = lambda: {"calls": 0, "agree": 0, "native": 0, "traps": 0, "skipped": 0, "status": {}}
+        tallies = [self.suites.setdefault(suite, new())]
+        if group:
+            tallies.append(self.groups.setdefault(f"{suite}/{group}", new()))
         for e, args, expect, ok, kv, line in results:
             st = kv.get("status", "?")
-            s["status"][st] = s["status"].get(st, 0) + 1
-            s["calls"] += 1
-            s["agree"] += 1 if ok else 0
-            s["native"] += 1 if kv.get("native") == "1" else 0
-            s["traps"] += 1 if kv.get("status", "0") not in ("0",) and "stage" not in kv else 0
-            s["skipped"] += 1 if "skip" in kv else 0
+            for s in tallies:
+                s["status"][st] = s["status"].get(st, 0) + 1
+                s["calls"] += 1
+                s["agree"] += 1 if ok else 0
+                s["native"] += 1 if kv.get("native") == "1" else 0
+                s["traps"] += 1 if kv.get("status", "0") not in ("0",) and "stage" not in kv else 0
+                s["skipped"] += 1 if "skip" in kv else 0
             if not ok:
                 self.failures.append((suite, e, args, expect, line))
 
@@ -410,13 +415,66 @@ def adv_upper_bits():
     return wat, calls
 
 
+def adv_leafregs():
+    """Leaf functions whose locals outnumber x8..x14: locals also live in the operand registers
+    x_k above max(maxDepth, nParams, nResults) and in callee-saved x19..x23. Every combination of
+    parameter count, result count (multi-value) and operand-stack depth moves that boundary; each
+    function mixes all of its locals into every result, rotates them through a loop (like a hash
+    round), branches with values, and returns from inside a block, so any clobbered or
+    mis-assigned home changes a result."""
+    fs, calls = [], []
+    for np_ in (0, 1, 3, 6, 8):
+        for nr in (1, 2, 4):
+            for depth in (1, 3, 5, 7, 9):
+                nl = 18
+                name = f"leaf_p{np_}_r{nr}_d{depth}"
+                params = " ".join(["i32"] * np_)
+                ty = (f"(param {params}) " if np_ else "") + "(result " + " ".join(["i32"] * nr) + ")"
+                locs = "(local " + " ".join(["i32"] * nl) + ")"
+                L = lambda k: np_ + k  # noqa: E731
+                body = []
+                for k in range(nl):
+                    src = f"(local.get {k % np_})" if np_ else "(i32.const 7)"
+                    body.append(f"(local.set {L(k)} (i32.add {src} (i32.const {k * 0x9E3779B1 & 0xFFFFFFFF})))")
+                # an expression of operand-stack depth `depth` (right-nested adds) whose innermost
+                # operand is a unary op: it writes x_{maxDepth-1} (pushes alone are lazy and write no
+                # register), while every local is live
+                un = ("i32.clz", "i32.popcnt", "i32.eqz", "i32.extend8_s", "i32.ctz")[depth % 5]
+                expr = f"({un} (local.get {L(depth % nl)}))"
+                for k in range(depth - 1):
+                    expr = f"(i32.add (i32.mul (local.get {L(k)}) (i32.const {2 * k + 3})) {expr})"
+                rot = " ".join(f"(local.set {L(k)} (local.get {L(k + 1)}))" for k in range(nl - 1))
+                body.append(f"""(block $out (loop $top
+                  (br_if $out (i32.ge_u (local.get {L(nl - 1)}) (i32.const 0x7FFFFFFF)))
+                  (local.set {L(0)} (i32.xor (local.get {L(0)}) {expr}))
+                  (local.set {L(nl - 1)} (i32.rotl (local.get {L(0)}) (i32.const 5)))
+                  {rot}
+                  (local.set {L(2)} (i32.add (local.get {L(2)}) (i32.const 1)))
+                  (br_if $top (i32.and (local.get {L(2)}) (i32.const 7)))))""")
+                mix = "(i32.const 0)"
+                for k in range(nl):
+                    mix = f"(i32.add (i32.rotl {mix} (i32.const 3)) (local.get {L(k)}))"
+                outs = []
+                for r in range(nr):
+                    outs.append(f"(i32.xor {mix} (i32.const {r + 1}))" if r == 0 else f"(i32.add (local.get {L(r)}) (local.get {L(nl - 1 - r)}))")
+                vals = " ".join(outs)
+                # return early (from inside a block) when the first param is odd
+                early = f"(if (i32.and (local.get 0) (i32.const 1)) (then (return {vals})))" if np_ else ""
+                fs.append(f'(func (export "{name}") {ty} {locs} {" ".join(body)} {early} {vals})')
+                argsets = [[0] * np_, [(0x9E3779B9 * (j + 1) + 17 * depth) & M32 for j in range(np_)],
+                           [(M32 - j) for j in range(np_)], [(j * 3 + 1) for j in range(np_)]]
+                calls += [(name, a, None) for a in argsets]
+    wat = "(module\n" + "\n".join(fs) + ")"
+    return wat, calls
+
+
 def suite_adversarial(td, jit_test, tally):
     for name, fn, native in (("memory", adv_memory, True), ("bigmem", adv_bigmem, True), ("div", adv_div, True),
                              ("control", adv_control, True), ("calls", adv_calls, False),
-                             ("upper_bits", adv_upper_bits, False)):
+                             ("upper_bits", adv_upper_bits, False), ("leafregs", adv_leafregs, True)):
         wat, calls = fn()
         p = wat2wasm(wat, td, f"adv_{name}")
-        tally.add("adversarial", run_batch(jit_test, p, calls, require_native=native))
+        tally.add("adversarial", run_batch(jit_test, p, calls, require_native=native), group=name)
 
 
 # --------------------------------------------------------------------------------------------
@@ -725,7 +783,7 @@ def main():
         print(f"  [DISAGREE] {f[0]} {f[1]} {f[2]} expect={f[3]}\n      {f[4]}")
     if args.json:
         with open(args.json, "w") as f:
-            json.dump({"suites": tally.suites, "total": total, "agree": agree,
+            json.dump({"suites": tally.suites, "groups": tally.groups, "total": total, "agree": agree,
                        "failures": [list(map(str, x)) for x in tally.failures]}, f, indent=1)
     sys.exit(0 if total == agree and total > 0 else 1)
 

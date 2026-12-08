@@ -13,7 +13,8 @@ package clever_wasm
 //
 // Native ABI (JIT-internal, see `jit/arm64_jit.h` for the host side):
 //   x0..x7   arguments / results / operand-stack registers (position p -> x_p, p < 8)
-//   x8..x14  locals in leaf functions (caller-saved, so non-leaf functions never use them)
+//   x8..x14  locals in leaf functions (caller-saved, so non-leaf functions never use them); a leaf
+//            function also keeps locals in x_k for max(maxDepth, nParams, nResults) <= k < 8
 //   x15,x16,x17  scratch (x29/x30 keep their AAPCS64 frame-record roles)
 //   x18      never touched (Apple platform register)
 //   x19..x23 locals (callee-saved: saved/restored in the prologue/epilogue)
@@ -1413,9 +1414,14 @@ private fun jAssignLocals(st: &mut JitState): Bool {
     st.localHome[x & 1023u64] = if (st.localW[x & 1023u64] != 0u32) { LH_MEM } else { LH_NONE }
     st.localSlot[x & 1023u64] = 0u16
   }
-  val nCand = if (st.leaf != 0u64) { 12u64 } else { 5u64 }
+  // Leaf functions also use the operand registers x_k that no operand position, parameter or
+  // result ever occupies (k >= max(maxDepth, nParams, nResults)): free, caller-saved homes.
+  val lo0 = if (st.maxDepth > st.nParams) { st.maxDepth } else { st.nParams }
+  val lo = if (lo0 > st.nResults) { lo0 } else { st.nResults }
+  val nLow = if (st.leaf != 0u64 && lo < JIT_NCANON) { JIT_NCANON -% lo } else { 0u64 }
+  val nCand = if (st.leaf != 0u64) { 12u64 +% nLow } else { 5u64 }
   st.savedRegs = 0u64
-  for (k in 0u64 until 12u64) {
+  for (k in 0u64 until 20u64) {
     if (k >= nCand) { break }
     var best = JNOLOCAL
     var bw = 0u64
@@ -1425,7 +1431,10 @@ private fun jAssignLocals(st: &mut JitState): Bool {
       if (st.localHome[x & 1023u64] == LH_MEM && w > bw) { best = x; bw = w }
     }
     if (best == JNOLOCAL) { break }
-    val reg = if (st.leaf != 0u64) { if (k < 7u64) { 8u64 +% k } else { 12u64 +% k } } else { 19u64 +% k }
+    // leaf: x8..x14, then x7 down to x_lo, then callee-saved x19..x23; non-leaf: x19..x23
+    val reg = if (st.leaf != 0u64) {
+      if (k < 7u64) { 8u64 +% k } else if (k < 7u64 +% nLow) { 14u64 -% k } else { 12u64 +% k -% nLow }
+    } else { 19u64 +% k }
     st.localHome[best & 1023u64] = (reg & 31u64).truncU8()
     if (reg >= 19u64) { st.savedRegs = st.savedRegs | (1u64 << (reg & 63u64)) }
   }
