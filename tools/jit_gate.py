@@ -292,6 +292,21 @@ def receipts():
         w(line)
     w("```")
     w("")
+    # The prover's own last line says whether Lean ran or every key came from the certificate cache;
+    # tools/build_jit.sh proves from an empty cache (out/gate/prove-cache).
+    prover = []
+    for base in ("jit_laws", "laws"):
+        lp = os.path.join(ROOT, "out", "proofs", f"{base}.prove.log")
+        if os.path.exists(lp):
+            prover += [f"{base}.clvr: {l.strip()}" for l in open(lp) if re.match(r"^\d+ laws;", l)]
+    if prover:
+        w("Certificate cache: this gate starts from an empty one (`out/gate/prove-cache`). The prover reports:")
+        w("")
+        w("```")
+        for line in prover:
+            w(line)
+        w("```")
+        w("")
     kinds, axioms = proof_kinds(os.path.join(ROOT, "out", "proofs", "jit_laws.prove.log"))
     _, base_axioms = proof_kinds(os.path.join(ROOT, "out", "proofs", "laws.prove.log"))
     axioms |= base_axioms

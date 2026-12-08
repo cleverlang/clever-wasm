@@ -2,7 +2,8 @@
 # Prove the ARM64 JIT laws (src/jit_laws.clvr) and the interpreter laws (src/laws.clvr), and check
 # that no law is vacuous.
 #
-#   tools/prove_jit_laws.sh            prove both files (certificates cached in out/prove-cache)
+#   tools/prove_jit_laws.sh            prove both files (certificates cached in $PROVE_CACHE,
+#                                      default out/prove-cache; tools/build_jit.sh starts empty)
 #   tools/prove_jit_laws.sh --jit-only only src/jit_laws.clvr
 #
 # Every `proof by bv` law is bit-blasted, refuted by CaDiCaL and its LRAT certificate re-checked
@@ -24,7 +25,7 @@ export CLEVER_BIN CLEVER_TV CLEVER_PROOF_AUDIT
 export PATH="$HOME/.elan/bin:$PATH"
 
 OUT="$ROOT/out/proofs"
-CACHE="$ROOT/out/prove-cache"
+CACHE="${PROVE_CACHE:-$ROOT/out/prove-cache}"
 mkdir -p "$OUT" "$CACHE"
 
 files=(src/jit_laws.clvr src/laws.clvr)

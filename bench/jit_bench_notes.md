@@ -17,8 +17,8 @@
   - Every function entry checks the verified interpreter's exact limits: 256 call frames and 4096
     value-stack words (`cmp x24` / `cmp x25`). Each call moves both counters with an `add`/`sub` pair, so
     the JIT traps exactly where the interpreter does, which the differential suite checks.
-  - wasmtime compares `sp` against a stack limit in the prologue: 5 instructions in fib, and none in
-    the leaf functions of these benchmarks.
+  - wasmtime compares `sp` against a stack limit (5 instructions) in the prologues of fib, sha256 and
+    both quicksort functions, and not in sieve, crc32, memscan or bsearch.
 - **Rewrites wasmtime does not make.** Pure if/else arms become `csel` (`src/jit_laws.clvr` §7):
   - crc32's data-dependent branch and bsearch's lo/hi update become branchless, as they are in
     clang's code (`tst`+`csel`, and `csel`/`csinc`).

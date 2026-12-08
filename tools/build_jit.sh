@@ -11,7 +11,8 @@
 #   2. 0 trap sites (`clever checks`, and per source file through `clever trust`), 0 `unsafe` and
 #      0 heap constructs in the JIT sources, every export @noabort(strict), no trap / abort / exit /
 #      allocator call in the generated C
-#   3. 100% of src/jit_laws.clvr and src/laws.clvr proven, none failed, none vacuous
+#   3. 100% of src/jit_laws.clvr and src/laws.clvr proven from an empty certificate cache (every
+#      SAT refutation, LRAT check and Lean proof redone), none failed, none vacuous
 #   4. 0 disagreements between the JIT and the verified interpreter: the 64 conformance cases,
 #      the adversarial trap cases, the operator matrix and the fuzz suite
 #   5. the 7 benchmark workloads return identical results in the JIT, the interpreter, AOT-C,
@@ -62,7 +63,7 @@ python3 tools/jit_gate.py safety | tee "$G/safety.log" || fail "safety" "$G/safe
 [[ ${PIPESTATUS[0]} -eq 0 ]] || fail "safety" "$G/safety.log"
 
 echo "== 3/6 proofs (src/jit_laws.clvr, src/laws.clvr)"
-tools/prove_jit_laws.sh | tee "$G/proofs.log"
+PROVE_CACHE="$G/prove-cache" tools/prove_jit_laws.sh | tee "$G/proofs.log"
 [[ ${PIPESTATUS[0]} -eq 0 ]] || fail "proofs" "$G/proofs.log"
 if grep -l 'sorryAx' out/proofs/*.prove.log >/dev/null 2>&1; then fail "a Lean proof depends on sorryAx" "out/proofs"; fi
 
