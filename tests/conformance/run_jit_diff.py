@@ -601,11 +601,105 @@ def adv_ifconv():
     return wat, calls
 
 
+def adv_notfuse():
+    """x ^ -1 is mvn; g & (x ^ -1) and (x ^ -1) & g are one bic. Both widths, the all-ones constant
+    on either side, look-alikes that must not trigger (an i64 xor with 0xFFFFFFFF, -2, 0x7FFFFFFF),
+    g a local / constant / computed value / the local being written (fused local.set / tee, with a
+    pending lazy read of it below), operand positions >= 8 (frame slots), memory-homed locals
+    (non-leaf), inside if-converted arms, and an `and` or a local.get after the xor that is a join."""
+    fs, calls = [], []
+    V = {"i32": [0, 1, M32, 0x80000000, 0x7FFFFFFF, 0x12345678, 0xDEADBEEF, 0xF0F0F0F0],
+         "i64": [0, 1, M64, 1 << 63, 0xFFFFFFFF, 0xFFFFFFFF00000000, 0x123456789ABCDEF0, 0xDEADBEEFCAFEBABE]}
+    for T in ("i32", "i64"):
+        o = f"({T}.const -1)"
+
+        def L(n):
+            return f"(local.get ${n})"
+
+        def X(a, b):
+            return f"({T}.xor {a} {b})"
+
+        def A(a, b):
+            return f"({T}.and {a} {b})"
+
+        def C(v):
+            return f"({T}.const {v})"
+
+        def ite(c, t, e):
+            return f"(if {c} (then {t}) (else {e}))"
+
+        def deep(core):  # nine computed operands below the core: its operands sit in frame slots
+            e = core
+            for k in range(9):
+                e = f"({T}.add ({T}.mul {L('b')} {C(k + 3)}) {e})"
+            return e
+        cond = L("a") if T == "i32" else f"(i64.ne {L('a')} (i64.const 0))"
+        nx = X(L("a"), o)
+        init = "(local.set $x (local.get $b)) (local.set $y (local.get $c)) "
+        xy = f"({T}.add ({T}.mul {L('x')} {C(3)}) {L('y')})"
+        allones = "0xFFFFFFFF" if T == "i32" else "0xFFFFFFFFFFFFFFFF"
+        bodies = {
+            "mvn_r": nx,
+            "mvn_l": X(o, L("a")),
+            "mvn_hex": X(L("a"), C(allones)),
+            "not_m2": X(L("a"), C(-2)),
+            "not_7f": X(L("a"), C(0x7FFFFFFF)),
+            "not_lo32": X(L("a"), C("0xFFFFFFFF")),
+            "not_lo32_and": A(X(L("a"), C("0xFFFFFFFF")), L("b")),
+            "bic1_r": A(L("b"), nx),
+            "bic1_l": A(L("b"), X(o, L("a"))),
+            "bic2_r": A(nx, L("b")),
+            "bic2_l": A(X(o, L("a")), L("b")),
+            "bic2_c": A(nx, C(0x0F0F0F0F)),
+            "bic2_cbig": A(nx, C(-0x0F0F0F10 if T == "i32" else 0x123456789ABCDEF0)),
+            "bic_self": A(L("a"), nx),
+            "bic1_expr": A(f"({T}.add {L('b')} {L('c')})", X(f"({T}.mul {L('a')} {L('c')})", o)),
+            "bic2_expr": A(X(f"({T}.mul {L('a')} {L('c')})", o), L("b")),
+            "near_miss": f"({T}.add {nx} {A(L('b'), L('c'))})",
+            "set_g": f"(local.set $b {A(nx, L('b'))}) ({T}.add {L('b')} {L('a')})",
+            "set_x": f"(local.set $a {A(L('b'), nx)}) ({T}.add {L('b')} {L('a')})",
+            "set_mvn": f"(local.set $c {X(L('c'), o)}) ({T}.add {L('c')} {L('a')})",
+            "tee_pend2": f"({T}.xor ({T}.sub {L('b')} (local.tee $b {A(nx, L('c'))})) ({T}.mul {L('b')} {C(3)}))",
+            "tee_pend1": f"({T}.xor ({T}.sub {L('b')} (local.tee $b {A(L('c'), nx)})) ({T}.mul {L('b')} {C(3)}))",
+            "tee_pendm": f"({T}.xor ({T}.sub {L('b')} (local.tee $b {X(L('b'), o)})) ({T}.mul {L('b')} {C(3)}))",
+            "deep1": deep(A(f"({T}.mul {L('a')} {L('c')})", X(f"({T}.mul {L('a')} {L('b')})", o))),
+            "deep2": deep(A(X(f"({T}.mul {L('a')} {L('b')})", o), L("c"))),
+            "deepm": deep(X(f"({T}.mul {L('a')} {L('b')})", o)),
+            "arm_bic2": init + ite(cond, f"(local.set $x {A(X(L('b'), o), L('c'))})", f"(local.set $x {X(L('c'), o)})") + xy,
+            "arm_bic1": init + ite(cond, f"(local.set $x {A(L('c'), X(L('b'), o))})", f"(local.set $x {A(L('b'), X(o, L('c')))})") + xy,
+            "arm_two": init + ite(cond, f"(local.set $x {A(X(L('b'), o), L('y'))})", f"(local.set $y {A(L('x'), X(L('a'), o))})") + xy,
+            "arm_mvn": init + ite(cond, f"(local.set $x {X(L('b'), o)})", f"(local.set $x {L('c')})") + xy,
+            "join_and": A(L("c"), f"(block (result {T}) (drop (br_if 0 {C(9)} {cond})) {X(L('b'), o)})"),
+            "join_get": A(f"(block (result {T}) (drop (br_if 0 {C(9)} {cond})) {X(L('b'), o)})", L("c")),
+            "mem_home": (" ".join(f"(local.set $m{k} ({T}.add {L('b')} {C(k)}))" for k in range(8)) +
+                         f" (local.set $x {C(0)}) (block $d (loop $l (br_if $d ({T}.ge_u {L('x')} {C(3)})) " +
+                         " ".join(f"(local.set $m{k} ({T}.add {L(f'm{k}')} {L(f'm{(k + 1) % 5}')}))" for k in range(5)) +
+                         f" (local.set $x ({T}.add {L('x')} {C(1)})) (br $l)))" +
+                         f" (local.set $m5 {A(X(L('m7'), o), L('m6'))}) (local.set $m6 {A(L('m5'), X(L('m6'), o))})" +
+                         f" (local.set $m7 {X(L('m7'), o)}) (drop (call $leaf (i32.const 1)))" +
+                         "".join(f" ({T}.add {L(f'm{k}')}" for k in range(8)) + f" {L('c')}" + ")" * 8),
+        }
+        sig = f"(param $a {T}) (param $b {T}) (param $c {T}) (result i64)"
+        loc = f"(local $x {T}) (local $y {T}) " + " ".join(f"(local $m{k} {T})" for k in range(8))
+        v = V[T]
+        vecs = [[v[i], v[(i + 3) % 8], v[(i + 5) % 8]] for i in range(8)] + [[0, v[2], v[2]], [v[2], 0, v[2]], [v[2], v[2], 0],
+                                                                             [v[6], v[7], v[5]]]
+        for name, body in bodies.items():
+            r = body if T == "i64" else f"(i64.extend_i32_u {body})"
+            if T == "i32" and body.startswith("(local.set") or body.startswith(init):
+                r = (f"(i64.extend_i32_u (block (result i32) {body}))" if T == "i32" else f"(block (result i64) {body})")
+            fs.append(f'(func (export "{T}_{name}") {sig} {loc} {r})')
+            calls += [(f"{T}_{name}", vv, None) for vv in vecs]
+    wat = ("(module (memory 1)\n"
+           '(func $leaf (param i32) (result i32) (i32.add (local.get 0) (i32.const 1)))\n' + "\n".join(fs) + ")")
+    return wat, calls
+
+
 def suite_adversarial(td, jit_test, tally):
     for name, fn, native in (("memory", adv_memory, True), ("bigmem", adv_bigmem, True), ("div", adv_div, True),
                              ("control", adv_control, True), ("calls", adv_calls, False),
                              ("upper_bits", adv_upper_bits, False), ("leafregs", adv_leafregs, True),
-                             ("ifconv", adv_ifconv, True)):
+                             ("ifconv", adv_ifconv, True), ("notfuse", adv_notfuse, True)):
         wat, calls = fn()
         p = wat2wasm(wat, td, f"adv_{name}")
         tally.add("adversarial", run_batch(jit_test, p, calls, require_native=native), group=name)

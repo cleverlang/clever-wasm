@@ -126,6 +126,8 @@ const JO_SUBS_R: U64 = 0x6B00_0000u64
 const JO_AND_R: U64 = 0x0A00_0000u64
 const JO_ORR_R: U64 = 0x2A00_0000u64
 const JO_EOR_R: U64 = 0x4A00_0000u64
+const JO_BIC_R: U64 = 0x0A20_0000u64   // Rn AND NOT Rm
+const JO_ORN_R: U64 = 0x2A20_0000u64   // Rn OR NOT Rm (mvn d, m = orn d, zr, m)
 const JO_ADD_I: U64 = 0x1100_0000u64
 const JO_ADDS_I: U64 = 0x3100_0000u64
 const JO_SUB_I: U64 = 0x5100_0000u64
@@ -942,20 +944,23 @@ private fun jIfConvPlan(work: &Slice<U32>, vmBuf: &Slice<U64>, st: &JitState, f:
 private fun jEmitArm(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState,
                      start: U64, end: U64) {
   st.fuseLimit = end
+  var j = start
   for (k in 0u64 until JIT_ARM_MAX) {
-    val j = start +% k
     if (j >= end || st.fnFailed != 0u64) { break }
     val pc = st.codeStart +% j
     val op = jInsnW0(vmBuf, pc) & 0xFFu64
+    var used = 0u64
     if (op == 0x20u64) {
       jPush(st, K_LOCAL, jInsnW1(vmBuf, pc))
     } else if (op == 0x41u64 || op == 0x42u64) {
       jPush(st, K_CONST, jInsnW1(vmBuf, pc))
     } else if (jArmOpClass(op, 0x41u64) == 3u64) {
-      val used = jEmitBinop(code, work, vmBuf, st, j, op)
+      used = jEmitBinop(code, work, vmBuf, st, j, op)
     } else {
-      val used = jEmitUnary(code, work, vmBuf, st, j, op)
+      used = jEmitUnary(code, work, vmBuf, st, j, op)
     }
+    // a fused instruction (bic: the xor's following `and`) stays inside the arm (fuseLimit)
+    j = j +% 1u64 +% used
   }
   st.fuseLimit = 0u64
 }
@@ -1060,12 +1065,77 @@ private fun jEmitCompare(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &S
 }
 
 // i32/i64 arithmetic, bitwise, shifts, rotates, and guarded division.
+// `x ^ -1` (all ones of the operation's width, on either side) is `mvn d, x` (orn d, zr, x). Followed
+// by the same-width `and` -- directly (`g` below: g & ~x) or after a local.get / const `g` (~x & g) --
+// the pair is one `bic d, g, x`. Returns the instructions consumed after `i`, or JIT_NOT_NONE when
+// instruction `i` is not an xor with all ones.
+const JIT_NOT_NONE: U64 = 0xFFu64
+
+// The constant `v` (an i32 constant by its low 32 bits) is all ones at the operation's width.
+inline fun jitAllOnes(v: U64, is64: Bool): Bool {
+  val mask = if (is64) { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0xFFFF_FFFFu64 }
+  (v & mask) == mask
+}
+
+private fun jEmitNot(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState,
+                     i: U64, is64: Bool): U64 {
+  val pa = st.depth -% 2u64
+  val pb = pa +% 1u64
+  val kb = st.vk[pb & 255u64] == K_CONST && jitAllOnes(st.vv[pb & 255u64], is64)
+  val ka = st.vk[pa & 255u64] == K_CONST && jitAllOnes(st.vv[pa & 255u64], is64)
+  if (!kb && !ka) { return JIT_NOT_NONE }
+  val px = if (kb) { pa } else { pb }
+  val pc = if (kb) { pb } else { pa }
+  val andOp = if (is64) { 0x83u64 } else { 0x71u64 }
+  val constOp = if (is64) { 0x42u64 } else { 0x41u64 }
+  val n1 = jPeekNext(work, vmBuf, st, i)
+  if (n1 == andOp && pa >= 1u64) {
+    // g, (x ^ -1), and  ->  bic d, g, x  at pa - 1
+    val pg = pa -% 1u64
+    val (fuse, tee) = jFuseTarget(work, vmBuf, st, i +% 1u64)
+    if (fuse != JNOLOCAL) { jFlushLocal(code, st, fuse, pg) }
+    val rg = jSrc(code, st, pg, JR_S0)
+    val rx = jSrc(code, st, px, JR_S1)
+    val d = jDst(st, pg, fuse)
+    jEmit(code, st, jitEncRRR(JO_BIC_R, is64, d, rg, rx, 0u64, 0u64))
+    jFinish(code, st, pg, d, fuse, tee)
+    if (fuse != JNOLOCAL) { return 2u64 }
+    return 1u64
+  }
+  if ((n1 == 0x20u64 || n1 == constOp) && jPeekNext(work, vmBuf, st, i +% 1u64) == andOp) {
+    // (x ^ -1), g, and  ->  bic d, g, x  at pa; g takes the all-ones constant's entry
+    val (fuse, tee) = jFuseTarget(work, vmBuf, st, i +% 2u64)
+    if (fuse != JNOLOCAL) { jFlushLocal(code, st, fuse, pa) }
+    st.vk[pc & 255u64] = if (n1 == 0x20u64) { K_LOCAL } else { K_CONST }
+    st.vv[pc & 255u64] = jInsnW1(vmBuf, st.codeStart +% i +% 1u64)
+    val rx = jSrc(code, st, px, JR_S0)
+    val rg = jSrc(code, st, pc, JR_S1)
+    val d = jDst(st, pa, fuse)
+    jEmit(code, st, jitEncRRR(JO_BIC_R, is64, d, rg, rx, 0u64, 0u64))
+    jFinish(code, st, pa, d, fuse, tee)
+    if (fuse != JNOLOCAL) { return 3u64 }
+    return 2u64
+  }
+  val (fuse, tee) = jFuseTarget(work, vmBuf, st, i)
+  if (fuse != JNOLOCAL) { jFlushLocal(code, st, fuse, pa) }
+  val rx = jSrc(code, st, px, JR_S0)
+  val d = jDst(st, pa, fuse)
+  jEmit(code, st, jitEncRRR(JO_ORN_R, is64, d, JR_ZR, rx, 0u64, 0u64))
+  jFinish(code, st, pa, d, fuse, tee)
+  if (fuse != JNOLOCAL) { return 1u64 }
+  0u64
+}
+
 private fun jEmitBinop(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState,
                        i: U64, op: U64): U64 {
   val is64 = op >= 0x7Cu64
   val k = if (is64) { op -% 0x7Cu64 } else { op -% 0x6Au64 }
   val mask = if (is64) { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0xFFFF_FFFFu64 }
   val size = if (is64) { 64u64 } else { 32u64 }
+  if (k == 9u64) {
+    val used = jEmitNot(code, work, vmBuf, st, i, is64)
+    if (used != JIT_NOT_NONE) { return used }
+  }
   val pa = st.depth -% 2u64
   val pb = pa +% 1u64
   val (fuse, tee) = jFuseTarget(work, vmBuf, st, i)

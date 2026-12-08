@@ -337,6 +337,23 @@ inline fun lmPatchOk(word: U64, delta: U64, cls: U64, bits: U64, keepMask: U64):
     (!ok || (jitBranchClass(pw) == cls && jitBranchDisp(pw) == delta && (pw & keepMask) == (word & keepMask)))
 }
 
+// Logical (shifted register), Arm ARM C6.2: opc = w<30:29>, N = w<21>, shift = w<23:22>, imm6 = w<15:10>.
+// operand2 = ShiftReg(Rm, shift, imm6), inverted when N = 1; AND/ANDS, ORR, EOR by opc; a 32-bit
+// operation (sf = 0) uses the low 32 bits and zero-extends its result. `n` / `m` are the 64-bit
+// register contents (Rn = 31 reads zero in this class: pass 0).
+inline fun lmExecLogical(w: U64, n: U64, m: U64): U64 {
+  val sz = if (lmSf(w)) { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0xFFFF_FFFFu64 }
+  val op2 = if (((w >> 21u64) & 1u64) == 1u64) { m ^ 0xFFFF_FFFF_FFFF_FFFFu64 } else { m }
+  val opc = (w >> 29u64) & 3u64
+  val r = if (opc == 1u64) { n | op2 } else if (opc == 2u64) { n ^ op2 } else { n & op2 }
+  r & sz
+}
+
+// The word is a logical shifted-register instruction with no shift (LSL #0).
+inline fun lmLogicalNoShift(w: U64): Bool =
+  (w & 0x1F00_0000u64) == 0x0A00_0000u64 && ((w >> 22u64) & 3u64) == 0u64 && ((w >> 10u64) & 63u64) == 0u64 &&
+    w <= 0xFFFF_FFFFu64
+
 // ==== 0. The condition model =====================================================================
 
 law lm_cond_table_is_condition_holds(cond: U64, f: U64):
@@ -1261,4 +1278,47 @@ law jit_ifconv_eqz_exact(a: U32, a64: U64, tv: U64, ev: U64):
     (if (lmCond((w >> 12u64) & 15u64, lmSubs32(a, 0u32))) { tv } else { ev }) == (if (i32Eqz(a) == 1u32) { tv } else { ev }) &&
       (if (lmCond((w >> 12u64) & 15u64, lmSubs64(a64, 0u64))) { tv } else { ev }) == (if (i64Eqz(a64) == 1u32) { tv } else { ev })
   }
+  proof by bv
+
+// ==== 8. NOT fusion (mvn / bic) ==================================================================
+//
+// `x ^ -1` (all ones of the operation's width) is emitted as `mvn d, x` (orn d, zr, x), and
+// `g & (x ^ -1)` / `(x ^ -1) & g` as one `bic d, g, x`.
+
+law jit_enc_logical_not_reg(is64: Bool, d: U64, n: U64, m: U64, sh: U64, amt: U64):
+  {
+    val w = if (is64) { 63u64 } else { 31u64 }
+    lmRRROk(JO_BIC_R, 0x0A20_0000u64, is64, d & 31u64, n & 31u64, m & 31u64, sh & 3u64, amt & w) &&
+      lmRRROk(JO_ORN_R, 0x2A20_0000u64, is64, d & 31u64, n & 31u64, m & 31u64, sh & 3u64, amt & w)
+  }
+  proof by bv
+
+// Executing the emitted words (any 64-bit register contents x, g; an i32 operation reads the low
+// half) gives the interpreter's result, zero-extended for i32.
+law jit_not_fusion_exact(x: U64, g: U64):
+  {
+    val m32 = jitEncRRR(JO_ORN_R, false, 0u64, JR_ZR, 2u64, 0u64, 0u64)
+    val m64 = jitEncRRR(JO_ORN_R, true, 0u64, JR_ZR, 2u64, 0u64, 0u64)
+    val b32 = jitEncRRR(JO_BIC_R, false, 0u64, 1u64, 2u64, 0u64, 0u64)
+    val b64 = jitEncRRR(JO_BIC_R, true, 0u64, 1u64, 2u64, 0u64, 0u64)
+    val x32 = x.truncU32()
+    val g32 = g.truncU32()
+    lmLogicalNoShift(m32) && lmLogicalNoShift(m64) && lmLogicalNoShift(b32) && lmLogicalNoShift(b64) &&
+      lmRn(m32) == 31u64 && lmRn(m64) == 31u64 && lmRm(m32) == 2u64 && lmRm(m64) == 2u64 &&
+      lmRn(b32) == 1u64 && lmRn(b64) == 1u64 && lmRm(b32) == 2u64 && lmRm(b64) == 2u64 &&
+      lmExecLogical(m32, 0u64, x) == i32Xor(x32, 0xFFFF_FFFFu32).toU64() &&
+      lmExecLogical(m64, 0u64, x) == i64Xor(x, 0xFFFF_FFFF_FFFF_FFFFu64) &&
+      lmExecLogical(b32, g, x) == i32And(g32, i32Xor(x32, 0xFFFF_FFFFu32)).toU64() &&
+      lmExecLogical(b32, g, x) == i32And(i32Xor(x32, 0xFFFF_FFFFu32), g32).toU64() &&
+      lmExecLogical(b64, g, x) == i64And(g, i64Xor(x, 0xFFFF_FFFF_FFFF_FFFFu64)) &&
+      lmExecLogical(b64, g, x) == i64And(i64Xor(x, 0xFFFF_FFFF_FFFF_FFFFu64), g)
+  }
+  proof by bv
+
+// The emitter's trigger (jitAllOnes on the stored constant) holds exactly when xor with that constant
+// is NOT at the operation's width: never for an i64 xor with 0xFFFF_FFFF, whatever the upper bits
+// of a stored i32 constant are.
+law jit_not_trigger_exact(v: U64, x: U64):
+  jitAllOnes(v, true) == (i64Xor(x, v) == i64Xor(x, 0xFFFF_FFFF_FFFF_FFFFu64)) &&
+    jitAllOnes(v, false) == (i32Xor(x.truncU32(), v.truncU32()) == i32Xor(x.truncU32(), 0xFFFF_FFFFu32))
   proof by bv
