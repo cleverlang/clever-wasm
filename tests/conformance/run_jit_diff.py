@@ -182,6 +182,16 @@ def adv_memory():
         calls.append(("fill", [d, v, n], None))
     for n in (4, 100, 65536, 65537):
         calls.append(("loop_store", [n], None))
+    # constant stores (0 is stored from the zero register, other constants from a scratch one)
+    for ty, op, w in (("i32", "i32.store8", 1), ("i32", "i32.store16", 2), ("i32", "i32.store", 4),
+                      ("i64", "i64.store8", 1), ("i64", "i64.store16", 2), ("i64", "i64.store32", 4), ("i64", "i64.store", 8)):
+        for cv in (0, 1):
+            nm = f"stc{cv}_{op.replace('.', '_')}"
+            fs.append(f'(func (export "{nm}") (param i32) (result i64) (i64.store (i32.const 0) (i64.const -1)) '
+                      f'(i64.store (i32.const 65528) (i64.const -1)) ({op} offset=1 (local.get 0) ({ty}.const {cv})) '
+                      f'(i64.xor (i64.load (i32.const 0)) (i64.load (i32.const 65528))))')
+            for addr in (0, 3, 65528, 65535 - w - 1, 65535 - w, 65535 - w + 1, 0xFFFFFFFF):
+                calls.append((nm, [addr], None))
     wat = "(module (memory 1 4)\n" + data + "\n" + "\n".join(fs) + ")"
     return wat, calls
 
