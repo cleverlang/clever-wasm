@@ -1,0 +1,153 @@
+package clever_wasm
+
+// Public C entry points of the formally verified ARM64 JIT.
+//
+// Compiled as its own translation unit (`clever c src/jit_api.clvr --require-noabort`) and
+// linked next to the interpreter's TU (src/api.clvr). Every export is `@noabort(strict)`:
+// zero `unsafe`, zero heap allocation, total on arbitrary inputs.
+
+// Mandatory validation gate + whole-module ARM64 compilation.
+//
+// `vmBuf` must be the module loaded by `clever_wasm_load(bytes, ...)`. ARM64 words go to `code`
+// (the host maps it MAP_JIT), the layout to `meta` (>= 1032 words, see jit/arm64_jit.h), and
+// `work` (>= 262144 words) is scratch. Returns WASM_OK, a validation error, or ERR_*.
+@noabort(strict)
+export fun clever_wasm_jit_compile(bytes: &Slice<U8>, vmBuf: &Slice<U64>, code: &mut Slice<U32>,
+                                   meta: &mut Slice<U32>, work: &mut Slice<U32>): U32 {
+  val v = validateModule(bytes)
+  if (v != WASM_OK) { return v }
+  val r = jitCompileModule(vmBuf, code, meta, work)
+  if (r != WASM_OK) {
+    jwWrite(meta, 0u64, r.toU64())
+    return r
+  }
+  jitParamMasks(bytes, meta)
+  WASM_OK
+}
+
+// meta[520 + f] bits 24..31: which of the first 8 parameters of f are i32. The host only enters
+// native code when those arguments are zero-extended (the JIT's i32 representation); otherwise
+// it uses the interpreter, which keeps the raw bits. Unparsed functions conservatively get 0xFF.
+private fun jitParamMasks(bytes: &Slice<U8>, meta: &mut Slice<U32>) {
+  for (f in 0u64 until 512u64) {
+    jwWrite(meta, 520u64 +% f, jwRead(meta, 520u64 +% f) | 0xFF00_0000u64)
+  }
+  var tmask: Array<U32, 256> = [0xFFu32; 256]
+  var pos = 8u64
+  for (guard in 0u64 until 65536u64) {
+    if (pos >= bytes.len) { break }
+    val id = bytes[pos]
+    val (size, start, ok) = decodeU32(bytes, pos +% 1u64, bytes.len)
+    val end = start +% size.toU64()
+    if (!ok || end > bytes.len || end < start) { break }
+    if (id == 1u8) {
+      val (cnt, p0, ok1) = decodeU32(bytes, start, end)
+      var p = p0
+      for (t in 0u64 until 256u64) {
+        if (!ok1 || t >= cnt.toU64()) { break }
+        p = p +% 1u64
+        val (np, p1, ok2) = decodeU32(bytes, p, end)
+        if (!ok2) { break }
+        p = p1
+        var m = 0u32
+        for (k in 0u64 until 8u64) {
+          val at = p +% k
+          if (k < np.toU64() && at < end && at < bytes.len) {
+            if (bytes[at] == 0x7Fu8) { m = m | (1u32 << (k.truncU32() & 31u32)) }
+          }
+        }
+        p = p +% np.toU64()
+        val (nr, p2, ok3) = decodeU32(bytes, p, end)
+        if (!ok3) { break }
+        p = p2 +% nr.toU64()
+        tmask[t] = m
+      }
+    } else if (id == 3u8) {
+      val (cnt, p0, ok1) = decodeU32(bytes, start, end)
+      var p = p0
+      for (fi in 0u64 until 512u64) {
+        if (!ok1 || fi >= cnt.toU64()) { break }
+        val (ti, p1, ok2) = decodeU32(bytes, p, end)
+        if (!ok2) { break }
+        p = p1
+        val m = if (ti.toU64() < 256u64) { tmask[ti.toU64() & 255u64].toU64() & 0xFFu64 } else { 0xFFu64 }
+        val idx = 520u64 +% fi
+        jwWrite(meta, idx, (jwRead(meta, idx) & 0x00FF_FFFFu64) | (m << 24u64))
+      }
+    }
+    pos = end
+  }
+}
+
+// The JIT's exact per-call interpreter fallback: run `funcIdx` as if called from an interpreter
+// frame at value-stack base `fp0` and call depth `csp0` (effectively unmetered).
+@noabort(strict)
+export fun clever_wasm_jit_interp_call(vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>, funcIdx: U32,
+                                       args: &Slice<U64>, nArgs: U32, fp0: U32, csp0: U32,
+                                       outRes: &mut Slice<U64>): U32 =
+  vmExecFrom(vmBuf, mem, funcIdx, args, nArgs, fp0, csp0, 0xFFFF_FFFF_FFFF_FFFFu64, outRes)
+
+// memory.grow, exactly as the interpreter executes it. Returns the old page count or 0xFFFFFFFF.
+@noabort(strict)
+export fun clever_wasm_jit_mem_grow(vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>, delta: U32): U64 {
+  val curMemPages = vmGet(vmBuf, HDR_MEM_PAGES)
+  val maxMemPages = vmGet(vmBuf, HDR_MEM_MAX_PAGES)
+  val curMemBytes = curMemPages *% WASM_PAGE_SIZE
+  val newPages = curMemPages +% delta.toU64()
+  val newBytes = newPages *% WASM_PAGE_SIZE
+  if (newPages < curMemPages || newPages > maxMemPages || newBytes > mem.len) { return 0xFFFF_FFFFu64 }
+  var zi = curMemBytes
+  while (zi < newBytes) decreases (newBytes - zi) {
+    if (zi < mem.len) { mem[zi] = 0u8 }
+    zi = zi +% 1u64
+  }
+  vmSet(vmBuf, HDR_MEM_PAGES, newPages)
+  curMemPages
+}
+
+// memory.copy, exactly as the interpreter executes it. Returns WASM_OK or TRAP_MEM_OOB.
+@noabort(strict)
+export fun clever_wasm_jit_mem_copy(vmBuf: &Slice<U64>, mem: &mut Slice<U8>, dd: U32, ss: U32, nn: U32): U32 {
+  val curMemBytes = vmGet(vmBuf, HDR_MEM_PAGES) *% WASM_PAGE_SIZE
+  val n = nn.toU64()
+  val s = ss.toU64()
+  val d = dd.toU64()
+  val lim = if (curMemBytes <= mem.len) { curMemBytes } else { mem.len }
+  if (!checkRangeBounds(s, n, lim) || !checkRangeBounds(d, n, lim)) { return TRAP_MEM_OOB }
+  if (d <= s) {
+    var i = 0u64
+    while (i < n) decreases (n - i) {
+      val si = s +% i
+      val di = d +% i
+      if (si < mem.len && di < mem.len) { mem[di] = mem[si] }
+      i = i +% 1u64
+    }
+  } else {
+    var rem = n
+    while (rem > 0u64) decreases (rem) {
+      rem = rem -% 1u64
+      val si = s +% rem
+      val di = d +% rem
+      if (si < mem.len && di < mem.len) { mem[di] = mem[si] }
+    }
+  }
+  WASM_OK
+}
+
+// memory.fill, exactly as the interpreter executes it. Returns WASM_OK or TRAP_MEM_OOB.
+@noabort(strict)
+export fun clever_wasm_jit_mem_fill(vmBuf: &Slice<U64>, mem: &mut Slice<U8>, dd: U32, v: U32, nn: U32): U32 {
+  val curMemBytes = vmGet(vmBuf, HDR_MEM_PAGES) *% WASM_PAGE_SIZE
+  val n = nn.toU64()
+  val d = dd.toU64()
+  val b = (v & 0xFFu32).truncU8()
+  val lim = if (curMemBytes <= mem.len) { curMemBytes } else { mem.len }
+  if (!checkRangeBounds(d, n, lim)) { return TRAP_MEM_OOB }
+  var i = 0u64
+  while (i < n) decreases (n - i) {
+    val di = d +% i
+    if (di < mem.len) { mem[di] = b }
+    i = i +% 1u64
+  }
+  WASM_OK
+}
