@@ -2,7 +2,13 @@
  * ARM64 JIT (same instance state discipline as bench/bench_all.py: one instance per engine,
  * repeated calls after warm-up).
  *
- *   jit_bench <file.wasm> <export> <iters> [u64 args...]
+ *   jit_bench [--no-interp] [--warmup-ms N] [--dump FILE] <file.wasm> <export> <iters> [u64 args...]
+ *
+ * Warm-up: 3 calls, then (with --warmup-ms N) more calls until N ms have elapsed, so the timed
+ * calls run on a core at full clock (bench/bench_jit.py uses the same warm-up for every engine).
+ *
+ * --dump FILE writes the image's code words (little-endian) to FILE and prints each function's
+ * entry word offset (for disassembly: tools/jit_disasm.sh).
  *
  * Prints: jit_ns=<median> interp_ns=<median or 0 when --no-interp> res=<first result> native=0|1 */
 #define _DARWIN_C_SOURCE
@@ -41,11 +47,14 @@ static int cmp_u64(const void *a, const void *b) {
     return x < y ? -1 : x > y;
 }
 
+static uint64_t warmup_ns = 0;
+
 static uint64_t median_run(CwJit *j, uint32_t func, const uint64_t *args, uint32_t nargs, uint64_t fuel,
                            unsigned iters, uint64_t *res, uint32_t *status) {
     uint64_t *t = calloc(iters ? iters : 1, 8);
     uint32_t nr = 0;
-    for (unsigned w = 0; w < 3; w++) *status = cw_jit_call(j, func, args, nargs, fuel, res, &nr);
+    uint64_t w0 = now_ns();
+    for (unsigned w = 0; w < 3 || now_ns() - w0 < warmup_ns; w++) *status = cw_jit_call(j, func, args, nargs, fuel, res, &nr);
     for (unsigned i = 0; i < iters; i++) {
         uint64_t t0 = now_ns();
         *status = cw_jit_call(j, func, args, nargs, fuel, res, &nr);
@@ -59,12 +68,23 @@ static uint64_t median_run(CwJit *j, uint32_t func, const uint64_t *args, uint32
 
 int main(int argc, char **argv) {
     int no_interp = 0, a = 1;
-    if (a < argc && !strcmp(argv[a], "--no-interp")) {
-        no_interp = 1;
-        a++;
+    const char *dump = NULL;
+    for (;;) {
+        if (a < argc && !strcmp(argv[a], "--no-interp")) {
+            no_interp = 1;
+            a++;
+        } else if (a + 1 < argc && !strcmp(argv[a], "--warmup-ms")) {
+            warmup_ns = strtoull(argv[a + 1], NULL, 0) * 1000000ull;
+            a += 2;
+        } else if (a + 1 < argc && !strcmp(argv[a], "--dump")) {
+            dump = argv[a + 1];
+            a += 2;
+        } else {
+            break;
+        }
     }
     if (argc - a < 3) {
-        fprintf(stderr, "usage: %s [--no-interp] <file.wasm> <export> <iters> [args...]\n", argv[0]);
+        fprintf(stderr, "usage: %s [--no-interp] [--warmup-ms N] [--dump FILE] <file.wasm> <export> <iters> [args...]\n", argv[0]);
         return 2;
     }
     size_t len = 0;
@@ -86,9 +106,20 @@ int main(int argc, char **argv) {
     uint64_t compile_ns = now_ns() - c0;
     uint32_t func = clever_wasm_find_export(wasm, len, jj.vm, jj.vm_words, (const uint8_t *)name, strlen(name));
     if (func == 0xFFFFFFFFu) return 2;
+    if (dump && jj.image) {
+        FILE *f = fopen(dump, "wb");
+        if (!f) return 2;
+        fwrite(jj.image->code, 4, jj.image->meta[CW_META_WORDS], f);
+        fclose(f);
+        for (uint32_t k = 0; k < jj.image->meta[CW_META_NFUNCS]; k++)
+            printf("func %u entry=%u flags=0x%x\n", k, jj.image->meta[CW_META_ENTRY(k)], jj.image->meta[CW_META_FLAGS(k)]);
+        printf("trampoline=%u functab=%u words=%u\n", jj.image->meta[CW_META_TRAMPOLINE], jj.image->meta[CW_META_FUNCTAB],
+               jj.image->meta[CW_META_WORDS]);
+    }
     uint64_t rj[8] = {0}, ri[8] = {0};
     uint32_t sj = 0, si = 0;
     uint64_t tj = median_run(&jj, func, args, nargs, 0, iters, rj, &sj);
+    warmup_ns = 0; /* the interpreter column is for reference only: 3 warm-up calls, 5 timed */
     uint64_t ti = no_interp ? 0 : median_run(&ji, func, args, nargs, UINT64_MAX, iters < 5 ? iters : 5, ri, &si);
     printf("jit_ns=%llu interp_ns=%llu res=%llu status=%u interp_res=%llu native=%d compile_status=%u compile_ns=%llu code_words=%u\n",
            (unsigned long long)tj, (unsigned long long)ti, (unsigned long long)rj[0], sj,
