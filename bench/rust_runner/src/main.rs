@@ -147,7 +147,7 @@ fn bench_exec(wasm_bytes: &[u8], export_name: &str, raw_args: &[u64], iters: u64
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 {
-        eprintln!("Usage: {} exec|bench-val|bench-exec <file.wasm> ...", args[0]);
+        eprintln!("Usage: {} exec|bench-val|bench-exec|dump-cwasm <file.wasm> ...", args[0]);
         std::process::exit(2);
     }
     let bytes = fs::read(&args[2]).expect("read wasm");
@@ -169,6 +169,13 @@ fn main() {
             let iters: u64 = args[4].parse().unwrap();
             let call_args: Vec<u64> = args[5..].iter().map(|s| s.parse().unwrap()).collect();
             bench_exec(&bytes, exp, &call_args, iters);
+        }
+        "dump-cwasm" => {
+            // The code wasmtime runs for this module (the default Config, as in bench-exec), as
+            // an ELF image: inspect it with `llvm-objdump -d <out>`.
+            let engine = wasmtime::Engine::default();
+            let img = engine.precompile_module(&bytes).expect("compile");
+            fs::write(&args[3], img).expect("write");
         }
         _ => std::process::exit(2),
     }
