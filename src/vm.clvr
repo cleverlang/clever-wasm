@@ -882,6 +882,24 @@ fun vmExec(
   nArgs: U32,
   initialFuel: U64,
   outRes: &mut Slice<U64>
+): U32 =
+  vmExecFrom(vmBuf, mem, funcIdx, args, nArgs, 0u32, 0u32, initialFuel, outRes)
+
+// Execute `funcIdx` as if it had been called from an interpreter frame whose callee
+// value-stack base is `fp0` and whose call depth is `csp0` (the ARM64 JIT's exact
+// per-call interpreter fallback). Value/call stack limits are checked against the same
+// absolute capacities, so traps occur at exactly the depth the root interpreter would hit.
+@noabort(strict)
+fun vmExecFrom(
+  vmBuf: &mut Slice<U64>,
+  mem: &mut Slice<U8>,
+  funcIdx: U32,
+  args: &Slice<U64>,
+  nArgs: U32,
+  fp0: U32,
+  csp0: U32,
+  initialFuel: U64,
+  outRes: &mut Slice<U64>
 ): U32 {
   if (vmBuf.len < VM_MIN_WORDS) { return ERR_WORKSPACE_TOO_SMALL }
   if (vmGet(vmBuf, HDR_MAGIC) != VM_MAGIC) { return ERR_BAD_FUNC_INDEX }
@@ -898,23 +916,24 @@ fun vmExec(
   var curNumRes = ((fw1 >> 48u64) & 0xFFFFu64).truncU32()
 
   if (nArgs != nParams) { return ERR_ARG_COUNT }
-  if (nLocals > VM_VSTACK_CAP) { return TRAP_VALUE_STACK_OVERFLOW }
+  if (csp0 > VM_CSTACK_CAP) { return TRAP_CALL_STACK_OVERFLOW }
+  if (fp0 > VM_VSTACK_CAP || nLocals > VM_VSTACK_CAP -% fp0) { return TRAP_VALUE_STACK_OVERFLOW }
 
   // Initialize root frame locals on value stack
-  var fp = 0u32
+  var fp = fp0
   var k = 0u32
   while (k < nParams) decreases (nParams - k) {
     val ki = k.toU64()
     val v = if (ki < args.len) { args[ki] } else { 0u64 }
-    vmSet(vmBuf, OFF_VSTACK +% ki, v)
+    vmSet(vmBuf, OFF_VSTACK +% fp0.toU64() +% ki, v)
     k = k +% 1u32
   }
   while (k < nLocals) decreases (nLocals - k) {
-    vmSet(vmBuf, OFF_VSTACK +% k.toU64(), 0u64)
+    vmSet(vmBuf, OFF_VSTACK +% fp0.toU64() +% k.toU64(), 0u64)
     k = k +% 1u32
   }
-  var sp = nLocals
-  var csp = 0u32
+  var sp = fp0 +% nLocals
+  var csp = csp0
   var fuel = initialFuel
   var curMemPages = vmGet(vmBuf, HDR_MEM_PAGES)
   val maxMemPages = vmGet(vmBuf, HDR_MEM_MAX_PAGES)
@@ -927,7 +946,7 @@ fun vmExec(
     fuel = fuel -% 1u64
     if (pc >= codeEnd) {
       // Fallthrough return
-      if (csp == 0u32) {
+      if (csp <= csp0) {
         // Copy results to outRes
         val rBase = if (sp >= curNumRes) { sp -% curNumRes } else { 0u32 }
         var ri = 0u32
@@ -1063,7 +1082,7 @@ fun vmExec(
       pc = (w1 & 0xFFFF_FFFFu64).truncU32()
     } else if (op == 0x0Fu8 || op == OP_FUNC_END) {
       // return / function end
-      if (csp == 0u32) {
+      if (csp <= csp0) {
         val rBase = if (sp >= curNumRes) { sp -% curNumRes } else { 0u32 }
         var ri = 0u32
         while (ri < curNumRes) decreases (curNumRes - ri) {
