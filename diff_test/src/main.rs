@@ -2,6 +2,8 @@ mod corpus;
 mod engines;
 mod features;
 mod smith;
+#[cfg(test)]
+mod state_test;
 
 use serde::Serialize;
 use serde_json::json;
