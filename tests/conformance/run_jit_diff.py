@@ -1,0 +1,734 @@
+#!/usr/bin/env python3
+"""Differential conformance: clever-wasm ARM64 JIT vs the verified interpreter.
+
+Every call runs on two fresh instances (interpreter / JIT) through `out/jit_test --batch`, which
+asserts bit-exact agreement of the status (trap code), all results, linear memory, memory size
+and globals. Suites:
+
+  conformance  the 64 execution cases of tests/conformance/run_conformance.py (expected traps
+               must trap, expected values must not)
+  adversarial  hand-written trap / edge modules: OOB memory at every width and boundary, large
+               offsets, grow-then-access, memory larger than the host reservation, div0 and
+               INT_MIN/-1 (variable and constant divisors), br_table OOB indices, call_indirect
+               OOB / null / type traps, call-stack and value-stack exhaustion, interpreter
+               fallback functions called from native code, multi-value, deep operand stacks,
+               many locals, globals, select, upper-bit i32 arguments
+  matrix       every i32/i64 unary/binary/compare op x edge operands, in register, immediate
+               (both sides) and fused (br_if / if / select / local.set) forms
+  fuzz         seeded random well-typed programs (expressions, locals, loops, blocks, br_if,
+               br_table, memory, calls), several argument vectors each
+
+Exit status 0 only when there are 0 disagreements. Writes a JSON summary with --json.
+"""
+import argparse
+import json
+import os
+import random
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.abspath(os.path.join(HERE, "../.."))
+sys.path.insert(0, HERE)
+import run_conformance  # noqa: E402  (reuses its 64-case execution suite)
+
+M32 = (1 << 32) - 1
+M64 = (1 << 64) - 1
+
+
+def wat2wasm(wat, td, name):
+    src = os.path.join(td, f"{name}.wat")
+    out = os.path.join(td, f"{name}.wasm")
+    with open(src, "w") as f:
+        f.write(wat)
+    r = subprocess.run(["wat2wasm", "--enable-all", src, "-o", out], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"wat2wasm failed on {name}: {r.stderr}\n{wat[:2000]}")
+    return out
+
+
+def run_batch(jit_test, wasm_path, calls, require_native):
+    """calls: list of (export, [args], expect) with expect in {None, 'trap', 'ok', int status}."""
+    lines = "".join(f"{e} {' '.join(str(a) for a in args)}\n" for e, args, _ in calls)
+    cmd = [jit_test, "--batch"] + (["--require-native"] if require_native else []) + [wasm_path]
+    r = subprocess.run(cmd, input=lines, capture_output=True, text=True)
+    if r.returncode not in (0, 1):
+        raise RuntimeError(f"jit_test failed ({r.returncode}) on {wasm_path}:\n{r.stdout}\n{r.stderr}")
+    out = [l for l in r.stdout.splitlines() if not l.startswith("batch ")]
+    if len(out) != len(calls):
+        raise RuntimeError(f"jit_test produced {len(out)} lines for {len(calls)} calls on {wasm_path}:\n{r.stdout}\n{r.stderr}")
+    results = []
+    for (e, args, expect), line in zip(calls, out):
+        kv = {}
+        for tok in line.split()[1:]:
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                kv[k] = v
+        ok = kv.get("match") == "1" or "skip" in kv
+        if kv.get("stage") == "load":  # a module that does not instantiate tests nothing
+            ok = expect == "load" and kv.get("match") == "1"
+        st = int(kv.get("status", "-1"))
+        if expect == "trap" and st == 0:
+            ok = False
+        if expect == "ok" and st != 0:
+            ok = False
+        if isinstance(expect, int) and st != expect:
+            ok = False
+        results.append((e, args, expect, ok, kv, line))
+    return results
+
+
+class Tally:
+    def __init__(self):
+        self.suites = {}
+        self.failures = []
+
+    def add(self, suite, results):
+        s = self.suites.setdefault(suite, {"calls": 0, "agree": 0, "native": 0, "traps": 0, "skipped": 0, "status": {}})
+        for e, args, expect, ok, kv, line in results:
+            st = kv.get("status", "?")
+            s["status"][st] = s["status"].get(st, 0) + 1
+            s["calls"] += 1
+            s["agree"] += 1 if ok else 0
+            s["native"] += 1 if kv.get("native") == "1" else 0
+            s["traps"] += 1 if kv.get("status", "0") not in ("0",) and "stage" not in kv else 0
+            s["skipped"] += 1 if "skip" in kv else 0
+            if not ok:
+                self.failures.append((suite, e, args, expect, line))
+
+
+# --------------------------------------------------------------------------------------------
+# 1. The 64 execution conformance cases
+# --------------------------------------------------------------------------------------------
+
+def suite_conformance(td, jit_test, tally):
+    for name, data, calls, _aot in run_conformance.build_execution_suite(td):
+        p = os.path.join(td, f"conf_{name}.wasm")
+        with open(p, "wb") as f:
+            f.write(data)
+        cs = [(e, [a & M64 for a in args], "trap" if trap else "ok") for e, args, trap in calls]
+        tally.add("conformance", run_batch(jit_test, p, cs, require_native=True))
+
+
+# --------------------------------------------------------------------------------------------
+# 2. Adversarial modules
+# --------------------------------------------------------------------------------------------
+
+LOADS = [  # (export suffix, wat op, result type, width)
+    ("i32", "i32.load", "i32", 4), ("i64", "i64.load", "i64", 8),
+    ("i32_8s", "i32.load8_s", "i32", 1), ("i32_8u", "i32.load8_u", "i32", 1),
+    ("i32_16s", "i32.load16_s", "i32", 2), ("i32_16u", "i32.load16_u", "i32", 2),
+    ("i64_8s", "i64.load8_s", "i64", 1), ("i64_8u", "i64.load8_u", "i64", 1),
+    ("i64_16s", "i64.load16_s", "i64", 2), ("i64_16u", "i64.load16_u", "i64", 2),
+    ("i64_32s", "i64.load32_s", "i64", 4), ("i64_32u", "i64.load32_u", "i64", 4),
+]
+STORES = [
+    ("i32", "i32.store", "i32", 4), ("i64", "i64.store", "i64", 8),
+    ("i32_8", "i32.store8", "i32", 1), ("i32_16", "i32.store16", "i32", 2),
+    ("i64_8", "i64.store8", "i64", 1), ("i64_16", "i64.store16", "i64", 2), ("i64_32", "i64.store32", "i64", 4),
+]
+
+
+def adv_memory():
+    fs = []
+    calls = []
+    page = 65536
+    for sfx, op, ty, w in LOADS:
+        for off in (0, 1, 7, 4096, 65535, 65536, 0x7FFFFFFF, 0xFFFFFFFF):
+            fs.append(f'(func (export "ld_{sfx}_o{off}") (param i32) (result {ty}) ({op} offset={off} (local.get 0)))')
+            for addr in (0, 1, page - w - off - 1, page - w - off, page - w - off + 1, page - 1, page, page + w,
+                         2 * page - w - off, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF - w, 0xFFFFFFFF):
+                calls.append((f"ld_{sfx}_o{off}", [addr & M32], None))
+        # constant address forms
+        for addr in (0, page - w, page - w + 1, 0xFFFFFFFF):
+            fs.append(f'(func (export "ldc_{sfx}_{addr}") (result {ty}) ({op} offset=3 (i32.const {addr - 3 if addr >= 3 else addr})))')
+            calls.append((f"ldc_{sfx}_{addr}", [], None))
+    for sfx, op, ty, w in STORES:
+        for off in (0, 3, 65535, 0xFFFFFFFF):
+            fs.append(f'(func (export "st_{sfx}_o{off}") (param i32 {ty}) (result i64) ({op} offset={off} (local.get 0) (local.get 1)) (i64.load (i32.const 0)))')
+            for addr in (0, 5, page - w - off, page - w - off + 1, page - 1, 0x80000000, 0xFFFFFFFF):
+                calls.append((f"st_{sfx}_o{off}", [addr & M32, 0x8877665544332211 & (M32 if ty == "i32" else M64)], None))
+    data = '(data (i32.const 0) "\\80\\ff\\7f\\01\\fe\\dc\\ba\\98\\76\\54\\32\\10")\n(data (i32.const 65528) "\\01\\02\\03\\04\\05\\06\\07\\88")'
+    fs.append('''(func (export "grow_load") (param i32 i32) (result i64)
+      (drop (memory.grow (local.get 1))) (i64.load (local.get 0)))''')
+    fs.append('''(func (export "grow_store") (param i32 i32) (result i32)
+      (drop (memory.grow (local.get 1))) (i32.store (local.get 0) (i32.const 0x5a5a5a5a)) (memory.size))''')
+    fs.append('''(func (export "size_after") (param i32) (result i32) (i32.add (memory.grow (local.get 0)) (memory.size)))''')
+    fs.append('''(func (export "copy") (param i32 i32 i32) (result i64)
+      (memory.copy (local.get 0) (local.get 1) (local.get 2)) (i64.load (i32.const 0)))''')
+    fs.append('''(func (export "fill") (param i32 i32 i32) (result i64)
+      (memory.fill (local.get 0) (local.get 1) (local.get 2)) (i64.load (local.get 0)))''')
+    fs.append('''(func (export "loop_store") (param i32) (result i32) (local i32)
+      (block $d (loop $l (br_if $d (i32.ge_u (local.get 1) (local.get 0)))
+        (i32.store8 (local.get 1) (local.get 1))
+        (local.set 1 (i32.add (local.get 1) (i32.const 1))) (br $l)))
+      (i32.load (i32.sub (local.get 0) (i32.const 4))))''')
+    for a, b in ((1, 0), (2, 1), (2, 3), (0, 65536)):
+        calls.append(("grow_load", [65536 * a - 8 + (b & 1), b], None))
+    for a, b in ((65536, 1), (65536, 0), (131068, 1), (131069, 1), (196604, 5)):
+        calls.append(("grow_store", [a, b], None))
+    for d in (0, 1, 2, 3, 0xFFFFFFFF, 0x10000):
+        calls.append(("size_after", [d], None))
+    for d, s, n in ((8, 0, 4), (0, 4, 8), (65530, 0, 6), (65530, 0, 7), (0, 65530, 7), (0, 0, 0), (65536, 0, 0),
+                    (65537, 0, 0), (0xFFFFFFFF, 0, 1), (1, 1, 0xFFFFFFFF)):
+        calls.append(("copy", [d, s, n], None))
+    for d, v, n in ((0, 0xAB, 8), (100, 0x1FF, 3), (65535, 1, 1), (65535, 1, 2), (65536, 1, 0), (0xFFFFFFF0, 1, 0x20)):
+        calls.append(("fill", [d, v, n], None))
+    for n in (4, 100, 65536, 65537):
+        calls.append(("loop_store", [n], None))
+    wat = "(module (memory 1 4)\n" + data + "\n" + "\n".join(fs) + ")"
+    return wat, calls
+
+
+def adv_bigmem():
+    # Memory grown right up to the host reservation (4 MiB = 64 pages; declared max 100): grow
+    # past the reservation must fail with -1 in both engines, and accesses are bounded by the
+    # committed size (the JIT reloads its limit register after every grow).
+    lim = 4 * 1024 * 1024
+    wat = '''(module (memory 60 100)
+      (func (export "ld") (param i32 i32) (result i32) (drop (memory.grow (local.get 1))) (i32.load (local.get 0)))
+      (func (export "st") (param i32 i32) (result i32) (drop (memory.grow (local.get 1))) (i64.store (local.get 0) (i64.const -1)) (memory.size))
+      (func (export "grow2") (param i32 i32) (result i32) (i32.add (memory.grow (local.get 0)) (memory.grow (local.get 1)))))'''
+    calls = [("ld", [a, g], None) for g in (0, 3, 4, 5) for a in (0, 60 * 65536 - 4, 60 * 65536, lim - 4, lim - 3, lim)]
+    calls += [("st", [a, g], None) for g in (4, 5) for a in (lim - 8, lim - 7)]
+    calls += [("grow2", [a, b], None) for a, b in ((4, 0), (4, 1), (3, 1), (5, 0), (0, 0), (2, 2))]
+    return wat, calls
+
+
+def adv_div():
+    fs = []
+    calls = []
+    ops32 = ["div_s", "div_u", "rem_s", "rem_u"]
+    e32 = [0, 1, 2, 3, 7, M32, M32 - 6, 0x80000000, 0x7FFFFFFF, 0x80000001]
+    e64 = [0, 1, 2, 7, M64, M64 - 6, 1 << 63, (1 << 63) - 1, (1 << 63) + 1, 0x100000000]
+    for ty, edges in (("i32", e32), ("i64", e64)):
+        for op in ops32:
+            fs.append(f'(func (export "{ty}_{op}") (param {ty} {ty}) (result {ty}) ({ty}.{op} (local.get 0) (local.get 1)))')
+            for a in edges:
+                for b in edges:
+                    calls.append((f"{ty}_{op}", [a, b], None))
+            for c in (0, 1, -1, 2, 7, -7, 8, 1 << 20, -(1 << 31) if ty == "i32" else -(1 << 63)):
+                n = f"{ty}_{op}_c{c & (M32 if ty == 'i32' else M64):x}"
+                fs.append(f'(func (export "{n}") (param {ty}) (result {ty}) ({ty}.{op} (local.get 0) ({ty}.const {c})))')
+                for a in edges:
+                    calls.append((n, [a], None))
+                n2 = f"{ty}_{op}_lc{c & (M32 if ty == 'i32' else M64):x}"
+                fs.append(f'(func (export "{n2}") (param {ty}) (result {ty}) ({ty}.{op} ({ty}.const {c}) (local.get 0)))')
+                for a in edges:
+                    calls.append((n2, [a], None))
+    # constant-folded-looking operations on both constants
+    fs.append('(func (export "cc_ovf") (result i32) (i32.div_s (i32.const 0x80000000) (i32.const -1)))')
+    fs.append('(func (export "cc_rem") (result i32) (i32.rem_s (i32.const 0x80000000) (i32.const -1)))')
+    fs.append('(func (export "cc_z") (result i64) (i64.rem_u (i64.const 5) (i64.const 0)))')
+    calls += [("cc_ovf", [], 3), ("cc_rem", [], "ok"), ("cc_z", [], 2)]
+    return "(module\n" + "\n".join(fs) + ")", calls
+
+
+def adv_control():
+    wat = r'''(module
+  (func (export "bt") (param i32) (result i32)
+    (block $d (result i32)
+      (block $c (result i32)
+        (block $b (result i32)
+          (block $a (result i32)
+            (i32.const 100) (local.get 0) (br_table $a $b $c $d))
+          (i32.const 1) (i32.add) (br $d))
+        (i32.const 2) (i32.add) (br $d))
+      (i32.const 3) (i32.add)))
+  (func (export "bt_count") (param $n i32) (result i32) (local $i i32) (local $acc i32)
+    (block $exit
+      (loop $top
+        (br_if $exit (i32.ge_u (local.get $i) (local.get $n)))
+        (block $two
+          (block $one
+            (block $zero
+              (br_table $zero $one $two (i32.rem_u (local.get $i) (i32.const 5))))
+            (local.set $acc (i32.add (local.get $acc) (i32.const 1))))
+          (local.set $acc (i32.add (local.get $acc) (i32.const 10))))
+        (local.set $acc (i32.add (local.get $acc) (i32.const 100)))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $top)))
+    (local.get $acc))
+  (func (export "bt_i64") (param i32 i64) (result i64)
+    (block $b (result i64)
+      (block $a (result i64)
+        (local.get 1) (local.get 0) (br_table $a $b $a $b $b))
+      (i64.const 7) (i64.mul)))
+  (func (export "bt_loop") (param $n i32) (result i32) (local $s i32)
+    (loop $l
+      (local.set $s (i32.add (local.get $s) (local.get $n)))
+      (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+      (block $x (br_table $l $x (i32.eqz (local.get $n)))))
+    (local.get $s))
+  (func (export "bt_one") (param i32) (result i32)
+    (block $a (br_table $a (local.get 0))) (i32.const 9))
+  (func (export "brif_val") (param i32 i32) (result i32)
+    (block $b (result i32)
+      (drop (br_if $b (i32.mul (local.get 1) (i32.const 3)) (local.get 0)))
+      (i32.const 77)))
+  (func (export "nested") (param i32) (result i32) (local i32)
+    (block $o (result i32)
+      (loop $l (result i32)
+        (local.set 1 (i32.add (local.get 1) (i32.const 1)))
+        (if (result i32) (i32.gt_u (local.get 1) (local.get 0))
+          (then (br $o (i32.mul (local.get 1) (i32.const 2))))
+          (else (br_if $l (i32.ne (i32.rem_u (local.get 1) (i32.const 1000)) (i32.const 999))) (local.get 1))))))
+  (func (export "ifelse") (param i32 i64 i64) (result i64)
+    (if (result i64) (local.get 0) (then (i64.add (local.get 1) (local.get 2))) (else (i64.sub (local.get 1) (local.get 2)))))
+  (func (export "unreach") (param i32) (result i32)
+    (if (local.get 0) (then unreachable)) (i32.const 5))
+  (func (export "early_ret") (param i32) (result i32)
+    (block (br_if 0 (local.get 0)) (return (i32.const 11))) (i32.const 22))
+  (func (export "ret_deep") (param i32) (result i64)
+    (i64.const 1) (i64.const 2)
+    (if (local.get 0) (then (return (i64.const 3))))
+    (i64.add))
+  (func $two (result i32 i64) (i32.const 0x7fffffff) (i64.const -2))
+  (func (export "multi") (result i32 i64) (call $two))
+  (func (export "multi_add") (result i64) (local i64) (call $two) (local.set 0) (i64.extend_i32_u) (local.get 0) (i64.add))
+  (func (export "sel32") (param i32 i32 i32) (result i32) (select (local.get 0) (local.get 1) (local.get 2)))
+  (func (export "sel64") (param i64 i64 i32) (result i64) (select (local.get 0) (local.get 1) (local.get 2)))
+  (func (export "sel_cmp") (param i64 i64) (result i64) (select (local.get 0) (local.get 1) (i64.lt_s (local.get 0) (local.get 1))))
+  (func (export "sel_t") (param i32 i32) (result i64) (select (result i64) (i64.const -1) (i64.const 1) (i32.ge_u (local.get 0) (local.get 1))))
+)'''
+    calls = [("bt", [i], None) for i in (0, 1, 2, 3, 4, 5, 1000, 0x7FFFFFFF, 0x80000000, M32)]
+    calls += [("bt_count", [n], None) for n in (0, 1, 5, 17, 1000)]
+    calls += [("bt_i64", [i, 0x123456789], None) for i in (0, 1, 2, 3, 4, 9, M32)]
+    calls += [("bt_loop", [n], None) for n in (1, 2, 10, 1000)]
+    calls += [("bt_one", [i], None) for i in (0, 1, M32)]
+    calls += [("brif_val", [c, v], None) for c in (0, 1, 2, M32) for v in (5, M32)]
+    calls += [("nested", [n], None) for n in (0, 5, 998, 999, 1000, 5000)]
+    calls += [("ifelse", [c, 1 << 63, 1], None) for c in (0, 1, 0x80000000)]
+    calls += [("unreach", [0], "ok"), ("unreach", [1], 1), ("unreach", [M32], 1)]
+    calls += [("early_ret", [c], None) for c in (0, 1)] + [("ret_deep", [c], None) for c in (0, 1)]
+    calls += [("multi", [], "ok"), ("multi_add", [], None)]
+    calls += [("sel32", [a, b, c], None) for a, b in ((1, 2), (M32, 0)) for c in (0, 1, M32, 0x80000000)]
+    calls += [("sel64", [M64, 3, c], None) for c in (0, 1, 2)]
+    calls += [("sel_cmp", [a, b], None) for a, b in ((1, 2), (M64, 0), (0, M64), (1 << 63, (1 << 63) - 1))]
+    calls += [("sel_t", [a, b], None) for a, b in ((1, 2), (2, 1), (M32, 0))]
+    return wat, calls
+
+
+def adv_calls():
+    many = " ".join(["i64"] * 40)
+    wide_locals = "(local " + " ".join(["i64"] * 1000) + ")"
+    # Callees the JIT must leave to the interpreter (called natively through their fallback stub):
+    # > JIT_MAX_FN_INSNS lowered instructions, and > JIT_MAX_DEPTH operand-stack depth.
+    long_body = "(local.get 0)" + " (i32.const 3) (i32.add)" * 16500
+    deep_body = "".join(f"(i32.add (i32.const {k}) " for k in range(300)) + "(local.get 0)" + ")" * 300
+    sum_many = "(i64.const 0)" + "".join(f" (local.get {k}) (i64.add)" for k in range(1, 40))
+    wat = f'''(module
+  (type $ii (func (param i32) (result i32)))
+  (type $iii (func (param i32 i32) (result i32)))
+  (type $v (func))
+  (table 8 funcref)
+  (elem (i32.const 0) $f0 $f1 $add $nop $nine $wide)
+  (global $g (mut i64) (i64.const 0))
+  (global $k i32 (i32.const 12345))
+  (func $f0 (type $ii) (i32.add (local.get 0) (i32.const 1)))
+  (func $f1 (type $ii) (i32.mul (local.get 0) (global.get $k)))
+  (func $add (type $iii) (i32.add (local.get 0) (local.get 1)))
+  (func $nop (type $v) (global.set $g (i64.add (global.get $g) (i64.const 1))))
+  (func $nine (param i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32) (i32.sub (local.get 8) (local.get 0)))
+  (func $wide (type $ii) {wide_locals}
+    (local.set 999 (i64.extend_i32_u (local.get 0)))
+    (i32.wrap_i64 (i64.add (local.get 999) (i64.const 1000))))
+  (func $long (type $ii) {long_body})
+  (func $deep (type $ii) {deep_body})
+  (elem (i32.const 7) $long)
+  (func (export "call_long") (param i32) (result i32) (i32.mul (call $long (local.get 0)) (i32.const 3)))
+  (func (export "call_deep") (param i32) (result i32) (i32.sub (call $deep (local.get 0)) (i32.const 1)))
+  (func (export "ci_long") (param i32) (result i32) (call_indirect (type $ii) (local.get 0) (i32.const 7)))
+  (func $rl (export "rec_long") (param i32) (result i32)
+    (if (result i32) (i32.eqz (local.get 0)) (then (call $long (i32.const 0)))
+      (else (i32.add (call $long (local.get 0)) (call $rl (i32.sub (local.get 0) (i32.const 1)))))))
+  (func (export "ci") (param i32 i32) (result i32) (call_indirect (type $ii) (local.get 1) (local.get 0)))
+  (func (export "ci2") (param i32 i32 i32) (result i32) (call_indirect (type $iii) (local.get 1) (local.get 2) (local.get 0)))
+  (func (export "civ") (param i32) (result i64) (call_indirect (type $v) (local.get 0)) (global.get $g))
+  (func (export "call_wide") (param i32) (result i32) (i32.add (call $wide (local.get 0)) (i32.const 1)))
+  (func (export "call_nine") (param i32) (result i32)
+    (call $nine (i32.const 1) (i32.const 2) (i32.const 3) (i32.const 4) (i32.const 5) (i32.const 6) (i32.const 7) (i32.const 8) (local.get 0)))
+  (func $rec (export "rec") (param i32) (result i32)
+    (if (result i32) (i32.eqz (local.get 0)) (then (i32.const 0))
+      (else (i32.add (i32.const 1) (call $rec (i32.sub (local.get 0) (i32.const 1)))))))
+  (func $recw (export "recw") (param i32) (result i64) (local {many})
+    (local.set 39 (i64.extend_i32_u (local.get 0)))
+    (if (result i64) (i32.eqz (local.get 0)) (then (i64.const 0))
+      (else (i64.add (local.get 39) (call $recw (i32.sub (local.get 0) (i32.const 1)))))))
+  (func $recd (export "recd") (param i32) (result i32)
+    (i32.add (i32.const 1) (i32.add (i32.const 2) (i32.add (i32.const 3) (i32.add (i32.const 4)
+      (i32.add (i32.const 5) (i32.add (i32.const 6) (i32.add (i32.const 7) (i32.add (i32.const 8)
+        (i32.add (i32.const 9) (i32.add (i32.const 10)
+          (if (result i32) (i32.eqz (local.get 0)) (then (i32.const 0)) (else (call $recd (i32.sub (local.get 0) (i32.const 1))))))))))))))))
+  (func $mut (export "mutual") (param i32) (result i32)
+    (if (result i32) (i32.lt_u (local.get 0) (i32.const 2)) (then (local.get 0))
+      (else (call_indirect (type $ii) (i32.sub (local.get 0) (i32.const 1)) (i32.const 6)))))
+  (elem (i32.const 6) $mut)
+  (func (export "many_locals") (param i64) (result i64) (local {" ".join(["i64"] * 39)})
+    {"".join(f"(local.set {k} (i64.add (local.get {k-1}) (i64.const {k * 7919})))" for k in range(1, 40))}
+    {sum_many})
+  (func (export "deep_expr") (param i32 i32) (result i32)
+    {"".join("(i32.add (local.get 0) " for _ in range(30))}(local.get 1){")" * 30})
+  (func (export "deep_expr64") (param i64 i64) (result i64)
+    {"".join(f"(i64.xor (i64.mul (local.get 0) (i64.const {2 * k + 1})) " for k in range(20))}(local.get 1){")" * 20})
+  (func (export "globals") (param i64) (result i64)
+    (global.set $g (i64.add (global.get $g) (local.get 0)))
+    (global.set $g (i64.mul (global.get $g) (i64.const 3)))
+    (i64.add (global.get $g) (i64.extend_i32_s (global.get $k))))
+)'''
+    calls = [("ci", [i, 5], None) for i in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 1023, 1024, 0x80000000, M32)]
+    calls += [("ci2", [i, 7, 9], None) for i in (0, 2, 3, 7, 8)]
+    calls += [("civ", [i], None) for i in (3, 0, 7, 8)]
+    calls += [("call_wide", [n], None) for n in (0, 5, M32)]
+    calls += [("call_long", [n], None) for n in (0, 5, M32)] + [("call_deep", [n], None) for n in (0, 7, M32)]
+    calls += [("ci_long", [n], None) for n in (1, 9)] + [("rec_long", [n], None) for n in (0, 3, 200, 255, 256, 300)]
+    calls += [("call_nine", [n], None) for n in (0, 100)]
+    calls += [("rec", [n], None) for n in (0, 1, 100, 250, 254, 255, 256, 257, 258, 300, 100000)]
+    calls += [("recw", [n], None) for n in (0, 10, 50, 90, 95, 96, 97, 98, 99, 100, 101, 102, 200, 255, 256, 1000)]
+    calls += [("recd", [n], None) for n in (0, 10, 200, 255, 256, 300)]
+    calls += [("mutual", [n], None) for n in (0, 1, 2, 100, 255, 256, 257, 1000)]
+    calls += [("many_locals", [v], None) for v in (0, 1, M64)]
+    calls += [("deep_expr", [3, 4], None), ("deep_expr", [M32, M32], None)]
+    calls += [("deep_expr64", [0x123456789ABCDEF, 42], None), ("deep_expr64", [M64, 1], None)]
+    calls += [("globals", [v], None) for v in (0, 5, M64)]
+    return wat, calls
+
+
+def adv_upper_bits():
+    wat = '''(module
+      (func (export "ext") (param i32) (result i64) (i64.extend_i32_u (local.get 0)))
+      (func (export "exts") (param i32) (result i64) (i64.extend_i32_s (local.get 0)))
+      (func (export "add") (param i32 i32) (result i32) (i32.add (local.get 0) (local.get 1)))
+      (func (export "shr") (param i32 i32) (result i32) (i32.shr_u (local.get 0) (local.get 1)))
+      (func (export "cmp") (param i32 i32) (result i32) (i32.lt_u (local.get 0) (local.get 1)))
+      (func (export "mix") (param i64 i32) (result i64) (i64.add (local.get 0) (i64.extend_i32_u (local.get 1)))))'''
+    big = [0x100000005, 0xFFFFFFFF00000001, M64, 1 << 32]
+    calls = [("ext", [v], None) for v in big] + [("exts", [v], None) for v in big]
+    calls += [("add", [v, 1], None) for v in big] + [("shr", [1 << 40, 4], None)]
+    calls += [("cmp", [0x100000001, 2], None), ("mix", [M64, 0x100000001], None), ("mix", [1 << 40, 7], None)]
+    return wat, calls
+
+
+def suite_adversarial(td, jit_test, tally):
+    for name, fn, native in (("memory", adv_memory, True), ("bigmem", adv_bigmem, True), ("div", adv_div, True),
+                             ("control", adv_control, True), ("calls", adv_calls, False),
+                             ("upper_bits", adv_upper_bits, False)):
+        wat, calls = fn()
+        p = wat2wasm(wat, td, f"adv_{name}")
+        tally.add("adversarial", run_batch(jit_test, p, calls, require_native=native))
+
+
+# --------------------------------------------------------------------------------------------
+# 3. Operator matrix
+# --------------------------------------------------------------------------------------------
+
+BIN = ["add", "sub", "mul", "div_s", "div_u", "rem_s", "rem_u", "and", "or", "xor", "shl", "shr_s", "shr_u",
+       "rotl", "rotr"]
+CMP = ["eq", "ne", "lt_s", "lt_u", "gt_s", "gt_u", "le_s", "le_u", "ge_s", "ge_u"]
+UN32 = [("clz", "i32", "i32"), ("ctz", "i32", "i32"), ("popcnt", "i32", "i32"), ("eqz", "i32", "i32"),
+        ("extend8_s", "i32", "i32"), ("extend16_s", "i32", "i32")]
+UN64 = [("clz", "i64", "i64"), ("ctz", "i64", "i64"), ("popcnt", "i64", "i64"), ("eqz", "i64", "i32"),
+        ("extend8_s", "i64", "i64"), ("extend16_s", "i64", "i64"), ("extend32_s", "i64", "i64")]
+CONV = [("i32.wrap_i64", "i64", "i32"), ("i64.extend_i32_s", "i32", "i64"), ("i64.extend_i32_u", "i32", "i64")]
+
+E32 = [0, 1, 2, 31, 32, 33, 0x7FF, 0xFFF, 0x1000, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0xFFFFF000, 0x12345678]
+E64 = [0, 1, 2, 63, 64, 65, 0xFFF, 0x1000, 0xFFFFFFFF, 0x100000000, (1 << 63) - 1, 1 << 63, M64, M64 - 4095,
+       0x123456789ABCDEF0]
+C32 = [0, 1, 4095, 4096, 0x1001, 0xFFF000, -1, -4095, -4096, -4097, 31, 32, 0x7FFFFFFF, -0x80000000]
+C64 = [0, 1, 4095, 4096, 0x1001, -1, -4095, -4096, 63, 64, (1 << 63) - 1, -(1 << 63), 0x1234567890]
+
+
+def suite_matrix(td, jit_test, tally):
+    for ty, edges, consts in (("i32", E32, C32), ("i64", E64, C64)):
+        mask = M32 if ty == "i32" else M64
+        fs, calls = [], []
+        pairs = [(a, b) for a in edges for b in edges]
+        for op in BIN + CMP:
+            rt = "i32" if op in CMP else ty
+            fs.append(f'(func (export "{op}") (param {ty} {ty}) (result {rt}) ({ty}.{op} (local.get 0) (local.get 1)))')
+            calls += [(op, [a, b], None) for a, b in pairs]
+            for c in consts:
+                cu = c & mask
+                fs.append(f'(func (export "{op}_r{cu:x}") (param {ty}) (result {rt}) ({ty}.{op} (local.get 0) ({ty}.const {c})))')
+                fs.append(f'(func (export "{op}_l{cu:x}") (param {ty}) (result {rt}) ({ty}.{op} ({ty}.const {c}) (local.get 0)))')
+                calls += [(f"{op}_r{cu:x}", [a], None) for a in edges]
+                calls += [(f"{op}_l{cu:x}", [a], None) for a in edges]
+            # fused into a local.set / local.tee (destination may also be an operand)
+            fs.append(f'(func (export "{op}_set") (param {ty} {ty}) (result {rt}) (local {rt}) (local.set 2 ({ty}.{op} (local.get 0) (local.get 1))) (local.get 2))')
+            calls += [(f"{op}_set", [a, b], None) for a, b in pairs[::5]]
+            if rt == ty:
+                fs.append(f'(func (export "{op}_self") (param {ty} {ty}) (result {ty}) (local.set 0 ({ty}.{op} (local.get 0) (local.get 1))) (local.get 0))')
+                fs.append(f'(func (export "{op}_self2") (param {ty} {ty}) (result {ty}) (local.set 1 ({ty}.{op} (local.get 0) (local.get 1))) (i32.const 0) (drop) (local.get 1))')
+                fs.append(f'(func (export "{op}_tee") (param {ty} {ty}) (result {ty}) ({ty}.add (local.tee 0 ({ty}.{op} (local.get 0) (local.get 1))) (local.get 0)))')
+                calls += [(f"{op}_self", [a, b], None) for a, b in pairs[::5]]
+                calls += [(f"{op}_self2", [a, b], None) for a, b in pairs[::7]]
+                calls += [(f"{op}_tee", [a, b], None) for a, b in pairs[::7]]
+        for op in CMP:
+            # compare fused into br_if, if, select, and with immediates
+            fs.append(f'''(func (export "{op}_brif") (param {ty} {ty}) (result i32)
+              (block $b (br_if $b ({ty}.{op} (local.get 0) (local.get 1))) (return (i32.const 10))) (i32.const 20))''')
+            fs.append(f'''(func (export "{op}_if") (param {ty} {ty}) (result i32)
+              (if (result i32) ({ty}.{op} (local.get 0) (local.get 1)) (then (i32.const 30)) (else (i32.const 40))))''')
+            fs.append(f'''(func (export "{op}_sel") (param {ty} {ty}) (result {ty})
+              (select (local.get 0) (local.get 1) ({ty}.{op} (local.get 0) (local.get 1))))''')
+            calls += [(f"{op}_{k}", [a, b], None) for k in ("brif", "if", "sel") for a, b in pairs[::3]]
+            for c in consts:
+                cu = c & mask
+                fs.append(f'''(func (export "{op}_brif_c{cu:x}") (param {ty}) (result i32)
+                  (block $b (br_if $b ({ty}.{op} (local.get 0) ({ty}.const {c}))) (return (i32.const 10))) (i32.const 20))''')
+                fs.append(f'''(func (export "{op}_if_lc{cu:x}") (param {ty}) (result i32)
+                  (if (result i32) ({ty}.{op} ({ty}.const {c}) (local.get 0)) (then (i32.const 30)) (else (i32.const 40))))''')
+                calls += [(f"{op}_brif_c{cu:x}", [a], None) for a in edges]
+                calls += [(f"{op}_if_lc{cu:x}", [a], None) for a in edges]
+        uns = UN32 if ty == "i32" else UN64
+        for op, it, rt in uns:
+            fs.append(f'(func (export "u_{op}") (param {it}) (result {rt}) ({ty}.{op} (local.get 0)))')
+            calls += [(f"u_{op}", [a], None) for a in edges]
+        fs.append(f'''(func (export "eqz_brif") (param {ty}) (result i32)
+          (block $b (br_if $b ({ty}.eqz (local.get 0))) (return (i32.const 1))) (i32.const 2))''')
+        fs.append(f'''(func (export "eqz_if") (param {ty}) (result i32)
+          (if (result i32) ({ty}.eqz (local.get 0)) (then (i32.const 3)) (else (i32.const 4))))''')
+        fs.append(f'''(func (export "nz_brif") (param {ty}) (result i32)
+          (block $b (br_if $b ({ty}.ne (local.get 0) ({ty}.const 0))) (return (i32.const 1))) (i32.const 2))''')
+        calls += [(f, [a], None) for f in ("eqz_brif", "eqz_if", "nz_brif") for a in edges]
+        if ty == "i64":
+            for op, it, rt in CONV:
+                n = op.replace(".", "_")
+                fs.append(f'(func (export "{n}") (param {it}) (result {rt}) ({op} (local.get 0)))')
+                calls += [(n, [a], None) for a in (E64 if it == "i64" else E32)]
+            fs.append('(func (export "wrap_ext") (param i64) (result i64) (i64.extend_i32_u (i32.wrap_i64 (local.get 0))))')
+            fs.append('(func (export "wrap_exts") (param i64) (result i64) (i64.extend_i32_s (i32.add (i32.wrap_i64 (local.get 0)) (i32.const 1))))')
+            calls += [(f, [a], None) for f in ("wrap_ext", "wrap_exts") for a in E64]
+        # The loader caps a module at 256 exports: split into modules of <= 240 functions.
+        import re as _re
+        names = [_re.search(r'\(export "([^"]+)"\)', f).group(1) for f in fs]
+        for c0 in range(0, len(fs), 240):
+            chunk = fs[c0:c0 + 240]
+            keep = set(names[c0:c0 + 240])
+            cc = [c for c in calls if c[0] in keep]
+            p = wat2wasm("(module\n" + "\n".join(chunk) + ")", td, f"matrix_{ty}_{c0 // 240}")
+            tally.add("matrix", run_batch(jit_test, p, cc, require_native=True))
+
+
+# --------------------------------------------------------------------------------------------
+# 4. Seeded random programs
+# --------------------------------------------------------------------------------------------
+
+class Gen:
+    """Random well-typed folded-WAT generator over the integer subset clever-wasm executes."""
+
+    def __init__(self, rnd, nlocals, has_mem, funcs):
+        self.r = rnd
+        self.locals = nlocals  # list of types
+        self.has_mem = has_mem
+        self.funcs = funcs     # list of (name, [param types], result type) callable
+        self.protected = set()  # loop counters: readable, never written by random code
+        self.maxd = rnd.choice([5, 5, 7, 10])  # deeper trees spill the operand stack past x0..x7
+        self.budget = 600                        # node budget keeps modules within loader capacity
+        self.lbl = 0
+
+    def const(self, ty):
+        r = self.r
+        pick = r.random()
+        if ty == "i32":
+            v = r.choice([0, 1, 2, 3, 7, 31, 32, 255, 4095, 4096, 0x7FFFFFFF, -1, -2, -0x80000000, 1 << 16]) if pick < 0.6 \
+                else r.randint(-(1 << 31), (1 << 31) - 1)
+        else:
+            v = r.choice([0, 1, 2, 63, 64, 4095, -1, -4096, (1 << 63) - 1, -(1 << 63), 1 << 32]) if pick < 0.6 \
+                else r.randint(-(1 << 63), (1 << 63) - 1)
+        return f"({ty}.const {v})"
+
+    def local_of(self, ty, writable=False):
+        idx = [i for i, t in enumerate(self.locals) if t == ty and not (writable and i in self.protected)]
+        return self.r.choice(idx) if idx else None
+
+    def addr(self, d):
+        r = self.r
+        if r.random() < 0.99:
+            # mostly in-bounds: mask into the first half page (offsets below stay < 4 KiB)
+            return f"(i32.and {self.expr('i32', d)} (i32.const {r.choice([0x7FF8, 0x7FFF, 0x3FF, 0x7FFC, 0xFF])}))"
+        return self.expr("i32", d)
+
+    def off(self):
+        r = self.r
+        return r.choice([0, 0, 0, 1, 3, 4, 100, 1000, 4000]) if r.random() < 0.99 else r.choice([32760, 65530, 65536])
+
+    def expr(self, ty, d=0):
+        r = self.r
+        self.budget -= 1
+        if d > self.maxd or self.budget <= 0 or r.random() < 0.18:
+            li = self.local_of(ty)
+            if li is not None and r.random() < 0.7:
+                return f"(local.get {li})"
+            return self.const(ty)
+        k = r.random()
+        if k < 0.40:
+            op = r.choice(BIN)
+            if op in ("div_s", "div_u", "rem_s", "rem_u") and r.random() < 0.99:
+                # mostly non-trapping divisors
+                return f"({ty}.{op} {self.expr(ty, d + 1)} ({ty}.or {self.expr(ty, d + 1)} ({ty}.const 1)))"
+            return f"({ty}.{op} {self.expr(ty, d + 1)} {self.expr(ty, d + 1)})"
+        if k < 0.50:
+            st = r.choice(["i32", "i64"])
+            op = r.choice(CMP)
+            e = f"({st}.{op} {self.expr(st, d + 1)} {self.expr(st, d + 1)})"
+            return e if ty == "i32" else f"(i64.extend_i32_u {e})"
+        if k < 0.58:
+            if ty == "i32":
+                return r.choice([f"(i32.{u} {self.expr('i32', d + 1)})" for u in ("clz", "ctz", "popcnt", "eqz", "extend8_s", "extend16_s")]
+                                + [f"(i32.wrap_i64 {self.expr('i64', d + 1)})", f"(i64.eqz {self.expr('i64', d + 1)})"])
+            return r.choice([f"(i64.{u} {self.expr('i64', d + 1)})" for u in ("clz", "ctz", "popcnt", "extend8_s", "extend16_s", "extend32_s")]
+                            + [f"(i64.extend_i32_s {self.expr('i32', d + 1)})", f"(i64.extend_i32_u {self.expr('i32', d + 1)})"])
+        if k < 0.64:
+            return f"(select {self.expr(ty, d + 1)} {self.expr(ty, d + 1)} {self.expr('i32', d + 1)})"
+        if k < 0.70:
+            return f"(if (result {ty}) {self.expr('i32', d + 1)} (then {self.expr(ty, d + 1)}) (else {self.expr(ty, d + 1)}))"
+        if k < 0.76:
+            li = self.local_of(ty, writable=True)
+            if li is not None:
+                return f"(local.tee {li} {self.expr(ty, d + 1)})"
+            return self.const(ty)
+        if k < 0.84 and self.has_mem:
+            if ty == "i32":
+                op = r.choice(["i32.load", "i32.load8_s", "i32.load8_u", "i32.load16_s", "i32.load16_u"])
+            else:
+                op = r.choice(["i64.load", "i64.load8_s", "i64.load8_u", "i64.load16_s", "i64.load16_u", "i64.load32_s", "i64.load32_u"])
+            return f"({op} offset={self.off()} {self.addr(d + 1)})"
+        if k < 0.88 and self.funcs:
+            cands = [f for f in self.funcs if f[2] == ty]
+            if cands:
+                name, ps, _ = r.choice(cands)
+                return f"(call ${name} {' '.join(self.expr(p, d + 2) for p in ps)})"
+        if k < 0.93:
+            # block with a value and a conditional early exit
+            self.lbl += 1
+            lb = f"$b{self.lbl}"
+            return (f"(block {lb} (result {ty}) (drop (br_if {lb} {self.expr(ty, d + 1)} {self.expr('i32', d + 1)})) "
+                    f"{self.expr(ty, d + 1)})")
+        if k < 0.97:
+            # br_table selecting among three constants
+            self.lbl += 1
+            b = f"$t{self.lbl}"
+            return (f"(block {b}0 (result {ty}) (block {b}1 (result {ty}) (block {b}2 (result {ty}) "
+                    f"{self.expr(ty, d + 1)} {self.expr('i32', d + 1)} (br_table {b}2 {b}1 {b}0)) "
+                    f"({ty}.const 3) ({ty}.add) (br {b}0)) ({ty}.const 5) ({ty}.mul))")
+        if self.has_mem:
+            return f"(i32.add (memory.size) (i32.const 0))" if ty == "i32" else f"(i64.extend_i32_u (memory.size))"
+        return self.const(ty)
+
+    def stmt(self, d=0):
+        r = self.r
+        if d > 3:
+            return f"(drop {self.expr(r.choice(['i32', 'i64']), 4)})"
+        k = r.random()
+        writable = [i for i in range(len(self.locals)) if i not in self.protected]
+        if k < 0.45 and writable:
+            i = r.choice(writable)
+            return f"(local.set {i} {self.expr(self.locals[i], d)})"
+        if k < 0.60 and self.has_mem:
+            ty = r.choice(["i32", "i64"])
+            op = r.choice(["i32.store", "i32.store8", "i32.store16"] if ty == "i32" else
+                          ["i64.store", "i64.store8", "i64.store16", "i64.store32"])
+            return f"({op} offset={self.off()} {self.addr(d)} {self.expr(ty, d)})"
+        if k < 0.75:
+            return f"(if {self.expr('i32', d)} (then {self.stmt(d + 1)}) (else {self.stmt(d + 1)}))"
+        if k < 0.85 and d < 2:
+            # bounded counted loop over a fresh counter local
+            i = len(self.locals)
+            self.locals.append("i32")
+            self.protected.add(i)
+            self.lbl += 1
+            n = r.choice([1, 2, 3, 7, 16])
+            body = " ".join(self.stmt(d + 1) for _ in range(r.randint(1, 3)))
+            return (f"(local.set {i} (i32.const 0)) (block $x{self.lbl} (loop $l{self.lbl} "
+                    f"(br_if $x{self.lbl} (i32.ge_u (local.get {i}) (i32.const {n}))) {body} "
+                    f"(local.set {i} (i32.add (local.get {i}) (i32.const 1))) (br $l{self.lbl})))")
+        ty = r.choice(["i32", "i64"])
+        return f"(drop {self.expr(ty, d)})"
+
+
+def gen_module(rnd, idx):
+    has_mem = rnd.random() < 0.7
+    funcs = []
+    parts = []
+    nh = rnd.randint(0, 3)
+    for h in range(nh):
+        ps = [rnd.choice(["i32", "i64"]) for _ in range(rnd.randint(0, 4))]
+        rt = rnd.choice(["i32", "i64"])
+        g = Gen(rnd, list(ps) + [rnd.choice(["i32", "i64"]) for _ in range(rnd.randint(0, 3))], has_mem, list(funcs))
+        body = " ".join(g.stmt() for _ in range(rnd.randint(0, 3))) + " " + g.expr(rt)
+        extra = g.locals[len(ps):]
+        parts.append(f"(func $h{h} {' '.join(f'(param {p})' for p in ps)} (result {rt}) "
+                     f"{' '.join(f'(local {t})' for t in extra)} {body})")
+        funcs.append((f"h{h}", ps, rt))
+    ps = [rnd.choice(["i32", "i64"]) for _ in range(rnd.randint(1, 4))]
+    rt = rnd.choice(["i32", "i64"])
+    g = Gen(rnd, list(ps) + [rnd.choice(["i32", "i64"]) for _ in range(rnd.choice([rnd.randint(0, 6), rnd.randint(10, 30)]))], has_mem, funcs)
+    body = " ".join(g.stmt() for _ in range(rnd.randint(1, 6))) + " " + g.expr(rt)
+    extra = g.locals[len(ps):]
+    parts.append(f"(func (export \"main\") {' '.join(f'(param {p})' for p in ps)} (result {rt}) "
+                 f"{' '.join(f'(local {t})' for t in extra)} {body})")
+    mem = "(memory 1 2) (data (i32.const 0) \"\\01\\23\\45\\67\\89\\ab\\cd\\ef\\fe\\dc\\ba\\98\")" if has_mem else ""
+    wat = f"(module {mem}\n" + "\n".join(parts) + ")"
+    calls = []
+    for _ in range(4):
+        args = []
+        for p in ps:
+            if p == "i32":
+                args.append(rnd.choice([0, 1, 7, 0xFFFFFFFF, 0x80000000, rnd.getrandbits(32), rnd.getrandbits(8)]))
+            else:
+                args.append(rnd.choice([0, 1, M64, 1 << 63, rnd.getrandbits(64), rnd.getrandbits(16)]))
+        calls.append(("main", args, None))
+    return wat, calls
+
+
+def suite_fuzz(td, jit_test, tally, n, seed):
+    rnd = random.Random(seed)
+    for i in range(n):
+        wat, calls = gen_module(rnd, i)
+        p = wat2wasm(wat, td, f"fuzz_{i}")
+        tally.add("fuzz", run_batch(jit_test, p, calls, require_native=True))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--jit-test", default=os.path.join(REPO, "out", "jit_test"))
+    ap.add_argument("--fuzz", type=int, default=400)
+    ap.add_argument("--seed", type=int, default=20261209)
+    ap.add_argument("--json", default="")
+    ap.add_argument("--only", default="")
+    ap.add_argument("--keep", default="")
+    args = ap.parse_args()
+    tally = Tally()
+    with tempfile.TemporaryDirectory(prefix="cw-jitdiff-") as td:
+        if args.keep:
+            td = args.keep
+            os.makedirs(td, exist_ok=True)
+        suites = [("conformance", lambda: suite_conformance(td, args.jit_test, tally)),
+                  ("adversarial", lambda: suite_adversarial(td, args.jit_test, tally)),
+                  ("matrix", lambda: suite_matrix(td, args.jit_test, tally)),
+                  ("fuzz", lambda: suite_fuzz(td, args.jit_test, tally, args.fuzz, args.seed))]
+        for name, run in suites:
+            if args.only and name not in args.only.split(","):
+                continue
+            run()
+    total = sum(s["calls"] for s in tally.suites.values())
+    agree = sum(s["agree"] for s in tally.suites.values())
+    print("=== ARM64 JIT vs verified interpreter (bit-exact status/results/memory/globals) ===")
+    for name, s in tally.suites.items():
+        hist = " ".join(f"{k}:{v}" for k, v in sorted(s["status"].items(), key=lambda kv: int(kv[0]) if kv[0].isdigit() else 999))
+        print(f"  {name:12s} calls={s['calls']:6d} agree={s['agree']:6d} native={s['native']:6d} "
+              f"traps={s['traps']:5d} fuel_skips={s['skipped']}  status[{hist}]")
+    print(f"  TOTAL        calls={total} agree={agree} disagreements={total - agree}")
+    for f in tally.failures[:40]:
+        print(f"  [DISAGREE] {f[0]} {f[1]} {f[2]} expect={f[3]}\n      {f[4]}")
+    if args.json:
+        with open(args.json, "w") as f:
+            json.dump({"suites": tally.suites, "total": total, "agree": agree,
+                       "failures": [list(map(str, x)) for x in tally.failures]}, f, indent=1)
+    sys.exit(0 if total == agree and total > 0 else 1)
+
+
+if __name__ == "__main__":
+    main()

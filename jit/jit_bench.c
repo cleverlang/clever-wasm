@@ -1,0 +1,101 @@
+/* out/jit_bench: median wall-clock latency of one export under the interpreter and the
+ * ARM64 JIT (same instance state discipline as bench/bench_all.py: one instance per engine,
+ * repeated calls after warm-up).
+ *
+ *   jit_bench <file.wasm> <export> <iters> [u64 args...]
+ *
+ * Prints: jit_ns=<median> interp_ns=<median or 0 when --no-interp> res=<first result> native=0|1 */
+#define _DARWIN_C_SOURCE
+#include "arm64_jit.h"
+#include "cw_interp.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static uint8_t *read_file(const char *path, size_t *len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    uint8_t *buf = malloc(n > 0 ? (size_t)n : 1);
+    if (buf && n > 0 && fread(buf, 1, (size_t)n, f) != (size_t)n) {
+        free(buf);
+        buf = NULL;
+    }
+    fclose(f);
+    *len = (size_t)(n > 0 ? n : 0);
+    return buf;
+}
+
+static uint64_t now_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC_RAW, &t);
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+
+static int cmp_u64(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y;
+}
+
+static uint64_t median_run(CwJit *j, uint32_t func, const uint64_t *args, uint32_t nargs, uint64_t fuel,
+                           unsigned iters, uint64_t *res, uint32_t *status) {
+    uint64_t *t = calloc(iters ? iters : 1, 8);
+    uint32_t nr = 0;
+    for (unsigned w = 0; w < 3; w++) *status = cw_jit_call(j, func, args, nargs, fuel, res, &nr);
+    for (unsigned i = 0; i < iters; i++) {
+        uint64_t t0 = now_ns();
+        *status = cw_jit_call(j, func, args, nargs, fuel, res, &nr);
+        t[i] = now_ns() - t0;
+    }
+    qsort(t, iters, 8, cmp_u64);
+    uint64_t m = t[iters / 2];
+    free(t);
+    return m;
+}
+
+int main(int argc, char **argv) {
+    int no_interp = 0, a = 1;
+    if (a < argc && !strcmp(argv[a], "--no-interp")) {
+        no_interp = 1;
+        a++;
+    }
+    if (argc - a < 3) {
+        fprintf(stderr, "usage: %s [--no-interp] <file.wasm> <export> <iters> [args...]\n", argv[0]);
+        return 2;
+    }
+    size_t len = 0;
+    uint8_t *wasm = read_file(argv[a], &len);
+    if (!wasm) return 2;
+    const char *name = argv[a + 1];
+    unsigned iters = (unsigned)strtoul(argv[a + 2], NULL, 0);
+    if (!iters) iters = 1;
+    uint64_t args[16] = {0};
+    uint32_t nargs = 0;
+    for (int i = a + 3; i < argc && nargs < 16; i++) args[nargs++] = strtoull(argv[i], NULL, 0);
+    CwJit jj, ji;
+    if (cw_jit_init(&jj, CW_JIT_DEFAULT_VM_WORDS, CW_JIT_DEFAULT_MEM_BYTES) ||
+        cw_jit_init(&ji, CW_JIT_DEFAULT_VM_WORDS, CW_JIT_DEFAULT_MEM_BYTES))
+        return 2;
+    if (cw_jit_load(&jj, wasm, len) || cw_jit_load(&ji, wasm, len)) return 2;
+    uint64_t c0 = now_ns();
+    uint32_t cst = cw_jit_compile(&jj, wasm, len);
+    uint64_t compile_ns = now_ns() - c0;
+    uint32_t func = clever_wasm_find_export(wasm, len, jj.vm, jj.vm_words, (const uint8_t *)name, strlen(name));
+    if (func == 0xFFFFFFFFu) return 2;
+    uint64_t rj[8] = {0}, ri[8] = {0};
+    uint32_t sj = 0, si = 0;
+    uint64_t tj = median_run(&jj, func, args, nargs, 0, iters, rj, &sj);
+    uint64_t ti = no_interp ? 0 : median_run(&ji, func, args, nargs, UINT64_MAX, iters < 5 ? iters : 5, ri, &si);
+    printf("jit_ns=%llu interp_ns=%llu res=%llu status=%u interp_res=%llu native=%d compile_status=%u compile_ns=%llu code_words=%u\n",
+           (unsigned long long)tj, (unsigned long long)ti, (unsigned long long)rj[0], sj,
+           (unsigned long long)ri[0], cw_jit_native(&jj, func), cst, (unsigned long long)compile_ns,
+           jj.image ? jj.image->meta[CW_META_WORDS] : 0u);
+    cw_jit_free(&jj);
+    cw_jit_free(&ji);
+    free(wasm);
+    return 0;
+}

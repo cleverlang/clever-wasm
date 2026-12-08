@@ -1,0 +1,185 @@
+/* out/jit_test: differential driver — runs exports of any .wasm through BOTH the verified
+ * interpreter and the ARM64 JIT on fresh instances, and asserts bit-exact agreement of the
+ * status (trap code), every result, linear memory, memory size and globals.
+ *
+ *   jit_test [--fuel N] [--iters N] [--require-native] <file.wasm> <export> [u64 args...]
+ *   jit_test [--fuel N] [--require-native] --batch <file.wasm>   (stdin: "<export> [args...]" per line)
+ *
+ * One output line per call: status, results, native, match, and (with --iters) the median
+ * latency of both engines in microseconds. Exit 0 when every call agrees (a call on which the
+ * fuel-metered interpreter ran out of fuel is reported as skip=fuel: fuel metering is an
+ * interpreter-only mode), 1 on any disagreement, 2 on usage / load errors. */
+#define _DARWIN_C_SOURCE
+#include "arm64_jit.h"
+#include "cw_interp.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#define HDR_NUM_GLOBALS 3u
+#define HDR_MEM_PAGES 5u
+#define OFF_GLOBALS 1824u
+
+static uint8_t *read_file(const char *path, size_t *len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    uint8_t *buf = malloc(n > 0 ? (size_t)n : 1);
+    if (buf && n > 0 && fread(buf, 1, (size_t)n, f) != (size_t)n) {
+        free(buf);
+        buf = NULL;
+    }
+    fclose(f);
+    *len = (size_t)(n > 0 ? n : 0);
+    return buf;
+}
+
+static uint64_t now_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC_RAW, &t);
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+
+static int cmp_u64(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y;
+}
+
+typedef struct {
+    uint64_t fuel;
+    unsigned iters;
+    int require_native;
+} Opts;
+
+/* 0 agree, 1 disagree, 2 usage error. */
+static int run_call(CwJit *ji, CwJit *jj, const uint8_t *wasm, size_t len, const char *name,
+                    const uint64_t *args, uint32_t nargs, const Opts *o) {
+    cw_jit_reset(ji);
+    cw_jit_reset(jj);
+    uint32_t li = cw_jit_load(ji, wasm, len), lj = cw_jit_load(jj, wasm, len);
+    if (li != 0 || lj != 0) {
+        printf("%s stage=load status=%u jit_status=%u match=%d\n", name, li, lj, li == lj);
+        return li == lj ? 0 : 1;
+    }
+    uint32_t cst = cw_jit_compile(jj, wasm, len);
+    uint32_t func = clever_wasm_find_export(wasm, len, ji->vm, ji->vm_words, (const uint8_t *)name, strlen(name));
+    if (func == 0xFFFFFFFFu) {
+        printf("%s stage=export status=20\n", name);
+        return 2;
+    }
+    int native = cw_jit_native(jj, func);
+    uint64_t ri[8] = {0}, rj[8] = {0};
+    uint32_t ni = 0, nj = 0;
+    uint32_t si = cw_jit_call(ji, func, args, nargs, o->fuel, ri, &ni); /* fuel-metered interpreter */
+    uint32_t sj = cw_jit_call(jj, func, args, nargs, 0, rj, &nj);       /* ARM64 JIT */
+    if (si == 5u) {
+        printf("%s status=5 skip=fuel native=%d compile=%u\n", name, native, cst);
+        return 0;
+    }
+    int match = si == sj;
+    if (match && si == 0) {
+        match = ni == nj;
+        for (uint32_t k = 0; match && k < ni && k < 8; k++) match = ri[k] == rj[k];
+    }
+    uint64_t pi = ji->vm[HDR_MEM_PAGES], pj = jj->vm[HDR_MEM_PAGES];
+    int mem_match = pi == pj;
+    if (mem_match) {
+        uint64_t bytes = pi * 65536u;
+        if (bytes > ji->mem_len || pi > 65536u) bytes = ji->mem_len;
+        mem_match = !memcmp(ji->mem, jj->mem, bytes);
+    }
+    uint64_t ng = ji->vm[HDR_NUM_GLOBALS];
+    int glob_match = ng == jj->vm[HDR_NUM_GLOBALS] &&
+                     !memcmp(ji->vm + OFF_GLOBALS, jj->vm + OFF_GLOBALS, (ng > 256 ? 256 : ng) * 8u);
+    int all = match && mem_match && glob_match && (!o->require_native || native);
+    printf("%s status=%u nres=%u res=", name, sj, nj);
+    for (uint32_t k = 0; k < nj && k < 8; k++) printf("%s%llu", k ? "," : "", (unsigned long long)rj[k]);
+    printf(" interp_status=%u interp_res=", si);
+    for (uint32_t k = 0; k < ni && k < 8; k++) printf("%s%llu", k ? "," : "", (unsigned long long)ri[k]);
+    printf(" native=%d compile=%u match=%d mem=%d globals=%d", native, cst, all, mem_match, glob_match);
+    if (o->iters) {
+        uint64_t *ti = calloc(o->iters, 8), *tj = calloc(o->iters, 8);
+        for (unsigned it = 0; it < o->iters; it++) {
+            uint64_t t0 = now_ns();
+            cw_jit_call(ji, func, args, nargs, UINT64_MAX, ri, &ni);
+            uint64_t t1 = now_ns();
+            cw_jit_call(jj, func, args, nargs, 0, rj, &nj);
+            uint64_t t2 = now_ns();
+            ti[it] = t1 - t0;
+            tj[it] = t2 - t1;
+        }
+        qsort(ti, o->iters, 8, cmp_u64);
+        qsort(tj, o->iters, 8, cmp_u64);
+        printf(" interp_us=%.3f jit_us=%.3f", ti[o->iters / 2] / 1000.0, tj[o->iters / 2] / 1000.0);
+        free(ti);
+        free(tj);
+    }
+    printf("\n");
+    return all ? 0 : 1;
+}
+
+int main(int argc, char **argv) {
+    Opts o = {50000000ull, 0, 0};
+    int batch = 0, a = 1;
+    while (a < argc && !strncmp(argv[a], "--", 2)) {
+        if (!strcmp(argv[a], "--fuel") && a + 1 < argc) o.fuel = strtoull(argv[++a], NULL, 0);
+        else if (!strcmp(argv[a], "--iters") && a + 1 < argc) o.iters = (unsigned)strtoul(argv[++a], NULL, 0);
+        else if (!strcmp(argv[a], "--require-native")) o.require_native = 1;
+        else if (!strcmp(argv[a], "--batch")) batch = 1;
+        else {
+            fprintf(stderr, "unknown option %s\n", argv[a]);
+            return 2;
+        }
+        a++;
+    }
+    if (argc - a < (batch ? 1 : 2)) {
+        fprintf(stderr, "usage: %s [--fuel N] [--iters N] [--require-native] <file.wasm> <export> [args...]\n"
+                        "       %s [--fuel N] [--require-native] --batch <file.wasm> < calls\n", argv[0], argv[0]);
+        return 2;
+    }
+    size_t len = 0;
+    uint8_t *wasm = read_file(argv[a], &len);
+    if (!wasm) {
+        fprintf(stderr, "cannot read %s\n", argv[a]);
+        return 2;
+    }
+    CwJit ji, jj;
+    if (cw_jit_init(&ji, CW_JIT_DEFAULT_VM_WORDS, CW_JIT_DEFAULT_MEM_BYTES) ||
+        cw_jit_init(&jj, CW_JIT_DEFAULT_VM_WORDS, CW_JIT_DEFAULT_MEM_BYTES)) {
+        fprintf(stderr, "out of memory\n");
+        return 2;
+    }
+    int worst = 0;
+    if (!batch) {
+        uint64_t args[16] = {0};
+        uint32_t nargs = 0;
+        for (int i = a + 2; i < argc && nargs < 16; i++) args[nargs++] = strtoull(argv[i], NULL, 0);
+        worst = run_call(&ji, &jj, wasm, len, argv[a + 1], args, nargs, &o);
+    } else {
+        char line[4096];
+        unsigned calls = 0, bad = 0;
+        while (fgets(line, sizeof line, stdin)) {
+            char *tok[20];
+            int nt = 0;
+            for (char *t = strtok(line, " \t\r\n"); t && nt < 20; t = strtok(NULL, " \t\r\n")) tok[nt++] = t;
+            if (nt == 0 || tok[0][0] == '#') continue;
+            uint64_t args[16] = {0};
+            uint32_t nargs = 0;
+            for (int i = 1; i < nt && nargs < 16; i++) args[nargs++] = strtoull(tok[i], NULL, 0);
+            int r = run_call(&ji, &jj, wasm, len, tok[0], args, nargs, &o);
+            calls++;
+            if (r) bad++;
+            if (r > worst) worst = r;
+        }
+        printf("batch calls=%u disagreements=%u\n", calls, bad);
+    }
+    cw_jit_free(&ji);
+    cw_jit_free(&jj);
+    cw_jit_cache_clear();
+    free(wasm);
+    return worst;
+}
