@@ -456,6 +456,7 @@ data JitState(
   val depth: U64,          // virtual operand-stack depth
   val epiOff: U64,
   val fbOff: U64,
+  val fuseLimit: U64,      // if-conversion arm: no fusion with instruction >= fuseLimit (0 = none)
   val localHome: Array<U8, 1024>,
   val localSlot: Array<U16, 1024>,
   val localW: Array<U32, 1024>,
@@ -470,6 +471,7 @@ fun jitInitState(): JitState = JitState(
   0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
   0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
   0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+  0u64,
   [LH_NONE; 1024], [0u16; 1024], [0u32; 1024],
   [K_HOME; 256], [0u64; 256], [0u64; 16], [0u64; 512], [0u8; 512]
 )
@@ -770,7 +772,7 @@ private inline fun jTargetIdx(st: &JitState, t: U64): U64 = (t -% st.codeStart) 
 // The opcode of instruction i+1 if it can be fused into instruction i (reached, not a label).
 private fun jPeekNext(work: &Slice<U32>, vmBuf: &Slice<U64>, st: &JitState, i: U64): U64 {
   val j = i +% 1u64
-  if (j >= st.codeLen) { return 0x100u64 }
+  if (j >= st.codeLen || (st.fuseLimit != 0u64 && j >= st.fuseLimit)) { return 0x100u64 }
   val inf = jwRead(work, JW_INFO +% j)
   if ((inf & JI_REACHED) == 0u64 || (inf & JI_JOIN) != 0u64) { return 0x100u64 }
   jInsnW0(vmBuf, st.codeStart +% j) & 0xFFu64
@@ -860,6 +862,143 @@ private fun jEmitBr(code: &mut Slice<U32>, work: &mut Slice<U32>, st: &mut JitSt
   st.live = 0u64
 }
 
+// ---------------------------------------------------------------------------------------------
+// If-conversion: `if (c) { A; local.set x } else { B; local.set y }` whose arms are short and
+// pure becomes straight-line code: flags(c); A -> x15 (or a stable local home); B -> rB; then
+// `csel x, rA, rB, c` when x == y, or `csel x, rA, x, c; csel y, y, rB, c` when x != y. Both arms
+// run unconditionally, so an arm may only contain operations that cannot trap, touch memory,
+// branch, write a local, set NZCV or use x15 (see jArmOpClass).
+// ---------------------------------------------------------------------------------------------
+
+const JIT_ARM_MAX: U64 = 8u64          // operations per arm (the final local.set excluded)
+
+// 1 = push (local.get, const), 2 = unary, 3 = binary, 0 = not allowed in an arm. Every allowed
+// operation is emitted with ADD/SUB/MADD/AND/ORR/EOR (register or immediate, never the
+// flag-setting forms), UBFM/SBFM/EXTR, LSLV/ASRV/LSRV/RORV, CLZ, the NEON popcount (v0 only),
+// MOVZ/MOVN/MOVK and register moves / frame loads: none writes NZCV or x15. rotl by a register
+// amount negates it into x15, so rotl is allowed only when its amount is a constant pushed by the
+// previous instruction (then it is a single EXTR); ctz uses x15 and is excluded.
+private fun jArmOpClass(op: U64, prevOp: U64): U64 {
+  if (op == 0x20u64 || op == 0x41u64 || op == 0x42u64) { return 1u64 }
+  if (op == 0x67u64 || op == 0x69u64 || op == 0x79u64 || op == 0x7Bu64 || op == 0xA7u64 ||
+      op == 0xACu64 || op == 0xADu64 || (op >= 0xC0u64 && op <= 0xC4u64)) { return 2u64 }
+  if ((op >= 0x6Au64 && op <= 0x6Cu64) || (op >= 0x71u64 && op <= 0x78u64) ||
+      (op >= 0x7Cu64 && op <= 0x7Eu64) || (op >= 0x83u64 && op <= 0x8Au64)) {
+    if ((op == 0x77u64 || op == 0x89u64) && !(prevOp == 0x41u64 || prevOp == 0x42u64)) { return 0u64 }
+    return 3u64
+  }
+  0u64
+}
+
+// Instructions [start, end) form an arm: at most JIT_ARM_MAX allowed operations computing exactly
+// one value from operands they push themselves, then `local.set` of a local with a home; all
+// reached, and no label inside (only `start` may be one, when `startJoin`: the else-arm entry).
+private fun jArmOk(work: &Slice<U32>, vmBuf: &Slice<U64>, st: &JitState, start: U64, end: U64, startJoin: Bool): Bool {
+  if (end <= start +% 1u64 || end -% start > JIT_ARM_MAX +% 1u64 || end > st.codeLen) { return false }
+  val last = jInsnW0(vmBuf, st.codeStart +% end -% 1u64)
+  val x = jInsnW1(vmBuf, st.codeStart +% end -% 1u64)
+  if ((last & 0xFFu64) != 0x21u64 || x >= st.nLocals || jLocalHome(st, x) == LH_NONE.toU64()) { return false }
+  var rel = 0u64
+  var prev = 0x100u64
+  for (k in 0u64 until 10u64) {
+    val j = start +% k
+    if (j >= end) { break }
+    val inf = jwRead(work, JW_INFO +% j)
+    if ((inf & JI_REACHED) == 0u64) { return false }
+    if ((inf & JI_JOIN) != 0u64 && !(startJoin && j == start)) { return false }
+    if (j +% 1u64 < end) {
+      val op = jInsnW0(vmBuf, st.codeStart +% j) & 0xFFu64
+      val cls = jArmOpClass(op, prev)
+      if (cls == 0u64) { return false }
+      if (cls == 1u64) { rel = rel +% 1u64 }
+      if (cls == 2u64 && rel < 1u64) { return false }
+      if (cls == 3u64) {
+        if (rel < 2u64) { return false }
+        rel = rel -% 1u64
+      }
+      prev = op
+    }
+  }
+  rel == 1u64
+}
+
+// For OP_IF_JZ instruction `f` heading a convertible if/else: (E << 32) | T, where T is the
+// else-arm entry and E the instruction after the else-arm; 0 otherwise.
+private fun jIfConvPlan(work: &Slice<U32>, vmBuf: &Slice<U64>, st: &JitState, f: U64): U64 {
+  val t = jTargetIdx(st, jInsnW1(vmBuf, st.codeStart +% f))
+  if (t <= f +% 3u64 || t >= st.codeLen) { return 0u64 }
+  if ((jInsnW0(vmBuf, st.codeStart +% t -% 1u64) & 0xFFu64) != 0xF0u64) { return 0u64 }
+  val e = jTargetIdx(st, jInsnW1(vmBuf, st.codeStart +% t -% 1u64))
+  if (e <= t +% 1u64 || e >= st.codeLen) { return 0u64 }
+  if (!jArmOk(work, vmBuf, st, f +% 1u64, t -% 1u64, false)) { return 0u64 }
+  if (!jArmOk(work, vmBuf, st, t, e, true)) { return 0u64 }
+  val x = jInsnW1(vmBuf, st.codeStart +% t -% 2u64)
+  val y = jInsnW1(vmBuf, st.codeStart +% e -% 1u64)
+  if (x != y && (jLocalHome(st, x) >= 31u64 || jLocalHome(st, y) >= 31u64)) { return 0u64 }
+  (e << 32u64) | t
+}
+
+// Emit the operations of an arm, [start, end) (validated by jArmOk; end = its local.set).
+private fun jEmitArm(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState,
+                     start: U64, end: U64) {
+  st.fuseLimit = end
+  for (k in 0u64 until JIT_ARM_MAX) {
+    val j = start +% k
+    if (j >= end || st.fnFailed != 0u64) { break }
+    val pc = st.codeStart +% j
+    val op = jInsnW0(vmBuf, pc) & 0xFFu64
+    if (op == 0x20u64) {
+      jPush(st, K_LOCAL, jInsnW1(vmBuf, pc))
+    } else if (op == 0x41u64 || op == 0x42u64) {
+      jPush(st, K_CONST, jInsnW1(vmBuf, pc))
+    } else if (jArmOpClass(op, 0x41u64) == 3u64) {
+      val used = jEmitBinop(code, work, vmBuf, st, j, op)
+    } else {
+      val used = jEmitUnary(code, work, vmBuf, st, j, op)
+    }
+  }
+  st.fuseLimit = 0u64
+}
+
+// The if-conversion itself, at OP_IF_JZ `f`: the condition is popped and NZCV already holds it
+// (`cond` = the condition under which the then-arm runs). Returns the instructions consumed after `f`.
+private fun jEmitIfConv(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState,
+                        f: U64, plan: U64, cond: U64): U64 {
+  val t = plan & 0xFFFF_FFFFu64
+  val e = plan >> 32u64
+  val p = st.depth
+  jEmitArm(code, work, vmBuf, st, f +% 1u64, t -% 2u64)
+  // The then-value moves out of position p (the else-arm reuses it): into x15, unless it is a
+  // local with a register home (no local is written before the final csel).
+  var ra = JR_S2
+  val pi = p & 255u64
+  if (st.vk[pi] == K_LOCAL && jLocalHome(st, st.vv[pi]) < 31u64) {
+    ra = jLocalHome(st, st.vv[pi])
+  } else {
+    jLoadTo(code, st, p, JR_S2)
+  }
+  st.depth = p
+  jEmitArm(code, work, vmBuf, st, t, e -% 1u64)
+  val x = jInsnW1(vmBuf, st.codeStart +% t -% 2u64)
+  val y = jInsnW1(vmBuf, st.codeStart +% e -% 1u64)
+  // Pending reads of x / y (the else-value included) are copied before either is written.
+  jFlushLocal(code, st, x, p +% 1u64)
+  if (y != x) { jFlushLocal(code, st, y, p +% 1u64) }
+  val rb = jSrc(code, st, p, JR_S0)
+  if (x == y) {
+    val d = jDst(st, p, x)
+    jEmit(code, st, jitEncCsel(JO_CSEL, true, d, ra, rb, cond))
+    jFinish(code, st, p, d, x, false)
+  } else {
+    val hx = jLocalHome(st, x)
+    val hy = jLocalHome(st, y)
+    jEmit(code, st, jitEncCsel(JO_CSEL, true, hx, ra, hx, cond))
+    jEmit(code, st, jitEncCsel(JO_CSEL, true, hy, hy, rb, cond))
+    st.depth = p
+  }
+  e -% 1u64 -% f
+}
+
 // Comparisons and eqz, fused with a following br_if / if / select / local.set when possible.
 private fun jEmitCompare(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState,
                          i: U64, op: U64): U64 {
@@ -869,6 +1008,15 @@ private fun jEmitCompare(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &S
   val nIn = if (isEqz) { 1u64 } else { 2u64 }
   val pa = st.depth -% nIn
   val nop = jPeekNext(work, vmBuf, st, i)
+  if (nop == 0xF1u64) {
+    val plan = jIfConvPlan(work, vmBuf, st, i +% 1u64)
+    if (plan != 0u64) {
+      st.depth = pa
+      var c = JC_EQ
+      if (isEqz) { val ok = jCmpImm(code, st, pa, 0u64, is64) } else { c = jEmitCmp(code, st, pa, pa +% 1u64, is64, cond0) }
+      return jEmitIfConv(code, work, vmBuf, st, i +% 1u64, plan, c) +% 1u64
+    }
+  }
   if (nop == 0x0Du64 || nop == 0xF1u64) {
     val npc = st.codeStart +% i +% 1u64
     val nw0 = jInsnW0(vmBuf, npc)
@@ -1332,6 +1480,14 @@ private fun jEmitInsn(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slic
     return 0u64
   }
   if (op == 0xF1u64) {
+    val plan = jIfConvPlan(work, vmBuf, st, i)
+    if (plan != 0u64) {
+      val pc0 = st.depth -% 1u64
+      val rc = jSrc(code, st, pc0, JR_S0)
+      st.depth = pc0
+      jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, rc, 0u64, false))
+      return jEmitIfConv(code, work, vmBuf, st, i, plan, JC_NE)
+    }
     val p = st.depth -% 1u64
     st.depth = p
     jCanon(code, st, p)

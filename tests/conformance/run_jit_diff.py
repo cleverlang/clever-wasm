@@ -468,10 +468,134 @@ def adv_leafregs():
     return wat, calls
 
 
+def adv_ifconv():
+    """if/else whose arms only compute and set locals: the JIT turns the convertible ones into
+    csel (both arms run), so every arm-selection rule is exercised on both sides: single and two
+    locals, i32 / i64, conditions from a value, a compare (constant on either side) and eqz,
+    arms reading the locals they write, constant arms, a pending lazy read of the written local
+    below the if, operand positions >= 8 (frame slots), memory-homed locals (non-leaf), a join
+    shared with another branch; and the non-convertible ones (an arm that traps -- div by zero,
+    out-of-bounds load -- must not trap when the other arm runs; rotl by a variable, ctz,
+    compare, tee, call, nested if, over-long arms, br out of an arm)."""
+    I = "(param $a i32) (param $b i32) (param $c i32) (result i64)"
+    L = "(local $x i32) (local $y i32)"
+    ret = "(i64.or (i64.shl (i64.extend_i32_u (local.get $x)) (i64.const 32)) (i64.extend_i32_u (local.get $y)))"
+    init = "(local.set $x (local.get $b)) (local.set $y (local.get $c))"
+
+    def f(name, body, sig=I, loc=L, r=ret):
+        return f'(func (export "{name}") {sig} {loc} {body} {r})'
+
+    def ite(cond, then, els):
+        return f"(if {cond} (then {then}) (else {els}))"
+    fs = [
+        # convertible
+        f("val_single", init + ite("(i32.and (local.get $a) (i32.const 1))",
+          "(local.set $x (i32.xor (i32.shr_u (local.get $x) (i32.const 1)) (i32.const 0xEDB88320)))",
+          "(local.set $x (i32.shr_u (local.get $x) (i32.const 1)))")),
+        f("val_raw", init + ite("(local.get $a)", "(local.set $x (i32.add (local.get $b) (local.get $c)))",
+                                "(local.set $x (i32.sub (local.get $b) (local.get $c)))")),
+        f("cmp_lt_s", init + ite("(i32.lt_s (local.get $a) (local.get $b))", "(local.set $x (i32.add (local.get $a) (i32.const 1)))",
+                                 "(local.set $x (i32.sub (local.get $a) (i32.const 1)))")),
+        f("cmp_constleft", init + ite("(i32.gt_u (i32.const 100) (local.get $a))", "(local.set $x (i32.mul (local.get $a) (i32.const 3)))",
+                                      "(local.set $x (i32.or (local.get $a) (i32.const 0x10000)))")),
+        f("cmp_imm_neg", init + ite("(i32.ne (local.get $a) (i32.const -5))", "(local.set $x (local.get $c))",
+                                    "(local.set $x (local.get $b))")),
+        f("eqz32", init + ite("(i32.eqz (local.get $a))", "(local.set $x (i32.const 5))", "(local.set $x (i32.const 7))")),
+        f("two_lt", init + ite("(i32.lt_s (local.get $a) (local.get $b))", "(local.set $x (i32.add (local.get $c) (i32.const 1)))",
+                               "(local.set $y (i32.sub (local.get $c) (i32.const 1)))")),
+        f("two_swap", init + ite("(local.get $a)", "(local.set $x (local.get $y))", "(local.set $y (local.get $x))")),
+        f("two_self", init + ite("(i32.ge_u (local.get $a) (local.get $c))", "(local.set $x (i32.add (local.get $x) (local.get $y)))",
+                                 "(local.set $y (i32.xor (local.get $y) (local.get $x)))")),
+        f("self_ref", init + ite("(local.get $a)", "(local.set $x (i32.add (local.get $x) (i32.const 1)))", "(local.set $x (local.get $x))")),
+        f("const_arms", init + ite("(local.get $a)", "(local.set $x (i32.const 0x12345678))", "(local.set $x (i32.const -1))")),
+        f("pending_below", init + "(local.set $y (i32.add (local.get $x) (block (result i32) " +
+          ite("(local.get $a)", "(local.set $x (i32.mul (local.get $x) (i32.const 7)))", "(local.set $x (i32.const 3))") +
+          " (local.get $x))))"),
+        f("pending_two", init + "(local.set $x (i32.sub (local.get $y) (i32.add (local.get $x) (block (result i32) " +
+          ite("(i32.lt_u (local.get $a) (i32.const 10))", "(local.set $x (local.get $y))", "(local.set $y (local.get $x))") +
+          " (i32.mul (local.get $x) (local.get $y))))))"),
+        f("deep_stack", init + "(local.set $y " + "".join(f"(i32.add (i32.mul (local.get $b) (i32.const {k + 2})) " for k in range(10)) +
+          "(block (result i32) " + ite("(i32.and (local.get $a) (i32.const 2))", "(local.set $x (i32.rotr (local.get $x) (local.get $c)))",
+                                       "(local.set $x (i32.shl (local.get $x) (local.get $c)))") + " (local.get $x))" + ")" * 10 + ")"),
+        f("unary", init + ite("(local.get $a)", "(local.set $x (i32.add (i32.clz (local.get $b)) (i32.popcnt (local.get $c))))",
+                              "(local.set $x (i32.extend8_s (i32.wrap_i64 (i64.extend_i32_s (local.get $c)))))")),
+        f("rotl_const", init + ite("(local.get $a)", "(local.set $x (i32.rotl (local.get $b) (i32.const 5)))",
+                                   "(local.set $x (i32.rotl (local.get $c) (i32.const 27)))")),
+        f("bin32a", init + ite("(i32.and (local.get $a) (i32.const 4))",
+          "(local.set $x (i32.shr_s (i32.or (i32.mul (local.get $b) (local.get $c)) (local.get $x)) (local.get $c)))",
+          "(local.set $x (i32.shr_u (i32.xor (i32.sub (local.get $b) (local.get $c)) (local.get $y)) (local.get $b)))")),
+        f("bin32b", init + ite("(i32.and (local.get $a) (i32.const 8))",
+          "(local.set $x (i32.rotr (i32.and (local.get $b) (local.get $y)) (local.get $c)))",
+          "(local.set $x (i32.shl (i32.add (local.get $b) (local.get $c)) (local.get $x)))")),
+        f("max_len", init + ite("(local.get $a)",
+          "(local.set $x (i32.clz (i32.add (i32.add (i32.add (local.get $b) (local.get $c)) (local.get $y)) (local.get $x))))",
+          "(local.set $x (i32.popcnt (i32.sub (i32.sub (i32.sub (local.get $b) (local.get $c)) (local.get $y)) (local.get $x))))")),
+        f("join_other", init + "(block $o (br_if $o (i32.eq (local.get $a) (i32.const 99))) " +
+          ite("(i32.and (local.get $a) (i32.const 1))", "(local.set $x (i32.const 11))", "(local.set $x (i32.const 22))") + ")"),
+        f("in_loop", init + "(local.set $y (i32.const 0)) (block $d (loop $l (br_if $d (i32.ge_u (local.get $y) (i32.const 40))) " +
+          ite("(i32.and (local.get $x) (i32.const 1))",
+              "(local.set $x (i32.xor (i32.shr_u (local.get $x) (i32.const 1)) (local.get $c)))",
+              "(local.set $x (i32.shr_u (local.get $x) (i32.const 1)))") +
+          " (local.set $y (i32.add (local.get $y) (i32.const 1))) (br $l)))"),
+        f("i64_eqz", "(local.set $x (local.get $b))" + ite("(i64.eqz (i64.extend_i32_u (local.get $a)))",
+          "(local.set $p (i64.rotl (i64.mul (local.get $p) (i64.const 0x9E3779B97F4A7C15)) (i64.const 31)))",
+          "(local.set $p (i64.shr_s (i64.sub (local.get $p) (local.get $q)) (i64.const 3)))"),
+          loc="(local $x i32) (local $y i32) (local $p i64) (local $q i64)", r="(i64.xor (local.get $p) (i64.extend_i32_u (local.get $x)))"),
+        f("i64_two", ite("(i64.lt_s (i64.extend_i32_s (local.get $a)) (i64.const -3))",
+          "(local.set $p (i64.add (i64.extend_i32_s (local.get $b)) (i64.const 0x100000000)))",
+          "(local.set $q (i64.or (i64.extend_i32_u (local.get $c)) (i64.const 0x8000000000000000)))"),
+          loc="(local $x i32) (local $y i32) (local $p i64) (local $q i64)", r="(i64.xor (local.get $p) (i64.rotl (local.get $q) (i64.const 13)))"),
+        # memory-homed locals: a non-leaf function with more live locals than callee-saved registers
+        f("mem_home", "(local.set $x (local.get $b)) (local.set $y (local.get $c)) " +
+          " ".join(f"(local.set $m{k} (i32.add (local.get $b) (i32.const {k})))" for k in range(8)) +
+          # a hot loop over m0..m4 takes the callee-saved registers: m5..m7 live in frame slots
+          "(local.set $x (i32.const 0)) (block $d (loop $l (br_if $d (i32.ge_u (local.get $x) (i32.const 3))) " +
+          " ".join(f"(local.set $m{k} (i32.add (local.get $m{k}) (local.get $m{(k + 1) % 5})))" for k in range(5)) +
+          " (local.set $x (i32.add (local.get $x) (i32.const 1))) (br $l)))" +
+          ite("(local.get $a)", "(local.set $m7 (i32.add (local.get $m6) (local.get $m5)))", "(local.set $m7 (i32.sub (local.get $m4) (local.get $m3)))") +
+          ite("(i32.and (local.get $a) (i32.const 2))", "(local.set $m6 (local.get $m1))", "(local.set $m5 (local.get $m2))") +
+          "(drop (call $leaf (local.get $a)))" +
+          "(local.set $x " + "".join(f"(i32.add (local.get $m{k}) " for k in range(8)) + "(i32.const 0)" + ")" * 8 + ")",
+          loc="(local $x i32) (local $y i32) " + " ".join(f"(local $m{k} i32)" for k in range(8))),
+        # not convertible
+        f("div_arm", init + ite("(local.get $a)", "(local.set $x (i32.div_u (local.get $b) (local.get $c)))", "(local.set $x (i32.const 1))")),
+        f("divs_arm", init + ite("(local.get $a)", "(local.set $x (i32.div_s (local.get $b) (local.get $c)))", "(local.set $x (i32.const 1))")),
+        f("rem_arm", init + ite("(local.get $a)", "(local.set $x (i32.const 1))", "(local.set $x (i32.rem_s (local.get $b) (local.get $c)))")),
+        f("load_arm", init + ite("(local.get $a)", "(local.set $x (i32.const 1))", "(local.set $x (i32.load (local.get $b)))")),
+        f("rotl_var", init + ite("(local.get $a)", "(local.set $x (i32.rotl (local.get $b) (local.get $c)))", "(local.set $x (local.get $c))")),
+        f("ctz_arm", init + ite("(local.get $a)", "(local.set $x (i32.ctz (local.get $b)))", "(local.set $x (local.get $c))")),
+        f("ctz_armb", init + ite("(local.get $a)", "(local.set $x (i32.add (local.get $b) (local.get $c)))", "(local.set $x (i32.ctz (local.get $b)))")),
+        f("rotl_varb", init + ite("(local.get $a)", "(local.set $x (i32.add (local.get $b) (local.get $c)))",
+                                  "(local.set $x (i32.rotl (local.get $b) (local.get $c)))")),
+        f("cmp_arm", init + ite("(local.get $a)", "(local.set $x (i32.lt_u (local.get $b) (local.get $c)))", "(local.set $x (local.get $c))")),
+        f("tee_arm", init + ite("(local.get $a)", "(local.set $x (local.tee $y (local.get $b)))", "(local.set $x (local.get $c))")),
+        f("call_arm", init + ite("(local.get $a)", "(local.set $x (call $leaf (local.get $b)))", "(local.set $x (local.get $c))")),
+        f("nested_if", init + ite("(local.get $a)", ite("(local.get $b)", "(local.set $x (i32.const 1))", "(local.set $x (i32.const 2))"),
+                                  "(local.set $x (i32.const 3))")),
+        f("too_long", init + ite("(local.get $a)",
+          "(local.set $x (i32.add (i32.add (i32.add (i32.add (local.get $b) (local.get $c)) (local.get $y)) (local.get $x)) (i32.const 9)))",
+          "(local.set $x (local.get $c))")),
+        f("then_br", "(block $o " + init + ite("(local.get $a)", "(local.set $x (i32.const 1)) (br $o)", "(local.set $x (i32.const 2))") + ")"),
+        f("no_else", init + "(if (local.get $a) (then (local.set $x (i32.const 1))))"),
+        f("unreachable_arm", init + ite("(i32.eq (local.get $a) (i32.const 77))", "(unreachable)", "(local.set $x (i32.const 2))")),
+    ]
+    wat = ("(module (memory 1)\n"
+           '(func $leaf (param i32) (result i32) (i32.add (local.get 0) (i32.const 1)))\n' + "\n".join(fs) + ")")
+    names = [x.split('"')[1] for x in fs]
+    vecs = [[0, 5, 3], [1, 5, 3], [2, 0xFFFFFFFF, 31], [3, 0x80000000, 0], [7, 0xDEADBEEF, 0x13], [99, 12, 12],
+            [100, 1 << 31, 1], [0xFFFFFFFF, 0, 0xFFFFFFFF], [0xFFFFFFFB, 7, 9], [10, 70000, 4], [77, 6, 6],
+            [0xFFFFFFFD, 0x12345678, 65536],
+            # the trapping arm is the one NOT taken: must not trap
+            [0, 7, 0], [0, 0x80000000, 0xFFFFFFFF], [0, 0xFFFFFFFF, 0], [5, 0xFFFFFFF0, 0]]
+    calls = [(n, v, None) for n in names for v in vecs]
+    return wat, calls
+
+
 def suite_adversarial(td, jit_test, tally):
     for name, fn, native in (("memory", adv_memory, True), ("bigmem", adv_bigmem, True), ("div", adv_div, True),
                              ("control", adv_control, True), ("calls", adv_calls, False),
-                             ("upper_bits", adv_upper_bits, False), ("leafregs", adv_leafregs, True)):
+                             ("upper_bits", adv_upper_bits, False), ("leafregs", adv_leafregs, True),
+                             ("ifconv", adv_ifconv, True)):
         wat, calls = fn()
         p = wat2wasm(wat, td, f"adv_{name}")
         tally.add("adversarial", run_batch(jit_test, p, calls, require_native=native), group=name)

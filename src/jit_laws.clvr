@@ -1205,3 +1205,60 @@ law jit_select_exact(cnd: U32, v1: U64, v2: U64):
     r == (if (cnd != 0u32) { v1 } else { v2 }) && lmSf(ws) && !lmSf(wc)
   }
   proof by bv
+
+// ==== 7. If-conversion ==========================================================================
+//
+// `if (c) { A; local.set x } else { B; local.set y }` with pure arms is emitted as
+//   flags(c); <A> ; mov x15, A ; <B> ; csel x, x15, B, cond                  (x == y)
+//   flags(c); <A> ; mov x15, A ; <B> ; csel x, x15, x, cond ; csel y, y, B, cond   (x != y)
+// where the arms are straight-line ALU code that leaves NZCV and x15 untouched (jArmOpClass).
+// The csel operands below are the emitter's (then-value in Rn, else-value in Rm).
+
+// Condition from a value: `cmp wc, #0`, then-arm iff c != 0. In the two-local form the second
+// csel may read x's register as its else-value (B = local.get x): it then sees the new x, which
+// equals the old x whenever that operand is selected.
+law jit_ifconv_value_exact(cnd: U32, a: U64, b: U64, x: U64, y: U64, bIsX: Bool):
+  (bIsX && b != x) || {
+    val wc = jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, 0u64, 0u64, false)
+    val f = lmSubs32(cnd, lmAddSubImm(wc).truncU32())
+    val w1 = jitEncCsel(JO_CSEL, true, 0u64, JR_S2, 1u64, JC_NE)
+    val wx = jitEncCsel(JO_CSEL, true, 19u64, JR_S2, 19u64, JC_NE)
+    val wy = jitEncCsel(JO_CSEL, true, 20u64, 20u64, 1u64, JC_NE)
+    val single = if (lmCond((w1 >> 12u64) & 15u64, f)) { a } else { b }
+    val x1 = if (lmCond((wx >> 12u64) & 15u64, f)) { a } else { x }
+    val bv = if (bIsX) { x1 } else { b }
+    val y1 = if (lmCond((wy >> 12u64) & 15u64, f)) { y } else { bv }
+    single == (if (cnd != 0u32) { a } else { b }) &&
+      x1 == (if (cnd != 0u32) { a } else { x }) && y1 == (if (cnd != 0u32) { y } else { b }) &&
+      lmRd(wx) == 19u64 && lmRn(wx) == JR_S2 && lmRm(wx) == 19u64 &&
+      lmRd(wy) == 20u64 && lmRn(wy) == 20u64 && lmRm(wy) == 1u64 && lmSf(w1) && lmSf(wx) && lmSf(wy)
+  }
+  proof by bv
+
+// Condition from a fused comparison (constant operand on either side) or eqz: the csel picks the
+// then-value exactly when the interpreter's comparison returns 1.
+law jit_ifconv_cmp32_exact(k: U64, swap: Bool, a: U32, b: U32, tv: U64, ev: U64):
+  k > 9u64 || {
+    val c = jitCondFor(0x46u64 +% k)
+    val w = jitEncCsel(JO_CSEL, true, 0u64, JR_S2, 1u64, if (swap) { jitSwapCond(c) } else { c })
+    val f = if (swap) { lmSubs32(b, a) } else { lmSubs32(a, b) }
+    (if (lmCond((w >> 12u64) & 15u64, f)) { tv } else { ev }) == (if (lmCmp32(k, a, b) == 1u32) { tv } else { ev })
+  }
+  proof by bv
+
+law jit_ifconv_cmp64_exact(k: U64, swap: Bool, a: U64, b: U64, tv: U64, ev: U64):
+  k > 9u64 || {
+    val c = jitCondFor(0x51u64 +% k)
+    val w = jitEncCsel(JO_CSEL, true, 0u64, JR_S2, 1u64, if (swap) { jitSwapCond(c) } else { c })
+    val f = if (swap) { lmSubs64(b, a) } else { lmSubs64(a, b) }
+    (if (lmCond((w >> 12u64) & 15u64, f)) { tv } else { ev }) == (if (lmCmp64(k, a, b) == 1u32) { tv } else { ev })
+  }
+  proof by bv
+
+law jit_ifconv_eqz_exact(a: U32, a64: U64, tv: U64, ev: U64):
+  {
+    val w = jitEncCsel(JO_CSEL, true, 0u64, JR_S2, 1u64, JC_EQ)
+    (if (lmCond((w >> 12u64) & 15u64, lmSubs32(a, 0u32))) { tv } else { ev }) == (if (i32Eqz(a) == 1u32) { tv } else { ev }) &&
+      (if (lmCond((w >> 12u64) & 15u64, lmSubs64(a64, 0u64))) { tv } else { ev }) == (if (i64Eqz(a64) == 1u32) { tv } else { ev })
+  }
+  proof by bv
