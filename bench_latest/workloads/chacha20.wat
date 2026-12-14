@@ -1,0 +1,51 @@
+(module
+  (memory 1)
+  ;; Initial state from RFC 8439 section 2.3.2. Working words live at 64..127.
+  (data (i32.const 0) "expand 32-byte k"
+    "\00\01\02\03\04\05\06\07\08\09\0a\0b\0c\0d\0e\0f"
+    "\10\11\12\13\14\15\16\17\18\19\1a\1b\1c\1d\1e\1f"
+    "\01\00\00\00\00\00\00\09\00\00\00\4a\00\00\00\00")
+  (func $qr (param $pa i32) (param $pb i32) (param $pc i32) (param $pd i32)
+    (local $a i32) (local $b i32) (local $c i32) (local $d i32)
+    (local.set $a (i32.load offset=64 (local.get $pa)))
+    (local.set $b (i32.load offset=64 (local.get $pb)))
+    (local.set $c (i32.load offset=64 (local.get $pc)))
+    (local.set $d (i32.load offset=64 (local.get $pd)))
+    (local.set $a (i32.add (local.get $a) (local.get $b)))
+    (local.set $d (i32.rotl (i32.xor (local.get $d) (local.get $a)) (i32.const 16)))
+    (local.set $c (i32.add (local.get $c) (local.get $d)))
+    (local.set $b (i32.rotl (i32.xor (local.get $b) (local.get $c)) (i32.const 12)))
+    (local.set $a (i32.add (local.get $a) (local.get $b)))
+    (local.set $d (i32.rotl (i32.xor (local.get $d) (local.get $a)) (i32.const 8)))
+    (local.set $c (i32.add (local.get $c) (local.get $d)))
+    (local.set $b (i32.rotl (i32.xor (local.get $b) (local.get $c)) (i32.const 7)))
+    (i32.store offset=64 (local.get $pa) (local.get $a))
+    (i32.store offset=64 (local.get $pb) (local.get $b))
+    (i32.store offset=64 (local.get $pc) (local.get $c))
+    (i32.store offset=64 (local.get $pd) (local.get $d)))
+  (func (export "chacha20") (param $blocks i32) (result i32)
+    (local $block i32) (local $round i32) (local $i i32) (local $hash i32)
+    (loop $next
+      (i32.store (i32.const 48) (i32.add (local.get $block) (i32.const 1)))
+      (local.set $i (i32.const 0))
+      (loop $copy
+        (i32.store offset=64 (local.get $i) (i32.load (local.get $i)))
+        (br_if $copy (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 4))) (i32.const 64))))
+      (local.set $round (i32.const 0))
+      (loop $double
+        (call $qr (i32.const 0) (i32.const 16) (i32.const 32) (i32.const 48))
+        (call $qr (i32.const 4) (i32.const 20) (i32.const 36) (i32.const 52))
+        (call $qr (i32.const 8) (i32.const 24) (i32.const 40) (i32.const 56))
+        (call $qr (i32.const 12) (i32.const 28) (i32.const 44) (i32.const 60))
+        (call $qr (i32.const 0) (i32.const 20) (i32.const 40) (i32.const 60))
+        (call $qr (i32.const 4) (i32.const 24) (i32.const 44) (i32.const 48))
+        (call $qr (i32.const 8) (i32.const 28) (i32.const 32) (i32.const 52))
+        (call $qr (i32.const 12) (i32.const 16) (i32.const 36) (i32.const 56))
+        (br_if $double (i32.lt_u (local.tee $round (i32.add (local.get $round) (i32.const 1))) (i32.const 10))))
+      (local.set $i (i32.const 0))
+      (loop $output
+        (local.set $hash (i32.xor (i32.rotl (local.get $hash) (i32.const 5))
+          (i32.add (i32.load (local.get $i)) (i32.load offset=64 (local.get $i)))))
+        (br_if $output (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 4))) (i32.const 64))))
+      (br_if $next (i32.lt_u (local.tee $block (i32.add (local.get $block) (i32.const 1))) (local.get $blocks))))
+    (local.get $hash)))
