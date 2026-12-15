@@ -124,12 +124,13 @@ static uint32_t interp_host(void *ud, uint32_t f, const uint64_t *args, uint32_t
     return ctx->h_host_call(ctx->host_ud, f, args, np, results, nr);
 }
 
-static __attribute__((noinline)) uint32_t resume_imports(CwJitCtx *ctx, uint8_t *mem, uint64_t *res) {
+static __attribute__((noinline)) uint32_t resume_imports(CwJitCtx *ctx, uint8_t *mem,
+                                                         uint64_t *res, uint64_t res_len) {
     CwJitCtx view = *ctx;
     view.mem = mem;
     view.host_ud = ctx;
     view.h_host_call = interp_host;
-    return finish_imports(&view, ctx_vm(ctx), 24u, res);
+    return finish_imports(&view, ctx_vm(ctx), 24u, res, res_len);
 }
 
 /* ---- thunks called from JIT code (AAPCS64; x19..x28 preserved) ---- */
@@ -150,7 +151,7 @@ static uint32_t h_call(uint32_t f, uint64_t fp, uint64_t depth, CwJitCtx *ctx) {
     if (!mem) return 22u;
     uint32_t rc = clever_wasm_jit_interp_call(vm, ctx->vm_words, mem, ctx->mem_len, f, args, 32,
                                               np > 32 ? 32 : np, (uint32_t)fp, (uint32_t)depth, res, 8);
-    if (rc == 24u) rc = resume_imports(ctx, mem, res);
+    if (rc == 24u) rc = resume_imports(ctx, mem, res, 8);
     memcpy(ctx->results, res, sizeof res);
     return publish_growth(ctx, rc);
 }
@@ -405,7 +406,7 @@ uint32_t cw_jit_load(CwJit *j, const uint8_t *wasm, size_t len) {
     int sparse = load_zero_backed(j, wasm, len);
     j->fresh = 0;
     uint32_t rc = sparse ? 0 : clever_wasm_load(wasm, len, j->vm, j->vm_words, j->mem, j->mem_len);
-    rc = finish_imports(j->ctx, j->vm, rc, j->ctx->results);
+    rc = finish_imports(j->ctx, j->vm, rc, j->ctx->results, 8);
     uint64_t active = (rc == 0) ? j->vm[HDR_MEM_PAGES] * WASM_PAGE : 0;
     if (active > j->mem_len) active = j->mem_len;
     if (j->mem_len > active) mprotect(j->mem + active, (size_t)(j->mem_len - active), PROT_NONE);
@@ -483,17 +484,34 @@ int cw_jit_native(const CwJit *j, uint32_t func) {
 static __attribute__((noinline)) uint32_t cw_jit_call_slow(
     CwJit *j, uint32_t func, const uint64_t *args, uint32_t nargs,
     uint64_t fuel, uint64_t *results, uint32_t *nresults) {
-    uint64_t none = 0, out[8] = {0};
+    uint64_t none = 0, out_small[8] = {0};
     uint8_t *mem = interp_memory(j->ctx);
     if (!mem) return 22u;
+    uint32_t expected_nr = 0;
+    if (j->vm_words > OFF_FUNCS + 2u * (uint64_t)func + 1u && func < j->vm[HDR_NUM_FUNCS]) {
+        expected_nr = (uint32_t)(j->vm[OFF_FUNCS + 2u * (uint64_t)func + 1u] >> 48);
+    }
+    uint64_t *out = out_small;
+    uint64_t out_len = 8;
+    if (expected_nr > 8u) {
+        if (results) {
+            out = results;
+            out_len = expected_nr;
+        } else {
+            out = &none;
+            out_len = 0;
+        }
+    }
     uint32_t rc = clever_wasm_call(j->vm, j->vm_words, mem, j->mem_len, func, nargs ? args : &none, nargs,
-                                   nargs, fuel ? fuel : UINT64_MAX, out, 8);
-    if (rc == 24u) rc = resume_imports(j->ctx, mem, out);
+                                   nargs, fuel ? fuel : UINT64_MAX, out, out_len);
+    if (rc == 24u) rc = resume_imports(j->ctx, mem, out, out_len);
     rc = publish_growth(j->ctx, rc);
     uint32_t nr = (uint32_t)j->vm[HDR_LAST_NRES];
     if (rc == 0) {
-        if (nr > 8) nr = 8;
-        memcpy(results, out, nr * sizeof(uint64_t));
+        if (results && out != results && nr > 0) {
+            uint32_t copy_n = nr <= out_len ? nr : (uint32_t)out_len;
+            memcpy(results, out, copy_n * sizeof(uint64_t));
+        }
         if (nresults) *nresults = nr;
     }
     return rc;
