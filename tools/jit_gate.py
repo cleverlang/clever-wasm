@@ -36,6 +36,7 @@ ADV_GROUPS = {
                 "the deepest operand register written, early returns",
     "ifconv": "if/else turned into csel and the shapes that must not be (an arm trapping only when taken, run with the other "
               "arm), single / two locals, fused compares, frame-slot operands, memory-homed locals, joins",
+    "fastpaths": "guarded loops, call spills, frame elision, logical masks, shifted operands, multiply-add and compare chains",
     "notfuse": "x ^ -1 as mvn and and-not as bic: both widths and operand orders, all-ones look-alikes, fused local.set / tee "
                "over a pending read, frame slots, memory-homed locals, if-converted arms, joins",
 }

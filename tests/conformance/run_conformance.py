@@ -823,8 +823,11 @@ def main():
         val_invalid = 0
         mismatches = []
 
+        # Match the Wasm 2.0 target even when WABT enables newer proposals by default.
+        help_text = subprocess.check_output(["wasm-validate", "--help"], text=True)
+        flags = [f for f in ("--disable-multi-memory", "--disable-extended-const") if f in help_text]
         for (name, p), v8_valid in zip(val_paths, v8_verdicts):
-            r_wabt = subprocess.run(["wasm-validate", p], capture_output=True, text=True)
+            r_wabt = subprocess.run(["wasm-validate", *flags, p], capture_output=True, text=True)
             wabt_valid = (r_wabt.returncode == 0)
 
             r_cw = subprocess.run([args.cli, "validate", p], capture_output=True, text=True, check=True)

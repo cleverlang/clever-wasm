@@ -6,6 +6,10 @@
 #include <stdint.h>
 
 /* a heap block (SPEC-v3 §2.4); hosts only hold handles */
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef struct clv_block clv_block;
 
 /* export clever_wasm_version
@@ -84,3 +88,6 @@ uint32_t clever_wasm_code_len(const uint64_t *vmBuf, uint64_t vmBuf_len);
  */
 uint32_t clever_wasm_aot_emit_c(const uint8_t *bytes, uint64_t bytes_len, uint8_t *outC, uint64_t outC_len, uint64_t *outLen, uint64_t outLen_len);
 
+#ifdef __cplusplus
+}
+#endif

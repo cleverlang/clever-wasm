@@ -695,11 +695,87 @@ def adv_notfuse():
     return wat, calls
 
 
+def adv_fastpaths():
+    """Check the optimized forms and nearby shapes that must stay checked."""
+    fs, calls = [], []
+
+    def case(name, params, result, body, vectors):
+        fs.append(f'(func (export "{name}") (param {params}) (result {result}) {body})')
+        calls.extend((name, args, status) for args, status in vectors)
+
+    for width in (32, 64):
+        ty = f"i{width}"
+        mask = (1 << width) - 1
+        vs = [([a, b, c], "ok") for a, b, c in
+              [(0, 0, 0), (1, 31, 58), (mask, 17, 7), (mask - 1, mask, mask), (42, 42, 32)]]
+        args = f"{ty} {ty} {ty}"
+        expr = f"({ty}.mul (local.get 1) (local.get 2))"
+        for k, body in enumerate((f"(local.get 0) {expr}", f"{expr} (local.get 0)")):
+            case(f"madd{width}_{k}", args, ty, f"{body} {ty}.add", vs)
+        for shift in ("shl", "shr_u", "shr_s", "rotl", "rotr"):
+            for amt in (0, width - 1, width + 5):
+                expr = f"({ty}.{shift} (local.get 1) ({ty}.const {amt}))"
+                case(f"{shift}{width}_{amt}", args, ty,
+                     f"(local.get 0) {expr} {ty}.xor (local.tee 0)", vs)
+        for join in ("and", "or"):
+            for cmp in (7, 58):
+                test = (f"(local.get 0) (local.get 1) {ty}.eq (local.get 2) ({ty}.const {cmp}) "
+                        f"{ty}.eq i32.{join} (local.get 1) ({ty}.const 17) {ty}.eq i32.or")
+                case(f"{join}{width}_{cmp}", args, "i32", test, vs)
+                case(f"branch{join}{width}_{cmp}", args, "i32",
+                     f"{test} if (result i32) i32.const 3 else i32.const 5 end", vs)
+        for k, v in enumerate((0, mask, mask - 3, 0x5555555555555555 & mask, 0xFF00FF00FF00FF00 & mask,
+                               0xF00000000000000F & mask, 0x3CC3, 0x12345678, 1 << (width - 1))):
+            for op in ("and", "or", "xor"):
+                case(f"mask{width}_{k}_{op}", args, ty, f"({ty}.{op} ({ty}.const {v}) (local.get 0))", vs)
+
+    for off in (0, 5, 0xFFFFFFFF):
+        body = f"""(block $out (loop $l
+            (br_if $out (i32.ge_u (local.get 0) (local.get 1)))
+            (i32.store offset={off} (local.get 0) (i32.const 37))
+            (local.set 0 (i32.add (local.get 0) (local.get 2))) (br $l)))
+            (local.get 0)"""
+        vecs = [([7, 7, 0], "ok"), ([M32, 0, 1], "ok"), ([10, 17, 3], 4 if off == M32 else 0)]
+        if off != M32:
+            vecs.extend([([65532 - off, 65533 - off, 1], "ok"),
+                         ([65531 - off, 65534 - off, 1], 4), ([5, 7, M32 - 2], "ok")])
+        case(f"loop{off}", "i32 i32 i32", "i32", body, vecs)
+    # Hit all four group tails, a cold checked loop after partial writes,
+    # an equal index/step (not invariant), and a stride that wraps.
+    for step, arg in (("(local.get 2)", "stride"), ("(i32.const 2)", "fixed"), ("(local.get 0)", "double")):
+        vecs = [([1, n, 3], "ok") for n in range(1, 30)]
+        if arg == "stride":
+            vecs += [([65529, 65537, 1], 4), ([5, 7, M32 - 2], "ok"), ([10, 15, 1 << 31], "ok")]
+        case(arg, "i32 i32 i32", "i32", f"""(block $out (loop $l
+             (br_if $out (i32.ge_u (local.get 0) (local.get 1)))
+             (i32.store8 (local.get 0) (i32.const 23))
+             (local.set 0 (i32.add (local.get 0) {step})) (br $l))) (local.get 0)""", vecs)
+    # Ineligible early write to the index and a computed address in an otherwise eligible body.
+    for k, access in enumerate(("(local.set 0 (i32.const 65536)) (i32.store8 (local.get 0) (i32.const 1))",
+                                "(i32.store8 (i32.add (local.get 0) (i32.const 65536)) (i32.const 1))")):
+        case(f"check{k}", "i32 i32", "i32", f"""(block $out (loop $l
+             (br_if $out (i32.ge_u (local.get 0) (local.get 1))) {access}
+             (local.set 0 (i32.add (local.get 0) (i32.const 1))) (br $l))) (local.get 0)""",
+             [([0, 2], 4), ([5, 1], "ok")])
+    # More pending values than spare saved registers, followed by another call.
+    pending = " ".join(f"(i32.add (local.get 0) (i32.const {i}))" for i in range(10))
+    case("spills", "i32", "i32", pending + " (call $inc (local.get 0)) (call $inc) " + "i32.add " * 10,
+         [([v], "ok") for v in (0, 1, M32)])
+    fs.append("""(func $down (export "down") (param i32 i32) (result i32)
+        (if (result i32) (i32.lt_u (local.get 0) (i32.const 1))
+          (then (local.get 1))
+          (else (i32.add (i32.const 1) (call $down (i32.sub (local.get 0) (i32.const 1)) (local.get 1))))))""")
+    calls.extend(("down", [n, 11], 6 if n > 256 else 0) for n in (0, 1, 255, 256, 257))
+    return ('(module (memory 1) (func $inc (param i32) (result i32) (i32.add (local.get 0) (i32.const 1)))\n'
+            + "\n".join(fs) + ")"), calls
+
+
 def suite_adversarial(td, jit_test, tally):
     for name, fn, native in (("memory", adv_memory, True), ("bigmem", adv_bigmem, True), ("div", adv_div, True),
                              ("control", adv_control, True), ("calls", adv_calls, False),
                              ("upper_bits", adv_upper_bits, False), ("leafregs", adv_leafregs, True),
-                             ("ifconv", adv_ifconv, True), ("notfuse", adv_notfuse, True)):
+                             ("ifconv", adv_ifconv, True), ("notfuse", adv_notfuse, True),
+                             ("fastpaths", adv_fastpaths, True)):
         wat, calls = fn()
         p = wat2wasm(wat, td, f"adv_{name}")
         tally.add("adversarial", run_batch(jit_test, p, calls, require_native=native), group=name)

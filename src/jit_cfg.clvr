@@ -66,6 +66,8 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
   st.leaf = 1u64
   st.maxH = nLocals
   st.maxDepth = 0u64
+  st.callLive = 0u64
+  st.hasCalls = 0u64
   if (f >= st.nFuncs || ce <= cs || ce > vmGet(vmBuf, HDR_CODE_LEN)) { return false }
   val len = ce -% cs
   if (len > JIT_MAX_FN_INSNS || nParams > JIT_MAX_ARGS || nResults > JIT_MAX_ARGS) { return false }
@@ -137,10 +139,16 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
         val cfw1 = vmGet(vmBuf, OFF_FUNCS +% (w1 *% 2u64) +% 1u64)
         if (((cfw1 >> 16u64) & 0xFFFFu64) != a1 || ((cfw1 >> 48u64) & 0xFFFFu64) != a2) { return false }
         if (a1 > JIT_MAX_ARGS || a2 > JIT_MAX_ARGS || h < base +% a1) { return false }
+        st.hasCalls = 1u64
+        val live = h -% base -% a1
+        if (live > st.callLive) { st.callLive = live }
         h = h -% a1 +% a2
         leaf = false
       } else if (op == 0x11u64) {
         if (a1 > JIT_MAX_ARGS || a2 > JIT_MAX_ARGS || h < base +% a1 +% 1u64) { return false }
+        st.hasCalls = 1u64
+        val live = h -% base -% (a1 +% 1u64)
+        if (live > st.callLive) { st.callLive = live }
         h = h -% a1 -% 1u64 +% a2
         leaf = false
       } else if (op == 0x1Au64) {
@@ -170,6 +178,8 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
         h = h +% 1u64
       } else if (op == 0x40u64) {
         if (h < base +% 1u64) { return false }
+        val live = h -% base -% 1u64
+        if (live > st.callLive) { st.callLive = live }
         leaf = false
       } else if (jcIsUnary(op)) {
         if (h < base +% 1u64) { return false }
@@ -185,6 +195,8 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
         if (!jcTarget(work, st, i, w1, h)) { return false }
       } else if (op == 0xF2u64 || op == 0xF3u64) {
         if (h < base +% 3u64) { return false }
+        val live = h -% base -% 3u64
+        if (live > st.callLive) { st.callLive = live }
         h = h -% 3u64
         leaf = false
       } else {
@@ -196,7 +208,12 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
     }
   }
   // Loop nesting depth per instruction (prefix sums of the back-edge ranges) weights the uses.
+  // Also record earliest call site and whether any call sits inside a loop, so non-leaf locals
+  // strictly dead before the first call can safely occupy caller-saved x8..x14.
   var d = 0u64
+  var minCall = len
+  var callInLoop = false
+  var lastUse: Array<U32, 1024> = [0u32; 1024]
   for (i in 0u64 until JIT_MAX_FN_INSNS) {
     if (i >= len) { break }
     d = (d +% jwRead(work, JW_LABEL +% i)) & 0xFFFF_FFFFu64
@@ -204,13 +221,24 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
     if ((jwRead(work, JW_INFO +% i) & JI_REACHED) != 0u64) {
       val pc = cs +% i
       val op = vmGet(vmBuf, OFF_CODE +% (pc *% 2u64)) & 0xFFu64
+      if (op == 0x10u64 || op == 0x11u64 || op == 0x40u64 || op == 0xF2u64 || op == 0xF3u64) {
+        if (i < minCall) { minCall = i }
+        if (d > 0u64) { callInLoop = true }
+      }
       if (op == 0x20u64 || op == 0x21u64 || op == 0x22u64) {
         val x = vmGet(vmBuf, OFF_CODE +% (pc *% 2u64) +% 1u64) & 1023u64
         val dd = if (d > 6u64) { 6u64 } else { d }
         val nw = st.localW[x].toU64() +% (1u64 << ((dd *% 2u64) & 63u64))
         st.localW[x] = if (nw > 0xFFFF_FFFFu64) { 0xFFFF_FFFFu32 } else { nw.truncU32() }
+        lastUse[x] = (i & 0xFFFF_FFFFu64).truncU32()
       }
     }
+  }
+  for (x in 0u64 until JIT_MAX_LOCALS) {
+    if (x >= nLocals) { break }
+    val safe = !leaf && !callInLoop && st.callLive == 0u64 &&
+      st.localW[x & 1023u64] != 0u32 && lastUse[x & 1023u64].toU64() < minCall
+    st.localCallSafe[x & 1023u64] = if (safe) { 1u8 } else { 0u8 }
   }
   st.maxH = maxH
   st.maxDepth = maxH -% nLocals

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Build the ten modules and time a warm call per engine in rotating order."""
+"""Build the ten modules and benchmark clever-aot, clever-jit, clever-interp, wasmi, and all Wasmtime/Cranelift modes."""
 import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -19,8 +20,19 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 OUT = ROOT / "out/bench_latest"
 TARGET = ROOT / "out/target"
-CC = ["cc", "-std=c11", "-O3"]
-ENGINES = ["clever-interp", "wasmi", "clever-aot", "wasmtime"]
+CC = ["cc", "-std=c11", "-O3", "-mcpu=native" if platform.machine() in ("arm64", "aarch64") else "-march=native"]
+DEFAULT_ENGINES = [
+    "clever-aot",
+    "clever-jit",
+    "wasmtime-speed",
+    "wasmtime-speed-size",
+    "wasmtime-none",
+    "wasmtime-no-guard",
+    "wasmtime-fuel",
+    "wasmtime-pulley",
+    "wasmi",
+    "clever-interp",
+]
 
 
 def output(*args):
@@ -41,14 +53,12 @@ def workloads():
     def source(name):
         return (HERE / "workloads" / (name + ".wat")).read_text()
 
-    # Each checksum includes every generated block word / matrix cell.
     yield "chacha20", "chacha20", 32, source("chacha20"), 3635683394
     yield "matmul_i32", "matmul_i32", 24, source("matmul_i32"), 1195664000
 
     records = [{"id": i, "city": "Zürich", "text": 'a,:[b] "q" \\end', "xy": [i, -i]}
                for i in range(64)]
     document = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records).encode()
-    # Skip complete JSON string tokens before enumerating structural byte positions.
     checksum = 0
     for token in re.finditer(rb'"(?:[^"\\]|\\.)*"|[][{}:,]', document):
         if token[0][:1] != b'"':
@@ -81,28 +91,37 @@ void init(void) {{ cw_init(&ctx); }}
 uint32_t trap(void) {{ return ctx.trap; }}
 uint32_t invoke(uint32_t arg) {{ return (uint32_t)cw_exp_{export}(&ctx, arg); }}
 ''')
-        subprocess.run([*CC, shim, HERE / "aot_main.c", "-o", tmp / name], check=True)
+        subprocess.run([*CC, "-Wno-unused-function", "-Wno-unused-label", "-Wno-unused-variable",
+                        shim, HERE / "aot_main.c", "-o", tmp / name], check=True)
         rows.append(dict(name=name, export=export, arg=arg, result=expected,
                          wasm_sha256=hashlib.sha256(module.read_bytes()).hexdigest(), samples={}))
     return rows
 
 
-def measure(engine, tmp, row, jit):
+def measure(engine, tmp, row, jit, iters, warmup_ms):
     name, export, arg = row["name"], row["export"], row["arg"]
     module = tmp / f"{name}.wasm"
     timing = "ns"
     if engine == "clever-aot":
-        cmd = [tmp / name, arg]
+        cmd = [tmp / name, arg, iters, warmup_ms]
     elif engine == "clever-jit":
-        cmd = [jit, "exec", module, export, 1, arg]
+        cmd = [jit, "--no-interp", "--warmup-ms", warmup_ms, module, export, iters, arg]
         timing = "jit_ns"
+    elif engine == "v8-node":
+        cmd = ["node", "--no-liftoff", HERE / "js_worker.mjs", module, export, arg, iters, warmup_ms]
+    elif engine == "v8-deno":
+        cmd = ["deno", "run", "--v8-flags=--no-liftoff", "--allow-read", HERE / "js_worker.mjs", module, export, arg, iters, warmup_ms]
+    elif engine == "jsc-bun":
+        cmd = ["bun", HERE / "js_worker.mjs", module, export, arg, iters, warmup_ms]
     else:
-        cmd = [TARGET / "release/latest-bench", engine, module, export, arg]
+        cmd = [TARGET / "release/latest-bench", engine, module, export, arg, iters, warmup_ms]
     line = output(*cmd)
     kv = fields(line)
     ns, value = int(kv[timing]), int(kv["res"])
     if ns <= 0 or value != row["result"] or int(kv.get("warm", value)) != row["result"]:
         raise RuntimeError(f"{engine} / {name}: expected {row['result']}, worker returned {line!r}")
+    if engine == "clever-jit" and int(kv.get("native", "0")) != 1:
+        raise RuntimeError(f"clever-jit did not run natively on {name}: {line!r}")
     return ns
 
 
@@ -110,46 +129,63 @@ def markdown(data):
     meta, engines = data["host"], data["engines"]
     lines = ["# WebAssembly execution on " + meta["cpu"], "",
              f"Measured {data['utc']} on {meta['os']} ({meta['arch']}, {meta['cores']} logical CPUs).",
-             f"Wasmtime {data['versions']['wasmtime']} uses Cranelift. wasmi {data['versions']['wasmi']} uses its default interpreter dispatch.",
-             "", "Median warm export latency in microseconds. The result column shows the unsigned i32 bits.",
-             "", "| Workload | Argument | Result | " + " | ".join(engines) + " |",
-             "|---|---:|---:|" + "---:|" * len(engines)]
+             f"Wasmtime {data['versions']['wasmtime']} (Cranelift Speed, SpeedAndSize, None, No-Guard, Fuel, Pulley64) & wasmi {data['versions']['wasmi']}.",
+             "",
+             f"Min across {data['rounds']} rotated launches of per-launch median warm latency in microseconds ({data['iters']} timed calls after {data['warmup_ms']} ms warmup).",
+             "", "| Workload | Arg | " + " | ".join(engines) + " |",
+             "|---|---:|" + "---:|" * len(engines)]
     for row in data["workloads"]:
-        times = [f"{median(row['samples'][e])/1000:,.2f}" for e in engines]
-        lines.append(f"| {row['name']} | {row['arg']} | {row['result']} | " + " | ".join(times) + " |")
+        times = [f"{min(row['samples'][e])/1000:,.2f}" for e in engines]
+        lines.append(f"| {row['name']} | {row['arg']} | " + " | ".join(times) + " |")
+    if "wasmtime-speed" in engines:
+        gm = []
+        for e in engines:
+            ratios = [min(r["samples"][e]) / min(r["samples"]["wasmtime-speed"]) for r in data["workloads"]]
+            g = math.exp(sum(math.log(x) for x in ratios) / len(ratios))
+            gm.append(f"**{g:.2f}×**")
+        lines.append("| **Geomean vs `wasmtime-speed`** | | " + " | ".join(gm) + " |")
     count = sum(len(samples) for row in data["workloads"] for samples in row["samples"].values())
-    lines += ["", f"All {count} timed results matched their expected 32-bit value.",
-              f"Across {data['rounds']} rounds the harness rotated workload and engine order. Each cell used a fresh process and instance, one warmup, then one timed invocation on the same instance.",
-              "Timings exclude process startup, Wasm compilation, C compilation, instantiation, and warmup. The clever interpreter meters fuel. The other built-in engines run unmetered.",
-              "", "The last three workloads generate 32 ChaCha20 blocks, multiply two 24 × 24 integer matrices, and scan 64 UTF-8 JSON records. Each returns a checksum.",
-              "", f"The run used {meta['rustc']}, {meta['cc']}, and WABT {meta['wabt']}. C uses C11 at -O3 and Rust uses the Cargo release profile.",
-              f"The one-minute load average was {meta['load_start']:.2f} at the first round and {meta['load_end']:.2f} after the last.",
-              "", "Run `python3 bench_latest/run.py` from the repository root. Per-round nanosecond samples, module hashes and engine order are in `out/bench_latest/results.json`.", ""]
+    lines += ["", f"All {count} timed launch cells matched their exact expected 32-bit result.",
+              f"Toolchain: {meta['rustc']}, {meta['cc']}, WABT {meta['wabt']}. Load1: {meta['load_start']:.2f} → {meta['load_end']:.2f}.", ""]
     return "\n".join(lines)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--rounds", type=int, default=8)
-    parser.add_argument("--clever-jit-bin", type=Path)
+    parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--iters", type=int, default=25)
+    parser.add_argument("--warmup-ms", type=int, default=50)
+    parser.add_argument("--clever-jit-bin", type=Path, default=ROOT / "out/jit_bench")
+    parser.add_argument("--engines", default="")
+    parser.add_argument("--no-write", action="store_true")
     args = parser.parse_args()
-    if args.rounds < 1:
-        parser.error("--rounds must be positive")
     jit = args.clever_jit_bin.resolve() if args.clever_jit_bin else None
-    if jit and not (jit.is_file() and os.access(jit, os.X_OK)):
-        parser.error("--clever-jit-bin must name an executable file")
-    engines = ENGINES + (["clever-jit"] if jit else [])
+    engines = [e for e in args.engines.split(",") if e] if args.engines else list(DEFAULT_ENGINES)
+    if "clever-jit" in engines and (not jit or not (jit.is_file() and os.access(jit, os.X_OK))):
+        engines.remove("clever-jit")
+        jit = None
     OUT.mkdir(parents=True, exist_ok=True)
     lock = tomllib.loads((HERE / "Cargo.lock").read_text())
     data = dict(utc=datetime.now(timezone.utc).isoformat(timespec="seconds"), rounds=args.rounds,
-                engines=engines, versions={p["name"]: p["version"] for p in lock["package"]
-                                           if p["name"] in ("wasmi", "wasmtime")}, schedule=[])
-    if jit:
+                iters=args.iters, warmup_ms=args.warmup_ms, engines=engines,
+                versions={p["name"]: p["version"] for p in lock["package"]
+                          if p["name"] in ("wasmi", "wasmtime")}, schedule=[])
+    if "clever-jit" in engines and jit:
         data["jit"] = dict(binary=str(jit), sha256=hashlib.sha256(jit.read_bytes()).hexdigest())
     with tempfile.TemporaryDirectory(dir=OUT) as td:
         tmp = Path(td)
         rows = data["workloads"] = build(tmp)
-        cpu = output("sysctl", "-n", "machdep.cpu.brand_string") if sys.platform == "darwin" else platform.processor()
+        if sys.platform == "darwin":
+            cpu = output("sysctl", "-n", "machdep.cpu.brand_string")
+        else:
+            cpu = platform.processor()
+            try:
+                for ln in Path("/proc/cpuinfo").read_text().splitlines():
+                    if ln.startswith("model name") and ":" in ln:
+                        cpu = ln.split(":", 1)[1].strip()
+                        break
+            except OSError:
+                pass
         data["clever_c_sha256"] = hashlib.sha256((ROOT / "dist/clever_wasm.c").read_bytes()).hexdigest()
         data["host"] = dict(cpu=cpu, os=platform.platform(), arch=platform.machine(), cores=os.cpu_count(),
                             rustc=output("rustc", "--version"), cc=output("cc", "--version").splitlines()[0],
@@ -163,17 +199,24 @@ def main():
                 order = engines[offset:] + engines[:offset]
                 schedule.append(dict(workload=row["name"], engines=order))
                 for engine in order:
-                    ns = measure(engine, tmp, row, jit)
+                    ns = measure(engine, tmp, row, jit, args.iters, args.warmup_ms)
                     row["samples"].setdefault(engine, []).append(ns)
             data["schedule"].append(schedule)
             print(f"Round {r+1}/{args.rounds} passed", flush=True)
         data["host"]["load_end"] = os.getloadavg()[0]
         report = markdown(data)
-        (tmp / "results.json").write_text(json.dumps(data, indent=2) + "\n")
-        (tmp / "results.json").replace(OUT / "results.json")
-        report_name = "RESULTS_M5MAX.md" if cpu == "Apple M5 Max" else "RESULTS.md"
-        (tmp / report_name).write_text(report)
-        (tmp / report_name).replace(HERE / report_name)
+        if not args.no_write:
+            (tmp / "results.json").write_text(json.dumps(data, indent=2) + "\n")
+            (tmp / "results.json").replace(OUT / "results.json")
+            if cpu == "Apple M5 Max":
+                report_name = "RESULTS_M5MAX.md"
+            elif "EPYC 9B45" in cpu:
+                report_name = "RESULTS_ZEN5.md"
+            else:
+                report_name = "RESULTS.md"
+            (tmp / report_name).write_text(report)
+            (tmp / report_name).replace(HERE / report_name)
+        print("\n" + report)
 
 
 if __name__ == "__main__":
