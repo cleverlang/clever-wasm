@@ -1,9 +1,14 @@
 /* clever-wasm ARM64 JIT image cache.
  *
  * A compiled image depends only on the module bytes (all instance state is reached through
- * the context register), so every instance of the same module shares one MAP_JIT image.
+ * the context register), so every instance of the same module shares one W^X image
+ * (MAP_JIT on Apple Silicon macOS, mprotect R-X on Linux/Android AArch64).
  * Keyed by FNV-1a 64 + length + full byte comparison; reference counted; thread-safe. */
+#if defined(__APPLE__)
 #define _DARWIN_C_SOURCE
+#elif !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "arm64_jit.h"
 
 #include <pthread.h>

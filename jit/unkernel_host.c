@@ -1,12 +1,35 @@
-/* clever-wasm native Linux (unkernel.wasm) host runner on Apple Silicon ARM64.
+/* clever-wasm native Linux (unkernel.wasm) host runner.
  *
  * Boots a real Linux 7.3.8 kernel + kwemu AArch64 emulator + BusyBox initramfs
- * (unkernel.wasm) directly on cleverWASM's formally verified ARM64 JIT with
- * native ~15 ns ARM64 fiber context switching (256 KiB mmap stacks + guard page).
+ * (unkernel.wasm) directly on cleverWASM's formally verified JIT with native fiber
+ * context switching (256 KiB mmap stacks + guard page):
+ *
+ *   Apple Silicon macOS   ARM64 JIT + jit/fiber_arm64.S + kwemu host-JIT bridge
+ *   Linux AArch64         ARM64 JIT + jit/fiber_arm64.S (kwemu bridge reports caps=0)
+ *   Linux x86_64 (Zen 5)  x86_64 JIT + jit/fiber_x86_64.S (kwemu bridge reports caps=0)
+ *
+ * kwemu probes kw_host_jit_caps(); with caps=0 the guest's own AArch64 interpreter runs,
+ * exactly as with --no-kwemu-jit on macOS. The bridge emits ARM64 code into the Darwin
+ * MAP_JIT image and is therefore only built for Apple Silicon.
  */
+#if defined(__APPLE__)
 #define _DARWIN_C_SOURCE
+#elif !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+#if defined(__x86_64__)
+#include "x86_64_jit.h"
+#define CW_UNK_ARCH "x86_64"
+#elif defined(__aarch64__)
 #include "arm64_jit.h"
+#define CW_UNK_ARCH "ARM64"
+#else
+#error "unkernel_host supports AArch64 (macOS, Linux) and x86_64 (Linux) hosts"
+#endif
+#if defined(__APPLE__) && defined(__aarch64__)
+#define CW_UNK_KWEMU_JIT 1
 #include "unkernel_kwemu_jit.h"
+#endif
 #include "cw_interp.h"
 
 #include <errno.h>
@@ -19,12 +42,50 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <sys/syscall.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
-/* ---- ARM64 fiber assembly helpers (jit/fiber_arm64.S) ---- */
+/* ---- Fiber assembly helpers (jit/fiber_arm64.S, jit/fiber_x86_64.S) ----
+ * fiber_arm64.S spells its symbols the Mach-O way (leading underscore); ELF C symbols have
+ * none, so bind to those names explicitly on Linux AArch64. */
+#if defined(__aarch64__) && !defined(__APPLE__)
+extern void cw_fiber_switch(void **save_sp, void *new_sp) __asm__("_cw_fiber_switch");
+extern void cw_fiber_trampoline(void) __asm__("_cw_fiber_trampoline");
+#else
 extern void cw_fiber_switch(void **save_sp, void *new_sp);
 extern void cw_fiber_trampoline(void);
+#endif
+
+/* Per-fiber interpreter call depth and value-stack base saved across switch_to. */
+#if defined(__x86_64__)
+#define CTX_DEPTH(c) ((c)->depth)
+#define CTX_VFP(c) ((c)->vfp)
+#define CW_CODE_BYTES(img) ((double)(img)->meta[CW_META_BYTES])
+#else
+#define CTX_DEPTH(c) ((c)->reserved[25])
+#define CTX_VFP(c) ((c)->reserved[26])
+#define CW_CODE_BYTES(img) ((double)(img)->meta[CW_META_WORDS] * 4.0)
+#endif
+
+#if !CW_UNK_KWEMU_JIT
+/* No host JIT for guest AArch64 blocks on this host: kwemu keeps interpreting them. */
+typedef struct KwJit { int unused; } KwJit;
+static KwJit kw_unavailable;
+static KwJit *kw_jit_create(CwJit *jit, int disabled) { (void)jit; (void)disabled; return &kw_unavailable; }
+static uint32_t kw_host_jit_caps(const KwJit *kw) { (void)kw; return 0; }
+static int kw_host_jit_compile(KwJit *kw, uint64_t ptr, uint64_t len, uint32_t slot, uint32_t flags) {
+    (void)kw; (void)ptr; (void)len; (void)slot; (void)flags;
+    return -1;
+}
+static void kw_host_jit_free(KwJit *kw, uint32_t slot) { (void)kw; (void)slot; }
+static void kw_jit_destroy(KwJit *kw) {
+    (void)kw;
+    fprintf(stderr, "  kwemu JIT:      caps=0 (host JIT bridge is Apple Silicon only; guest interpreter)\n");
+}
+#endif
 
 #define FIBER_STACK_SIZE  (256u * 1024u)
 #define FIBER_GUARD_SIZE  (16u * 1024u)
@@ -153,7 +214,6 @@ typedef struct UnkernelHost {
     double deadline_ms;
 } UnkernelHost;
 
-static UnkernelHost *g_host = NULL;
 
 /* ---- Fiber allocation & map ---- */
 static Fiber *fiber_alloc(UnkernelHost *h) {
@@ -199,6 +259,19 @@ static void fiber_reap_dead(UnkernelHost *h) {
 
 static void fiber_init_stack(Fiber *f, void (*entry)(void *), void *arg) {
     uint8_t *top = (uint8_t *)f->base + FIBER_TOTAL_SIZE;
+#if defined(__x86_64__)
+    /* Frame popped by cw_fiber_switch (jit/fiber_x86_64.S), lowest address first:
+     * [mxcsr | x87 cw], r15, r14, r13, r12, rbx, rbp, return address. The trampoline then
+     * runs with rsp = top (16-byte aligned) and calls entry(arg) from r12 / rbx. */
+    uint64_t *frame = (uint64_t *)(top - 64u);
+    memset(frame, 0, 64u);
+    frame[0] = 0x1F80ull | (0x037Full << 32);             /* SysV default MXCSR, x87 CW */
+    frame[4] = (uint64_t)(uintptr_t)arg;                  /* r12 */
+    frame[5] = (uint64_t)(uintptr_t)entry;                /* rbx */
+    frame[6] = 0;                                         /* rbp: end of frame chain */
+    frame[7] = (uint64_t)(uintptr_t)cw_fiber_trampoline;  /* ret */
+    f->sp = frame;
+#else
     uint64_t *frame = (uint64_t *)(top - 160u);
     memset(frame, 0, 160u);
     frame[0] = (uint64_t)(uintptr_t)entry;               /* x19 */
@@ -206,6 +279,7 @@ static void fiber_init_stack(Fiber *f, void (*entry)(void *), void *arg) {
     frame[10] = 0;                                       /* x29 */
     frame[11] = (uint64_t)(uintptr_t)cw_fiber_trampoline;/* x30 */
     f->sp = frame;
+#endif
 }
 
 static inline uint32_t task_hash(uint64_t k) {
@@ -284,11 +358,38 @@ static void fiber_entry_fork(void *arg) {
     uint64_t args[2] = { h->fork_prev, h->fork_next };
     uint64_t res[8] = {0};
     uint32_t nres = 0;
+#if defined(__x86_64__)
+    /* x86_64 JIT code counts call depth / value-stack use in the context itself, so a new
+     * task would otherwise inherit (and keep stacking on) its creator's depth. A fresh fiber
+     * has an empty Wasm stack; switch_to restores every parked fiber's own values. */
+    CTX_DEPTH(h->jit->ctx) = 0;
+    CTX_VFP(h->jit->ctx) = 0;
+#endif
     /* Fresh fiber starts with clean depth/vfp inside nested_call -> trampoline */
     uint32_t rc = cw_jit_call_fn(h->jit, &h->fn_ret_from_fork, args, 2, res, &nres);
     char buf[128];
     snprintf(buf, sizeof buf, "ret_from_fork returned unexpectedly (rc=%u)", rc);
     host_abort_to_main(h, 255, rc, buf);
+}
+
+/* ---- Host entropy for WASI random_get ---- */
+static int host_random(uint8_t *buf, size_t len) {
+#if defined(__APPLE__) || defined(__ANDROID__) || defined(__FreeBSD__) || defined(__OpenBSD__)
+    arc4random_buf(buf, len);
+    return 0;
+#else
+    /* glibc < 2.36 and musl have no arc4random_buf: use the getrandom(2) syscall directly. */
+    while (len) {
+        long n = syscall(SYS_getrandom, buf, len < 33554431u ? len : 33554431u, 0u);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        buf += n;
+        len -= (size_t)n;
+    }
+    return 0;
+#endif
 }
 
 /* ---- Linear memory helpers ---- */
@@ -381,8 +482,8 @@ static uint32_t unkernel_host_call(void *ud, uint32_t func_idx, const uint64_t *
 
         CwJitCtx *ctx = j->ctx;
         uint64_t saved_entry_sp = ctx->entry_sp;
-        uint64_t saved_depth    = ctx->reserved[25];
-        uint64_t saved_vfp      = ctx->reserved[26];
+        uint64_t saved_depth    = CTX_DEPTH(ctx);
+        uint64_t saved_vfp      = CTX_VFP(ctx);
 
         Fiber *prev_f = h->cur_fiber;
         Fiber *next_f = NULL;
@@ -420,8 +521,8 @@ static uint32_t unkernel_host_call(void *ud, uint32_t func_idx, const uint64_t *
         /* Resumed back on prev_f! */
         fiber_reap_dead(h);
         ctx->entry_sp     = saved_entry_sp;
-        ctx->reserved[25] = saved_depth;
-        ctx->reserved[26] = saved_vfp;
+        CTX_DEPTH(ctx)    = saved_depth;
+        CTX_VFP(ctx)      = saved_vfp;
         results[0] = h->switch_from_task;
         return 0;
     }
@@ -440,8 +541,7 @@ static uint32_t unkernel_host_call(void *ud, uint32_t func_idx, const uint64_t *
         uint32_t buf_ptr = (uint32_t)args[0];
         uint32_t buf_len = (uint32_t)args[1];
         if (!mem_ok(j, buf_ptr, buf_len)) { results[0] = WASI_EFAULT; return 0; }
-        arc4random_buf(mem + buf_ptr, buf_len);
-        results[0] = WASI_ESUCCESS;
+        results[0] = host_random(mem + buf_ptr, buf_len) ? WASI_EFAULT : WASI_ESUCCESS;
         return 0;
     }
 
@@ -933,6 +1033,30 @@ static uint8_t *slurp_file(const char *path, size_t *out_len) {
     return buf;
 }
 
+#if defined(__x86_64__)
+/* The x86_64 host has no cw_jit_set_mem_pages: expose `target_pages` of zero-filled guest RAM
+ * the same way its memory.grow does (reserved[0] = active bytes, memlim = bytes - 8).
+ * ctx->padding[0] (the host's "may be dirty" high-water mark) is deliberately left alone:
+ * newly exposed pages are untouched zero pages, so nothing above the mark became dirty. */
+static int cw_jit_set_mem_pages(CwJit *j, uint32_t target_pages) {
+    if (!j || !j->vm || !j->ctx) return -1;
+    uint64_t cur_pages = j->vm[5u]; /* HDR_MEM_PAGES */
+    uint64_t max_pages = j->vm[6u]; /* HDR_MEM_MAX_PAGES */
+    if (target_pages < cur_pages || target_pages > max_pages) return -1;
+    uint64_t new_bytes = (uint64_t)target_pages * 65536ull;
+    if (new_bytes > j->mem_len) return -1;
+    uint64_t old_bytes = j->ctx->reserved[0];
+    if (new_bytes > old_bytes) {
+        if (mprotect(j->mem + old_bytes, (size_t)(new_bytes - old_bytes), PROT_READ | PROT_WRITE))
+            return -1;
+        j->ctx->reserved[0] = new_bytes;
+    }
+    j->vm[5u] = target_pages;
+    j->ctx->memlim = (int64_t)j->ctx->reserved[0] - 8;
+    return 0;
+}
+#endif
+
 static double peak_rss_mib(void) {
     struct rusage ru;
     getrusage(RUSAGE_SELF, &ru);
@@ -984,7 +1108,6 @@ int main(int argc, char **argv) {
 
     UnkernelHost host;
     memset(&host, 0, sizeof host);
-    g_host = &host;
     host.script_cmd = script_cmd;
     host.prompt_match = prompt_match;
     host.use_stdin = (script_cmd == NULL);
@@ -1058,7 +1181,7 @@ int main(int argc, char **argv) {
     for (uint32_t f = host.num_imports; f < nfuncs; f++) {
         if (cw_jit_native(&jit, f)) def_native++;
     }
-    uint32_t code_words = jit.image->meta[CW_META_WORDS];
+    double code_bytes = CW_CODE_BYTES(jit.image);
     host.kw = kw_jit_create(&jit, no_kwemu_jit);
 
     if (host.use_stdin) {
@@ -1089,7 +1212,7 @@ int main(int argc, char **argv) {
     fprintf(stderr,
         "\n=== cleverWASM unkernel stats ===\n"
         "  load+validate:  %.2f ms (bytecode insns: %u)\n"
-        "  ARM64 JIT:      %.2f ms (%u/%u total = %.2f%%, %u/%u defined = %.2f%%, %.2f MiB code)\n"
+        "  " CW_UNK_ARCH " JIT:%*s%.2f ms (%u/%u total = %.2f%%, %u/%u defined = %.2f%%, %.2f MiB code)\n"
         "  boot-to-prompt: %.2f ms%s\n"
         "  cmd+poweroff:   %.2f ms\n"
         "  guest runtime:  %.2f ms (total wall: %.2f ms)\n"
@@ -1097,9 +1220,9 @@ int main(int argc, char **argv) {
         "  peak RSS:       %.2f MiB (guest RAM: %u MiB)\n"
         "  exit code:      %u%s%s\n",
         t_load_ms, clever_wasm_code_len(jit.vm, jit.vm_words),
-        t_jit_ms, native, nfuncs, nfuncs ? (100.0 * native / nfuncs) : 0.0,
+        (int)(12 - sizeof CW_UNK_ARCH), "", t_jit_ms, native, nfuncs, nfuncs ? (100.0 * native / nfuncs) : 0.0,
         def_native, def_total, def_total ? (100.0 * def_native / def_total) : 0.0,
-        (double)code_words * 4.0 / (1024.0 * 1024.0),
+        code_bytes / (1024.0 * 1024.0),
         host.prompt_seen ? host.t_prompt_ms : 0.0,
         host.prompt_seen ? "" : " (prompt not matched)",
         t_cmd_ms,

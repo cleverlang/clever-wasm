@@ -1,8 +1,9 @@
-/* clever-wasm ARM64 JIT: host runtime interface (Apple Silicon macOS).
+/* clever-wasm ARM64 JIT: host runtime interface (Apple Silicon macOS, Linux and Android AArch64).
  *
  * The machine code is produced by the formally verified, zero-trap CleverLang compiler in
  * src/jit_arm64.clvr (+ src/jit_cfg.clvr, src/jit_api.clvr). This host only maps the
- * W^X region, flips write protection around compilation, invalidates the icache, and
+ * W^X region (MAP_JIT + pthread_jit_write_protect_np on Darwin; RW then mprotect R-X on
+ * Linux/Android, never RWX), invalidates the icache, and
  * provides four thunks into the same CleverLang runtime (interpreter fallback, memory.grow,
  * memory.copy, memory.fill).
  *
@@ -62,7 +63,7 @@ typedef struct CwJitCtx {
     uint64_t results[8];  /* 128  */
     uint64_t vm_words;    /* 192  interpreter vmBuf length (words)                  */
     uint64_t reserved[36];
-    uint8_t *interp_mem;  /* 488  lazy writable alias for interpreter growth */
+    uint8_t *interp_mem;  /* 488  writable alias for interpreter growth (Darwin: lazy mach_vm_remap; Linux: memfd view) */
     CwHostFn h_host_call;
     void *host_ud;
 } CwJitCtx;
@@ -84,7 +85,7 @@ _Static_assert(__builtin_offsetof(CwJitCtx, results) == 128, "JCTX_RESULTS");
 /* A compiled module image: position-independent and instance-independent (all instance
  * state is reached through x28), so one image serves every instance of the same bytes. */
 typedef struct CwJitImage {
-    uint32_t *code;       /* MAP_JIT mapping (R-X except while compiling) */
+    uint32_t *code;       /* W^X mapping (R-X except while compiling) */
     size_t code_bytes;
     uint32_t meta[CW_JIT_META_WORDS];
     uint8_t fp_results[CW_JIT_MAX_FUNCS], fp_params[CW_JIT_MAX_FUNCS], f32_params[CW_JIT_MAX_FUNCS];
