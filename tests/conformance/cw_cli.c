@@ -52,7 +52,7 @@ int main(int argc, char **argv) {
       args[i] = strtoull(argv[5 + i], NULL, 0);
     }
 
-    size_t vm_words = 131072; // 1 MiB workspace
+    size_t vm_words = 262144; // 2 MiB workspace
     uint64_t *vm_buf = (uint64_t *)calloc(vm_words, sizeof(uint64_t));
     size_t mem_bytes = 4 * 1024 * 1024; // 4 MiB linear memory cap
     uint8_t *mem = (uint8_t *)calloc(mem_bytes, 1);

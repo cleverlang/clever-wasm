@@ -10,7 +10,7 @@
 
 #define HDR_NUM_GLOBALS 3u
 #define HDR_MEM_PAGES 5u
-#define OFF_GLOBALS 1824u
+#define OFF_GLOBALS 32u
 
 static uint8_t *read_file(const char *path, size_t *len) {
     FILE *f = fopen(path, "rb");
@@ -83,7 +83,7 @@ static int run_call(CwJit *ji, CwJit *jj, const uint8_t *wasm, size_t len, const
     }
     uint64_t ng = ji->vm[HDR_NUM_GLOBALS];
     int glob_match = ng == jj->vm[HDR_NUM_GLOBALS] &&
-                     !memcmp(ji->vm + OFF_GLOBALS, jj->vm + OFF_GLOBALS, (ng > 256 ? 256 : ng) * 8u);
+                     !memcmp(ji->vm + OFF_GLOBALS, jj->vm + OFF_GLOBALS, (ng > 512 ? 512 : ng) * 8u);
     int all = match && mem_match && glob_match && (!o->require_native || native);
     printf("%s status=%u nres=%u res=", name, sj, nj);
     for (uint32_t k = 0; k < nj && k < 8; k++) printf("%s%llu", k ? "," : "", (unsigned long long)rj[k]);
@@ -144,21 +144,21 @@ int main(int argc, char **argv) {
     }
     int worst = 0;
     if (!batch) {
-        uint64_t args[16] = {0};
+        uint64_t args[32] = {0};
         uint32_t nargs = 0;
-        for (int i = a + 2; i < argc && nargs < 16; i++) args[nargs++] = strtoull(argv[i], NULL, 0);
+        for (int i = a + 2; i < argc && nargs < 32; i++) args[nargs++] = strtoull(argv[i], NULL, 0);
         worst = run_call(&ji, &jj, wasm, len, argv[a + 1], args, nargs, &o);
     } else {
         char line[4096];
         unsigned calls = 0, bad = 0;
         while (fgets(line, sizeof line, stdin)) {
-            char *tok[20];
+            char *tok[33];
             int nt = 0;
-            for (char *t = strtok(line, " \t\r\n"); t && nt < 20; t = strtok(NULL, " \t\r\n")) tok[nt++] = t;
+            for (char *t = strtok(line, " \t\r\n"); t && nt < 33; t = strtok(NULL, " \t\r\n")) tok[nt++] = t;
             if (nt == 0 || tok[0][0] == '#') continue;
-            uint64_t args[16] = {0};
+            uint64_t args[32] = {0};
             uint32_t nargs = 0;
-            for (int i = 1; i < nt && nargs < 16; i++) args[nargs++] = strtoull(tok[i], NULL, 0);
+            for (int i = 1; i < nt && nargs < 32; i++) args[nargs++] = strtoull(tok[i], NULL, 0);
             int r = run_call(&ji, &jj, wasm, len, tok[0], args, nargs, &o);
             calls++;
             if (r) bad++;

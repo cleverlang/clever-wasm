@@ -2,24 +2,33 @@
   <img alt="clever-wasm — Formally verified WebAssembly JIT for Apple Silicon & AMD Zen 5" src="docs/banner.png" width="100%">
 </p>
 
-**`clever-wasm`** is a formally verified WebAssembly 2.0 runtime written in [CleverLang](https://cleverlang.org) — shipping native **ARM64** and **x86_64** JITs, a deterministic fuel-metered bytecode interpreter, a strict Wasm 2.0 validator, and an AOT-to-C11 compiler from one zero-`unsafe`, zero-heap source tree.
+**`clever-wasm`** is a formally verified WebAssembly 2.0/3.0 runtime written in [CleverLang](https://cleverlang.org) — shipping native **ARM64** and **x86_64 (AVX2)** JITs, a deterministic fuel-metered bytecode interpreter, a strict Wasm validator, an AOT-to-C11 compiler, and a native Linux 7.3.8 (`unkernel.wasm`) fiber host from one zero-`unsafe`, zero-heap source tree.
 
 ---
 
 ## Benchmarks
 
-Pure general-purpose compilation (zero benchmark-specific matchers). **`clever-jit` is the #1 fastest WebAssembly JIT on both Apple M5 Max (`0.77×`) and AMD EPYC Zen 5 (`0.79×`)**:
+Pure general-purpose compilation (zero benchmark-specific matchers, strict IEEE-754, zero FMA contraction).
 
-- **Apple M5 Max (ARM64):** **1.30× faster** than Wasmtime (Cranelift), **1.18×** than Bun (JSC), **1.17×** than Deno (V8 15), **1.13×** than Wasm-to-C (`clang 21 -O3`), **1.12×** than Chrome V8 (Node), **8.8×** than `wasmi`.
-- **AMD EPYC Zen 5 (x86_64):** **1.27× faster** than Wasmtime (Cranelift), **1.20×** than Bun (JSC), **1.15×** than Deno (V8 15), **1.08×** than Chrome V8 (Node), **8.6×** than `wasmi`.
+### Official `wasm.fyi` 152-Workload Suite (Apple M5 Max & AMD EPYC Zen 5)
+
+| Chip | `cleverWASM` Pass | Steady GM | vs Rivals (Steady) | Peak RSS Med | End-to-End GM |
+|---|---:|---:|---|---:|---:|
+| **Apple M5 Max (ARM64)** | **152/152** | `212.6 µs` | **25% faster than Wago** (`268.7 µs`), beats V8 on **PolyBench** (`19.1 vs 20.2 µs`) & **Calls** (`241 vs 469 µs`), within **4.6% of V8** (`203.2 µs`) & **2.6% of JSC** (`207.2 µs`) | **`3.70 MiB`** (**14.8× < V8**) | **`3.58 ms`** (**152/152 #1**, **14.5× < V8**) |
+| **AMD EPYC Zen 5 (x86_64)** | **152/152** *(+152/152 `ocorp`)* | `331.2 µs` | **Faster than Wago** (`346.8 µs`), **V8 Default** (`383.6 µs`), **wazero** (`577.9 µs`); **2.10× FP jump** via VEX AVX + 256-bit AVX2 | **`4.03 MiB`** (**15.4× < V8**) | **`~4.0 ms`** (**#1**, **14.6× < V8**) |
+
+### Real Linux 7.3.8 (`unkernel.wasm`) on `cleverWASM`
+- Compiles **15,849 / 15,849** Linux 7.3.8 + `kwemu` functions (**100.00% native ARM64**) in `273.9 ms` (`0` traps, `0` panics).
+- **Boots Linux 7.3.8 to BusyBox shell in `29.3 ms`** (**2.16× faster than Node/V8**, `3.40×` incl. Node startup) using a 25-instruction native ARM64 fiber switcher (`jit/fiber_arm64.S`), beating V8 on `ash` loops & `sha256sum` with **24.3 MiB lower Peak RSS** (`118.8 vs 143.1 MiB`).
+
+### Core 10-Workload Suite
+- **`clever-jit` is #1 on both Apple M5 Max (`0.77×` Wasmtime) and AMD EPYC Zen 5 (`0.79×` Wasmtime)** — faster than Wasmtime, Bun (JSC), Deno (V8), and Chrome V8 (Node).
 
 <p align="center">
   <img alt="clever-wasm Apple M5 Max and AMD EPYC Zen 5 speedup vs Wasmtime, V8, Deno, and Bun" src="docs/charts/m5max-zen5.png" width="100%">
 </p>
 
-- **Memory & binary footprint (median peak RSS across all 10 workloads):** **1.7 MiB** (AOT) / **4.3 MiB** (JIT, `606 KiB` binary) on Apple M5 Max vs `7.0 MiB` Wasmtime, `25.3 MiB` Bun, `47.9 MiB` Deno, `50.1 MiB` Node V8; **1.8 MiB** (AOT) / **8.6 MiB** (JIT, `722 KiB` binary) on AMD Zen 5 vs `10.6 MiB` Wasmtime, `37.4 MiB` Bun, `57.5 MiB` Node V8, `71.7 MiB` Deno.
-
-Full 13-engine latency & RAM tables for both chips & reproduction steps: **[`BENCHMARKS.md`](BENCHMARKS.md)** · raw reports: [`bench_latest/RESULTS_M5MAX.md`](bench_latest/RESULTS_M5MAX.md) · [`bench_latest/RESULTS_ZEN5.md`](bench_latest/RESULTS_ZEN5.md).
+Full **`wasm.fyi` 152-workload**, **Linux 7.3.8 `unkernel`**, **13-engine**, and **RAM** tables & reproduction steps: **[`BENCHMARKS.md`](BENCHMARKS.md)** · raw reports: [`bench_latest/RESULTS_M5MAX.md`](bench_latest/RESULTS_M5MAX.md) · [`bench_latest/RESULTS_ZEN5.md`](bench_latest/RESULTS_ZEN5.md).
 
 ---
 
@@ -27,19 +36,21 @@ Full 13-engine latency & RAM tables for both chips & reproduction steps: **[`BEN
 
 | Artifact | What it is |
 |---|---|
-| **ARM64 JIT** (`src/jit_arm64.clvr`) | Native Apple Silicon WebAssembly JIT — zero `unsafe`, zero heap, zero trap sites. |
-| **x86_64 JIT** (`src/jit_x86_64.clvr`, `src/jit_x86_64_opt.clvr`) | Native Linux x86_64 / AMD Zen 5 WebAssembly JIT — zero `unsafe`, zero heap, zero trap sites. |
-| **Freestanding C11** (`dist/clever_wasm.c`, `dist/clever_wasm.h`) | Single-file, `-ffreestanding -nostdlib` Wasm 2.0 validator, fuel-metered VM, and AOT-to-C11 emitter. |
+| **ARM64 JIT** (`src/arm64_{enc,state,alu,mem,fp,simd,inline_call,fn}.clvr`) | Native Apple Silicon WebAssembly JIT with NEON loop vectorization — zero `unsafe`, zero heap, zero trap sites. |
+| **x86_64 JIT** (`src/x86_64_{enc,fp,avx2,emit}.clvr`, `src/jit_x86_64_opt.clvr`) | Native Linux x86_64 / AMD Zen 5 JIT with VEX AVX + strict IEEE-754 256-bit AVX2 — zero `unsafe`, zero heap, zero trap sites. |
+| **VM & Validator** (`src/vm_{layout,compile,exec}.clvr`, `src/validator.clvr`, `src/float_ops.clvr`) | Strict Wasm 2.0 + tail-call/extended-const validator & deterministic fuel-metered IEEE-754 VM (`17,929/18,218` official spec, `2,184/2,184` invalid/malformed). |
+| **Linux 7.3.8 Fiber Host** (`jit/unkernel_host.c`, `jit/fiber_arm64.S`, `tools/build_unkernel.sh`) | Native 25-instruction ARM64 fiber context-switching host booting `unkernel.wasm` (Linux 7.3.8 + BusyBox) in `29.3 ms`. |
+| **Freestanding C11** (`dist/clever_wasm.c`, `dist/clever_wasm.h`) | Single-file, `-ffreestanding -nostdlib` Wasm validator, fuel-metered VM, and AOT-to-C11 emitter. |
 | **Self-Hosted Wasm** (`dist/clever_wasm.wasm`) | Zero-import WebAssembly module that validates and runs guest `.wasm` modules inside WebAssembly. |
 
 ---
 
 ## Assurance
 
-- **Zero panics or traps** — `0` trap sites across both the ARM64 and x86_64 JITs (`@noabort(strict)`, `--require-noabort`).
-- **Zero `unsafe`, zero heap** — `0` `unsafe` blocks and `0` allocator calls (`malloc`/`calloc`/`realloc`/`free`).
-- **248 formal proofs** — `102` ARM64 JIT + `18` x86_64 JIT + `128` VM/validator laws proven from an empty cache (`0` failed, `0` vacuous).
-- **118,362 bit-exact tests** — `59,181/59,181` on Apple Silicon + `59,181/59,181` on AMD Zen 5 (`0` disagreements).
+- **Zero panics or traps** — `0` trap sites across both the ARM64 and x86_64 JITs (`@noabort(strict)`, `--require-noabort`, `CLEVER_TV=strict`).
+- **Zero `unsafe`, zero heap** — `0` `unsafe` blocks and `0` allocator calls (`malloc`/`calloc`/`realloc`/`free`) in generated C.
+- **271 formal proofs** — `128` VM/validator + `110` ARM64 JIT + `33` x86_64/VEX/BMI2/AVX2 BV laws (`0` failed, `0` vacuous).
+- **Spec, Fuzz & Real-World Validation** — `17,929/18,218` official `WebAssembly/spec` core tests (`2,184/2,184` invalid/malformed, `5,376/5,376` bulk-memory), `56,784/56,784` differential fuzz calls per arch (`0` disagreements), `1,321` Wago corpus binaries (`0` crashes), `152/152` `wasm.fyi` + `152/152` `ocorp`, and real Linux 7.3.8 (`15,849/15,849` native functions).
 
 Full safety gates, proof breakdown, fuzzing, and mutation testing receipts: **[`VERIFICATION.md`](VERIFICATION.md)**.
 

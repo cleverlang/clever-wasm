@@ -1,0 +1,323 @@
+package clever_wasm
+
+// Strict IEEE-754 WebAssembly 1.0/2.0 f32 & f64 operations (`@noabort(strict)`).
+// Zero `unsafe`, zero heap allocation, zero libm dependency.
+//
+// All values are stored in canonical 64-bit VM slots (f32 in low 32 bits, upper 32 bits zero;
+// f64 in all 64 bits). Arithmetic follows strict IEEE-754 round-to-nearest-even with zero
+// FMA contraction and exact Wasm NaN / -0.0 / trapping-truncation / saturating-truncation rules.
+
+const F32_CANON_NAN: U32 = 0x7FC0_0000u32
+const F64_CANON_NAN: U64 = 0x7FF8_0000_0000_0000u64
+
+@noabort(strict)
+inline fun f32IsNaN(b: U32): Bool = (b & 0x7FFF_FFFFu32) > 0x7F80_0000u32
+
+@noabort(strict)
+inline fun f64IsNaN(b: U64): Bool = (b & 0x7FFF_FFFF_FFFF_FFFFu64) > 0x7FF0_0000_0000_0000u64
+
+@noabort(strict)
+inline fun f32Canon(x: F32): U32 {
+  val b = x.toBits()
+  if (f32IsNaN(b)) { F32_CANON_NAN } else { b }
+}
+
+@noabort(strict)
+inline fun f64Canon(x: F64): U64 {
+  val b = x.toBits()
+  if (f64IsNaN(b)) { F64_CANON_NAN } else { b }
+}
+
+// ---- Bitwise unary & binary ops (preserve NaN payloads per Wasm spec) ----
+
+@noabort(strict)
+fun f32Abs(a: U32): U32 = a & 0x7FFF_FFFFu32
+
+@noabort(strict)
+fun f32Neg(a: U32): U32 = a ^ 0x8000_0000u32
+
+@noabort(strict)
+fun f32Copysign(a: U32, b: U32): U32 = (a & 0x7FFF_FFFFu32) | (b & 0x8000_0000u32)
+
+@noabort(strict)
+fun f64Abs(a: U64): U64 = a & 0x7FFF_FFFF_FFFF_FFFFu64
+
+@noabort(strict)
+fun f64Neg(a: U64): U64 = a ^ 0x8000_0000_0000_0000u64
+
+@noabort(strict)
+fun f64Copysign(a: U64, b: U64): U64 = (a & 0x7FFF_FFFF_FFFF_FFFFu64) | (b & 0x8000_0000_0000_0000u64)
+
+// ---- Exact IEEE-754 rounding (ceil, floor, trunc, nearest ties-to-even) ----
+// mode: 0 = ceil, 1 = floor, 2 = trunc, 3 = nearest
+
+@noabort(strict)
+fun f32Round(b: U32, mode: U32): U32 {
+  if (f32IsNaN(b)) { return F32_CANON_NAN }
+  val exp = (b >> 23u32) & 0xFFu32
+  if (exp >= 150u32) { return b }
+  val sign = b & 0x8000_0000u32
+  val mag = b & 0x7FFF_FFFFu32
+  if (exp < 127u32) {
+    if (mag == 0u32) { return b }
+    if (mode == 2u32) { return sign }
+    if (mode == 1u32) { return if (sign != 0u32) { 0xBF80_0000u32 } else { 0u32 } }
+    if (mode == 0u32) { return if (sign == 0u32) { 0x3F80_0000u32 } else { 0x8000_0000u32 } }
+    return if (mag > 0x3F00_0000u32) { sign | 0x3F80_0000u32 } else { sign }
+  }
+  val fracBits = (150u32 -% exp) & 31u32
+  val step = 1u32 << fracBits
+  val mask = step -% 1u32
+  val frac = b & mask
+  if (frac == 0u32) { return b }
+  val base = b & (0xFFFF_FFFFu32 ^ mask)
+  if (mode == 2u32) { return base }
+  if (mode == 1u32) { return if (sign != 0u32) { base +% step } else { base } }
+  if (mode == 0u32) { return if (sign == 0u32) { base +% step } else { base } }
+  val half = step >> 1u32
+  val oddBit = (b >> fracBits) & 1u32
+  if (frac > half || (frac == half && oddBit != 0u32)) { base +% step } else { base }
+}
+
+@noabort(strict)
+fun f64Round(b: U64, mode: U32): U64 {
+  if (f64IsNaN(b)) { return F64_CANON_NAN }
+  val exp = (b >> 52u64) & 0x7FFu64
+  if (exp >= 1075u64) { return b }
+  val sign = b & 0x8000_0000_0000_0000u64
+  val mag = b & 0x7FFF_FFFF_FFFF_FFFFu64
+  if (exp < 1023u64) {
+    if (mag == 0u64) { return b }
+    if (mode == 2u32) { return sign }
+    if (mode == 1u32) { return if (sign != 0u64) { 0xBFF0_0000_0000_0000u64 } else { 0u64 } }
+    if (mode == 0u32) { return if (sign == 0u64) { 0x3FF0_0000_0000_0000u64 } else { 0x8000_0000_0000_0000u64 } }
+    return if (mag > 0x3FE0_0000_0000_0000u64) { sign | 0x3FF0_0000_0000_0000u64 } else { sign }
+  }
+  val fracBits = (1075u64 -% exp) & 63u64
+  val step = 1u64 << fracBits
+  val mask = step -% 1u64
+  val frac = b & mask
+  if (frac == 0u64) { return b }
+  val base = b & (0xFFFF_FFFF_FFFF_FFFFu64 ^ mask)
+  if (mode == 2u32) { return base }
+  if (mode == 1u32) { return if (sign != 0u64) { base +% step } else { base } }
+  if (mode == 0u32) { return if (sign == 0u64) { base +% step } else { base } }
+  val half = step >> 1u64
+  val oddBit = (b >> fracBits) & 1u64
+  if (frac > half || (frac == half && oddBit != 0u64)) { base +% step } else { base }
+}
+
+// ---- Arithmetic & sqrt ----
+
+@noabort(strict)
+fun f32Sqrt(a: U32): U32 = f32Canon(F32.fromBits(a).sqrt())
+
+@noabort(strict)
+fun f32Add(a: U32, b: U32): U32 = f32Canon(F32.fromBits(a) + F32.fromBits(b))
+
+@noabort(strict)
+fun f32Sub(a: U32, b: U32): U32 = f32Canon(F32.fromBits(a) - F32.fromBits(b))
+
+@noabort(strict)
+fun f32Mul(a: U32, b: U32): U32 = f32Canon(F32.fromBits(a) * F32.fromBits(b))
+
+@noabort(strict)
+fun f32Div(a: U32, b: U32): U32 = f32Canon(F32.fromBits(a) / F32.fromBits(b))
+
+@noabort(strict)
+fun f32Min(a: U32, b: U32): U32 {
+  if (f32IsNaN(a) || f32IsNaN(b)) { return F32_CANON_NAN }
+  val fa = F32.fromBits(a)
+  val fb = F32.fromBits(b)
+  if (fa < fb) { return a }
+  if (fb < fa) { return b }
+  if (a == 0x8000_0000u32 || b == 0x8000_0000u32) { 0x8000_0000u32 } else { a }
+}
+
+@noabort(strict)
+fun f32Max(a: U32, b: U32): U32 {
+  if (f32IsNaN(a) || f32IsNaN(b)) { return F32_CANON_NAN }
+  val fa = F32.fromBits(a)
+  val fb = F32.fromBits(b)
+  if (fa > fb) { return a }
+  if (fb > fa) { return b }
+  if (a == 0u32 || b == 0u32) { 0u32 } else { a }
+}
+
+@noabort(strict)
+fun f64Sqrt(a: U64): U64 = f64Canon(F64.fromBits(a).sqrt())
+
+@noabort(strict)
+fun f64Add(a: U64, b: U64): U64 = f64Canon(F64.fromBits(a) + F64.fromBits(b))
+
+@noabort(strict)
+fun f64Sub(a: U64, b: U64): U64 = f64Canon(F64.fromBits(a) - F64.fromBits(b))
+
+@noabort(strict)
+fun f64Mul(a: U64, b: U64): U64 = f64Canon(F64.fromBits(a) * F64.fromBits(b))
+
+@noabort(strict)
+fun f64Div(a: U64, b: U64): U64 = f64Canon(F64.fromBits(a) / F64.fromBits(b))
+
+@noabort(strict)
+fun f64Min(a: U64, b: U64): U64 {
+  if (f64IsNaN(a) || f64IsNaN(b)) { return F64_CANON_NAN }
+  val fa = F64.fromBits(a)
+  val fb = F64.fromBits(b)
+  if (fa < fb) { return a }
+  if (fb < fa) { return b }
+  if (a == 0x8000_0000_0000_0000u64 || b == 0x8000_0000_0000_0000u64) { 0x8000_0000_0000_0000u64 } else { a }
+}
+
+@noabort(strict)
+fun f64Max(a: U64, b: U64): U64 {
+  if (f64IsNaN(a) || f64IsNaN(b)) { return F64_CANON_NAN }
+  val fa = F64.fromBits(a)
+  val fb = F64.fromBits(b)
+  if (fa > fb) { return a }
+  if (fb > fa) { return b }
+  if (a == 0u64 || b == 0u64) { 0u64 } else { a }
+}
+
+// ---- Comparisons (returning 0u32 or 1u32) ----
+
+@noabort(strict)
+fun f32Cmp(op: U8, a: U32, b: U32): U32 {
+  val fa = F32.fromBits(a)
+  val fb = F32.fromBits(b)
+  val r =
+    if (op == 0x5Bu8) { fa == fb }
+    else if (op == 0x5Cu8) { fa != fb }
+    else if (op == 0x5Du8) { fa < fb }
+    else if (op == 0x5Eu8) { fa > fb }
+    else if (op == 0x5Fu8) { fa <= fb }
+    else { fa >= fb }
+  if (r) { 1u32 } else { 0u32 }
+}
+
+@noabort(strict)
+fun f64Cmp(op: U8, a: U64, b: U64): U32 {
+  val fa = F64.fromBits(a)
+  val fb = F64.fromBits(b)
+  val r =
+    if (op == 0x61u8) { fa == fb }
+    else if (op == 0x62u8) { fa != fb }
+    else if (op == 0x63u8) { fa < fb }
+    else if (op == 0x64u8) { fa > fb }
+    else if (op == 0x65u8) { fa <= fb }
+    else { fa >= fb }
+  if (r) { 1u32 } else { 0u32 }
+}
+
+// ---- Exact trapping & saturating truncations (zero-trap bit-exact IEEE-754 extraction) ----
+
+@noabort(strict)
+fun f32TruncU64Mag(b: U32): (U64, Bool) {
+  // Returns (floor(|x|) as U64, overflowed>=2^64). Assumes non-NaN.
+  val exp = (b >> 23u32) & 0xFFu32
+  if (exp < 127u32) { return (0u64, false) }
+  val e = exp -% 127u32
+  if (e >= 64u32) { return (0u64, true) }
+  val sig = ((b & 0x007F_FFFFu32) | 0x0080_0000u32).toU64()
+  if (e >= 23u32) { (sig << ((e -% 23u32) & 63u32).toU64(), false) }
+  else { (sig >> ((23u32 -% e) & 63u32).toU64(), false) }
+}
+
+@noabort(strict)
+fun f64TruncU64Mag(b: U64): (U64, Bool) {
+  val exp = (b >> 52u64) & 0x7FFu64
+  if (exp < 1023u64) { return (0u64, false) }
+  val e = exp -% 1023u64
+  if (e >= 64u64) { return (0u64, true) }
+  val sig = (b & 0x000F_FFFF_FFFF_FFFFu64) | 0x0010_0000_0000_0000u64
+  if (e >= 52u64) { (sig << ((e -% 52u64) & 63u64), false) }
+  else { (sig >> ((52u64 -% e) & 63u64), false) }
+}
+
+@noabort(strict)
+fun truncFloatToInt(is64In: Bool, is64Out: Bool, signed: Bool, sat: Bool, raw: U64): (U64, U32) {
+  val nan = if (is64In) { f64IsNaN(raw) } else { f32IsNaN(raw.truncU32()) }
+  if (nan) {
+    if (sat) { (0u64, WASM_OK) } else { (0u64, TRAP_INT_OVERFLOW) }
+  } else {
+    val neg = if (is64In) { (raw >> 63u64) != 0u64 } else { ((raw >> 31u64) & 1u64) != 0u64 }
+    val (mag, ov64) = if (is64In) { f64TruncU64Mag(raw) } else { f32TruncU64Mag(raw.truncU32()) }
+    if (!signed) {
+      if (neg && (mag > 0u64 || ov64)) {
+        if (sat) { (0u64, WASM_OK) } else { (0u64, TRAP_INT_OVERFLOW) }
+      } else if (!is64Out) {
+        if (ov64 || mag > 0xFFFF_FFFFu64) {
+          if (sat) { (0xFFFF_FFFFu64, WASM_OK) } else { (0u64, TRAP_INT_OVERFLOW) }
+        } else {
+          (mag & 0xFFFF_FFFFu64, WASM_OK)
+        }
+      } else {
+        if (ov64) {
+          if (sat) { (0xFFFF_FFFF_FFFF_FFFFu64, WASM_OK) } else { (0u64, TRAP_INT_OVERFLOW) }
+        } else {
+          (mag, WASM_OK)
+        }
+      }
+    } else if (!is64Out) {
+      if (neg) {
+        if (ov64 || mag > 0x8000_0000u64) {
+          if (sat) { (0x8000_0000u64, WASM_OK) } else { (0u64, TRAP_INT_OVERFLOW) }
+        } else {
+          ((0u64 -% mag) & 0xFFFF_FFFFu64, WASM_OK)
+        }
+      } else {
+        if (ov64 || mag > 0x7FFF_FFFFu64) {
+          if (sat) { (0x7FFF_FFFFu64, WASM_OK) } else { (0u64, TRAP_INT_OVERFLOW) }
+        } else {
+          (mag & 0xFFFF_FFFFu64, WASM_OK)
+        }
+      }
+    } else {
+      if (neg) {
+        if (ov64 || mag > 0x8000_0000_0000_0000u64) {
+          if (sat) { (0x8000_0000_0000_0000u64, WASM_OK) } else { (0u64, TRAP_INT_OVERFLOW) }
+        } else {
+          (0u64 -% mag, WASM_OK)
+        }
+      } else {
+        if (ov64 || mag > 0x7FFF_FFFF_FFFF_FFFFu64) {
+          if (sat) { (0x7FFF_FFFF_FFFF_FFFFu64, WASM_OK) } else { (0u64, TRAP_INT_OVERFLOW) }
+        } else {
+          (mag, WASM_OK)
+        }
+      }
+    }
+  }
+}
+
+// ---- Integer -> Float, Promote, Demote ----
+
+@noabort(strict)
+fun f32ConvertI32S(a: U32): U32 = a.truncI32().toF32().toBits()
+
+@noabort(strict)
+fun f32ConvertI32U(a: U32): U32 = a.toF32().toBits()
+
+@noabort(strict)
+fun f32ConvertI64S(a: U64): U32 = a.truncI64().toF32().toBits()
+
+@noabort(strict)
+fun f32ConvertI64U(a: U64): U32 = a.toF32().toBits()
+
+@noabort(strict)
+fun f32DemoteF64(a: U64): U32 = f32Canon(F64.fromBits(a).toF32())
+
+@noabort(strict)
+fun f64ConvertI32S(a: U32): U64 = a.truncI32().toF64().toBits()
+
+@noabort(strict)
+fun f64ConvertI32U(a: U32): U64 = a.toF64().toBits()
+
+@noabort(strict)
+fun f64ConvertI64S(a: U64): U64 = a.truncI64().toF64().toBits()
+
+@noabort(strict)
+fun f64ConvertI64U(a: U64): U64 = a.toF64().toBits()
+
+@noabort(strict)
+fun f64PromoteF32(a: U32): U64 = f64Canon(F32.fromBits(a).toF64())

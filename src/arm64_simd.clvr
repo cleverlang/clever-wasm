@@ -1,0 +1,417 @@
+package clever_wasm
+
+// Fixed post-increments. The pair immediate is in registers, not bytes.
+inline fun jitQPost(load: Bool, t: U64, n: U64): U64 =
+  jitEncVec2(if (load) { 0x3CC1_0400u64 } else { 0x3C81_0400u64 }, t, n)
+
+inline fun jitQPairPost(load: Bool, a: U64, b: U64, n: U64): U64 =
+  jitEncPair(if (load) { 0xACC0_0000u64 } else { 0xAC80_0000u64 }, a, b, n, 2u64)
+
+inline fun jitZeroPost(n: U64): U64 = jitEncPair(0xA880_0000u64, JR_ZR, JR_ZR, n, 2u64)
+
+inline fun jitBroadcast(wide: Bool, d: U64, n: U64): U64 =
+  jitEncVec2(if (wide) { 0x4E08_0400u64 } else { 0x4E04_0400u64 }, d, n)
+
+inline fun jitScalarLane(wide: Bool, d: U64, n: U64, lane: U64): U64 =
+  if (wide) { jitEncVec2(0x5E08_0400u64 | ((lane & 1u64) << 20u64), d, n) }
+  else { jitEncVecLane(0x5E04_0400u64, d, n, lane) }
+
+inline fun jitFpPost(load: Bool, wide: Bool, t: U64, n: U64): U64 =
+  jitEncVec2((if (wide) { 0xFC00_8400u64 } else { 0xBC00_4400u64 }) |
+             (if (load) { 0x0040_0000u64 } else { 0u64 }), t, n)
+
+const JS_READ_FPCR: U64 = 0xD53B_4411u64  // mrs x17, fpcr
+const JS_SET_DN: U64 = 0xB267_0230u64     // orr x16, x17, #1<<25
+const JS_WRITE_DN: U64 = 0xD51B_4410u64   // msr fpcr, x16
+const JS_RESTORE_FPCR: U64 = 0xD51B_4411u64
+
+// One Wasm operation per instruction. In particular multiply and add have
+// independent rounding points, even when their results have a single use.
+inline fun jitMapOp(op: U64): U64 =
+  if (op == 0x91u64) { 0x6EA1_F800u64 }
+  else if (op == 0x92u64) { 0x4E20_D400u64 }
+  else if (op == 0x93u64) { 0x4EA0_D400u64 }
+  else if (op == 0x94u64) { 0x6E20_DC00u64 }
+  else if (op == 0x95u64) { 0x6E20_FC00u64 }
+  else if (op == 0x9Fu64) { 0x6EE1_F800u64 }
+  else if (op == 0xA0u64) { 0x4E60_D400u64 }
+  else if (op == 0xA1u64) { 0x4EE0_D400u64 }
+  else if (op == 0xA2u64) { 0x6E60_DC00u64 }
+  else if (op == 0xA3u64) { 0x6E60_FC00u64 }
+  else if (op == 0x6Au64) { JO_VADD_4S }
+  else if (op == 0x6Bu64) { 0x6EA0_8400u64 }
+  else if (op == 0x6Cu64) { 0x4EA0_9C00u64 }
+  else if (op == 0x71u64) { 0x4E20_1C00u64 }
+  else if (op == 0x72u64) { JO_VORR_16B }
+  else if (op == 0x73u64) { 0x6E20_1C00u64 }
+  else { 0u64 }
+
+inline fun jSimOp(vm: &Slice<U64>, pc: U64): U64 = jInsnW0(vm, pc) & 255u64
+
+// Recognize [base +] index [<< scale] in either operand order.
+// Return the first unconsumed PC and the invariant GP home (ZR if absent).
+private fun jSimAddr(vm: &Slice<U64>, st: &JitState, pc: U64, end: U64,
+                     idx: U64, scale: U64, pointers: U64): (U64, U64) {
+  if (pc >= end || jSimOp(vm, pc) != 0x20u64) { return (pc, JR_ZR) }
+  val x = jInsnW1(vm, pc)
+  if (pointers != 0u64) {
+    val r = jLocalHome(st, x)
+    if (r < JR_ZR && ((pointers >> (r & 31u64)) & 1u64) != 0u64) { return (pc +% 1u64, r) }
+    return (pc, JR_ZR)
+  }
+  var p = pc
+  var base = JR_ZR
+  if (x != idx) {
+    base = jLocalHome(st, x)
+    if (base >= JR_ZR) { return (pc, JR_ZR) }
+    p = p +% 1u64
+    if (p >= end || jSimOp(vm, p) != 0x20u64 || jInsnW1(vm, p) != idx) { return (pc, JR_ZR) }
+  }
+  p = p +% 1u64
+  if (scale != 0u64) {
+    if (p +% 1u64 >= end || jSimOp(vm, p) != 0x41u64 || jInsnW1(vm, p) != scale ||
+        jSimOp(vm, p +% 1u64) != 0x74u64) { return (pc, JR_ZR) }
+    p = p +% 2u64
+  }
+  if (x != idx) {
+    if (p >= end || jSimOp(vm, p) != 0x6Au64) { return (pc, JR_ZR) }
+    p = p +% 1u64
+  } else if (p +% 1u64 < end && jSimOp(vm, p) == 0x20u64 && jSimOp(vm, p +% 1u64) == 0x6Au64) {
+    val y = jInsnW1(vm, p)
+    base = jLocalHome(st, y)
+    if (y == idx || base >= JR_ZR) { return (pc, JR_ZR) }
+    p = p +% 2u64
+  }
+  (p, base)
+}
+
+// At a depth-zero join x0..x3 and v0..v7 have no live operands. Reserve
+// x15 for remaining bytes and x16/x17 for guard temporaries. No local home
+// is changed until all guards have succeeded.
+fun jTryEmitSimdLoop(code: &mut Slice<U32>, work: &mut Slice<U32>, vm: &Slice<U64>,
+                     st: &mut JitState, i: U64): Bool {
+  if (st.depth != 0u64 || st.inInline != 0u64 || i +% 8u64 >= st.codeLen) { return false }
+  val pc = st.codeStart +% i
+  if (jSimOp(vm, pc) != 0x20u64) { return false }
+  var back = 0u64
+  for (k in 1u64 until 64u64) {
+    if (i +% k +% 1u64 >= st.codeLen) { return false }
+    val info = jwRead(work, JW_INFO +% i +% k)
+    if ((info & (JI_JOIN | JI_REACHED)) != JI_REACHED) { return false }
+    val op = jSimOp(vm, pc +% k)
+    if ((op == 0x0Du64 || op == 0x0Cu64) && jInsnW1(vm, pc +% k) == pc) {
+      back = pc +% k
+      break
+    }
+  }
+  if (back < pc +% 8u64) { return false }
+  val exit = back -% st.codeStart +% 1u64
+  if ((jwRead(work, JW_INFO +% exit) & JI_HMASK) != st.nLocals) { return false }
+  val countdown = jSimOp(vm, back) == 0x0Du64 && jSimOp(vm, back -% 1u64) == 0x22u64
+  var start = pc
+  var set = back -% 3u64
+  var boundAt = back -% 2u64
+  if (jSimOp(vm, back) == 0x0Cu64) {
+    if (jSimOp(vm, pc +% 2u64) != 0x4Fu64 || jSimOp(vm, pc +% 3u64) != 0x0Du64 ||
+        jInsnW1(vm, pc +% 3u64) != back +% 1u64) { return false }
+    start = pc +% 4u64
+    set = back -% 1u64
+    boundAt = pc +% 1u64
+    if (jSimOp(vm, set) != 0x21u64 || jInsnW1(vm, set) != jInsnW1(vm, pc)) { return false }
+  } else if (countdown) {
+    set = back -% 1u64
+  } else {
+    val cmp = jSimOp(vm, back -% 1u64)
+    if (cmp != 0x49u64 && cmp != 0x47u64) { return false }
+    if (jSimOp(vm, set) == 0x20u64 && jSimOp(vm, set -% 1u64) == 0x21u64 &&
+        jInsnW1(vm, set) == jInsnW1(vm, set -% 1u64)) { set = set -% 1u64 }
+    else if (jSimOp(vm, set) != 0x22u64) { return false }
+  }
+  val idx = jInsnW1(vm, set)
+  val ri = jLocalHome(st, idx)
+  val bound = if (countdown) { 0u64 } else { jInsnW1(vm, boundAt) }
+  val literal = countdown || jSimOp(vm, boundAt) == 0x41u64
+  val rb = if (literal) { JR_S0 } else { jLocalHome(st, bound) }
+  var end = set -% 3u64
+  if (end < start +% 3u64 || ri >= JR_ZR || rb >= JR_ZR || rb == ri ||
+      (!literal && jSimOp(vm, boundAt) != 0x20u64) ||
+      jSimOp(vm, end) != 0x20u64 || jInsnW1(vm, end) != idx ||
+      jSimOp(vm, end +% 1u64) != 0x41u64 || jSimOp(vm, end +% 2u64) != 0x6Au64) { return false }
+
+  val step = if (countdown) { 1u64 } else { jInsnW1(vm, end +% 1u64) }
+  // Strength-reduced form: pointer += width for each stream, --count.
+  var pointers = 0u64
+  var stride = 0u64
+  if (countdown) {
+    if ((jInsnW1(vm, end +% 1u64) & 0xFFFF_FFFFu64) != 0xFFFF_FFFFu64) { return false }
+    for (k in 0u64 until 4u64) {
+      if (end < start +% 7u64 || jSimOp(vm, end -% 1u64) != 0x21u64 ||
+          jSimOp(vm, end -% 2u64) != 0x6Au64 || jSimOp(vm, end -% 3u64) != 0x41u64 ||
+          jSimOp(vm, end -% 4u64) != 0x20u64 || jInsnW1(vm, end -% 4u64) != jInsnW1(vm, end -% 1u64)) { break }
+      val r = jLocalHome(st, jInsnW1(vm, end -% 1u64))
+      val bit = 1u64 << (r & 31u64)
+      val delta = jInsnW1(vm, end -% 3u64)
+      if (r >= JR_ZR || r == ri || (pointers & bit) != 0u64 || (k != 0u64 && stride != delta)) { return false }
+      pointers = pointers | bit
+      stride = delta
+      end = end -% 4u64
+    }
+    if (pointers == 0u64) { return false }
+  }
+  val sink = jSimOp(vm, end -% 1u64)
+  val target = jInsnW1(vm, end -% 1u64)
+  val reduce = sink == 0x21u64
+  var store = sink
+  var acc = JR_ZR
+  var stop = end -% 1u64
+  if (reduce) {
+    val add = jSimOp(vm, stop -% 1u64)
+    if ((add != 0x92u64 && add != 0xA0u64) || jSimOp(vm, start) != 0x20u64 ||
+        jInsnW1(vm, start) != target || !jFpHome(jLocalHome(st, target))) { return false }
+    acc = jLocalHome(st, target) & 31u64
+    store = if (add == 0xA0u64) { 0x39u64 } else { 0x38u64 }
+    stop = stop -% 1u64
+  } else if (sink < 0x36u64 || sink > 0x3Bu64) { return false }
+  val width = jitStoreWidth(store)
+  val wide = width == 8u64
+  if (countdown && stride != width) { return false }
+  if (step != 1u64 && step != width) { return false }
+  val scale = if (step == 1u64) { jitStoreShift(store) } else { 0u64 }
+  val load = if (store == 0x3Au64) { 0x2Du64 } else if (store == 0x3Bu64) { 0x2Fu64 } else { store -% 14u64 }
+  var bases = [JR_ZR; 4]
+  var offsets = [0u64; 4]
+  var streams = 0u64
+  var p = start +% 1u64
+  if (!reduce) {
+    val (next, base) = jSimAddr(vm, st, start, stop, idx, scale, pointers)
+    if (next == start) { return false }
+    bases[0u64] = base
+    offsets[0u64] = target & 0xFFFF_FFFFu64
+    streams = 1u64
+    p = next
+  }
+  // Compile the expression into a bounded straight-line sequence. Each
+  // operand has its own vector register, so broadcasts survive backedges.
+  var body = [0u64; 16]
+  var scalar = [0u64; 16]
+  var n = 0u64
+  var stack = [0u64; 8]
+  var depth = 0u64
+  var regs = 0u64
+  var inv = [0u64; 8]
+  var zero = false
+  for (k in 0u64 until 64u64) {
+    if (p >= stop) { break }
+    val op = jSimOp(vm, p)
+    val v = jInsnW1(vm, p)
+    val enc = jitMapOp(op)
+    if (enc != 0u64) {
+      val unary = op == 0x91u64 || op == 0x9Fu64
+      if (depth == 0u64 || (!unary && depth < 2u64) || regs >= 7u64) { return false }
+      val right = stack[(depth -% 1u64) & 7u64]
+      if (!unary) { depth = depth -% 1u64 }
+      val slot = (depth -% 1u64) & 7u64
+      body[n & 15u64] = if (unary) { jitEncVec2(enc, regs, right) }
+                        else { jitEncVec3(enc, regs, stack[slot], right) }
+      val kind = op -% (if (wide) { 0xA0u64 } else { 0x92u64 })
+      val fpOp = if (kind == 0u64) { 0x1E20_2800u64 } else if (kind == 1u64) { 0x1E20_3800u64 }
+                 else if (kind == 2u64) { 0x1E20_0800u64 } else { 0x1E20_1800u64 }
+      scalar[n & 15u64] = if (unary) { jitEncFpUn(0x1E21_C000u64, wide, regs, right) }
+                          else { jitEncFpBin(fpOp, wide, regs, stack[slot], right) }
+      stack[slot] = regs
+      n = n +% 1u64
+      p = p +% 1u64
+    } else {
+      if (regs >= 7u64) { return false }
+      val (next, base) = jSimAddr(vm, st, p, stop, idx, scale, pointers)
+      if (next > p && next < stop && jSimOp(vm, next) == load) {
+        if (streams >= 4u64) { return false }
+        bases[streams & 3u64] = base
+        offsets[streams & 3u64] = jInsnW1(vm, next) & 0xFFFF_FFFFu64
+        body[n & 15u64] = jitQPost(true, regs, streams)
+        scalar[n & 15u64] = jitFpPost(true, wide, regs, streams)
+        n = n +% 1u64
+        streams = streams +% 1u64
+        p = next +% 1u64
+      } else if ((op >= 0x41u64 && op <= 0x44u64) ||
+                 (op == 0x20u64 && v != idx && (jFpHome(jLocalHome(st, v)) || ((pointers >> (jLocalHome(st, v) & 31u64)) & 1u64) == 0u64) && (!reduce || v != target) && jLocalHome(st, v) < 64u64)) {
+        zero = regs == 0u64 && p +% 1u64 == stop && op != 0x20u64 && v == 0u64
+        inv[regs & 7u64] = p +% 1u64
+        p = p +% 1u64
+      } else { return false }
+      stack[depth & 7u64] = regs
+      depth = depth +% 1u64
+    }
+    regs = regs +% 1u64
+  }
+  if (p != stop || depth != 1u64 || (reduce && streams == 0u64)) { return false }
+  val copy = !reduce && regs == 1u64 && streams == 2u64
+  if (width < 4u64 && !zero && !copy) { return false }
+
+  val fp = (store == 0x38u64 || store == 0x39u64) && !copy && !zero
+  var slow = [0u64; 32]
+  var ns = 0u64
+  if (literal) { jMovImm(code, st, rb, bound & 0xFFFF_FFFFu64) }
+  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_S2, if (countdown) { ri } else { rb }, if (countdown) { rb } else { ri }, 0u64, 0u64))
+  slow[0u64] = st.pos
+  jEmit(code, st, jitEncBcond(JC_LS))
+  ns = 1u64
+  if (step > 1u64) {
+    // A byte counter must reach the bound exactly, even for a != latch.
+    jEmit(code, st, jitEncBitfield(JO_UBFM, false, JR_S0, JR_S2, 0u64, jitStoreShift(store) -% 1u64))
+    slow[ns & 31u64] = st.pos
+    ns = ns +% 1u64
+    jEmit(code, st, jitEncCbz(true, false, JR_S0))
+  }
+  if (scale != 0u64) {
+    jEmit(code, st, jitEncBitfield(JO_UBFM, true, JR_S2, JR_S2, jitLslImmr(scale, 64u64), jitLslImms(scale, 64u64)))
+  }
+  if (!fp) {
+    jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_S2, 16u64, false))
+    slow[ns & 31u64] = st.pos
+    ns = ns +% 1u64
+    jEmit(code, st, jitEncBcond(JC_LO))
+  }
+  jLdrCtx(code, st, JR_S1, JCTX_MEMLIM)
+  jAddImm(code, st, false, true, JR_S1, JR_S1, 8u64)
+  for (r in 0u64 until 4u64) {
+    if (r >= streams) { break }
+    val base = bases[r]
+    // Zero-extend both i32 inputs before scaling and adding. A widened
+    // exclusive end must fit both u32 and the current linear memory.
+    jEmit(code, st, jitEncBitfield(JO_UBFM, false, r, base, 0u64, 31u64))
+    if (!countdown) { jEmit(code, st, jitEncAddExt(r, r, ri, 2u64, scale)) }
+    if (offsets[r] != 0u64) {
+      jMovImm(code, st, JR_S0, offsets[r])
+      jEmit(code, st, jitEncRRR(JO_ADD_R, true, r, r, JR_S0, 0u64, 0u64))
+    }
+    jEmit(code, st, jitEncRRR(JO_ADD_R, true, JR_S0, r, JR_S2, 0u64, 0u64))
+    jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, JR_S0, JR_S1, 0u64, 0u64))
+    slow[ns & 31u64] = st.pos
+    ns = ns +% 1u64
+    jEmit(code, st, jitEncBcond(JC_HI))
+    jEmit(code, st, jitEncBitfield(JO_UBFM, true, JR_S0, JR_S0, 32u64, 63u64))
+    slow[ns & 31u64] = st.pos
+    ns = ns +% 1u64
+    jEmit(code, st, jitEncCbz(true, true, JR_S0))
+    jEmit(code, st, jitEncRRR(JO_ADD_R, true, r, JR_MEMBASE, r, 0u64, 0u64))
+  }
+  for (r in 0u64 until 7u64) {
+    if (inv[r] != 0u64 && !zero) {
+      val at = inv[r] -% 1u64
+      val v = jInsnW1(vm, at)
+      var src = jLocalHome(st, v)
+      if (jSimOp(vm, at) != 0x20u64) { jMovImm(code, st, JR_S0, v); src = JR_S0 }
+      if (!jFpHome(src)) { jEmit(code, st, jitEncFmovToFp(wide, r, src)); src = r }
+      jEmit(code, st, jitBroadcast(wide, r, src))
+    }
+  }
+  // The interpreter canonicalizes every arithmetic NaN. Enable just
+  // Default NaN for this fully bounds-checked, call-free region. All
+  // paths (including alias and tail) restore the incoming FPCR. Copies
+  // and broadcasts preserve raw bits. Rounding and subnormal modes stay
+  // unchanged.
+  if (fp) {
+    jEmit(code, st, JS_READ_FPCR)
+    jEmit(code, st, JS_SET_DN)
+    jEmit(code, st, JS_WRITE_DN)
+  }
+  val aliasStart = ns
+  for (r in 1u64 until 4u64) {
+    if (r >= streams) { break }
+    val base = bases[r]
+    if (!reduce && (base != bases[0u64] || offsets[r] != offsets[0u64])) {
+      // Either unsigned distance below the length implies overlap.
+      for (side in 0u64 until 2u64) {
+        val a = if (side == 0u64) { r } else { 0u64 }
+        jEmit(code, st, jitEncRRR(JO_SUB_R, true, JR_S0, a, r -% a, 0u64, 0u64))
+        jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, JR_S0, JR_S2, 0u64, 0u64))
+        slow[ns & 31u64] = st.pos
+        ns = ns +% 1u64
+        jEmit(code, st, jitEncBcond(JC_LO))
+      }
+    }
+  }
+  if (copy || zero) {
+    val top = st.pos
+    jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_S2, 32u64, false))
+    val small = st.pos
+    jEmit(code, st, jitEncBcond(JC_LO))
+    if (zero) {
+      jEmit(code, st, jitZeroPost(0u64))
+      jEmit(code, st, jitZeroPost(0u64))
+    } else {
+      jEmit(code, st, jitQPairPost(true, 0u64, 1u64, 1u64))
+      jEmit(code, st, jitQPairPost(false, 0u64, 1u64, 0u64))
+    }
+    jSimAdvance(code, st, ri, pointers, scale, 32u64)
+    jAddImm(code, st, true, true, JR_S2, JR_S2, 32u64)
+    jEmit(code, st, jitPatchField(JO_B, top -% st.pos))
+    jPatchAt(code, st, small, st.pos)
+  }
+  val top = st.pos
+  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_S2, 16u64, false))
+  val tail = st.pos
+  jEmit(code, st, jitEncBcond(JC_LO))
+  for (k in 0u64 until 16u64) {
+    if (k >= n) { break }
+    jEmit(code, st, body[k])
+  }
+  if (reduce) {
+    // Scalar adds consume the original accumulator and lanes in Wasm order.
+    for (lane in 0u64 until 4u64) {
+      if (wide && lane >= 2u64) { break }
+      if (lane != 0u64) { jEmit(code, st, jitScalarLane(wide, 7u64, stack[0u64], lane)) }
+      val src = if (lane == 0u64) { stack[0u64] } else { 7u64 }
+      jEmit(code, st, jitEncFpBin(0x1E20_2800u64, wide, acc, acc, src))
+    }
+  } else if (zero) { jEmit(code, st, jitZeroPost(0u64)) }
+  else { jEmit(code, st, jitQPost(false, stack[0u64], 0u64)) }
+  jSimAdvance(code, st, ri, pointers, scale, 16u64)
+  jAddImm(code, st, true, true, JR_S2, JR_S2, 16u64)
+  jEmit(code, st, jitPatchField(JO_B, top -% st.pos))
+  jPatchAt(code, st, tail, st.pos)
+  jwWrite(work, JW_INFO +% exit, jwRead(work, JW_INFO +% exit) | JI_JOIN)
+  if (fp) {
+    // Overlapping arrays execute the same expression one element at a
+    // time. All pointers are valid here even for the last partial vector.
+    for (k in 0u64 until 32u64) {
+      if (k >= ns) { break }
+      if (k >= aliasStart) { jPatchAt(code, st, slow[k], st.pos) }
+    }
+    ns = aliasStart
+    val done = st.pos
+    jEmit(code, st, jitEncCbz(false, true, JR_S2))
+    val one = st.pos
+    for (k in 0u64 until 16u64) {
+      if (k >= n) { break }
+      jEmit(code, st, scalar[k])
+    }
+    if (reduce) { jEmit(code, st, jitEncFpBin(0x1E20_2800u64, wide, acc, acc, stack[0u64])) }
+    else { jEmit(code, st, jitFpPost(false, wide, stack[0u64], 0u64)) }
+    jSimAdvance(code, st, ri, pointers, scale, width)
+    jAddImm(code, st, true, true, JR_S2, JR_S2, width)
+    jEmit(code, st, jitPatchField(jitEncCbz(true, true, JR_S2), one -% st.pos))
+    jPatchAt(code, st, done, st.pos)
+    jEmit(code, st, JS_RESTORE_FPCR)
+    jEmitBranch(code, work, st, JO_B, JP_LABEL, exit)
+  } else {
+    jEmitBranch(code, work, st, jitEncCbz(false, true, JR_S2), JP_LABEL, exit)
+  }
+  for (k in 0u64 until 32u64) {
+    if (k >= ns) { break }
+    jPatchAt(code, st, slow[k], st.pos)
+  }
+  true
+}
+
+
+private fun jSimAdvance(code: &mut Slice<U32>, st: &mut JitState, ri: U64,
+                        pointers: U64, scale: U64, bytes: U64) {
+  jAddImm(code, st, pointers != 0u64, false, ri, ri, bytes >> (scale & 3u64))
+  if (pointers != 0u64) {
+    for (r in 4u64 until 30u64) {
+      if (((pointers >> r) & 1u64) != 0u64) { jAddImm(code, st, false, false, r, r, bytes) }
+    }
+  }
+}

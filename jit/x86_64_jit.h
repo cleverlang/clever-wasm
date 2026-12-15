@@ -7,9 +7,9 @@
  * memory.copy, memory.fill).
  *
  * Instance memory layout: one block of CW_JIT_CTX_WORDS + vm_words uint64_t. The first
- * 512 bytes are the CwJitCtx (r14 in JIT code); the interpreter's vmBuf follows at +512,
+ * 512 bytes are the CwJitCtx (r15 in JIT code); the interpreter's vmBuf follows at +512,
  * so JIT code reaches globals, the funcref table, function descriptors and memory pages
- * with single `[r14 + disp]` instructions, and the interpreter fallback shares them.
+ * with single `[r15 + disp]` instructions, and the interpreter fallback shares them.
  */
 #ifndef CLEVER_WASM_X86_64_JIT_H
 #define CLEVER_WASM_X86_64_JIT_H
@@ -22,11 +22,12 @@ extern "C" {
 #endif
 
 #define CW_JIT_CTX_WORDS 64u
-#define CW_JIT_META_WORDS 1032u
-#define CW_JIT_WORK_WORDS 262144u
-#define CW_JIT_DEFAULT_VM_WORDS 131072u
+#define CW_JIT_MAX_FUNCS 32768u
+#define CW_JIT_META_WORDS (8u + 2u * CW_JIT_MAX_FUNCS)
+#define CW_JIT_WORK_WORDS 1114112u
+#define CW_JIT_DEFAULT_VM_WORDS 1048576u
 #define CW_JIT_DEFAULT_MEM_BYTES (4u * 1024u * 1024u)
-#define CW_JIT_DEFAULT_CODE_BYTES (4u * 1024u * 1024u) /* 4 MiB of x86_64 code */
+#define CW_JIT_DEFAULT_CODE_BYTES (16u * 1024u * 1024u) /* 16 MiB of x86_64 code */
 
 /* meta[] layout written by clever_wasm_jit_x86_64_compile */
 #define CW_META_STATUS 0u
@@ -35,12 +36,19 @@ extern "C" {
 #define CW_META_NATIVE 3u
 #define CW_META_TRAMPOLINE 4u
 #define CW_META_FUNCTAB 5u
+#define CW_META_TRAP_EXIT 6u
 #define CW_META_ENTRY(f) (8u + (f))
-#define CW_META_FLAGS(f) (520u + (f))
+#define CW_META_FLAGS(f) (8u + CW_JIT_MAX_FUNCS + (f))
 #define CW_FLAG_NATIVE 1u
 
+#define CW_HAS_HOST_CALL 1
+/* Dispatch by function import ordinal. Return zero on success or a Wasm error/trap.
+ * Arguments and results use the JIT's canonical representation (zero-extended i32). */
+typedef uint32_t (*CwHostFn)(void *ud, uint32_t func_idx, const uint64_t *args, uint32_t nargs,
+                             uint64_t *results, uint32_t nresults);
+
 typedef struct CwJitCtx {
-    uint8_t *mem;         /*   0  linear memory base (r15)                         */
+    uint8_t *mem;         /*   0  linear memory base (r14)                         */
     int64_t memlim;       /*   8  min(pages * 64 KiB, mem_len) - 8 (signed)        */
     uint64_t mem_len;     /*  16  bytes reserved for linear memory                 */
     uint64_t entry_sp;    /*  24  stack pointer saved by the trampoline (trap exit) */
@@ -51,11 +59,16 @@ typedef struct CwJitCtx {
     uint64_t args[8];     /*  64  */
     uint64_t results[8];  /* 128  */
     uint64_t vm_words;    /* 192  interpreter vmBuf length (words)                  */
-    uint64_t depth;       /* 200  interpreter call depth csp (exact 256-frame cap)  */
-    uint64_t vfp;         /* 208  interpreter value-stack base fp (exact 4096 cap)  */
-    uint64_t reserved[37];
+    uint64_t reserved[26]; /* active bytes, extra arguments 8..31, padding */
+    uint64_t depth;       /* 408  interpreter call depth csp (exact 1024-frame cap)  */
+    uint64_t vfp;         /* 416  interpreter value-stack base fp (exact 16384 cap)  */
+    uint64_t padding[9];
+    CwHostFn h_host_call;
+    void *host_ud;
 } CwJitCtx;
 
+_Static_assert(offsetof(CwJitCtx, h_host_call) == 496, "host callback");
+_Static_assert(offsetof(CwJitCtx, host_ud) == 504, "host data");
 _Static_assert(sizeof(CwJitCtx) == CW_JIT_CTX_WORDS * 8u, "vmBuf must start at ctx + 512");
 _Static_assert(__builtin_offsetof(CwJitCtx, mem) == 0, "JCTX_MEM");
 _Static_assert(__builtin_offsetof(CwJitCtx, memlim) == 8, "JCTX_MEMLIM");
@@ -67,14 +80,16 @@ _Static_assert(__builtin_offsetof(CwJitCtx, h_copy) == 48, "JCTX_H_COPY");
 _Static_assert(__builtin_offsetof(CwJitCtx, h_fill) == 56, "JCTX_H_FILL");
 _Static_assert(__builtin_offsetof(CwJitCtx, args) == 64, "JCTX_ARGS");
 _Static_assert(__builtin_offsetof(CwJitCtx, results) == 128, "JCTX_RESULTS");
-_Static_assert(__builtin_offsetof(CwJitCtx, depth) == 200, "XCTX_DEPTH");
-_Static_assert(__builtin_offsetof(CwJitCtx, vfp) == 208, "XCTX_VFP");
+_Static_assert(offsetof(CwJitCtx, reserved[1]) == 208, "JCTX_XARGS");
+_Static_assert(__builtin_offsetof(CwJitCtx, depth) == 408, "XCTX_DEPTH");
+_Static_assert(__builtin_offsetof(CwJitCtx, vfp) == 416, "XCTX_VFP");
 
 /* Position-independent, instance-independent compiled module image. */
 typedef struct CwJitImage {
     uint8_t *code;        /* W^X mapping (PROT_READ | PROT_EXEC after compilation) */
     size_t code_bytes;
     uint32_t meta[CW_JIT_META_WORDS];
+    uint32_t narrow_args[CW_JIT_MAX_FUNCS]; /* i32/f32 masks returned in work[] after linking */
     uint32_t status;      /* WASM_OK or the compile error */
     uint64_t hash;
     size_t wasm_len;
@@ -84,6 +99,9 @@ typedef struct CwJitImage {
 
 typedef struct CwJit {
     uint64_t *block;      /* CwJitCtx followed by the interpreter vmBuf */
+    size_t block_bytes;
+    uint64_t init_begin, init_end; /* linear-memory snapshot range immediately after load */
+    int fresh;
     CwJitCtx *ctx;
     uint64_t *vm;
     uint64_t vm_words;
@@ -94,8 +112,11 @@ typedef struct CwJit {
 
 int cw_jit_init(CwJit *j, uint64_t vm_words, uint64_t mem_len);
 uint32_t cw_jit_load(CwJit *j, const uint8_t *wasm, size_t len);
+/* Optional startup budget for modules with expensive initialization. */
+uint32_t cw_jit_load_with_start_fuel(CwJit *j, const uint8_t *wasm, size_t len, uint64_t fuel);
 uint32_t cw_jit_compile(CwJit *j, const uint8_t *wasm, size_t len);
 void cw_jit_free(CwJit *j);
+void cw_jit_set_host_fn(CwJit *j, CwHostFn fn, void *ud);
 void cw_jit_reset(CwJit *j);
 
 uint32_t cw_jit_call(CwJit *j, uint32_t func, const uint64_t *args, uint32_t nargs,

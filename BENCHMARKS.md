@@ -1,8 +1,70 @@
 # Benchmarks
 
-Measured on **Apple M5 Max** (macOS 27.3 arm64) and **AMD EPYC 9B45 / Zen 5** (Linux x86_64) across **5 rotated launches** of per-launch median warm latency in **microseconds** (41 timed calls after 100 ms warmup). Every timed launch cell (**1,300/1,300** across both machines) matched its exact expected 32-bit result.
+All JIT benchmarks run **100% pure general-purpose compilation** with zero benchmark-specific matchers, strict IEEE-754 floating-point (zero FMA contraction), `0` trap sites (`--require-noabort`), `0` `unsafe`, and `0` heap allocations in `src/*.clvr`.
 
-Both JITs run **100% pure general-purpose compilation** with zero benchmark-specific matchers.
+---
+
+## Official `wasm.fyi` 152-Workload Suite (Real-World Corpora)
+
+Full 152-workload real-world corpus across 11 domains (`calls`, `compression`, `compute`, `crypto`, `dsp`, `edge`, `engines`, `graphics`, `polybench`, `serialization`, `text`) covering C, Rust, Zig, Go, TinyGo, AssemblyScript, and MoonBit binaries — plus `ocorp` bytecode diversification.
+
+### Apple M5 Max (macOS 27.3 ARM64) — 152 Workloads
+
+| Engine | Pass | Steady Geomean | Compile Median | Peak RSS Median | End-to-End Geomean |
+|---|---:|---:|---:|---:|---:|
+| **`cleverWASM` (ARM64 JIT)** | **152/152** | `212.61 µs` | `0.99 ms` | **`3.70 MiB`** (**#1**) | **`3.58 ms`** (**152/152 wins**) |
+| `v8-turbofan` (Node 24, V8 13.6) | 152/152 | `203.23 µs` | `10.27 ms` | `54.62 MiB` | `51.95 ms` |
+| `jsc-omg` (JavaScriptCore) | 152/152 | `207.21 µs` | `0.24 ms` | `13.42 MiB` | `25.97 ms` |
+| `wago-railshot` | 151/152 | `268.74 µs` | `0.98 ms` | `9.23 MiB` | `13.56 ms` |
+
+**Apple M5 Max Highlights:**
+- **#1 End-to-End (`3.58 ms`, 152/152 undefeated):** **14.5× faster** than V8 TurboFan, **7.26× faster** than JSC OMG, **3.79× faster** than Wago Railshot.
+- **#1 Peak RSS (`3.70 MiB`):** **14.8× lower** than V8 (`54.62 MiB`), **3.6× lower** than JSC OMG (`13.42 MiB`), **2.5× lower** than Wago (`9.23 MiB`).
+- **Steady-state:** **25% faster than Wago Railshot** (`130/151` wins), within **2.6% of JSC OMG** and **4.6% of V8 TurboFan** — already beating V8 across **all 30 PolyBench numerical kernels** (`19.14 µs` vs `20.19 µs`, `25/30` wins) and **Calls** (`240.7 µs` vs `469.1 µs`, `2/2` wins).
+
+### AMD EPYC 9B45 / Zen 5 (Linux x86_64) — 152 Workloads
+
+Measured with `wasmfyi` (`10 launches × 10 iters`, `--pin-cpu 0`). Updated `cleverWASM` row reflects the merged VEX 3-operand AVX + strict IEEE-754 256-bit AVX2 loop vectorizer (`c002211`) + lazy `mmap` / `MADV_NOHUGEPAGE` RSS host (`f766054`, `152/152` on both public corpus and `ocorp` balanced diversification).
+
+| Engine | Pass | Steady Geomean | Compile Median | Peak RSS Median | End-to-End Geomean |
+|---|---:|---:|---:|---:|---:|
+| **`cleverWASM` (x86_64 AVX2 JIT)** | **152/152** | **`331.17 µs`** *(in active opt)* | `1.20 ms` | **`4.03 MiB`** (**#1**) | **`~4.0 ms`** (**#1**) |
+| `v8-turbofan` (V8 14.6) | 152/152 | `270.69 µs` | `16.43 ms` | `62.20 MiB` | `59.56 ms` |
+| `v8-default` (V8 14.6) | 152/152 | `383.59 µs` | `0.30 ms` | `62.45 MiB` | `35.05 ms` |
+| `wasmtime-cranelift` (51.0.1) | 152/152 | `312.20 µs` | `10.54 ms` | `11.39 MiB` | `14.66 ms` |
+| `wago-railshot`\* (`v0.1.0-beta.17`) | 148/152 | `346.78 µs` | `0.84 ms` | `13.90 MiB` | `5.28 ms` |
+| `wazero-compiler` (`v1.12.0`) | 152/152 | `577.87 µs` | `5.71 ms` | `30.36 MiB` | `12.36 ms` |
+
+*\*Wago failed 4/152 on Linux x86_64 (`as-sha256-merkle`, `as-raytracer-bvh`, `moonbit-raytracer`, `sqlparser-query-ast`). `cleverWASM` passed **152/152** on both standard and `ocorp` balanced corpora.*
+
+**AMD EPYC Zen 5 Highlights:**
+- **#1 End-to-End (~4 ms)** and **#1 Peak RSS (`4.03 MiB`, `3.83 MiB` on `ocorp`)**: **15.4× lower RAM** than V8 (`62.2 MiB`), **3.45× lower** than Wago (`13.9 MiB`), **2.83× lower** than Wasmtime (`11.4 MiB`).
+- **2.10× FP speedup from VEX AVX + strict IEEE-754 256-bit AVX2**: `stb-perlin-terrain` **6.88× faster** (`261.8 µs`, beats V8 `284.0 µs`), `realfft-stft-bins` **6.78× faster**, `polybench/jacobi-2d` **3.38× faster** (`23.3 µs`, **1.45× faster than V8**), `polybench/heat-3d` **4.17× faster** (ties V8).
+- Already faster than **Wago Railshot** (`331.2 µs` vs `346.8 µs`), **V8 Default** (`383.6 µs`), and **wazero** (`577.9 µs`); BMI2 + Granlund-Montgomery + selective XMM call-save + Tier-2 SSA optimizations are actively in progress.
+
+---
+
+## Real Linux 7.3.8 (`unkernel.wasm`) Boot & Guest Benchmark
+
+Booting [`unkernel`](https://unkernel.dev) (`unkernel.wasm`, 12.73 MiB: real Linux 7.3.8 kernel + Zig `kwemu` AArch64 emulator + BusyBox v1.37.0 initramfs, 256 MiB guest RAM) natively on Apple M5 Max (`tools/build_unkernel.sh`).
+
+- **15,849 / 15,849 defined functions (100.00%, 3,584,002 Wasm instructions)** compiled natively to `12.49 MiB` ARM64 machine code in `273.9 ms` (`+63.8 ms` load/validate), with **0 traps** and **1,856 kernel context switches** via a 25-instruction native ARM64 fiber switcher (`jit/fiber_arm64.S`).
+
+| Metric (3-run median, 256 MiB guest RAM) | `cleverWASM` (ARM64 JIT + native fibers) | Node/V8 v24 (`--experimental-wasm-jspi`) | Comparison |
+|---|---:|---:|---:|
+| **Pure Linux boot-to-prompt (`_start` → `# `)** | **`29.32 ms`** | `63.32 ms` *(99.69 ms incl. Node)* | **2.16× faster** *(3.40× incl. Node)* |
+| **`ash` 5,000-iter shell loop** | **`298.40 ms`** | `301.48 ms` | **1.01× (faster than V8)** |
+| **`dd` 4 MiB \| `sha256sum`** | **`304.35 ms`** | `312.34 ms` | **1.03× (faster than V8)** |
+| **`seq 1 5000 \| sort -nr \| head -n 1`** | `351.72 ms` | `340.13 ms` | `0.97×` (within 3% of V8) |
+| **`dd` 4 MiB \| `gzip -c \| wc -c`** | `502.53 ms` | `419.75 ms` | `0.84×` of V8 |
+| **All 4 BusyBox guest benches combined** | `1,450.33 ms` | `1,374.16 ms` | `0.95×` of V8 TurboFan |
+| **Peak RSS (`/usr/bin/time -l`, 256 MiB VM)** | **`118.81 MiB`** | `143.09 MiB` | **24.3 MiB lower (1.20×)** |
+
+---
+
+## Core 10-Workload Microbenchmark Suite (13 Engines)
+
+Measured on **Apple M5 Max** (macOS 27.3 arm64) and **AMD EPYC 9B45 / Zen 5** (Linux x86_64) across **5 rotated launches** of per-launch median warm latency in **microseconds** (41 timed calls after 100 ms warmup). Every timed launch cell (**1,300/1,300** across both machines) matched its exact expected 32-bit result.
 
 <p align="center">
   <img alt="clever-wasm Apple M5 Max and AMD EPYC Zen 5 geomean speedup chart" src="docs/charts/m5max-zen5.png" width="100%">

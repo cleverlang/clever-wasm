@@ -22,11 +22,13 @@ extern "C" {
 #endif
 
 #define CW_JIT_CTX_WORDS 64u
-#define CW_JIT_META_WORDS 1032u
-#define CW_JIT_WORK_WORDS 262144u
-#define CW_JIT_DEFAULT_VM_WORDS 131072u
+#define CW_JIT_MAX_FUNCS 32768u
+#define CW_JIT_META_WORDS (8u + 2u * CW_JIT_MAX_FUNCS)
+#define CW_JIT_TYPE_BASE 1114112u
+#define CW_JIT_WORK_WORDS (CW_JIT_TYPE_BASE + 512u + CW_JIT_MAX_FUNCS * 10u + 4096u)
+#define CW_JIT_DEFAULT_VM_WORDS 1048576u
 #define CW_JIT_DEFAULT_MEM_BYTES (4u * 1024u * 1024u)
-#define CW_JIT_DEFAULT_CODE_WORDS (1u << 20) /* 4 MiB of ARM64 code */
+#define CW_JIT_DEFAULT_CODE_WORDS (1u << 22) /* 16 MiB default (scales to 128 MiB for >=1 MiB modules) */
 
 /* meta[] layout written by clever_wasm_jit_compile */
 #define CW_META_STATUS 0u
@@ -35,9 +37,17 @@ extern "C" {
 #define CW_META_NATIVE 3u
 #define CW_META_TRAMPOLINE 4u
 #define CW_META_FUNCTAB 5u
+#define CW_META_TRAP_EXIT 6u
+#define CW_META_FAST_TRAMPOLINE 7u
 #define CW_META_ENTRY(f) (8u + (f))
-#define CW_META_FLAGS(f) (520u + (f))
+#define CW_META_FLAGS(f) (8u + CW_JIT_MAX_FUNCS + (f))
 #define CW_FLAG_NATIVE 1u
+
+#define CW_HAS_HOST_CALL 1
+/* Dispatch by function import ordinal. Return zero on success or a Wasm error/trap.
+ * Arguments and results use the JIT's canonical representation (zero-extended i32). */
+typedef uint32_t (*CwHostFn)(void *ud, uint32_t func_idx, const uint64_t *args, uint32_t nargs,
+                             uint64_t *results, uint32_t nresults);
 
 typedef struct CwJitCtx {
     uint8_t *mem;         /*   0  linear memory base (x27)                         */
@@ -51,9 +61,14 @@ typedef struct CwJitCtx {
     uint64_t args[8];     /*  64  */
     uint64_t results[8];  /* 128  */
     uint64_t vm_words;    /* 192  interpreter vmBuf length (words)                  */
-    uint64_t reserved[39];
+    uint64_t reserved[36];
+    uint8_t *interp_mem;  /* 488  lazy writable alias for interpreter growth */
+    CwHostFn h_host_call;
+    void *host_ud;
 } CwJitCtx;
 
+_Static_assert(offsetof(CwJitCtx, h_host_call) == 496, "host callback");
+_Static_assert(offsetof(CwJitCtx, host_ud) == 504, "host data");
 _Static_assert(sizeof(CwJitCtx) == CW_JIT_CTX_WORDS * 8u, "vmBuf must start at ctx + 512");
 _Static_assert(__builtin_offsetof(CwJitCtx, mem) == 0, "JCTX_MEM");
 _Static_assert(__builtin_offsetof(CwJitCtx, memlim) == 8, "JCTX_MEMLIM");
@@ -72,6 +87,7 @@ typedef struct CwJitImage {
     uint32_t *code;       /* MAP_JIT mapping (R-X except while compiling) */
     size_t code_bytes;
     uint32_t meta[CW_JIT_META_WORDS];
+    uint8_t fp_results[CW_JIT_MAX_FUNCS], f32_params[CW_JIT_MAX_FUNCS];
     uint32_t status;      /* WASM_OK or the compile error */
     uint64_t hash;
     size_t wasm_len;
@@ -81,6 +97,9 @@ typedef struct CwJitImage {
 
 typedef struct CwJit {
     uint64_t *block;      /* CwJitCtx followed by the interpreter vmBuf */
+    size_t block_bytes;
+    uint64_t init_begin, init_end; /* linear-memory snapshot range immediately after load */
+    int fresh;
     CwJitCtx *ctx;
     uint64_t *vm;
     uint64_t vm_words;
@@ -96,17 +115,32 @@ int cw_jit_init(CwJit *j, uint64_t vm_words, uint64_t mem_len);
 uint32_t cw_jit_load(CwJit *j, const uint8_t *wasm, size_t len);
 uint32_t cw_jit_compile(CwJit *j, const uint8_t *wasm, size_t len);
 void cw_jit_free(CwJit *j);
+void cw_jit_set_host_fn(CwJit *j, CwHostFn fn, void *ud);
+/* Expand linear memory (e.g., imported memory) to `target_pages` via demand-paged zero pages. */
+int cw_jit_set_mem_pages(CwJit *j, uint32_t target_pages);
 /* Return an instance to its freshly initialised state (detaches any image, zeroes the vmBuf and
  * every linear-memory byte the previous module could have reached), keeping its allocations. */
 void cw_jit_reset(CwJit *j);
 
 /* Call function `func`. Native when compiled and the arguments are in the JIT's canonical
- * form (i32 arguments zero-extended); otherwise the verified interpreter runs the call.
+ * form (i32 and f32 arguments zero-extended); otherwise the verified interpreter runs the call.
  * Fuel metering is an interpreter-only mode: fuel != 0 always uses the interpreter.
  * Returns WASM_OK or the exact interpreter trap / error code. */
 uint32_t cw_jit_call(CwJit *j, uint32_t func, const uint64_t *args, uint32_t nargs,
                      uint64_t fuel, uint64_t *results, uint32_t *nresults);
 int cw_jit_native(const CwJit *j, uint32_t func);
+
+/* Prepared unmetered call. Preparation returns zero on success. Keep the
+ * handle unchanged and use it only with the same instance until reset,
+ * reload, recompilation or free. Wide signatures use the interpreter. */
+typedef struct {
+    uint32_t func, nparams, nresults, i32_mask, native, fp_results;
+    void *entry; /* NULL when there is no callable JIT entry */
+} CwJitFn;
+
+int cw_jit_prepare(const CwJit *j, uint32_t func, CwJitFn *out);
+uint32_t cw_jit_call_fn(CwJit *j, const CwJitFn *fn, const uint64_t *args, uint32_t nargs,
+                        uint64_t *results, uint32_t *nresults);
 
 /* Image cache (jit_cache.c) and raw image build (jit_host.c). */
 const CwJitImage *cw_jit_cache_get(const uint8_t *wasm, size_t len, const uint64_t *vm, uint64_t vm_words);

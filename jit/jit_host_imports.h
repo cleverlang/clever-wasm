@@ -1,0 +1,57 @@
+/* Shared implementation for the ARM64 and x86-64 host translation units. */
+#ifndef CW_JIT_HOST_IMPORTS_H
+#define CW_JIT_HOST_IMPORTS_H
+
+#define HDR_NUM_IMPORTED_FUNCS 15u
+#define HDR_HOST_FUNC 16u
+#define HDR_HOST_BASE 17u
+#define OFF_FUNCS 16928u
+#define OFF_VSTACK 84000u
+#define VM_VSTACK_CAP 16384u
+
+void cw_jit_set_host_fn(CwJit *j, CwHostFn fn, void *ud) {
+    j->ctx->h_host_call = fn;
+    j->ctx->host_ud = ud;
+}
+
+/* Imported functions use the same stub as interpreter fallback. */
+static uint32_t call_import(CwJitCtx *ctx, uint32_t f, uint64_t fp, uint64_t depth,
+                            uint32_t np, uint32_t nr) {
+    if (depth > 1024u) return 6u;
+    if (fp > VM_VSTACK_CAP || np > VM_VSTACK_CAP - fp || nr > VM_VSTACK_CAP - fp) return 7u;
+    if (!ctx->h_host_call || nr > 8u) return 24u;
+    if (np > 8u) {
+#ifdef CW_JIT_XARGS
+        if (np > 32u) return 24u;
+        uint64_t all[32];
+        memcpy(all, ctx->args, sizeof ctx->args);
+        memcpy(all + 8, &ctx->reserved[1], (np - 8u) * sizeof(uint64_t));
+        return ctx->h_host_call(ctx->host_ud, f, all, np, ctx->results, nr);
+#else
+        return 24u;
+#endif
+    }
+    return ctx->h_host_call(ctx->host_ud, f, ctx->args, np, ctx->results, nr);
+}
+
+/* A start function, metered call or interpreter fallback may itself call imports.
+ * Resume the same frame with its remaining fuel, without replaying side effects. */
+static uint32_t finish_imports(CwJitCtx *ctx, uint64_t *vm, uint32_t rc, uint64_t *out, uint64_t out_len) {
+    while (rc == 24u && ctx->h_host_call && ctx->vm_words >= OFF_VSTACK + VM_VSTACK_CAP &&
+           vm[HDR_HOST_FUNC] != 0) {
+        uint64_t f = vm[HDR_HOST_FUNC] - 1u, base = vm[HDR_HOST_BASE];
+        if (f >= vm[HDR_NUM_IMPORTED_FUNCS] || f >= 32768u) return 24u;
+        uint64_t sig = vm[OFF_FUNCS + 2u * f + 1u];
+        uint32_t np = (sig >> 16) & 0xffffu, nr = sig >> 48;
+        if (base > VM_VSTACK_CAP || np > VM_VSTACK_CAP - base || nr > VM_VSTACK_CAP - base) return 7u;
+        if (nr > 8u) return 24u;
+        uint64_t *args = vm + OFF_VSTACK + base;
+        rc = ctx->h_host_call(ctx->host_ud, (uint32_t)f, args, np, ctx->results, nr);
+        if (rc) return rc;
+        memcpy(args, ctx->results, nr * sizeof(uint64_t));
+        rc = clever_wasm_resume_host(vm, ctx->vm_words, ctx->mem, ctx->mem_len, out, out_len);
+    }
+    return rc;
+}
+
+#endif

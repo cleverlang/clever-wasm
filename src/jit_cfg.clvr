@@ -16,16 +16,18 @@ package clever_wasm
 
 private inline fun jcIsUnary(op: U64): Bool =
   op == 0x45u64 || op == 0x50u64 || (op >= 0x67u64 && op <= 0x69u64) || (op >= 0x79u64 && op <= 0x7Bu64) ||
-    op == 0xA7u64 || op == 0xACu64 || op == 0xADu64 || (op >= 0xC0u64 && op <= 0xC4u64)
+    (op >= 0x8Bu64 && op <= 0x91u64) || (op >= 0x99u64 && op <= 0x9Fu64) ||
+    (op >= 0xA7u64 && op <= 0xC4u64) || (op >= 0xF5u64 && op <= 0xFCu64)
 
 private inline fun jcIsBinary(op: U64): Bool =
-  (op >= 0x46u64 && op <= 0x4Fu64) || (op >= 0x51u64 && op <= 0x5Au64) ||
-    (op >= 0x6Au64 && op <= 0x78u64) || (op >= 0x7Cu64 && op <= 0x8Au64)
+  (op >= 0x46u64 && op <= 0x4Fu64) || (op >= 0x51u64 && op <= 0x66u64) ||
+    (op >= 0x6Au64 && op <= 0x78u64) || (op >= 0x7Cu64 && op <= 0x8Au64) ||
+    (op >= 0x92u64 && op <= 0x98u64) || (op >= 0xA0u64 && op <= 0xA6u64)
 
 // Record that instruction index `i` branches to absolute pc `t` with height `h`.
 // Forward targets become labels; backward targets (loop headers) must already be reached at
 // exactly the same height, and mark the loop range [ti, i] for the local-use weights.
-// Per-instruction analysis word: height in bits 0..15, REACHED bit 16, JOIN bit 17.
+// Per-instruction analysis word: height in bits 0..15, REACHED bit 16, JOIN bit 17. REACHED plus MULTI_PRED encode 0, 1 or 2+ incoming edges.
 inline fun jitInfoPack(join: Bool, h: U64): U64 = (if (join) { JI_JOIN } else { 0u64 }) | JI_REACHED | h
 inline fun jitInfoHeight(inf: U64): U64 = inf & JI_HMASK
 
@@ -39,8 +41,14 @@ private fun jcTarget(work: &mut Slice<U32>, st: &mut JitState, i: U64, t: U64, h
   } else if (ti <= i) {
     return false
   }
-  jwWrite(work, JW_INFO +% ti, jitInfoPack(true, h))
-  if (ti <= i) {
+  jwWrite(work, JW_INFO +% ti, jitInfoPack(true, h) | (if ((inf & JI_REACHED) != 0u64) { JI_MULTI_PRED } else { 0u64 }))
+  if (ti > i) {
+    val at = JW_PATCH +% JIT_MAX_FN_INSNS +% i
+    if (ti > jwRead(work, at)) { jwWrite(work, at, ti) }
+  } else {
+    // Back edges arrive in increasing source order. Keep the farthest
+    // latch for each header in the as-yet unused patch workspace.
+    jwWrite(work, JW_PATCH +% ti, i)
     jwWrite(work, JW_LABEL +% ti, jwRead(work, JW_LABEL +% ti) +% 1u64)
     val e = i +% 1u64
     if (e < st.codeLen) { jwWrite(work, JW_LABEL +% e, jwRead(work, JW_LABEL +% e) -% 1u64) }
@@ -68,15 +76,19 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
   st.maxDepth = 0u64
   st.callLive = 0u64
   st.hasCalls = 0u64
+  st.callW = 0u64
+  st.fpSpillBase = JNOLOCAL
   if (f >= st.nFuncs || ce <= cs || ce > vmGet(vmBuf, HDR_CODE_LEN)) { return false }
   val len = ce -% cs
-  if (len > JIT_MAX_FN_INSNS || nParams > JIT_MAX_ARGS || nResults > JIT_MAX_ARGS) { return false }
+  if (len > JIT_MAX_FN_INSNS || nParams > JIT_MAX_PARAMS || nResults > JIT_MAX_ARGS) { return false }
   if (nLocals > JIT_MAX_LOCALS || nParams > nLocals) { return false }
   if (OFF_CODE +% (ce *% 2u64) > vmBuf.len) { return false }
   if ((vmGet(vmBuf, OFF_CODE +% ((ce -% 1u64) *% 2u64)) & 0xFFu64) != 0xF4u64) { return false }
   st.codeLen = len
   for (i in 0u64 until JIT_MAX_FN_INSNS) {
     if (i >= len) { break }
+    jwWrite(work, JW_PATCH +% i, 0u64)
+    jwWrite(work, JW_PATCH +% JIT_MAX_FN_INSNS +% i, 0u64)
     jwWrite(work, JW_INFO +% i, 0u64)
     jwWrite(work, JW_LABEL +% i, 0u64)
   }
@@ -86,14 +98,13 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
   var h = nLocals
   var fall = true
   var maxH = nLocals
-  var leaf = true
   for (i in 0u64 until JIT_MAX_FN_INSNS) {
     if (i >= len) { break }
     val inf = jwRead(work, JW_INFO +% i)
     var active = fall
     if (fall) {
       if ((inf & JI_REACHED) != 0u64 && (inf & JI_HMASK) != h) { return false }
-      jwWrite(work, JW_INFO +% i, jitInfoPack((inf & JI_JOIN) != 0u64, h))
+      jwWrite(work, JW_INFO +% i, jitInfoPack((inf & JI_JOIN) != 0u64, h) | (if ((inf & JI_REACHED) != 0u64) { JI_MULTI_PRED } else { 0u64 }))
     } else if ((inf & JI_REACHED) != 0u64) {
       h = inf & JI_HMASK
       active = true
@@ -103,6 +114,10 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
       val w0 = vmGet(vmBuf, OFF_CODE +% (pc *% 2u64))
       val w1 = vmGet(vmBuf, OFF_CODE +% (pc *% 2u64) +% 1u64)
       val op = w0 & 0xFFu64
+      if (op == 0x2Au64 || op == 0x2Bu64 || op == 0x43u64 || op == 0x44u64 ||
+          (op >= 0x8Bu64 && op <= 0xA6u64) || (op >= 0xB2u64 && op <= 0xBFu64)) {
+        st.fpSpillBase = 0u64
+      }
       val a1 = (w0 >> 8u64) & 0xFFFFu64
       val a2 = (w0 >> 24u64) & 0xFFFFu64
       val a3 = (w0 >> 40u64) & 0xFF_FFFFu64
@@ -120,7 +135,7 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
       } else if (op == 0x0Eu64) {
         if (h < base +% 1u64) { return false }
         h = h -% 1u64
-        if (a3 +% a2 >= brLen || a3 +% a2 >= 2048u64) { return false }
+        if (a3 +% a2 >= brLen || a3 +% a2 >= VM_BRTAB_CAP.toU64()) { return false }
         for (k in 0u64 until 2049u64) {
           if (k > a2) { break }
           val ent = vmGet(vmBuf, OFF_BRTAB +% a3 +% k)
@@ -138,19 +153,17 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
         if (w1 >= st.nFuncs) { return false }
         val cfw1 = vmGet(vmBuf, OFF_FUNCS +% (w1 *% 2u64) +% 1u64)
         if (((cfw1 >> 16u64) & 0xFFFFu64) != a1 || ((cfw1 >> 48u64) & 0xFFFFu64) != a2) { return false }
-        if (a1 > JIT_MAX_ARGS || a2 > JIT_MAX_ARGS || h < base +% a1) { return false }
+        if (a1 > JIT_MAX_PARAMS || a2 > JIT_MAX_ARGS || h < base +% a1) { return false }
         st.hasCalls = 1u64
         val live = h -% base -% a1
         if (live > st.callLive) { st.callLive = live }
         h = h -% a1 +% a2
-        leaf = false
       } else if (op == 0x11u64) {
-        if (a1 > JIT_MAX_ARGS || a2 > JIT_MAX_ARGS || h < base +% a1 +% 1u64) { return false }
+        if (a1 > JIT_MAX_PARAMS || a2 > JIT_MAX_ARGS || h < base +% a1 +% 1u64) { return false }
         st.hasCalls = 1u64
         val live = h -% base -% (a1 +% 1u64)
         if (live > st.callLive) { st.callLive = live }
         h = h -% a1 -% 1u64 +% a2
-        leaf = false
       } else if (op == 0x1Au64) {
         if (h < base +% 1u64) { return false }
         h = h -% 1u64
@@ -169,18 +182,17 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
       } else if (op == 0x24u64) {
         if (w1 >= st.nGlobals || h < base +% 1u64) { return false }
         h = h -% 1u64
-      } else if (op == 0x28u64 || op == 0x29u64 || (op >= 0x2Cu64 && op <= 0x35u64)) {
+      } else if (op == 0x28u64 || op == 0x29u64 || op == 0x2Au64 || op == 0x2Bu64 || (op >= 0x2Cu64 && op <= 0x35u64)) {
         if (h < base +% 1u64 || w1 > 0xFFFF_FFFFu64) { return false }
-      } else if (op == 0x36u64 || op == 0x37u64 || (op >= 0x3Au64 && op <= 0x3Eu64)) {
+      } else if (op == 0x36u64 || op == 0x37u64 || op == 0x38u64 || op == 0x39u64 || (op >= 0x3Au64 && op <= 0x3Eu64)) {
         if (h < base +% 2u64 || w1 > 0xFFFF_FFFFu64) { return false }
         h = h -% 2u64
-      } else if (op == 0x3Fu64 || op == 0x41u64 || op == 0x42u64) {
+      } else if (op == 0x3Fu64 || op == 0x41u64 || op == 0x42u64 || op == 0x43u64 || op == 0x44u64) {
         h = h +% 1u64
       } else if (op == 0x40u64) {
         if (h < base +% 1u64) { return false }
         val live = h -% base -% 1u64
         if (live > st.callLive) { st.callLive = live }
-        leaf = false
       } else if (jcIsUnary(op)) {
         if (h < base +% 1u64) { return false }
       } else if (jcIsBinary(op)) {
@@ -198,7 +210,6 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
         val live = h -% base -% 3u64
         if (live > st.callLive) { st.callLive = live }
         h = h -% 3u64
-        leaf = false
       } else {
         return false
       }
@@ -207,41 +218,187 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
       fall = !term
     }
   }
-  // Loop nesting depth per instruction (prefix sums of the back-edge ranges) weights the uses.
-  // Also record earliest call site and whether any call sits inside a loop, so non-leaf locals
-  // strictly dead before the first call can safely occupy caller-saved x8..x14.
+  // Loop nesting depth per instruction (prefix sums of the back-edge ranges) weights local & constant uses.
+  // Also compute per-local live intervals [first, last], Single-Basic-Block Temporary status (mustZero=0),
+  // exact call-crossing via prefix sum of calls, and top loop-weighted multi-insn constants for hoisting.
+  for (x in 0u64 until JIT_MAX_LOCALS) {
+    if (x >= nLocals) { break }
+    st.fpRawRead[x & 1023u64] = 0u8
+    st.localFp[x & 1023u64] = 0u8
+    st.localFirst[x & 1023u64] = if (x < nParams) { 0u32 } else { 0xFFFF_FFFFu32 }
+    st.localLast[x & 1023u64] = 0u32
+    st.localMustZero[x & 1023u64] = 0u8
+    st.localCallSafe[x & 1023u64] = 0u8
+  }
+  for (c in 0u64 until 8u64) {
+    st.fpConstW[c] = 0u64
+    st.constVal[c] = 0u64
+    st.constW[c] = 0u32
+    st.constReg[c] = LH_NONE
+  }
+  st.nConstRegs = 0u64
   var d = 0u64
-  var minCall = len
-  var callInLoop = false
-  var lastUse: Array<U32, 1024> = [0u32; 1024]
+  var joins = 0u64
+  st.callW = 0u64
+  st.inlineRegs = 0u64
+  for (g in 0u64 until 256u64) {
+    st.globalReg[g] = LH_NONE
+    st.globalW[g] = 0u32
+  }
+  for (k in 0u64 until 4u64) { st.globalWritten[k] = 0u64 }
+  var calls = 0u64
+  var loopEnd = 0u64
+  var forward = 0u64
+  var loopStart = 0u64
+  st.inlineDepth = 0u64
+  // A prefix maximum gives the outermost latch covering each instruction.
+  // Reuse each consumed header word for the join prefix.
   for (i in 0u64 until JIT_MAX_FN_INSNS) {
     if (i >= len) { break }
+    val latch = jwRead(work, JW_PATCH +% i)
+    if (i > loopEnd) { loopStart = i }
+    if (latch > loopEnd) { loopEnd = latch }
+    val skip = jwRead(work, JW_PATCH +% JIT_MAX_FN_INSNS +% i)
+    if (skip > forward) { forward = skip }
     d = (d +% jwRead(work, JW_LABEL +% i)) & 0xFFFF_FFFFu64
-    jwWrite(work, JW_LABEL +% i, 0u64)
-    if ((jwRead(work, JW_INFO +% i) & JI_REACHED) != 0u64) {
+    val inf = jwRead(work, JW_INFO +% i)
+    if ((inf & JI_JOIN) != 0u64) { joins = joins +% 1u64 }
+    if ((inf & JI_REACHED) != 0u64) {
       val pc = cs +% i
       val op = vmGet(vmBuf, OFF_CODE +% (pc *% 2u64)) & 0xFFu64
-      if (op == 0x10u64 || op == 0x11u64 || op == 0x40u64 || op == 0xF2u64 || op == 0xF3u64) {
-        if (i < minCall) { minCall = i }
-        if (d > 0u64) { callInLoop = true }
+      val w1 = vmGet(vmBuf, OFF_CODE +% (pc *% 2u64) +% 1u64)
+      val weight = 1u64 << (if (d > 6u64) { 12u64 } else { (d *% 2u64) & 63u64 })
+      var real = op == 0x10u64 || op == 0x11u64 || op == 0x40u64 || op == 0xF2u64 || op == 0xF3u64
+      // Only the ARM64 backend supplies nCanon before this shared analysis.
+      if (op == 0x10u64 && st.nCanon == JIT_NCANON) {
+        val word = jInsnW0(vmBuf, pc)
+        val cp = (word >> 8u64) & 65535u64
+        val cr = (word >> 24u64) & 65535u64
+        val (ok, start, size, lm, written) = jCheckInlineLeaf(vmBuf, st, w1, cp, cr, (inf & JI_HMASK) -% base -% cp)
+        if (ok) {
+          real = false
+          val md = (lm & 65535u64) -% (lm >> 16u64) +% (inf & JI_HMASK) -% base -% cp
+          if (md > st.inlineDepth) { st.inlineDepth = md }
+          if ((lm >> 16u64) > st.inlineRegs) { st.inlineRegs = lm >> 16u64 }
+          for (j in 0u64 until 120u64) {
+            if (j >= size) { break }
+            if ((jInsnW0(vmBuf, start +% j) & 255u64) == 0x24u64) {
+              val g = jInsnW1(vmBuf, start +% j)
+              val k = (g >> 6u64) & 3u64
+              st.globalWritten[k] = st.globalWritten[k] | (1u64 << (g & 63u64))
+            }
+          }
+        }
+      }
+      if (real) {
+        calls = calls +% 1u64
+        st.callW = st.callW +% weight
+        for (k in 0u64 until 4u64) { st.globalWritten[k] = 0xFFFF_FFFF_FFFF_FFFFu64 }
+      } else if (op == 0x23u64 && w1 < 256u64) {
+        val g = w1 & 255u64
+        st.globalW[g] = (st.globalW[g].toU64() +% weight).truncU32()
+      } else if (op == 0x24u64 && w1 < 256u64) {
+        val k = (w1 >> 6u64) & 3u64
+        st.globalWritten[k] = st.globalWritten[k] | (1u64 << (w1 & 63u64))
       }
       if (op == 0x20u64 || op == 0x21u64 || op == 0x22u64) {
-        val x = vmGet(vmBuf, OFF_CODE +% (pc *% 2u64) +% 1u64) & 1023u64
-        val dd = if (d > 6u64) { 6u64 } else { d }
-        val nw = st.localW[x].toU64() +% (1u64 << ((dd *% 2u64) & 63u64))
+        val x = w1 & 1023u64
+        val ty = (jInsnW0(vmBuf, pc) >> 8u64) & 255u64
+        st.localFp[x] = if (ty == 0x7Du64) { LF_F32 } else if (ty == 0x7Cu64) { LF_F64 } else { 0u8 }
+        if (op == 0x20u64 && st.localFp[x] != 0u8 && !jFpNaNBlind(work, vmBuf, st, i)) {
+          st.fpRawRead[x] = 1u8
+        }
+        val nw = st.localW[x].toU64() +% weight
         st.localW[x] = if (nw > 0xFFFF_FFFFu64) { 0xFFFF_FFFFu32 } else { nw.truncU32() }
-        lastUse[x] = (i & 0xFFFF_FFFFu64).truncU32()
+        st.localCalls[x] = loopEnd.truncU32()
+        if (st.localFirst[x] == 0xFFFF_FFFFu32) {
+          st.localFirst[x] = (i & 0xFFFF_FFFFu64).truncU32()
+          // A first write dominates every later access if no earlier
+          // forward edge can jump past it. This includes the entry block.
+          if (op == 0x20u64) { st.localMustZero[x] = 1u8 }
+          else if (forward > i) { st.localMustZero[x] = 2u8 }
+        }
+        st.localLast[x] = (i & 0xFFFF_FFFFu64).truncU32()
+      } else if (op == 0x43u64 || op == 0x44u64) {
+        if (d != 0u64) { jFpCandidate(st, w1, op == 0x44u64, d, loopStart, loopEnd) }
+      } else if (op == 0x41u64 || op == 0x42u64) {
+        // Multi-instruction constant candidate (>= 2 ARM64 insns to materialize)
+        val needMulti = w1 >= 65536u64 && ((w1 & 0xFFFF_FFFF_FFFF_0000u64) != 0xFFFF_FFFF_FFFF_0000u64)
+        if (needMulti) {
+          val addW = weight
+          var found = false
+          var minSlot = 0u64
+          var minW = 0xFFFF_FFFFu64
+          for (c in 0u64 until 8u64) {
+            val cw = st.constW[c].toU64()
+            if (cw != 0u64 && st.constVal[c] == w1) {
+              val nw = cw +% addW
+              st.constW[c] = if (nw > 0xFFFF_FFFFu64) { 0xFFFF_FFFFu32 } else { nw.truncU32() }
+              found = true
+              break
+            }
+            if (cw < minW) { minW = cw; minSlot = c }
+          }
+          if (!found && addW > minW) {
+            st.constVal[minSlot & 7u64] = w1
+            st.constW[minSlot & 7u64] = if (addW > 0xFFFF_FFFFu64) { 0xFFFF_FFFFu32 } else { addW.truncU32() }
+          }
+        }
       }
     }
+    jwWrite(work, JW_PATCH +% i, joins)
+    jwWrite(work, JW_PATCH +% JIT_MAX_FN_INSNS +% i, st.callW)
+    jwWrite(work, JW_LABEL +% i, calls)
   }
   for (x in 0u64 until JIT_MAX_LOCALS) {
     if (x >= nLocals) { break }
-    val safe = !leaf && !callInLoop && st.callLive == 0u64 &&
-      st.localW[x & 1023u64] != 0u32 && lastUse[x & 1023u64].toU64() < minCall
-    st.localCallSafe[x & 1023u64] = if (safe) { 1u8 } else { 0u8 }
+    val xi = x & 1023u64
+    if (st.localW[xi] != 0u32) {
+      val f0 = st.localFirst[xi].toU64()
+      val l0 = st.localLast[xi].toU64()
+      // Single-Basic-Block Temporary Theorem: non-param local whose first access is a write
+      // and with zero JI_JOIN targets anywhere in (f0, l0] is guaranteed written before read
+      // and has exact live range [f0, l0].
+      val isSbbTemp = x >= nParams && st.localMustZero[xi] != 1u8 && f0 < len && l0 < len &&
+                      jwRead(work, JW_PATCH +% l0) == jwRead(work, JW_PATCH +% f0)
+      if (isSbbTemp) { st.localMustZero[xi] = 0u8 } else {
+        // Parameters and implicit zeros are live from entry. An entry
+        // definition dominates all later reads, even across joins.
+        if (x < nParams || st.localMustZero[xi] != 0u8) {
+          if (x >= nParams) { st.localMustZero[xi] = 1u8 }
+          st.localFirst[xi] = 0u32
+        }
+        if (st.localCalls[xi].toU64() > l0) { st.localLast[xi] = st.localCalls[xi] }
+      }
+      val ef = st.localFirst[xi].toU64()
+      val el = st.localLast[xi].toU64()
+      val before = if (ef == 0u64) { 0u64 } else { jwRead(work, JW_LABEL +% ef -% 1u64) }
+      val span = jwRead(work, JW_LABEL +% el) -% before
+      st.localCalls[xi] = span.truncU32()
+      st.localCallSafe[xi] = if (span == 0u64) { 1u8 } else { 0u8 }
+    }
+  }
+  for (k in 0u64 until 8u64) {
+    if (st.fpConstW[k] != 0u64) {
+      // Compare loop-weighted uses and calls on the same scale.
+      val prefix = JW_PATCH +% JIT_MAX_FN_INSNS
+      val first = st.fpFirst[k].toU64()
+      val before = if (first == 0u64) { 0u64 } else { jwRead(work, prefix +% first -% 1u64) }
+      st.fpCalls[k] = (jwRead(work, prefix +% st.fpLast[k].toU64()) -% before).truncU32()
+    }
+  }
+  for (i in 0u64 until JIT_MAX_FN_INSNS) {
+    if (i >= len) { break }
+    jwWrite(work, JW_LABEL +% i, 0u64)
   }
   st.maxH = maxH
   st.maxDepth = maxH -% nLocals
-  st.leaf = if (leaf) { 1u64 } else { 0u64 }
+  st.leaf = if (calls == 0u64) { 1u64 } else { 0u64 }
   true
+}
+
+// Use the loaded canonical signature for both imported and defined functions.
+fun jitFuncFlags(vmBuf: &Slice<U64>, fw1: U64, native: U64): U64 {
+  val mask = vmGet(vmBuf, OFF_TYPES +% (fw1 & 511u64)) & 0xFF00_0000u64
+  native | (((fw1 >> 16u64) & 0xFFu64) << 8u64) | (((fw1 >> 48u64) & 0xFFu64) << 16u64) | mask
 }
