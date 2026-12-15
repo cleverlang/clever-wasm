@@ -5,7 +5,7 @@ package clever_wasm
 // - Strict IEEE-754 round-to-nearest-even, zero FMA contraction, exact Wasm 2.0 NaN/-0.0 semantics.
 // - Hardware x86_64 AVX arithmetic produces quiet NaNs per Wasm 2.0 without per-op canonicalization
 //   (keeping min/max exact and abs/neg/copysign bit-preserving).
-// - Dynamic XMM operand pool uses xmm0..3 plus all unused xmm4..15 (never allocated to FP locals),
+// - Dynamic XMM operand pool uses xmm0..3 plus all unused xmm4..9 (never allocated to FP locals),
 //   eliminating depth >= 3 XMM <-> GPR domain-crossing spills.
 // - Invariant: every f32 value held in an XMM register has bits 32..63 == 0, so 8-byte `vmovsd`
 //   frame-slot spills/reloads are canonical without GPR roundtrips or store-forwarding stalls.
@@ -74,7 +74,7 @@ private fun xFpSpLoad(code: &mut Slice<U8>, st: &mut JitState, wide: Bool, r: U6
 }
 
 // Frame slots are 8-byte canonical QWORDs; f32 XMM regs always have bits 32..63 == 0.
-private fun xFpSpStore(code: &mut Slice<U8>, st: &mut JitState, r: U64, slot: U64) {
+fun xFpSpStore(code: &mut Slice<U8>, st: &mut JitState, r: U64, slot: U64) {
   xVexMemDisp(code, st, false, 1u64, 3u64, 0x11u64, r, 0u64, XR_RSP, slot *% 8u64)
 }
 
@@ -170,7 +170,7 @@ private fun xFpScratch(code: &mut Slice<U8>, st: &mut JitState, below: U64, pinM
       }
     }
   }
-  for (r in 0u64 until 16u64) {
+  for (r in 0u64 until 10u64) {
     if (((used >> r) & 1u64) == 0u64) {
       st.fpPairs = st.fpPairs | (1u64 << r)
       return r
@@ -181,7 +181,7 @@ private fun xFpScratch(code: &mut Slice<U8>, st: &mut JitState, below: U64, pinM
     return 0u64
   }
   val r = st.vv[victim & 255u64] & 15u64
-  if (victim >= XJIT_NCANON) {
+  if (victim >= st.nCanon) {
     xFpSpStore(code, st, r, xOpSlot(st, victim))
     st.vk[victim & 255u64] = K_HOME
   } else {
@@ -208,7 +208,7 @@ fun xFpRead(code: &mut Slice<U8>, st: &mut JitState, p: U64, wide: Bool, tmp: U6
     xFpBits(code, st, wide, tmp, v)
     return tmp
   }
-  if (k == K_HOME && p >= XJIT_NCANON) {
+  if (k == K_HOME && p >= st.nCanon) {
     xFpSpLoad(code, st, wide, tmp, xOpSlot(st, p))
   } else if (k == K_SPILL && p >= st.spillRegs) {
     xFpSpLoad(code, st, wide, tmp, p -% st.spillRegs)
@@ -249,7 +249,10 @@ private fun xFpFinish(code: &mut Slice<U8>, st: &mut JitState, p: U64, wide: Boo
   if (p == st.guardedSubPos) { st.guardedSubPos = JNOLOCAL }
   if (p == st.guardedAddrPos) { st.guardedAddrPos = JNOLOCAL }
   if (fuse != JNOLOCAL) {
-    if (st.lastStLocal == fuse) { xClearLastSt(st) }
+    xForgetGuard(st, fuse)
+    xForgetSpill(st, fuse)
+    xKillReg(st, xLocalHome(st, fuse))
+    if (st.lastStLocal == fuse) { xClearMemSt(st) }
     val h = xLocalHome(st, fuse)
     if (h == LH_NONE.toU64()) { st.fnFailed = 1u64; return 0u64 }
     if (xFpHome(h)) {
@@ -260,7 +263,7 @@ private fun xFpFinish(code: &mut Slice<U8>, st: &mut JitState, p: U64, wide: Boo
       xVmovGpr(code, st, wide, false, d, h)
     }
     if (tee) {
-      if (h == LH_MEM.toU64() && !xFpIsLocalReg(st, d) && (p < XJIT_NCANON || st.leaf != 0u64)) {
+      if (h == LH_MEM.toU64() && !xFpIsLocalReg(st, d)) {
         st.vk[pi] = if (wide) { K_FREG64 } else { K_FREG32 }
         st.vv[pi] = d
       } else {
@@ -273,19 +276,14 @@ private fun xFpFinish(code: &mut Slice<U8>, st: &mut JitState, p: U64, wide: Boo
     }
     return 1u64
   }
-  if (p < XJIT_NCANON || st.leaf != 0u64) {
-    st.vk[pi] = if (wide) { K_FREG64 } else { K_FREG32 }
-    st.vv[pi] = d
-  } else {
-    xFpSpStore(code, st, d, xOpSlot(st, p))
-    st.vk[pi] = K_HOME
-  }
+  st.vk[pi] = if (wide) { K_FREG64 } else { K_FREG32 }
+  st.vv[pi] = d
   st.depth = p +% 1u64
   0u64
 }
 
 fun xFpSave(code: &mut Slice<U8>, st: &mut JitState, restore: Bool) {
-  for (k in 0u64 until 12u64) {
+  for (k in 0u64 until 16u64) {
     if (k >= st.fpCallCount) { break }
     val x = st.fpCallLocal[k].toU64()
     if (st.localCallSafe[x & 1023u64] == 0u8) {
@@ -309,14 +307,20 @@ private fun xFpFuseTarget(work: &Slice<U32>, vmBuf: &Slice<U64>, st: &JitState, 
 }
 
 private fun xFpFlushLocal(code: &mut Slice<U8>, st: &mut JitState, x: U64, n: U64) {
-  if (st.lastStLocal == x) { xClearLastSt(st) }
+  xForgetGuard(st, x)
+  xKillReg(st, xLocalHome(st, x))
+  if (st.lastStLocal == x) { xClearMemSt(st) }
   val h = xLocalHome(st, x)
-  val fpTag = st.localFp[x & 1023u64]
+  xForgetSpill(st, x)
   for (p in 0u64 until n) {
     if (p >= JIT_MAX_DEPTH) { break }
     val pi = p & 255u64
-    if (st.vk[pi] == K_LOCAL && st.vv[pi] == x) {
-      if (fpTag != 0u8 && (p < XJIT_NCANON || st.leaf != 0u64)) {
+    // A deferred read can outlive its local's last bytecode use. Snapshot
+    // the previous owner using its own width before reusing the register.
+    val y = st.vv[pi]
+    if (st.vk[pi] == K_LOCAL && (y == x || (xFpHome(h) && xLocalHome(st, y) == h))) {
+      val fpTag = st.localFp[y & 1023u64]
+      if (fpTag != 0u8) {
         val wide = fpTag == LF_F64
         val tmp = xFpScratch(code, st, st.depth, 0u64)
         if (xFpHome(h)) { xFpCopy(code, st, wide, tmp, h & 15u64) }
@@ -330,7 +334,7 @@ private fun xFpFlushLocal(code: &mut Slice<U8>, st: &mut JitState, x: U64, n: U6
   }
 }
 
-// ---- Address helper for FP loads/stores (uses XR_S0/XR_S1 only, handles K_CONST directly) ----
+// Fold constants directly and share the integer zero-extended index path.
 
 private fun xFpAddress(code: &mut Slice<U8>, st: &mut JitState, p: U64, off: U64): (Bool, U64, U64) {
   if (st.vk[p & 255u64] == K_CONST) {
@@ -339,10 +343,8 @@ private fun xFpAddress(code: &mut Slice<U8>, st: &mut JitState, p: U64, off: U64
     xMovImm(code, st, XR_S0, ea)
     return (false, XR_S0, 0u64)
   }
-  val r = xSrc(code, st, p, XR_S0)
-  xMov32(code, st, XR_S0, r)
-  if (off <= 0x7FFF_FFFFu64) { return (false, XR_S0, off) }
-  (false, xEA(code, st, XR_S0, off), 0u64)
+  val (idx, disp) = xAddress(code, st, p, off)
+  (false, idx, disp)
 }
 
 // ---- Fused FP Load / Store (f32/f64.load + add/sub/mul/div + local.set/tee) ----
@@ -361,8 +363,7 @@ fun xFpMemInsn(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64>,
     } else {
       xVexMemSib(code, st, false, 1u64, xVexScalarPp(wide), 0x11u64, r, 0u64, XR_MEMBASE, idx, disp)
     }
-    xClearLastSt(st)
-    if (p == st.guardedAddrPos) { st.guardedAddrPos = JNOLOCAL }
+    xClearMemSt(st)
     st.depth = p
     return 0u64
   }
@@ -447,7 +448,7 @@ private fun xFpMemOpInfo(st: &mut JitState, p: U64, wide: Bool): (U64, U64) {
   if (k == K_LOCAL && xLocalHome(st, v) == LH_MEM.toU64()) {
     return (1u64, xLocalSlot(st, v) *% 8u64)
   }
-  if (k == K_HOME && p >= XJIT_NCANON) {
+  if (k == K_HOME && p >= st.nCanon) {
     return (1u64, xOpSlot(st, p) *% 8u64)
   }
   if (k == K_SPILL && p >= st.spillRegs) {
@@ -485,10 +486,10 @@ private fun xFpCanonMoves(code: &mut Slice<U8>, st: &mut JitState, src: U64, dst
     val s = src +% j
     val d = dst +% j
     if (s != d) {
-      if (d < XJIT_NCANON) {
-        if (s < XJIT_NCANON) { xMov64(code, st, xjitOpReg(d), xjitOpReg(s)) }
+      if (d < st.nCanon) {
+        if (s < st.nCanon) { xMov64(code, st, xjitOpReg(d), xjitOpReg(s)) }
         else { xLdSp(code, st, xjitOpReg(d), xOpSlot(st, s)) }
-      } else if (s < XJIT_NCANON) {
+      } else if (s < st.nCanon) {
         xStSp(code, st, xjitOpReg(s), xOpSlot(st, d))
       } else {
         xLdSp(code, st, XR_S0, xOpSlot(st, s))

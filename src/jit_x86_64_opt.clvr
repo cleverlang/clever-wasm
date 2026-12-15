@@ -110,7 +110,7 @@ private fun xPureExprOk(work: &Slice<U32>, vmBuf: &Slice<U64>, st: &JitState, st
       if (d < 2u64) { return false }
       d = d -% 1u64
     }
-    if (d > XJIT_NCANON) { return false }
+    if (d > st.nCanon) { return false }
   }
   d == 1u64
 }
@@ -206,13 +206,14 @@ fun xTryIfConvert(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64
     if (!xPureExprOk(work, vmBuf, st, elseIdx, joinIdx -% 1u64)) { return 0u64 }
   }
   // Fast 100% register-only path (ZERO memory spills!):
-  // Available whenever `lo >= 3` (xjitOpReg(0..2) = rax/rdi/rsi are guaranteed unused by locals)
+  // Available whenever `lo >= 3` (xjitOpReg(0..2) = rax/rdi/rsi must be unused by locals)
   // and both pure expressions write only their base slot!
   val lo0 = if (st.maxDepth > st.nParams) { st.maxDepth } else { st.nParams }
   val lo = if (lo0 > st.nResults) { lo0 } else { st.nResults }
   val aBaseOnly = xPureExprBaseOnly(vmBuf, st, f1Idx +% 1u64, thenSetIdx)
   val bBaseOnly = !hasElse || xPureExprBaseOnly(vmBuf, st, elseIdx, joinIdx -% 1u64)
-  if (lo >= 3u64 && aBaseOnly && bBaseOnly) {
+  val temps = (1u64 << XR_RAX) | (1u64 << XR_RDI) | (1u64 << XR_RSI)
+  if (lo >= 3u64 && (st.callerRegMask & temps) == 0u64 && aBaseOnly && bBaseOnly) {
     // Fast-path A: fused compare whose operands are lazy (K_LOCAL / K_CONST) -> evaluate A/B first, compare last!
     if (fusedCmp && !isEqz &&
         (st.vk[0] == K_LOCAL || st.vk[0] == K_CONST) &&
@@ -388,7 +389,7 @@ fun xTryInlineLeafCall(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slic
     d = d -% popN +% pushN
     if (d > cMaxD) { cMaxD = d }
   }
-  if (d != cr || cMaxD > XJIT_NCANON) { return false }
+  if (d != cr || cMaxD > st.nCanon) { return false }
   val p0 = st.depth -% cp
   // Constant-argument propagation for read-only K_CONST params + register allocation for rest
   var isConst: Array<U8, 12> = [0u8; 12]
@@ -405,7 +406,7 @@ fun xTryInlineLeafCall(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slic
       isConst[k] = 1u8
       constVal[k] = 0u64
     } else {
-      if (cMaxD +% nRegLoc >= XJIT_NCANON) { return false }
+      if (cMaxD +% nRegLoc >= st.nCanon) { return false }
       cHome[k] = xjitOpReg(cMaxD +% nRegLoc).truncU8()
       nRegLoc = nRegLoc +% 1u64
     }
@@ -414,7 +415,7 @@ fun xTryInlineLeafCall(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slic
   if (cMaxH +% p0 >= JIT_VSTACK_CAP) { return false }
   val vLim = JIT_VSTACK_CAP -% cMaxH -% p0
   // Exact DEPTH/VFP headroom guard
-  xClearLastSt(st)
+  xClearAll(st)
   xSpillBelow(code, st, p0)
   xAluMI(code, st, true, 7u64, XR_CTX, XCTX_DEPTH, JIT_CSTACK_CAP -% 1u64)
   val slow0 = xJccRel(code, st, XC_A)
@@ -460,7 +461,7 @@ fun xTryInlineLeafCall(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slic
   st.fuseLimit = 0xFFFF_FFFFu64 // straight-line inline mode (skip caller JW_INFO lookup!)
   st.guardedKind = 0u64
   st.depth = 0u64
-  xClearLastSt(st)
+  xClearAll(st)
   var j = 0u64
   for (step in 0u64 until 72u64) {
     if (j >= cLen -% 1u64 || st.fnFailed != 0u64) { break }
@@ -483,9 +484,9 @@ fun xTryInlineLeafCall(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slic
   st.guardedKind = oldGuard
   for (k in 0u64 until 12u64) { st.localHome[k] = oldHome[k] }
   for (k in 0u64 until 8u64) { st.vk[k] = oldVk[k]; st.vv[k] = oldVv[k] }
-  xClearLastSt(st)
+  xClearAll(st)
   if (cr == 1u64) {
-    if (p0 < XJIT_NCANON) { xMov64(code, st, xjitOpReg(p0), XR_RAX) }
+    if (p0 < st.nCanon) { xMov64(code, st, xjitOpReg(p0), XR_RAX) }
     else { xStSp(code, st, XR_RAX, xOpSlot(st, p0)) }
   }
   val doneInline = xJmpRel(code, st)
@@ -910,60 +911,87 @@ private fun xStoreGroup(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Sli
   }
 }
 
-// General 2x counted-loop unrolling for any small branch-free counted loop (`exit - i <= 24`,
-// constant positive step `C in 1..16`), falling cleanly into the 1x tail loop.
-private fun xTryUnroll2x(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState,
-                         i: U64, exit: U64, idx: U64, kind: U64, maxSub: U64,
-                         constBound: Bool, ri: U64, rb: U64, bVal: U64) {
-  if (exit -% i > 24u64 || exit < i +% 9u64) { return }
-  val back = st.codeStart +% exit -% 1u64
-  if ((xInsnW0(vmBuf, back -% 2u64) & 255u64) != 0x6Au64 ||
-      (xInsnW0(vmBuf, back -% 3u64) & 255u64) != 0x41u64 ||
-      (xInsnW0(vmBuf, back -% 4u64) & 255u64) != 0x20u64 || xInsnW1(vmBuf, back -% 4u64) != idx) { return }
-  val step = xInsnW1(vmBuf, back -% 3u64) & 0xFFFF_FFFFu64
-  if (step == 0u64 || step > 16u64) { return }
-  // Ensure body is branch-free and join-free
-  for (j in i +% 4u64 until exit -% 1u64) {
-    if ((jwRead(work, JW_INFO +% j) & JI_JOIN) != 0u64) { return }
-    val op = xInsnW0(vmBuf, st.codeStart +% j) & 255u64
-    if (op == 0xF0u64 || op == 0xF1u64) { return }
+// Bias signed i32 order into unsigned order, then add the whole group
+// in 64 bits. A passing test proves no wrap and no intermediate exit,
+// including for != with a stride that need not divide the distance.
+private fun xGroupCmp(code: &mut Slice<U8>, st: &mut JitState, ri: U64, rb: U64,
+                      literal: Bool, bound: U64, signed: Bool, advance: U64) {
+  xMov32(code, st, XR_S0, ri)
+  if (literal) { xMovImm(code, st, XR_S1, bound & 0xFFFF_FFFFu64) }
+  else { xMov32(code, st, XR_S1, rb) }
+  if (signed) {
+    xAluRI(code, st, false, 6u64, XR_S0, 0x8000_0000u64)
+    xAluRI(code, st, false, 6u64, XR_S1, 0x8000_0000u64)
   }
-  val step2 = step *% 2u64
-  xMov32(code, st, ri, ri)
-  xLeaDisp(code, st, true, XR_S0, ri, step2)
-  if (constBound) { xMovImm(code, st, XR_S1, bVal) } else { xMov32(code, st, XR_S1, rb) }
+  xAluRI(code, st, true, 0u64, XR_S0, advance)
   xAluRR(code, st, true, 0x39u64, XR_S0, XR_S1)
-  val tail1x = xJccRel(code, st, XC_A)
-  val top2 = st.pos
-  st.guardedLocal = idx
+}
+
+// Copy the original scalar instructions in order, retaining each memory
+// access and trap. Only the existing guarded header plan supplies kind != 0.
+private fun xTryUnroll(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState,
+                       first: U64, setAt: U64, exit: U64, idx: U64, kind: U64, maxSub: U64,
+                       literal: Bool, bound: U64, signed: Bool): Bool {
+  if (setAt < first +% 3u64 || setAt >= first +% 48u64 || exit >= st.codeLen) { return false }
+  val ri = xLocalHome(st, idx)
+  val rb = if (literal) { 0u64 } else { xLocalHome(st, bound) }
+  if (ri >= 16u64 || (!literal && (rb >= 16u64 || rb == ri))) { return false }
+  val at = st.codeStart +% setAt
+  val tee = (xInsnW0(vm, at) & 255u64) == 0x22u64
+  if ((!tee && (xInsnW0(vm, at) & 255u64) != 0x21u64) || xInsnW1(vm, at) != idx ||
+      (xInsnW0(vm, at -% 1u64) & 255u64) != 0x6Au64 ||
+      (xInsnW0(vm, at -% 2u64) & 255u64) != 0x41u64 ||
+      (xInsnW0(vm, at -% 3u64) & 255u64) != 0x20u64 || xInsnW1(vm, at -% 3u64) != idx) { return false }
+  val step = xInsnW1(vm, at -% 2u64) & 0xFFFF_FFFFu64
+  if (step == 0u64 || step > 0x1FFF_FFFFu64) { return false }
+  for (j in first until exit) {
+    val inf = jwRead(work, JW_INFO +% j)
+    if ((inf & JI_REACHED) == 0u64 || (j != first && (inf & JI_JOIN) != 0u64)) { return false }
+    if (j < setAt) {
+      val pc = st.codeStart +% j
+      val op = xInsnW0(vm, pc) & 255u64
+      if (op == 0x21u64 || op == 0x22u64) {
+        val x = xInsnW1(vm, pc)
+        if (x == idx || (!literal && x == bound)) { return false }
+      } else if (!(op == 0x01u64 || op == 0x1Au64 || op == 0x1Bu64 || op == 0x20u64 ||
+                   op == 0x23u64 || (op >= 0x28u64 && op <= 0x3Eu64) ||
+                   (op >= 0x41u64 && op <= 0xC4u64))) { return false }
+    }
+  }
+  val copies = if (setAt -% first < 16u64) { 4u64 } else { 2u64 }
+  val advance = step *% copies
+  xGroupCmp(code, st, ri, rb, literal, bound, signed, advance)
+  val tail = xJccRel(code, st, XC_A)
+  val top = st.pos
+  st.guardedLocal = if (kind == 0u64) { JNOLOCAL } else { idx }
   st.guardedKind = kind
   st.guardedOff = 0u64
   st.guardedSub = maxSub
-  st.fuseLimit = exit -% 1u64
-  for (copy in 0u64 until 2u64) {
-    xClearLastSt(st)
-    var j = i +% 4u64
-    for (k in 0u64 until 24u64) {
-      if (j >= exit -% 1u64 || st.fnFailed != 0u64) { break }
-      val used = xEmitInsn(code, work, vmBuf, st, j, 0u64)
+  st.fuseLimit = setAt +% 1u64
+  for (copy in 0u64 until copies) {
+    xClearAll(st)
+    var j = first
+    for (k in 0u64 until 48u64) {
+      if (j > setAt || st.fnFailed != 0u64) { break }
+      val used = xEmitInsn(code, work, vm, st, j, 0u64)
       j = j +% used +% 1u64
     }
-    if (j != exit -% 1u64 || st.depth != 0u64) { st.fnFailed = 1u64; return }
+    if (j != setAt +% 1u64 || st.depth != (if (tee) { 1u64 } else { 0u64 })) { st.fnFailed = 1u64 }
+    st.depth = 0u64
   }
   st.guardedLocal = JNOLOCAL
   st.guardedKind = 0u64
-  st.guardedOff = 0u64
   st.guardedSub = 0u64
   st.fuseLimit = 0u64
-  xClearLastSt(st)
-  xLeaDisp(code, st, true, XR_S0, ri, step2)
-  if (constBound) { xMovImm(code, st, XR_S1, bVal) } else { xMov32(code, st, XR_S1, rb) }
-  xAluRR(code, st, true, 0x39u64, XR_S0, XR_S1)
-  val back2 = xJccRel(code, st, XC_BE)
-  xPatchRel32(code, st, back2, top2)
-  xEmitCmpBound(code, st, ri, constBound, rb, bVal)
-  xEmitJccPatch(code, work, st, XC_AE, JP_LABEL, exit)
-  xPatchRel32(code, st, tail1x, st.pos)
+  xClearAll(st)
+  xGroupCmp(code, st, ri, rb, literal, bound, signed, advance)
+  val again = xJccRel(code, st, XC_BE)
+  xPatchRel32(code, st, again, top)
+  xEmitCmpBound(code, st, ri, literal, rb, bound)
+  jwWrite(work, JW_INFO +% exit, jwRead(work, JW_INFO +% exit) | JI_JOIN)
+  xEmitJccPatch(code, work, st, XC_E, JP_LABEL, exit)
+  xPatchRel32(code, st, tail, st.pos)
+  true
 }
 
 // General 128-bit XMM memcpy recognition for non-overlapping do-while 4-byte copy loops
@@ -1010,7 +1038,7 @@ private fun xDoWhileEmitCopy(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf:
   st.guardedOff = 0u64
   st.guardedSub = 0u64
   st.fuseLimit = bodyEnd
-  xClearLastSt(st)
+  xClearAll(st)
   var j = i
   for (k in 0u64 until JIT_LOOP_LIMIT) {
     if (j >= bodyEnd || st.fnFailed != 0u64) { break }
@@ -1024,7 +1052,7 @@ private fun xDoWhileEmitCopy(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf:
         st.vk[p & 255u64] = K_HOME
       }
       st.live = 1u64
-      xClearLastSt(st)
+      xClearAll(st)
     }
     if (rel < 96u64) { fastPos[rel] = (st.pos & 0xFFFF_FFFFu64).truncU32() }
     val used = xEmitInsn(code, work, vmBuf, st, j, 0u64)
@@ -1035,7 +1063,7 @@ private fun xDoWhileEmitCopy(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf:
   st.guardedOff = 0u64
   st.guardedSub = 0u64
   st.fuseLimit = 0u64
-  xClearLastSt(st)
+  xClearAll(st)
   val expectDepth = if (isTee) { 1u64 } else { 0u64 }
   if (j != bodyEnd || st.depth != expectDepth) { st.fnFailed = 1u64; return }
   st.depth = 0u64
@@ -1069,7 +1097,8 @@ private fun xDoWhileFastLoop(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf:
   if (back == 0u64 || back < i +% 6u64 || back +% 1u64 >= st.codeLen) { return }
   val bpc = st.codeStart +% back
   val bOp = xInsnW0(vmBuf, bpc -% 2u64) & 255u64
-  if ((xInsnW0(vmBuf, bpc -% 1u64) & 255u64) != 0x49u64 || (bOp != 0x20u64 && bOp != 0x41u64)) { return }
+  val cmp = xInsnW0(vmBuf, bpc -% 1u64) & 255u64
+  if ((cmp != 0x49u64 && cmp != 0x48u64 && cmp != 0x47u64) || (bOp != 0x20u64 && bOp != 0x41u64)) { return }
   val constBound = bOp == 0x41u64
   val op3 = xInsnW0(vmBuf, bpc -% 3u64) & 255u64
   val isTee = op3 == 0x22u64
@@ -1078,7 +1107,6 @@ private fun xDoWhileFastLoop(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf:
   val idx = xInsnW1(vmBuf, bpc -% 3u64)
   val bound = xInsnW1(vmBuf, bpc -% 2u64)
   if (!constBound && idx == bound) { return }
-  if (constBound && bound > 0x1000_0000u64) { return }
   val bodyEnd = if (isTee) { back -% 2u64 } else { back -% 3u64 }
   val setAt = if (isTee) { back -% 3u64 } else { back -% 4u64 }
   val ri = xLocalHome(st, idx)
@@ -1087,6 +1115,9 @@ private fun xDoWhileFastLoop(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf:
   val exit = back +% 1u64
   if ((jwRead(work, JW_INFO +% back) & JI_HMASK) != st.nLocals +% 1u64 ||
       (jwRead(work, JW_INFO +% exit) & JI_HMASK) != st.nLocals) { return }
+  if (xTryUnroll(code, work, vmBuf, st, i, setAt, exit, idx, 0u64, 0u64,
+                 constBound, bound, cmp == 0x48u64)) { return }
+  if (cmp != 0x49u64 || (constBound && bound > 0x1000_0000u64)) { return }
   var maxOff = 0u64
   var hoistOff = 0u64
   var memCnt = 0u64
@@ -1227,6 +1258,24 @@ private fun xDoWhileFastLoop(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf:
 fun xEmitFastLoop(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState, i: U64) {
   val (exit, maxOff, kind, maxSub, hoistOff) = xLoopPlan(work, vmBuf, st, i)
   if (exit == 0u64) {
+    // Header-tested loops without a memory-hoisting plan: exit on
+    // >=u, >=s or ==. Keep the original header for the scalar remainder.
+    val start = st.codeStart +% i
+    val bOp = xPeekNext(work, vmBuf, st, i)
+    if (st.depth == 0u64 && (xInsnW0(vmBuf, start) & 255u64) == 0x20u64 &&
+        (bOp == 0x20u64 || bOp == 0x41u64)) {
+      val cmp = xPeekNext(work, vmBuf, st, i +% 1u64)
+      if ((cmp == 0x4Fu64 || cmp == 0x4Eu64 || cmp == 0x46u64) &&
+          xPeekNext(work, vmBuf, st, i +% 2u64) == 0x0Du64) {
+        val out = xTargetIdx(st, xInsnW1(vmBuf, start +% 3u64))
+        val back = st.codeStart +% out -% 1u64
+        if (out >= i +% 9u64 && out < st.codeLen && (xInsnW0(vmBuf, back) & 255u64) == 0x0Cu64 &&
+            xInsnW1(vmBuf, back) == start && (jwRead(work, JW_INFO +% out) & JI_HMASK) == st.nLocals &&
+            (jwRead(work, JW_INFO +% out -% 1u64) & JI_HMASK) == st.nLocals &&
+            xTryUnroll(code, work, vmBuf, st, i +% 4u64, out -% 2u64, out, xInsnW1(vmBuf, start),
+                       0u64, 0u64, bOp == 0x41u64, xInsnW1(vmBuf, start +% 1u64), cmp == 0x4Eu64)) { return }
+      }
+    }
     xDoWhileFastLoop(code, work, vmBuf, st, i)
     return
   }
@@ -1268,7 +1317,8 @@ fun xEmitFastLoop(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64
   if (store) {
     xStoreGroup(code, work, vmBuf, st, pc, ri, rb, xInsnW1(vmBuf, pc +% 5u64) & 0xFFFF_FFFFu64, exit)
   } else {
-    xTryUnroll2x(code, work, vmBuf, st, i, exit, idx, kind, maxSub, constBound, ri, rb, bVal)
+    val _ = xTryUnroll(code, work, vmBuf, st, i +% 4u64, exit -% 2u64, exit, idx,
+                       kind, maxSub, constBound, bVal, false)
     if (st.fnFailed != 0u64) { return }
   }
   val top = st.pos
@@ -1279,7 +1329,7 @@ fun xEmitFastLoop(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64
   st.guardedOff = 0u64
   st.guardedSub = maxSub
   st.fuseLimit = exit -% 1u64
-  xClearLastSt(st)
+  xClearAll(st)
   var j = i +% 4u64
   for (k in 0u64 until JIT_LOOP_LIMIT) {
     if (j >= exit -% 1u64 || st.fnFailed != 0u64) { break }
@@ -1293,7 +1343,7 @@ fun xEmitFastLoop(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64
         st.vk[p & 255u64] = K_HOME
       }
       st.live = 1u64
-      xClearLastSt(st)
+      xClearAll(st)
     }
     if (rel < 96u64) { fastPos[rel] = (st.pos & 0xFFFF_FFFFu64).truncU32() }
     val used = xEmitInsn(code, work, vmBuf, st, j, 0u64)
@@ -1304,7 +1354,7 @@ fun xEmitFastLoop(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64
   st.guardedOff = 0u64
   st.guardedSub = 0u64
   st.fuseLimit = 0u64
-  xClearLastSt(st)
+  xClearAll(st)
   if (j != exit -% 1u64 || st.depth != 0u64) { st.fnFailed = 1u64; return }
   var pk = patchStart
   while (pk < st.nPatches && pk < JW_PATCH_CAP) decreases (JW_PATCH_CAP - pk) {
