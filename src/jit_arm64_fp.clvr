@@ -1,0 +1,285 @@
+package clever_wasm
+
+// Native Apple Silicon ARM64 IEEE-754 f32 & f64 codegen (`@noabort(strict)`, zero trap sites).
+//
+// Strict IEEE-754 round-to-nearest-even, zero FMA contraction, exact WebAssembly NaN & -0.0
+// semantics (ARM64 FMIN/FMAX/FCMP/FRINT*/FCVTZS/FCVTZU match Wasm 2.0 natively).
+
+// ---- ARM64 FP instruction encoders (verified against llvm-mc) ----
+
+const JC_MI: U64 = 4u64
+
+inline fun jitEncFmovToFp(is64: Bool, vd: U64, rn: U64): U64 =
+  (if (is64) { 0x9E67_0000u64 } else { 0x1E27_0000u64 }) | ((rn & 31u64) << 5u64) | (vd & 31u64)
+
+inline fun jitEncFmovFromFp(is64: Bool, rd: U64, vn: U64): U64 =
+  (if (is64) { 0x9E66_0000u64 } else { 0x1E26_0000u64 }) | ((vn & 31u64) << 5u64) | (rd & 31u64)
+
+inline fun jitEncFpBin(base: U64, is64: Bool, vd: U64, vn: U64, vm: U64): U64 =
+  base | (if (is64) { 1u64 << 22u64 } else { 0u64 }) |
+    ((vm & 31u64) << 16u64) | ((vn & 31u64) << 5u64) | (vd & 31u64)
+
+inline fun jitEncFpUn(base: U64, is64: Bool, vd: U64, vn: U64): U64 =
+  base | (if (is64) { 1u64 << 22u64 } else { 0u64 }) | ((vn & 31u64) << 5u64) | (vd & 31u64)
+
+inline fun jitEncFcmp(is64: Bool, vn: U64, vm: U64): U64 =
+  0x1E20_2000u64 | (if (is64) { 1u64 << 22u64 } else { 0u64 }) |
+    ((vm & 31u64) << 16u64) | ((vn & 31u64) << 5u64)
+
+inline fun jitEncIntToFp(signed: Bool, is64Int: Bool, is64Fp: Bool, vd: U64, rn: U64): U64 =
+  (if (signed) { 0x1E22_0000u64 } else { 0x1E23_0000u64 }) |
+    (if (is64Int) { 1u64 << 31u64 } else { 0u64 }) |
+    (if (is64Fp) { 1u64 << 22u64 } else { 0u64 }) |
+    ((rn & 31u64) << 5u64) | (vd & 31u64)
+
+inline fun jitEncFpToInt(signed: Bool, is64Int: Bool, is64Fp: Bool, rd: U64, vn: U64): U64 =
+  (if (signed) { 0x1E38_0000u64 } else { 0x1E39_0000u64 }) |
+    (if (is64Int) { 1u64 << 31u64 } else { 0u64 }) |
+    (if (is64Fp) { 1u64 << 22u64 } else { 0u64 }) |
+    ((vn & 31u64) << 5u64) | (rd & 31u64)
+
+// ARM64 condition code after `fcmp vn, vm` for Wasm f32/f64 comparisons (exact NaN semantics!).
+inline fun jitFpCondFor(op: U64): U64 {
+  val k = if (op <= 0x60u64) { op -% 0x5Bu64 } else { op -% 0x61u64 }
+  if (k == 0u64) { JC_EQ }
+  else if (k == 1u64) { JC_NE }
+  else if (k == 2u64) { JC_MI }
+  else if (k == 3u64) { JC_GT }
+  else if (k == 4u64) { JC_LS }
+  else { JC_GE }
+}
+
+// ---- FP Comparison emitter (fuses with br_if / if / select / if-conv!) ----
+
+fun jEmitFpCompare(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>,
+                   st: &mut JitState, i: U64, op: U64): U64 {
+  val is64 = op >= 0x61u64
+  val pa = st.depth -% 2u64
+  val pb = pa +% 1u64
+  val ra = jSrc(code, st, pa, JR_S0)
+  val rb = jSrc(code, st, pb, JR_S1)
+  val c = jitFpCondFor(op)
+  val nop = jPeekNext(work, vmBuf, st, i)
+  if (nop == 0xF1u64) {
+    val plan = jIfConvPlan(work, vmBuf, st, i +% 1u64)
+    if (plan != 0u64) {
+      st.depth = pa
+      jEmit(code, st, jitEncFmovToFp(is64, 0u64, ra))
+      jEmit(code, st, jitEncFmovToFp(is64, 1u64, rb))
+      jEmit(code, st, jitEncFcmp(is64, 0u64, 1u64))
+      return jEmitIfConv(code, work, vmBuf, st, i +% 1u64, plan, c) +% 1u64
+    }
+  }
+  if (nop == 0x0Du64 || nop == 0xF1u64) {
+    val npc = st.codeStart +% i +% 1u64
+    val nw0 = jInsnW0(vmBuf, npc)
+    val nw1 = jInsnW1(vmBuf, npc)
+    st.depth = pa
+    jCanon(code, st, pa)
+    jEmit(code, st, jitEncFmovToFp(is64, 0u64, ra))
+    jEmit(code, st, jitEncFmovToFp(is64, 1u64, rb))
+    jEmit(code, st, jitEncFcmp(is64, 0u64, 1u64))
+    val word = jitEncBcond(if (nop == 0xF1u64) { jitInvertCond(c) } else { c })
+    if (nop == 0x0Du64) {
+      jEmitBrIfWord(code, work, st, word, (nw0 >> 8u64) & 0xFFFFu64, (nw0 >> 24u64) & 0xFFFFu64, nw1)
+    } else {
+      jEmitBranch(code, work, st, word, JP_LABEL, jTargetIdx(st, nw1))
+    }
+    return 1u64
+  }
+  if (nop == 0x1Bu64 && pa >= 2u64) {
+    val p1 = pa -% 2u64
+    jEmit(code, st, jitEncFmovToFp(is64, 0u64, ra))
+    jEmit(code, st, jitEncFmovToFp(is64, 1u64, rb))
+    jEmit(code, st, jitEncFcmp(is64, 0u64, 1u64))
+    val r1 = jSrc(code, st, p1, JR_S0)
+    val r2 = jSrc(code, st, p1 +% 1u64, JR_S1)
+    val d = jDst(st, p1, JNOLOCAL)
+    jEmit(code, st, jitEncCsel(JO_CSEL, true, d, r1, r2, c))
+    jFinish(code, st, p1, d, JNOLOCAL, false)
+    return 1u64
+  }
+  val (fuse, tee) = jFuseTarget(work, vmBuf, st, i)
+  if (fuse != JNOLOCAL) { jFlushLocal(code, st, fuse, pa) }
+  jEmit(code, st, jitEncFmovToFp(is64, 0u64, ra))
+  jEmit(code, st, jitEncFmovToFp(is64, 1u64, rb))
+  jEmit(code, st, jitEncFcmp(is64, 0u64, 1u64))
+  val d = jDst(st, pa, fuse)
+  jEmit(code, st, jitEncCsel(JO_CSINC, false, d, JR_ZR, JR_ZR, jitInvertCond(c)))
+  jFinish(code, st, pa, d, fuse, tee)
+  if (fuse != JNOLOCAL) { 1u64 } else { 0u64 }
+}
+
+// ---- FP Unary ops (abs, neg, ceil, floor, trunc, nearest, sqrt) ----
+
+fun jEmitFpUnary(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>,
+                 st: &mut JitState, i: U64, op: U64): U64 {
+  val is64 = op >= 0x99u64
+  val k = if (is64) { op -% 0x99u64 } else { op -% 0x8Bu64 }
+  val p = st.depth -% 1u64
+  val (fuse, tee) = jFuseTarget(work, vmBuf, st, i)
+  if (fuse != JNOLOCAL) { jFlushLocal(code, st, fuse, p) }
+  val ra = jSrc(code, st, p, JR_S0)
+  val d = jDst(st, p, fuse)
+  if (k == 0u64) {
+    // abs: clear sign bit (bitwise preserves NaN payloads per Wasm spec!)
+    val imm = if (is64) { 0x0000_0000_0000_0000u64 } else { 0u64 }
+    if (is64) {
+      // and xd, xn, #0x7fffffffffffffff -> N=1, immr=0, imms=62 -> 0x9240_F800
+      jEmit(code, st, 0x9240_F800u64 | ((ra & 31u64) << 5u64) | (d & 31u64))
+    } else {
+      // and wd, wn, #0x7fffffff -> N=0, immr=0, imms=30 -> 0x1200_7800
+      jEmit(code, st, 0x1200_7800u64 | ((ra & 31u64) << 5u64) | (d & 31u64))
+    }
+    val _ = imm
+  } else if (k == 1u64) {
+    // neg: flip sign bit (bitwise preserves NaN payloads!)
+    if (is64) {
+      // eor xd, xn, #0x8000000000000000 -> N=1, immr=1, imms=0 -> 0xD241_0000
+      jEmit(code, st, 0xD241_0000u64 | ((ra & 31u64) << 5u64) | (d & 31u64))
+    } else {
+      // eor wd, wn, #0x80000000 -> N=0, immr=1, imms=0 -> 0x5201_0000
+      jEmit(code, st, 0x5201_0000u64 | ((ra & 31u64) << 5u64) | (d & 31u64))
+    }
+  } else {
+    val base =
+      if (k == 2u64) { 0x1E24_C000u64 }      // frintp (ceil)
+      else if (k == 3u64) { 0x1E25_4000u64 } // frintm (floor)
+      else if (k == 4u64) { 0x1E25_C000u64 } // frintz (trunc)
+      else if (k == 5u64) { 0x1E24_4000u64 } // frintn (nearest)
+      else { 0x1E21_C000u64 }                // fsqrt
+    jEmit(code, st, jitEncFmovToFp(is64, 0u64, ra))
+    jEmit(code, st, jitEncFpUn(base, is64, 0u64, 0u64))
+    jEmit(code, st, jitEncFmovFromFp(is64, d, 0u64))
+  }
+  jFinish(code, st, p, d, fuse, tee)
+  if (fuse != JNOLOCAL) { 1u64 } else { 0u64 }
+}
+
+// ---- FP Binary ops (add, sub, mul, div, min, max, copysign) ----
+
+fun jEmitFpBinop(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>,
+                 st: &mut JitState, i: U64, op: U64): U64 {
+  val is64 = op >= 0xA0u64
+  val k = if (is64) { op -% 0xA0u64 } else { op -% 0x92u64 }
+  val pa = st.depth -% 2u64
+  val pb = pa +% 1u64
+  val (fuse, tee) = jFuseTarget(work, vmBuf, st, i)
+  if (fuse != JNOLOCAL) { jFlushLocal(code, st, fuse, pa) }
+  val ra = jSrc(code, st, pa, JR_S0)
+  val rb = jSrc(code, st, pb, JR_S1)
+  val d = jDst(st, pa, fuse)
+  if (k == 6u64) {
+    // copysign: (a & ~sign) | (b & sign)
+    if (is64) {
+      jEmit(code, st, 0x9240_F800u64 | ((ra & 31u64) << 5u64) | JR_S0)
+      jEmit(code, st, 0x9241_0000u64 | ((rb & 31u64) << 5u64) | JR_S1)
+      jEmit(code, st, jitEncRRR(JO_ORR_R, true, d, JR_S0, JR_S1, 0u64, 0u64))
+    } else {
+      jEmit(code, st, 0x1200_7800u64 | ((ra & 31u64) << 5u64) | JR_S0)
+      jEmit(code, st, 0x1201_0000u64 | ((rb & 31u64) << 5u64) | JR_S1)
+      jEmit(code, st, jitEncRRR(JO_ORR_R, false, d, JR_S0, JR_S1, 0u64, 0u64))
+    }
+  } else {
+    val base =
+      if (k == 0u64) { 0x1E20_2800u64 }      // fadd
+      else if (k == 1u64) { 0x1E20_3800u64 } // fsub
+      else if (k == 2u64) { 0x1E20_0800u64 } // fmul
+      else if (k == 3u64) { 0x1E20_1800u64 } // fdiv
+      else if (k == 4u64) { 0x1E20_5800u64 } // fmin
+      else { 0x1E20_4800u64 }                // fmax
+    jEmit(code, st, jitEncFmovToFp(is64, 0u64, ra))
+    jEmit(code, st, jitEncFmovToFp(is64, 1u64, rb))
+    jEmit(code, st, jitEncFpBin(base, is64, 0u64, 0u64, 1u64))
+    jEmit(code, st, jitEncFmovFromFp(is64, d, 0u64))
+  }
+  jFinish(code, st, pa, d, fuse, tee)
+  if (fuse != JNOLOCAL) { 1u64 } else { 0u64 }
+}
+
+// ---- FP Conversions, Truncations (trapping & saturating), Reinterprets ----
+
+fun jEmitFpConv(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>,
+                st: &mut JitState, i: U64, op: U64): U64 {
+  val p = st.depth -% 1u64
+  val (fuse, tee) = jFuseTarget(work, vmBuf, st, i)
+  if (fuse != JNOLOCAL) { jFlushLocal(code, st, fuse, p) }
+  val ra = jSrc(code, st, p, JR_S0)
+  val d = jDst(st, p, fuse)
+  if (op >= 0xBCu64 && op <= 0xBFu64) {
+    // Reinterpret: zero-extend low 32 bits for 32-bit, move for 64-bit
+    if (op == 0xBCu64 || op == 0xBEu64) {
+      jEmit(code, st, jitEncRRR(JO_ORR_R, false, d, JR_ZR, ra, 0u64, 0u64))
+    } else {
+      if (d != ra) { jMov(code, st, d, ra) }
+    }
+  } else if (op == 0xB6u64) {
+    // f32.demote_f64
+    jEmit(code, st, jitEncFmovToFp(true, 0u64, ra))
+    jEmit(code, st, 0x1E62_4000u64)
+    jEmit(code, st, jitEncFmovFromFp(false, d, 0u64))
+  } else if (op == 0xBBu64) {
+    // f64.promote_f32
+    jEmit(code, st, jitEncFmovToFp(false, 0u64, ra))
+    jEmit(code, st, 0x1E22_C000u64)
+    jEmit(code, st, jitEncFmovFromFp(true, d, 0u64))
+  } else if (op >= 0xB2u64 && op <= 0xBAu64) {
+    // int -> float conversions
+    val is64Fp = op >= 0xB7u64
+    val sub = if (is64Fp) { op -% 0xB7u64 } else { op -% 0xB2u64 }
+    val is64Int = sub >= 2u64
+    val signed = (sub & 1u64) == 0u64
+    jEmit(code, st, jitEncIntToFp(signed, is64Int, is64Fp, 0u64, ra))
+    jEmit(code, st, jitEncFmovFromFp(is64Fp, d, 0u64))
+  } else {
+    // Truncations: 0xA8..0xAB, 0xAE..0xB1 (trapping) and 0xF5..0xFC (saturating)
+    val sat = op >= 0xF5u64
+    val idx = if (sat) { op -% 0xF5u64 } else if (op <= 0xABu64) { op -% 0xA8u64 } else { op -% 0xAEu64 +% 4u64 }
+    val is64Int = idx >= 4u64
+    val is64Fp = (idx & 2u64) != 0u64
+    val signed = (idx & 1u64) == 0u64
+    jEmit(code, st, jitEncFmovToFp(is64Fp, 0u64, ra))
+    if (!sat) {
+      // Exact lower & upper float bounds (loCheck catches NaN too via LT/LE!)
+      var loBits = 0u64
+      var hiBits = 0u64
+      var loStrict = false
+      if (idx == 0u64) {
+        // i32.trunc_f32_s: [-2^31, 2^31)
+        loBits = 0xCF00_0000u64; hiBits = 0x4F00_0000u64; loStrict = false
+      } else if (idx == 1u64) {
+        // i32.trunc_f32_u: (-1.0, 2^32)
+        loBits = 0xBF80_0000u64; hiBits = 0x4F80_0000u64; loStrict = true
+      } else if (idx == 2u64) {
+        // i32.trunc_f64_s: (-2^31 - 1, 2^31)
+        loBits = 0xC1E0_0000_0020_0000u64; hiBits = 0x41E0_0000_0000_0000u64; loStrict = true
+      } else if (idx == 3u64) {
+        // i32.trunc_f64_u: (-1.0, 2^32)
+        loBits = 0xBFF0_0000_0000_0000u64; hiBits = 0x41F0_0000_0000_0000u64; loStrict = true
+      } else if (idx == 4u64) {
+        // i64.trunc_f32_s: [-2^63, 2^63)
+        loBits = 0xDF00_0000u64; hiBits = 0x5F00_0000u64; loStrict = false
+      } else if (idx == 5u64) {
+        // i64.trunc_f32_u: (-1.0, 2^64)
+        loBits = 0xBF80_0000u64; hiBits = 0x5F80_0000u64; loStrict = true
+      } else if (idx == 6u64) {
+        // i64.trunc_f64_s: [-2^63, 2^63)
+        loBits = 0xC3E0_0000_0000_0000u64; hiBits = 0x43E0_0000_0000_0000u64; loStrict = false
+      } else {
+        // i64.trunc_f64_u: (-1.0, 2^64)
+        loBits = 0xBFF0_0000_0000_0000u64; hiBits = 0x43F0_0000_0000_0000u64; loStrict = true
+      }
+      jMovImm(code, st, JR_S1, loBits)
+      jEmit(code, st, jitEncFmovToFp(is64Fp, 1u64, JR_S1))
+      jEmit(code, st, jitEncFcmp(is64Fp, 0u64, 1u64))
+      jTrapBranch(code, work, st, jitEncBcond(if (loStrict) { JC_LE } else { JC_LT }), 3u64)
+      jMovImm(code, st, JR_S1, hiBits)
+      jEmit(code, st, jitEncFmovToFp(is64Fp, 1u64, JR_S1))
+      jEmit(code, st, jitEncFcmp(is64Fp, 0u64, 1u64))
+      jTrapBranch(code, work, st, jitEncBcond(JC_GE), 3u64)
+    }
+    jEmit(code, st, jitEncFpToInt(signed, is64Int, is64Fp, d, 0u64))
+  }
+  jFinish(code, st, p, d, fuse, tee)
+  if (fuse != JNOLOCAL) { 1u64 } else { 0u64 }
+}

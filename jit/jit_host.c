@@ -6,19 +6,67 @@
 
 #include <libkern/OSCacheControl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/ucontext.h>
 
 #if !defined(__APPLE__) || !defined(__aarch64__)
 #error "The clever-wasm ARM64 JIT host requires Apple Silicon macOS"
 #endif
 
 #define WASM_PAGE 65536u
+#define CW_JIT_GUARD_BYTES ((8ull << 30) + 65536ull) /* 8 GiB + 64 KiB virtual guard region */
 #define HDR_NUM_FUNCS 2u
 #define HDR_MEM_PAGES 5u
 #define HDR_LAST_NRES 13u
 #define OFF_FUNCS 288u
+
+typedef struct {
+    uintptr_t code_lo;
+    uintptr_t code_hi;
+    uintptr_t trap_exit;
+    uintptr_t mem_lo;
+    uintptr_t mem_hi;
+    int active;
+} CwTrapFrame;
+
+static _Thread_local CwTrapFrame cw_tls_trap;
+static pthread_once_t cw_trap_once = PTHREAD_ONCE_INIT;
+
+static void cw_segv_handler(int sig, siginfo_t *si, void *uctx) {
+    if (cw_tls_trap.active) {
+        ucontext_t *uc = (ucontext_t *)uctx;
+        uintptr_t pc = (uintptr_t)uc->uc_mcontext->__ss.__pc;
+        uintptr_t addr = (uintptr_t)si->si_addr;
+        if (pc >= cw_tls_trap.code_lo && pc < cw_tls_trap.code_hi &&
+            addr >= cw_tls_trap.mem_lo && addr < cw_tls_trap.mem_hi) {
+            uc->uc_mcontext->__ss.__x[0] = 4ull; /* TRAP_MEM_OOB */
+            uc->uc_mcontext->__ss.__pc = cw_tls_trap.trap_exit;
+            return;
+        }
+    }
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = SIG_DFL;
+    sigaction(sig, &sa, NULL);
+    raise(sig);
+}
+
+static void cw_install_trap_handler_impl(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = cw_segv_handler;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
+}
+
+static void cw_install_trap_handler(void) {
+    pthread_once(&cw_trap_once, cw_install_trap_handler_impl);
+}
 
 static uint64_t *ctx_vm(CwJitCtx *ctx) { return (uint64_t *)(void *)ctx + CW_JIT_CTX_WORDS; }
 
@@ -34,17 +82,44 @@ static void refresh_memlim(CwJitCtx *ctx) {
 static uint32_t h_call(uint32_t f, uint64_t fp, uint64_t depth, CwJitCtx *ctx) {
     uint64_t *vm = ctx_vm(ctx);
     uint32_t np = (uint32_t)((vm[OFF_FUNCS + 2u * f + 1u] >> 16) & 0xFFFFu);
-    uint64_t args[8], res[8] = {0};
-    memcpy(args, ctx->args, sizeof args);
-    uint32_t rc = clever_wasm_jit_interp_call(vm, ctx->vm_words, ctx->mem, ctx->mem_len, f, args, 8,
-                                              np > 8 ? 8 : np, (uint32_t)fp, (uint32_t)depth, res, 8);
+    uint64_t args[32] = {0}, res[8] = {0};
+    memcpy(args, ctx->args, 8u * sizeof(uint64_t));
+    if (np > 8u) {
+        uint32_t extra = np > 32u ? 24u : (np - 8u);
+        memcpy(args + 8, &ctx->reserved[1], extra * sizeof(uint64_t));
+    }
+    uint64_t old_bytes = ctx->reserved[0];
+    if (ctx->mem_len > old_bytes)
+        mprotect(ctx->mem + old_bytes, (size_t)(ctx->mem_len - old_bytes), PROT_READ | PROT_WRITE);
+    uint32_t rc = clever_wasm_jit_interp_call(vm, ctx->vm_words, ctx->mem, ctx->mem_len, f, args, 32,
+                                              np > 32 ? 32 : np, (uint32_t)fp, (uint32_t)depth, res, 8);
+    uint64_t actual = vm[HDR_MEM_PAGES] * WASM_PAGE;
+    if (actual > ctx->mem_len) actual = ctx->mem_len;
+    if (ctx->mem_len > actual)
+        mprotect(ctx->mem + actual, (size_t)(ctx->mem_len - actual), PROT_NONE);
+    ctx->reserved[0] = actual;
     memcpy(ctx->results, res, sizeof res);
     refresh_memlim(ctx);
     return rc;
 }
 
 static uint64_t h_grow(uint32_t delta, CwJitCtx *ctx) {
+    uint64_t old_bytes = ctx->reserved[0];
+    uint64_t old_pages = ctx_vm(ctx)[HDR_MEM_PAGES];
+    uint64_t new_pages = old_pages + (uint64_t)delta;
+    uint64_t new_bytes = new_pages * WASM_PAGE;
+    int widened = 0;
+    if (delta > 0 && new_pages <= 65536ull && new_bytes > old_bytes && new_bytes <= ctx->mem_len) {
+        if (mprotect(ctx->mem + old_bytes, (size_t)(new_bytes - old_bytes), PROT_READ | PROT_WRITE) == 0)
+            widened = 1;
+    }
     uint64_t r = clever_wasm_jit_mem_grow(ctx_vm(ctx), ctx->vm_words, ctx->mem, ctx->mem_len, delta);
+    uint64_t actual = ctx_vm(ctx)[HDR_MEM_PAGES] * WASM_PAGE;
+    if (actual > ctx->mem_len) actual = ctx->mem_len;
+    if (widened && actual < new_bytes) {
+        mprotect(ctx->mem + actual, (size_t)(new_bytes - actual), PROT_NONE);
+    }
+    ctx->reserved[0] = actual;
     refresh_memlim(ctx);
     return r;
 }
@@ -98,11 +173,13 @@ void cw_jit_image_free(CwJitImage *img) {
 
 int cw_jit_init(CwJit *j, uint64_t vm_words, uint64_t mem_len) {
     memset(j, 0, sizeof *j);
+    cw_install_trap_handler();
+    if (mem_len > (4ull << 30)) mem_len = (4ull << 30);
     void *block = NULL;
     if (posix_memalign(&block, 64, (CW_JIT_CTX_WORDS + vm_words) * sizeof(uint64_t))) return -1;
     memset(block, 0, (CW_JIT_CTX_WORDS + vm_words) * sizeof(uint64_t));
-    uint8_t *mem = calloc(mem_len ? mem_len : 1, 1);
-    if (!mem) {
+    void *mem = mmap(NULL, (size_t)CW_JIT_GUARD_BYTES, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (mem == MAP_FAILED) {
         free(block);
         return -1;
     }
@@ -110,20 +187,28 @@ int cw_jit_init(CwJit *j, uint64_t vm_words, uint64_t mem_len) {
     j->ctx = (CwJitCtx *)block;
     j->vm = (uint64_t *)block + CW_JIT_CTX_WORDS;
     j->vm_words = vm_words;
-    j->mem = mem;
+    j->mem = (uint8_t *)mem;
     j->mem_len = mem_len;
-    j->ctx->mem = mem;
+    j->ctx->mem = (uint8_t *)mem;
     j->ctx->mem_len = mem_len;
     j->ctx->vm_words = vm_words;
     j->ctx->h_call = (void *)h_call;
     j->ctx->h_grow = (void *)h_grow;
     j->ctx->h_copy = (void *)h_copy;
     j->ctx->h_fill = (void *)h_fill;
+    j->ctx->reserved[0] = 0; /* active PROT_READ|PROT_WRITE bytes */
     return 0;
 }
 
 uint32_t cw_jit_load(CwJit *j, const uint8_t *wasm, size_t len) {
-    return clever_wasm_load(wasm, len, j->vm, j->vm_words, j->mem, j->mem_len);
+    if (j->mem_len > 0) mprotect(j->mem, (size_t)j->mem_len, PROT_READ | PROT_WRITE);
+    uint32_t rc = clever_wasm_load(wasm, len, j->vm, j->vm_words, j->mem, j->mem_len);
+    uint64_t active = (rc == 0) ? j->vm[HDR_MEM_PAGES] * WASM_PAGE : 0;
+    if (active > j->mem_len) active = j->mem_len;
+    if (j->mem_len > active) mprotect(j->mem + active, (size_t)(j->mem_len - active), PROT_NONE);
+    j->ctx->reserved[0] = active;
+    refresh_memlim(j->ctx);
+    return rc;
 }
 
 uint32_t cw_jit_compile(CwJit *j, const uint8_t *wasm, size_t len) {
@@ -145,18 +230,22 @@ uint32_t cw_jit_compile(CwJit *j, const uint8_t *wasm, size_t len) {
 void cw_jit_free(CwJit *j) {
     if (j->image) cw_jit_cache_release(j->image);
     free(j->block);
-    free(j->mem);
+    if (j->mem) munmap(j->mem, (size_t)CW_JIT_GUARD_BYTES);
     memset(j, 0, sizeof *j);
 }
 
 void cw_jit_reset(CwJit *j) {
     if (j->image) cw_jit_cache_release(j->image);
     j->image = NULL;
-    uint64_t bytes = j->vm[HDR_MEM_PAGES] * WASM_PAGE;
-    if (bytes > j->mem_len || j->vm[HDR_MEM_PAGES] > 65536u) bytes = j->mem_len;
-    memset(j->mem, 0, bytes);
-    memset(j->vm, 0, j->vm_words * sizeof(uint64_t));
     CwJitCtx *ctx = j->ctx;
+    uint64_t active = ctx->reserved[0];
+    if (active > j->mem_len) active = j->mem_len;
+    if (active > 0) {
+        memset(j->mem, 0, (size_t)active);
+        mprotect(j->mem, (size_t)active, PROT_NONE);
+    }
+    ctx->reserved[0] = 0;
+    memset(j->vm, 0, j->vm_words * sizeof(uint64_t));
     memset(ctx->args, 0, sizeof ctx->args);
     memset(ctx->results, 0, sizeof ctx->results);
     ctx->memlim = 0;
@@ -186,7 +275,15 @@ uint32_t cw_jit_call(CwJit *j, uint32_t func, const uint64_t *args, uint32_t nar
             if (np) memcpy(ctx->args, args, np * sizeof(uint64_t));
             refresh_memlim(ctx);
             cw_trampoline_fn tramp = (cw_trampoline_fn)(void *)img->code;
+            CwTrapFrame prev = cw_tls_trap;
+            cw_tls_trap.code_lo = (uintptr_t)img->code;
+            cw_tls_trap.code_hi = cw_tls_trap.code_lo + (uintptr_t)img->meta[CW_META_WORDS] * 4u;
+            cw_tls_trap.trap_exit = cw_tls_trap.code_lo + (uintptr_t)img->meta[CW_META_TRAP_EXIT] * 4u;
+            cw_tls_trap.mem_lo = (uintptr_t)ctx->mem;
+            cw_tls_trap.mem_hi = cw_tls_trap.mem_lo + (uintptr_t)CW_JIT_GUARD_BYTES;
+            cw_tls_trap.active = 1;
             uint32_t rc = tramp(ctx, func);
+            cw_tls_trap = prev;
             if (rc == 0) {
                 if (nr) memcpy(results, ctx->results, nr * sizeof(uint64_t));
                 if (nresults) *nresults = nr;
@@ -197,8 +294,17 @@ uint32_t cw_jit_call(CwJit *j, uint32_t func, const uint64_t *args, uint32_t nar
     }
     uint64_t none = 0;
     uint64_t out[8] = {0};
+    uint64_t old_bytes = j->ctx->reserved[0];
+    if (j->mem_len > old_bytes)
+        mprotect(j->mem + old_bytes, (size_t)(j->mem_len - old_bytes), PROT_READ | PROT_WRITE);
     uint32_t rc = clever_wasm_call(j->vm, j->vm_words, j->mem, j->mem_len, func, nargs ? args : &none, nargs,
                                    nargs, fuel ? fuel : UINT64_MAX, out, 8);
+    uint64_t actual = j->vm[HDR_MEM_PAGES] * WASM_PAGE;
+    if (actual > j->mem_len) actual = j->mem_len;
+    if (j->mem_len > actual)
+        mprotect(j->mem + actual, (size_t)(j->mem_len - actual), PROT_NONE);
+    j->ctx->reserved[0] = actual;
+    refresh_memlim(j->ctx);
     uint32_t nr = (uint32_t)j->vm[HDR_LAST_NRES];
     if (rc == 0) {
         if (nr > 8) nr = 8;

@@ -35,6 +35,7 @@ extern "C" {
 #define CW_META_NATIVE 3u
 #define CW_META_TRAMPOLINE 4u
 #define CW_META_FUNCTAB 5u
+#define CW_META_TRAP_EXIT 6u
 #define CW_META_ENTRY(f) (8u + (f))
 #define CW_META_FLAGS(f) (520u + (f))
 #define CW_FLAG_NATIVE 1u

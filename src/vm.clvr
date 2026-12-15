@@ -58,6 +58,27 @@ const OP_IF_JZ: U8           = 0xF1u8   // pop i32; if == 0 jump to w1
 const OP_MEM_COPY: U8        = 0xF2u8
 const OP_MEM_FILL: U8        = 0xF3u8
 const OP_FUNC_END: U8        = 0xF4u8   // implicit function return at end of body
+const OP_TRUNC_SAT_F32_S: U8 = 0xF5u8   // 0xFC 0
+const OP_TRUNC_SAT_F32_U: U8 = 0xF6u8   // 0xFC 1
+const OP_TRUNC_SAT_F64_S: U8 = 0xF7u8   // 0xFC 2
+const OP_TRUNC_SAT_F64_U: U8 = 0xF8u8   // 0xFC 3
+const OP_TRUNC_SAT_I64_F32_S: U8 = 0xF9u8 // 0xFC 4
+const OP_TRUNC_SAT_I64_F32_U: U8 = 0xFAu8 // 0xFC 5
+const OP_TRUNC_SAT_I64_F64_S: U8 = 0xFBu8 // 0xFC 6
+const OP_TRUNC_SAT_I64_F64_U: U8 = 0xFCu8 // 0xFC 7
+
+@noabort(strict)
+private fun readLe32Buf(buf: &Slice<U8>, p: U64): U64 {
+  val b0 = if (p < buf.len) { buf[p].toU64() } else { 0u64 }
+  val b1 = if (p +% 1u64 < buf.len) { buf[p +% 1u64].toU64() } else { 0u64 }
+  val b2 = if (p +% 2u64 < buf.len) { buf[p +% 2u64].toU64() } else { 0u64 }
+  val b3 = if (p +% 3u64 < buf.len) { buf[p +% 3u64].toU64() } else { 0u64 }
+  b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64)
+}
+
+@noabort(strict)
+private fun readLe64Buf(buf: &Slice<U8>, p: U64): U64 =
+  readLe32Buf(buf, p) | (readLe32Buf(buf, p +% 4u64) << 32u64)
 
 // Pack/unpack instruction word 0: op (8b) | aux1 (16b) | aux2 (16b) | aux3 (24b)
 @noabort(strict)
@@ -237,6 +258,12 @@ fun evalConstExpr(buf: &Slice<U8>, pos: U64, end: U64, vmBuf: &Slice<U64>): (U64
     val (bits, p1, ok) = decodeI64Bits(buf, p, end)
     if (!ok) { return (0u64, pos, ERR_BAD_LEB128) }
     v = bits; p = p1
+  } else if (op == 0x43u8) {
+    if (p +% 4u64 > end) { return (0u64, pos, ERR_TRUNCATED) }
+    v = readLe32Buf(buf, p); p = p +% 4u64
+  } else if (op == 0x44u8) {
+    if (p +% 8u64 > end) { return (0u64, pos, ERR_TRUNCATED) }
+    v = readLe64Buf(buf, p); p = p +% 8u64
   } else if (op == 0xD0u8) {
     if (p >= end) { return (0u64, pos, ERR_TRUNCATED) }
     v = VM_NULL_REF; p = p +% 1u64
@@ -519,8 +546,8 @@ fun compileFunctionBody(
       if (op == 0x23u8) { adjStack(cs, 0u32, 1u32) } else { adjStack(cs, 1u32, 0u32) }
       val (_, e) = emitInsn(cs, vmBuf, packInsn0(op, 0u32, 0u32, 0u32), gIdx.toU64())
       if (e != WASM_OK) { return e }
-    } else if (op == 0x28u8 || op == 0x29u8 || (op >= 0x2Cu8 && op <= 0x35u8)) {
-      // i32/i64 memory loads
+    } else if (op == 0x28u8 || op == 0x29u8 || op == 0x2Au8 || op == 0x2Bu8 || (op >= 0x2Cu8 && op <= 0x35u8)) {
+      // i32/i64/f32/f64 memory loads
       val (_, p1, ok1) = decodeU32(buf, p, bodyEnd)
       if (!ok1) { return ERR_BAD_LEB128 }
       val (off, p2, ok2) = decodeU32(buf, p1, bodyEnd)
@@ -529,8 +556,8 @@ fun compileFunctionBody(
       adjStack(cs, 1u32, 1u32)
       val (_, e) = emitInsn(cs, vmBuf, packInsn0(op, 0u32, 0u32, 0u32), off.toU64())
       if (e != WASM_OK) { return e }
-    } else if (op == 0x36u8 || op == 0x37u8 || (op >= 0x3Au8 && op <= 0x3Eu8)) {
-      // i32/i64 memory stores
+    } else if (op == 0x36u8 || op == 0x37u8 || op == 0x38u8 || op == 0x39u8 || (op >= 0x3Au8 && op <= 0x3Eu8)) {
+      // i32/i64/f32/f64 memory stores
       val (_, p1, ok1) = decodeU32(buf, p, bodyEnd)
       if (!ok1) { return ERR_BAD_LEB128 }
       val (off, p2, ok2) = decodeU32(buf, p1, bodyEnd)
@@ -558,16 +585,31 @@ fun compileFunctionBody(
       adjStack(cs, 0u32, 1u32)
       val (_, e) = emitInsn(cs, vmBuf, packInsn0(0x42u8, 0u32, 0u32, 0u32), bits)
       if (e != WASM_OK) { return e }
+    } else if (op == 0x43u8) {
+      if (p +% 4u64 > bodyEnd) { return ERR_TRUNCATED }
+      val bits = readLe32Buf(buf, p)
+      p = p +% 4u64
+      adjStack(cs, 0u32, 1u32)
+      val (_, e) = emitInsn(cs, vmBuf, packInsn0(0x43u8, 0u32, 0u32, 0u32), bits)
+      if (e != WASM_OK) { return e }
+    } else if (op == 0x44u8) {
+      if (p +% 8u64 > bodyEnd) { return ERR_TRUNCATED }
+      val bits = readLe64Buf(buf, p)
+      p = p +% 8u64
+      adjStack(cs, 0u32, 1u32)
+      val (_, e) = emitInsn(cs, vmBuf, packInsn0(0x44u8, 0u32, 0u32, 0u32), bits)
+      if (e != WASM_OK) { return e }
     } else if (op == 0x45u8 || op == 0x50u8 || (op >= 0x67u8 && op <= 0x69u8) ||
-               (op >= 0x79u8 && op <= 0x7Bu8) || op == 0xA7u8 || op == 0xACu8 ||
-               op == 0xADu8 || (op >= 0xC0u8 && op <= 0xC4u8)) {
-      // Unary i32/i64 ops & integer conversions/extensions
+               (op >= 0x79u8 && op <= 0x7Bu8) || (op >= 0x8Bu8 && op <= 0x91u8) ||
+               (op >= 0x99u8 && op <= 0x9Fu8) || (op >= 0xA7u8 && op <= 0xC4u8)) {
+      // Unary i32/i64/f32/f64 ops & conversions/reinterprets/extensions
       adjStack(cs, 1u32, 1u32)
       val (_, e) = emitInsn(cs, vmBuf, packInsn0(op, 0u32, 0u32, 0u32), 0u64)
       if (e != WASM_OK) { return e }
-    } else if ((op >= 0x46u8 && op <= 0x4Fu8) || (op >= 0x51u8 && op <= 0x5Au8) ||
-               (op >= 0x6Au8 && op <= 0x78u8) || (op >= 0x7Cu8 && op <= 0x8Au8)) {
-      // Binary i32/i64 comparisons & arithmetic/bitwise/shift/rotate
+    } else if ((op >= 0x46u8 && op <= 0x4Fu8) || (op >= 0x51u8 && op <= 0x66u8) ||
+               (op >= 0x6Au8 && op <= 0x78u8) || (op >= 0x7Cu8 && op <= 0x8Au8) ||
+               (op >= 0x92u8 && op <= 0x98u8) || (op >= 0xA0u8 && op <= 0xA6u8)) {
+      // Binary i32/i64/f32/f64 comparisons & arithmetic/bitwise/shift/rotate
       adjStack(cs, 2u32, 1u32)
       val (_, e) = emitInsn(cs, vmBuf, packInsn0(op, 0u32, 0u32, 0u32), 0u64)
       if (e != WASM_OK) { return e }
@@ -575,7 +617,11 @@ fun compileFunctionBody(
       val (sub, p1, okS) = decodeU32(buf, p, bodyEnd)
       if (!okS) { return ERR_BAD_LEB128 }
       p = p1
-      if (sub == 10u32) {
+      if (sub <= 7u32) {
+        adjStack(cs, 1u32, 1u32)
+        val (_, e) = emitInsn(cs, vmBuf, packInsn0(OP_TRUNC_SAT_F32_S +% sub.truncU8(), 0u32, 0u32, 0u32), 0u64)
+        if (e != WASM_OK) { return e }
+      } else if (sub == 10u32) {
         // memory.copy 0x00 0x00
         p = p +% 2u64
         adjStack(cs, 3u32, 0u32)
@@ -1003,8 +1049,8 @@ fun vmExecFrom(
       if (sp == 0u32) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return TRAP_VALUE_STACK_OVERFLOW }
       val v = vmGet(vmBuf, OFF_VSTACK +% (sp -% 1u32).toU64())
       vmSet(vmBuf, OFF_VSTACK +% fp.toU64() +% w1, v)
-    } else if (op == 0x41u8 || op == 0x42u8) {
-      // i32.const / i64.const
+    } else if (op == 0x41u8 || op == 0x42u8 || op == 0x43u8 || op == 0x44u8) {
+      // i32/i64/f32/f64 const
       if (sp >= VM_VSTACK_CAP) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return TRAP_VALUE_STACK_OVERFLOW }
       vmSet(vmBuf, OFF_VSTACK +% sp.toU64(), w1)
       sp = sp +% 1u32
@@ -1225,15 +1271,15 @@ fun vmExecFrom(
       if (sp == 0u32) { return TRAP_VALUE_STACK_OVERFLOW }
       sp = sp -% 1u32
       vmSet(vmBuf, OFF_GLOBALS +% w1, vmGet(vmBuf, OFF_VSTACK +% sp.toU64()))
-    } else if (op == 0x28u8) {
-      // i32.load
+    } else if (op == 0x28u8 || op == 0x2Au8) {
+      // i32.load / f32.load
       if (sp == 0u32) { return TRAP_VALUE_STACK_OVERFLOW }
       val base = vmGet(vmBuf, OFF_VSTACK +% (sp -% 1u32).toU64()).truncU32()
       val (v, tr) = memLoadU32(mem, curMemBytes, base, w1.truncU32())
       if (tr != WASM_OK) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return tr }
       vmSet(vmBuf, OFF_VSTACK +% (sp -% 1u32).toU64(), v.toU64())
-    } else if (op == 0x29u8) {
-      // i64.load
+    } else if (op == 0x29u8 || op == 0x2Bu8) {
+      // i64.load / f64.load
       if (sp == 0u32) { return TRAP_VALUE_STACK_OVERFLOW }
       val base = vmGet(vmBuf, OFF_VSTACK +% (sp -% 1u32).toU64()).truncU32()
       val (v, tr) = memLoadU64(mem, curMemBytes, base, w1.truncU32())
@@ -1285,7 +1331,7 @@ fun vmExecFrom(
         if (tr != WASM_OK) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return tr }
         vmSet(vmBuf, OFF_VSTACK +% (sp -% 1u32).toU64(), v.toU64())
       }
-    } else if (op == 0x36u8 || op == 0x37u8 || (op >= 0x3Au8 && op <= 0x3Eu8)) {
+    } else if (op == 0x36u8 || op == 0x37u8 || op == 0x38u8 || op == 0x39u8 || (op >= 0x3Au8 && op <= 0x3Eu8)) {
       // memory stores
       if (sp < 2u32) { return TRAP_VALUE_STACK_OVERFLOW }
       val v64 = vmGet(vmBuf, OFF_VSTACK +% (sp -% 1u32).toU64())
@@ -1293,8 +1339,8 @@ fun vmExecFrom(
       sp = sp -% 2u32
       val off32 = w1.truncU32()
       var tr = WASM_OK
-      if (op == 0x36u8 || op == 0x3Eu8) { tr = memStoreU32(mem, curMemBytes, base, off32, v64.truncU32()) }
-      else if (op == 0x37u8) { tr = memStoreU64(mem, curMemBytes, base, off32, v64) }
+      if (op == 0x36u8 || op == 0x38u8 || op == 0x3Eu8) { tr = memStoreU32(mem, curMemBytes, base, off32, v64.truncU32()) }
+      else if (op == 0x37u8 || op == 0x39u8) { tr = memStoreU64(mem, curMemBytes, base, off32, v64) }
       else if (op == 0x3Au8 || op == 0x3Cu8) { tr = memStoreU8(mem, curMemBytes, base, off32, v64.truncU32()) }
       else { tr = memStoreU16(mem, curMemBytes, base, off32, v64.truncU32()) }
       if (tr != WASM_OK) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return tr }
@@ -1483,6 +1529,96 @@ fun vmExecFrom(
           else { i64Rotr(a, b) }
         vmSet(vmBuf, OFF_VSTACK +% (sp -% 1u32).toU64(), r)
       }
+    } else if (op >= 0x5Bu8 && op <= 0x66u8) {
+      if (sp < 2u32) { return TRAP_VALUE_STACK_OVERFLOW }
+      val b = vmGet(vmBuf, OFF_VSTACK +% (sp -% 1u32).toU64())
+      val a = vmGet(vmBuf, OFF_VSTACK +% (sp -% 2u32).toU64())
+      sp = sp -% 1u32
+      val r = if (op <= 0x60u8) { f32Cmp(op, a.truncU32(), b.truncU32()) } else { f64Cmp(op, a, b) }
+      vmSet(vmBuf, OFF_VSTACK +% (sp -% 1u32).toU64(), r.toU64())
+    } else if (op >= 0x8Bu8 && op <= 0x91u8) {
+      if (sp == 0u32) { return TRAP_VALUE_STACK_OVERFLOW }
+      val a = vmGet(vmBuf, OFF_VSTACK +% (sp -% 1u32).toU64()).truncU32()
+      val r =
+        if (op == 0x8Bu8) { f32Abs(a) }
+        else if (op == 0x8Cu8) { f32Neg(a) }
+        else if (op == 0x8Du8) { f32Round(a, 0u32) }
+        else if (op == 0x8Eu8) { f32Round(a, 1u32) }
+        else if (op == 0x8Fu8) { f32Round(a, 2u32) }
+        else if (op == 0x90u8) { f32Round(a, 3u32) }
+        else { f32Sqrt(a) }
+      vmSet(vmBuf, OFF_VSTACK +% (sp -% 1u32).toU64(), r.toU64())
+    } else if (op >= 0x92u8 && op <= 0x98u8) {
+      if (sp < 2u32) { return TRAP_VALUE_STACK_OVERFLOW }
+      val b = vmGet(vmBuf, OFF_VSTACK +% (sp -% 1u32).toU64()).truncU32()
+      val a = vmGet(vmBuf, OFF_VSTACK +% (sp -% 2u32).toU64()).truncU32()
+      sp = sp -% 1u32
+      val r =
+        if (op == 0x92u8) { f32Add(a, b) }
+        else if (op == 0x93u8) { f32Sub(a, b) }
+        else if (op == 0x94u8) { f32Mul(a, b) }
+        else if (op == 0x95u8) { f32Div(a, b) }
+        else if (op == 0x96u8) { f32Min(a, b) }
+        else if (op == 0x97u8) { f32Max(a, b) }
+        else { f32Copysign(a, b) }
+      vmSet(vmBuf, OFF_VSTACK +% (sp -% 1u32).toU64(), r.toU64())
+    } else if (op >= 0x99u8 && op <= 0x9Fu8) {
+      if (sp == 0u32) { return TRAP_VALUE_STACK_OVERFLOW }
+      val a = vmGet(vmBuf, OFF_VSTACK +% (sp -% 1u32).toU64())
+      val r =
+        if (op == 0x99u8) { f64Abs(a) }
+        else if (op == 0x9Au8) { f64Neg(a) }
+        else if (op == 0x9Bu8) { f64Round(a, 0u32) }
+        else if (op == 0x9Cu8) { f64Round(a, 1u32) }
+        else if (op == 0x9Du8) { f64Round(a, 2u32) }
+        else if (op == 0x9Eu8) { f64Round(a, 3u32) }
+        else { f64Sqrt(a) }
+      vmSet(vmBuf, OFF_VSTACK +% (sp -% 1u32).toU64(), r)
+    } else if (op >= 0xA0u8 && op <= 0xA6u8) {
+      if (sp < 2u32) { return TRAP_VALUE_STACK_OVERFLOW }
+      val b = vmGet(vmBuf, OFF_VSTACK +% (sp -% 1u32).toU64())
+      val a = vmGet(vmBuf, OFF_VSTACK +% (sp -% 2u32).toU64())
+      sp = sp -% 1u32
+      val r =
+        if (op == 0xA0u8) { f64Add(a, b) }
+        else if (op == 0xA1u8) { f64Sub(a, b) }
+        else if (op == 0xA2u8) { f64Mul(a, b) }
+        else if (op == 0xA3u8) { f64Div(a, b) }
+        else if (op == 0xA4u8) { f64Min(a, b) }
+        else if (op == 0xA5u8) { f64Max(a, b) }
+        else { f64Copysign(a, b) }
+      vmSet(vmBuf, OFF_VSTACK +% (sp -% 1u32).toU64(), r)
+    } else if ((op >= 0xA8u8 && op <= 0xABu8) || (op >= 0xAEu8 && op <= 0xB1u8) ||
+               (op >= OP_TRUNC_SAT_F32_S && op <= OP_TRUNC_SAT_I64_F64_U)) {
+      if (sp == 0u32) { return TRAP_VALUE_STACK_OVERFLOW }
+      val a = vmGet(vmBuf, OFF_VSTACK +% (sp -% 1u32).toU64())
+      val sat = op >= OP_TRUNC_SAT_F32_S
+      val idx = if (sat) { (op -% OP_TRUNC_SAT_F32_S).toU32() }
+        else if (op <= 0xABu8) { (op -% 0xA8u8).toU32() }
+        else { (op -% 0xAEu8).toU32() +% 4u32 }
+      val is64Out = idx >= 4u32
+      val is64In = (idx & 2u32) != 0u32
+      val signed = (idx & 1u32) == 0u32
+      val (r, tr) = truncFloatToInt(is64In, is64Out, signed, sat, a)
+      if (tr != WASM_OK) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return tr }
+      vmSet(vmBuf, OFF_VSTACK +% (sp -% 1u32).toU64(), r)
+    } else if (op >= 0xB2u8 && op <= 0xBFu8) {
+      if (sp == 0u32) { return TRAP_VALUE_STACK_OVERFLOW }
+      val a = vmGet(vmBuf, OFF_VSTACK +% (sp -% 1u32).toU64())
+      val r =
+        if (op == 0xB2u8) { f32ConvertI32S(a.truncU32()).toU64() }
+        else if (op == 0xB3u8) { f32ConvertI32U(a.truncU32()).toU64() }
+        else if (op == 0xB4u8) { f32ConvertI64S(a).toU64() }
+        else if (op == 0xB5u8) { f32ConvertI64U(a).toU64() }
+        else if (op == 0xB6u8) { f32DemoteF64(a).toU64() }
+        else if (op == 0xB7u8) { f64ConvertI32S(a.truncU32()) }
+        else if (op == 0xB8u8) { f64ConvertI32U(a.truncU32()) }
+        else if (op == 0xB9u8) { f64ConvertI64S(a) }
+        else if (op == 0xBAu8) { f64ConvertI64U(a) }
+        else if (op == 0xBBu8) { f64PromoteF32(a.truncU32()) }
+        else if (op == 0xBCu8 || op == 0xBEu8) { a & 0xFFFF_FFFFu64 }
+        else { a }
+      vmSet(vmBuf, OFF_VSTACK +% (sp -% 1u32).toU64(), r)
     } else if (op == 0xA7u8 || op == 0xACu8 || op == 0xADu8 || (op >= 0xC0u8 && op <= 0xC4u8)) {
       if (sp == 0u32) { return TRAP_VALUE_STACK_OVERFLOW }
       val a = vmGet(vmBuf, OFF_VSTACK +% (sp -% 1u32).toU64())
