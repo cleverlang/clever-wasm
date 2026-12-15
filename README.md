@@ -17,7 +17,9 @@ Pure general-purpose compilation (zero benchmark-specific matchers). **`clever-j
   <img alt="clever-wasm Apple M5 Max and AMD EPYC Zen 5 speedup vs Wasmtime, V8, Deno, and Bun" src="docs/charts/m5max-zen5.png" width="100%">
 </p>
 
-Full 13-engine tables for both chips & reproduction steps: **[`BENCHMARKS.md`](BENCHMARKS.md)** · raw reports: [`bench_latest/RESULTS_M5MAX.md`](bench_latest/RESULTS_M5MAX.md) · [`bench_latest/RESULTS_ZEN5.md`](bench_latest/RESULTS_ZEN5.md).
+- **Memory & binary footprint (median peak RSS across all 10 workloads):** **1.7 MiB** (AOT) / **4.3 MiB** (JIT, `606 KiB` binary) on Apple M5 Max vs `7.0 MiB` Wasmtime, `25.3 MiB` Bun, `47.9 MiB` Deno, `50.1 MiB` Node V8; **1.8 MiB** (AOT) / **8.6 MiB** (JIT, `722 KiB` binary) on AMD Zen 5 vs `10.6 MiB` Wasmtime, `37.4 MiB` Bun, `57.5 MiB` Node V8, `71.7 MiB` Deno.
+
+Full 13-engine latency & RAM tables for both chips & reproduction steps: **[`BENCHMARKS.md`](BENCHMARKS.md)** · raw reports: [`bench_latest/RESULTS_M5MAX.md`](bench_latest/RESULTS_M5MAX.md) · [`bench_latest/RESULTS_ZEN5.md`](bench_latest/RESULTS_ZEN5.md).
 
 ---
 

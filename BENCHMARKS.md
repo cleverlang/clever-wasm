@@ -64,6 +64,28 @@ Raw report: [`bench_latest/RESULTS_ZEN5.md`](bench_latest/RESULTS_ZEN5.md).
 
 ---
 
+## Memory & Binary Footprint (Peak RSS, lower is better)
+
+Measured across all 10 workloads via `/usr/bin/time -l` (macOS Apple M5 Max) and `vfork` + `wait4` `ru_maxrss` (Linux AMD EPYC Zen 5). The verified compiler and VM core perform **0 dynamic heap allocations and 0 GC** — all host buffers are flat and fixed-size.
+
+<p align="center">
+  <img alt="cleverWASM Apple M5 Max and AMD EPYC Zen 5 RAM footprint chart" src="docs/charts/memory-footprint.png" width="100%">
+</p>
+
+| Engine | M5 Max Median RSS | M5 Max Max RSS | Zen 5 Median RSS | Zen 5 Max RSS | Binary Size (M5 / Zen 5) |
+|---|---:|---:|---:|---:|---:|
+| **`clever-aot`** | **1.67 MiB** | 1.73 MiB | **1.77 MiB** | 1.89 MiB | ~40 KiB / ~40 KiB |
+| **`clever-jit`** | **4.31 MiB** | 4.42 MiB | **8.63 MiB** | 8.69 MiB | **606 KiB / 722 KiB** |
+| `wasmi` (interpreter) | 3.12 MiB | 3.17 MiB | 4.41 MiB | 4.54 MiB | 14 MiB\* / 19 MiB\* |
+| `wasmtime-speed` | 7.00 MiB | 7.69 MiB | 10.64 MiB | 10.78 MiB | 14 MiB\* / 19 MiB\* |
+| `jsc-bun` | 25.25 MiB | 26.20 MiB | 37.38 MiB | 37.82 MiB | 61 MiB / 102 MiB |
+| `v8-node` | 50.10 MiB | 50.95 MiB | 57.53 MiB | 59.02 MiB | 114 MiB / 63 MiB |
+| `v8-deno` | 47.91 MiB | 49.84 MiB | 71.71 MiB | 73.43 MiB | 125 MiB / 110 MiB |
+
+*\*Combined Rust benchmark binary embedding Wasmtime and `wasmi`.*
+
+---
+
 ## Methodology & Reproduction
 
 - Every engine runs the exact same compiled `.wasm` binary (`WABT 1.0.42`).
