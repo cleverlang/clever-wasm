@@ -1,0 +1,441 @@
+package clever_wasm
+
+// Formally verified Apple Silicon ARM64 JIT for validated WebAssembly 2.0 (`@noabort(strict)`).
+//
+// Zero `unsafe`, zero heap allocation: every machine word is written into the caller-supplied
+// `code: &mut Slice<U32>` buffer (the host maps it MAP_JIT and flips W^X around the call), and all
+// bookkeeping lives in a bounded `work: &mut Slice<U32>` workspace plus fixed-size records.
+//
+// Input is the interpreter's own flat bytecode (`vmBuf`, produced by `vmLoad`, which only runs after
+// `validateModule` succeeded), so the JIT and the verified interpreter share one lowering and one
+// source of truth. `src/jit_cfg.clvr` recomputes exact operand-stack heights by dataflow and rejects
+// any inconsistent function, which then runs in the interpreter (per-function fallback).
+//
+// Native ABI (JIT-internal, see `jit/arm64_jit.h` for the host side):
+//   x0..x7   arguments / results, x0..x3 dynamically allocated to operands
+//   x4..x14  caller-saved local homes, invariant values and inline temporaries
+//   x15,x16,x17  scratch (x29/x30 keep their AAPCS64 frame-record roles)
+//   x18      never touched (Apple platform register)
+//   x19..x26 and (in leaves) x29 callee-saved local homes and spill registers
+//   x27 MEMBASE linear memory base
+//   x28 CTX    host context (`CwJitCtx`)
+//   v0..v7     FP operands and temporaries, canonicalized at control-flow joins
+//   v8..v15    FP locals/constants (callee-saved low 64 bits)
+//   v16..v31   FP locals/constants (caller-saved), spare v30/v31 cache quiet NaNs
+
+// ---------------------------------------------------------------------------------------------
+// 1. Register & ABI constants
+// ---------------------------------------------------------------------------------------------
+
+const JR_CTX: U64 = 28u64
+const JR_MEMBASE: U64 = 27u64
+const JR_MEMLIM: U64 = 26u64
+const JR_VFP: U64 = 25u64
+const JR_DEPTH: U64 = 24u64
+const JR_S0: U64 = 16u64
+const JR_S1: U64 = 17u64
+const JR_S2: U64 = 15u64
+const JR_LR: U64 = 30u64
+const JR_ZR: U64 = 31u64
+const JR_SP: U64 = 31u64
+
+// Host context byte offsets (must match `CwJitCtx` in jit/arm64_jit.h; checked by _Static_assert).
+// The interpreter's `vmBuf` lives at ctx + 8 * JCTX_VMWORDS, so globals, the funcref table, function
+// descriptors and the memory page count are all one `ldr [x28, #imm]` away from JIT code.
+const JCTX_MEM: U64 = 0u64
+const JCTX_MEMLIM: U64 = 8u64
+const JCTX_MEMLEN: U64 = 16u64
+const JCTX_ENTRY_SP: U64 = 24u64
+const JCTX_H_CALL: U64 = 32u64
+const JCTX_H_GROW: U64 = 40u64
+const JCTX_H_COPY: U64 = 48u64
+const JCTX_H_FILL: U64 = 56u64
+const JCTX_H_HOST_CALL: U64 = 496u64
+const JCTX_ARGS: U64 = 64u64
+const JCTX_RESULTS: U64 = 128u64
+const JCTX_XARGS: U64 = 208u64          // reserved[1..24]: extra params 8..31 (24 * 8 bytes)
+const JCTX_DEPTH: U64 = 400u64          // reserved[25]: interpreter call depth (frees x24!)
+const JCTX_VFP: U64 = 408u64            // reserved[26]: interpreter value-stack base (frees x25!)
+const JCTX_VMWORDS: U64 = 64u64
+
+// Exact interpreter limits mirrored by the native prologue.
+const JIT_CSTACK_CAP: U64 = 1024u64
+const JIT_VSTACK_CAP: U64 = 16384u64
+const JIT_MAX_FUNCS: U64 = 2048u64
+
+// Per-function capacities (larger functions fall back to the interpreter, exactly).
+const JIT_MAX_LOCALS: U64 = 1024u64     // locals incl. params (localHome/localSlot arrays)
+const JIT_MAX_DEPTH: U64 = 256u64       // operand-stack depth (virtual stack arrays)
+const JIT_MAX_FN_INSNS: U64 = 98304u64  // bytecode instructions per function
+const JIT_MAX_SLOTS: U64 = 512u64       // 8-byte native frame slots per function (4 KiB)
+const JIT_MAX_ARGS: U64 = 8u64          // register-passed params / results in x0..x7
+const JIT_MAX_PARAMS: U64 = 32u64       // total supported function params (0..7 in x0..x7, 8..31 in JCTX_XARGS)
+const JIT_NCANON: U64 = 4u64
+// Usable code words (256 MiB). Every code position is recorded in a U32 work word (patch sites,
+// labels, slow stubs, call sites): the cap makes that recording exact (CVE-2026-115889 defense).
+const JIT_MAX_CODE_WORDS: U64 = 0x0400_0000u64
+
+// Caller-supplied `work` workspace layout (U32 words).
+const JW_CALLP: U64 = 0u64              // global call-site patches: (codeOffset, callee)
+const JW_CALLP_CAP: U64 = 131072u64
+const JW_INFO: U64 = 262144u64          // per-instruction height | REACHED | JOIN
+const JW_LABEL: U64 = 360448u64         // per-instruction native label offset
+const JW_PATCH: U64 = 458752u64         // per-function patches: (codeOffset, kind << 24 | target)
+const JW_PATCH_CAP: U64 = 65536u64
+const JW_SLOW: U64 = 589824u64          // per-function slow bounds stubs: (siteOffset, reg | width << 8)
+const JW_SLOW_CAP: U64 = 32768u64
+const JW_WORDS: U64 = 655360u64         // minimum work.len
+
+const JI_HMASK: U64 = 0xFFFFu64
+const JI_REACHED: U64 = 0x1_0000u64
+const JI_MULTI_PRED: U64 = 0x4_0000u64
+const JI_JOIN: U64 = 0x2_0000u64
+
+// Patch kinds
+const JP_LABEL: U64 = 0u64
+const JP_TRAP: U64 = 1u64
+const JP_EPI: U64 = 2u64
+const JP_FALLBACK: U64 = 3u64
+const JP_TAB32: U64 = 5u64
+const JP_DONE: U64 = 4u64
+
+// Virtual operand-stack entry kinds
+// Deferred arithmetic captures only register-resident local homes. The low
+// five bits name Rn, the next six Rm or a rotation, bit 11 is the width.
+const K_GLOBAL: U8 = 7u8  // invariant global register vv[p]
+const K_MUL: U8 = 5u8
+const K_ROT: U8 = 6u8
+const K_REG: U8 = 4u8     // materialized in register vv[p]
+const K_HOME: U8 = 0u8    // canonical at a label or in its operand frame slot
+const K_CONST: U8 = 1u8   // constant bits in vv[p] (i32 zero-extended)
+const K_LOCAL: U8 = 2u8   // equals local vv[p] (not yet copied)
+const K_SPILL: U8 = 3u8   // saved in a register or frame slot across a call (p < 8)
+
+// Local homes
+const LH_MEM: U8 = 0xFEu8
+const LH_NONE: U8 = 0xFFu8
+const JNOLOCAL: U64 = 0xFFFF_FFFFu64
+
+// ARM64 condition codes
+const JC_EQ: U64 = 0u64
+const JC_NE: U64 = 1u64
+const JC_HS: U64 = 2u64
+const JC_LO: U64 = 3u64
+const JC_VS: U64 = 6u64
+const JC_HI: U64 = 8u64
+const JC_LS: U64 = 9u64
+const JC_GE: U64 = 10u64
+const JC_LT: U64 = 11u64
+const JC_GT: U64 = 12u64
+const JC_LE: U64 = 13u64
+
+// ---------------------------------------------------------------------------------------------
+// 2. Opcode bases (32-bit forms; `jitSf` ORs in the 64-bit `sf` bit)
+// ---------------------------------------------------------------------------------------------
+
+const JO_ADD_R: U64 = 0x0B00_0000u64
+const JO_ADDS_R: U64 = 0x2B00_0000u64
+const JO_SUB_R: U64 = 0x4B00_0000u64
+const JO_SUBS_R: U64 = 0x6B00_0000u64
+const JO_AND_R: U64 = 0x0A00_0000u64
+const JO_ANDS_R: U64 = 0x6A00_0000u64
+const JO_ORR_R: U64 = 0x2A00_0000u64
+const JO_EOR_R: U64 = 0x4A00_0000u64
+const JO_BIC_R: U64 = 0x0A20_0000u64   // Rn AND NOT Rm
+const JO_ORN_R: U64 = 0x2A20_0000u64   // Rn OR NOT Rm (mvn d, m = orn d, zr, m)
+const JO_ADD_I: U64 = 0x1100_0000u64
+const JO_ADDS_I: U64 = 0x3100_0000u64
+const JO_SUB_I: U64 = 0x5100_0000u64
+const JO_SUBS_I: U64 = 0x7100_0000u64
+const JO_MOVN: U64 = 0x1280_0000u64
+const JO_MOVZ: U64 = 0x5280_0000u64
+const JO_MOVK: U64 = 0x7280_0000u64
+const JO_UDIV: U64 = 0x1AC0_0800u64
+const JO_SDIV: U64 = 0x1AC0_0C00u64
+const JO_LSLV: U64 = 0x1AC0_2000u64
+const JO_LSRV: U64 = 0x1AC0_2400u64
+const JO_ASRV: U64 = 0x1AC0_2800u64
+const JO_RORV: U64 = 0x1AC0_2C00u64
+const JO_CRC32B: U64 = 0x1AC0_4000u64
+const JO_CRC32X: U64 = 0x9AC0_4C00u64
+const JO_MADD: U64 = 0x1B00_0000u64
+const JO_MSUB: U64 = 0x1B00_8000u64
+const JO_RBIT: U64 = 0x5AC0_0000u64
+const JO_CLZ: U64 = 0x5AC0_1000u64
+const JO_SBFM: U64 = 0x1300_0000u64
+const JO_UBFM: U64 = 0x5300_0000u64
+const JO_EXTR: U64 = 0x1380_0000u64
+const JO_CSEL: U64 = 0x1A80_0000u64
+const JO_CSINC: U64 = 0x1A80_0400u64
+const JO_CCMP_R: U64 = 0x7A40_0000u64
+const JO_CCMP_I: U64 = 0x7A40_0800u64
+const JO_CCMN_I: U64 = 0x3A40_0800u64
+
+// Loads/stores, unsigned scaled 12-bit offset
+const JO_LDR_X: U64 = 0xF940_0000u64
+const JO_STR_X: U64 = 0xF900_0000u64
+const JO_LDR_W: U64 = 0xB940_0000u64
+const JO_STR_W: U64 = 0xB900_0000u64
+// Loads/stores, 64-bit register offset (option = LSL, S = 0)
+const JO_LDRX_R: U64 = 0xF860_6800u64
+const JO_STRX_R: U64 = 0xF820_6800u64
+const JO_LDRW_R: U64 = 0xB860_6800u64
+const JO_STRW_R: U64 = 0xB820_6800u64
+const JO_LDRW_R_LSL2: U64 = 0xB860_7800u64
+const JO_STRW_R_LSL2: U64 = 0xB820_7800u64
+const JO_LDRB_R: U64 = 0x3860_6800u64
+const JO_STRB_R: U64 = 0x3820_6800u64
+const JO_LDRH_R: U64 = 0x7860_6800u64
+const JO_STRH_R: U64 = 0x7820_6800u64
+const JO_LDRSBW_R: U64 = 0x38E0_6800u64
+const JO_LDRSBX_R: U64 = 0x38A0_6800u64
+const JO_LDRSHW_R: U64 = 0x78E0_6800u64
+const JO_LDRSHX_R: U64 = 0x78A0_6800u64
+const JO_LDRSW_R: U64 = 0xB8A0_6800u64
+const JO_LDRX_R_LSL3: U64 = 0xF860_7800u64
+// Register pairs (signed scaled imm7)
+const JO_STP_W: U64 = 0x2900_0000u64
+const JO_LDP_W: U64 = 0x2940_0000u64
+const JO_STP_X: U64 = 0xA900_0000u64
+const JO_LDP_X: U64 = 0xA940_0000u64
+// Branches
+const JO_B: U64 = 0x1400_0000u64
+const JO_BL: U64 = 0x9400_0000u64
+const JO_BCOND: U64 = 0x5400_0000u64
+const JO_CBZ: U64 = 0x3400_0000u64
+const JO_CBNZ: U64 = 0x3500_0000u64
+const JO_TBZ: U64 = 0x3600_0000u64
+const JO_TBNZ: U64 = 0x3700_0000u64
+const JO_BR: U64 = 0xD61F_0000u64
+const JO_BLR: U64 = 0xD63F_0000u64
+const JO_RET: U64 = 0xD65F_03C0u64
+const JO_ADR: U64 = 0x1000_0000u64
+const JO_BRK: U64 = 0xD420_0000u64
+// AdvSIMD popcount sequence
+const JO_FMOV_D_X: U64 = 0x9E67_0000u64
+const JO_FMOV_S_W: U64 = 0x1E27_0000u64
+const JO_CNT_8B: U64 = 0x0E20_5800u64
+const JO_ADDV_B: U64 = 0x0E31_B800u64
+const JO_FMOV_W_S: U64 = 0x1E26_0000u64
+// ARMv8.0-A Crypto SHA-256 & 128-bit vector helpers (guaranteed on all Apple Silicon)
+const JO_SHA256SU0: U64 = 0x5E28_2800u64
+const JO_SHA256SU1: U64 = 0x5E00_6000u64
+const JO_SHA256H: U64 = 0x5E00_4000u64
+const JO_SHA256H2: U64 = 0x5E00_5000u64
+const JO_VADD_4S: U64 = 0x4EA0_8400u64
+const JO_VORR_16B: U64 = 0x4EA0_1C00u64
+const JO_LDR_Q: U64 = 0x3DC0_0000u64
+const JO_STR_Q: U64 = 0x3D80_0000u64
+const JO_INS_S: U64 = 0x4E04_1C00u64
+const JO_UMOV_S: U64 = 0x0E04_3C00u64
+
+// ---------------------------------------------------------------------------------------------
+// 3. Pure instruction encoders (machine-checked in src/jit_laws.clvr)
+// ---------------------------------------------------------------------------------------------
+
+inline fun jitSf(is64: Bool): U64 = if (is64) { 0x8000_0000u64 } else { 0u64 }
+
+// ADD/SUB/logical (shifted register): base | sf | shift | Rm | imm6 | Rn | Rd
+inline fun jitEncRRR(base: U64, is64: Bool, d: U64, n: U64, m: U64, shiftType: U64, amount: U64): U64 =
+  base | jitSf(is64) | ((shiftType & 3u64) << 22u64) | ((m & 31u64) << 16u64) |
+    ((amount & 63u64) << 10u64) | ((n & 31u64) << 5u64) | (d & 31u64)
+
+// ADD/SUB (immediate): base | sf | sh | imm12 | Rn | Rd
+inline fun jitEncAddSubImm(base: U64, is64: Bool, d: U64, n: U64, imm12: U64, shift12: Bool): U64 =
+  base | jitSf(is64) | (if (shift12) { 0x40_0000u64 } else { 0u64 }) |
+    ((imm12 & 0xFFFu64) << 10u64) | ((n & 31u64) << 5u64) | (d & 31u64)
+
+// MOVZ/MOVN/MOVK: base | sf | hw | imm16 | Rd
+inline fun jitEncMovWide(base: U64, is64: Bool, d: U64, imm16: U64, hw: U64): U64 =
+  base | jitSf(is64) | ((hw & 3u64) << 21u64) | ((imm16 & 0xFFFFu64) << 5u64) | (d & 31u64)
+
+// Data-processing (2 source): UDIV/SDIV/LSLV/LSRV/ASRV/RORV
+inline fun jitEncDp2(base: U64, is64: Bool, d: U64, n: U64, m: U64): U64 =
+  base | jitSf(is64) | ((m & 31u64) << 16u64) | ((n & 31u64) << 5u64) | (d & 31u64)
+
+// Data-processing (3 source): MADD/MSUB (MUL = MADD with Ra = ZR)
+inline fun jitEncDp3(base: U64, is64: Bool, d: U64, n: U64, m: U64, a: U64): U64 =
+  base | jitSf(is64) | ((m & 31u64) << 16u64) | ((a & 31u64) << 10u64) | ((n & 31u64) << 5u64) | (d & 31u64)
+
+inline fun jitEncVec2(base: U64, d: U64, n: U64): U64 = base | ((n & 31u64) << 5u64) | (d & 31u64)
+inline fun jitEncVec3(base: U64, d: U64, n: U64, m: U64): U64 =
+  base | ((m & 31u64) << 16u64) | ((n & 31u64) << 5u64) | (d & 31u64)
+inline fun jitEncVecLane(base: U64, d: U64, n: U64, lane: U64): U64 =
+  base | ((lane & 3u64) << 19u64) | ((n & 31u64) << 5u64) | (d & 31u64)
+
+// Data-processing (1 source): RBIT/CLZ
+inline fun jitEncDp1(base: U64, is64: Bool, d: U64, n: U64): U64 =
+  base | jitSf(is64) | ((n & 31u64) << 5u64) | (d & 31u64)
+
+// Bitfield SBFM/UBFM (N = sf)
+inline fun jitEncBitfield(base: U64, is64: Bool, d: U64, n: U64, immr: U64, imms: U64): U64 =
+  base | jitSf(is64) | (if (is64) { 0x40_0000u64 } else { 0u64 }) |
+    ((immr & 63u64) << 16u64) | ((imms & 63u64) << 10u64) | ((n & 31u64) << 5u64) | (d & 31u64)
+
+// EXTR (ROR #lsb when n == m)
+inline fun jitEncExtr(is64: Bool, d: U64, n: U64, m: U64, lsb: U64): U64 =
+  JO_EXTR | jitSf(is64) | (if (is64) { 0x40_0000u64 } else { 0u64 }) |
+    ((m & 31u64) << 16u64) | ((lsb & 63u64) << 10u64) | ((n & 31u64) << 5u64) | (d & 31u64)
+
+// CSEL/CSINC
+inline fun jitEncCsel(base: U64, is64: Bool, d: U64, n: U64, m: U64, cond: U64): U64 =
+  base | jitSf(is64) | ((m & 31u64) << 16u64) | ((cond & 15u64) << 12u64) | ((n & 31u64) << 5u64) | (d & 31u64)
+
+// CCMP/CCMN (immediate)
+inline fun jitEncCcmpImm(base: U64, is64: Bool, n: U64, imm5: U64, nzcv: U64, cond: U64): U64 =
+  base | jitSf(is64) | ((imm5 & 31u64) << 16u64) | ((cond & 15u64) << 12u64) | ((n & 31u64) << 5u64) | (nzcv & 15u64)
+
+// LDR/STR (unsigned scaled offset): imm12 is already divided by the access size
+inline fun jitEncLdStImm(base: U64, t: U64, n: U64, imm12: U64): U64 =
+  base | ((imm12 & 0xFFFu64) << 10u64) | ((n & 31u64) << 5u64) | (t & 31u64)
+
+// LDR*/STR* (register offset, 64-bit index register, LSL #0)
+inline fun jitEncLdStReg(base: U64, t: U64, n: U64, m: U64): U64 =
+  base | ((m & 31u64) << 16u64) | ((n & 31u64) << 5u64) | (t & 31u64)
+
+// STP/LDP (signed offset, scaled by 8)
+inline fun jitEncPair(base: U64, t1: U64, t2: U64, n: U64, imm7: U64): U64 =
+  base | ((imm7 & 0x7Fu64) << 15u64) | ((t2 & 31u64) << 10u64) | ((n & 31u64) << 5u64) | (t1 & 31u64)
+
+// Branch placeholders (immediate fields filled by jitPatchField once jitPatchFits holds)
+inline fun jitEncBcond(cond: U64): U64 = JO_BCOND | (cond & 15u64)
+inline fun jitEncCbz(nonZero: Bool, is64: Bool, t: U64): U64 =
+  (if (nonZero) { JO_CBNZ } else { JO_CBZ }) | jitSf(is64) | (t & 31u64)
+inline fun jitEncBr(n: U64): U64 = JO_BR | ((n & 31u64) << 5u64)
+inline fun jitEncBlr(n: U64): U64 = JO_BLR | ((n & 31u64) << 5u64)
+
+// ADR with a byte displacement in [-2^20, 2^20)
+inline fun jitEncAdr(d: U64, delta: U64): U64 =
+  JO_ADR | ((delta & 3u64) << 29u64) | (((delta >> 2u64) & 0x7FFFFu64) << 5u64) | (d & 31u64)
+
+// AdvSIMD scalar helpers (popcount): FMOV/CNT/ADDV on register v0
+inline fun jitEncSimd(base: U64, d: U64, n: U64): U64 = base | ((n & 31u64) << 5u64) | (d & 31u64)
+
+// Inverted condition (EQ<->NE, HS<->LO, ...)
+inline fun jitInvertCond(c: U64): U64 = (c & 15u64) ^ 1u64
+
+// Condition after swapping the operands of a comparison (a < b  <=>  b > a)
+inline fun jitSwapCond(c: U64): U64 =
+  if (c == JC_LT) { JC_GT } else if (c == JC_GT) { JC_LT }
+  else if (c == JC_LE) { JC_GE } else if (c == JC_GE) { JC_LE }
+  else if (c == JC_LO) { JC_HI } else if (c == JC_HI) { JC_LO }
+  else if (c == JC_LS) { JC_HS } else if (c == JC_HS) { JC_LS }
+  else { c }
+
+// Constant shift / rotate amounts (Wasm masks the count by the operand width).
+inline fun jitShiftAmt(c: U64, size: U64): U64 = c & (size -% 1u64)
+// LSL #sh == UBFM #((size - sh) mod size), #(size - 1 - sh)
+inline fun jitLslImmr(sh: U64, size: U64): U64 = (size -% sh) & (size -% 1u64)
+inline fun jitLslImms(sh: U64, size: U64): U64 = size -% 1u64 -% sh
+// ROTL #sh == ROR #((size - sh) mod size) == EXTR Rn, Rn, #lsb
+inline fun jitRotlLsb(sh: U64, size: U64): U64 = (size -% sh) & (size -% 1u64)
+
+// ADD/ADDS (extended register), used with UXTW for the br_table dispatch (64-bit add of a
+// zero-extended 32-bit index scaled by 2^imm3).
+inline fun jitEncAddExt(d: U64, n: U64, m: U64, option: U64, imm3: U64): U64 =
+  0x8B20_0000u64 | ((m & 31u64) << 16u64) | ((option & 7u64) << 13u64) | ((imm3 & 7u64) << 10u64) |
+    ((n & 31u64) << 5u64) | (d & 31u64)
+
+// The one or two W-form move-wide words materialising a 32-bit value: the first word, and the
+// second word or 0 when one word suffices (W forms zero the upper 32 bits).
+inline fun jitMovImm32First(d: U64, v: U64): U64 {
+  val lo = v & 0xFFFFu64
+  val hi = (v >> 16u64) & 0xFFFFu64
+  if (hi == 0u64) { jitEncMovWide(JO_MOVZ, false, d, lo, 0u64) }
+  else if (lo == 0u64) { jitEncMovWide(JO_MOVZ, false, d, hi, 1u64) }
+  else if (hi == 0xFFFFu64) { jitEncMovWide(JO_MOVN, false, d, lo ^ 0xFFFFu64, 0u64) }
+  else if (lo == 0xFFFFu64) { jitEncMovWide(JO_MOVN, false, d, hi ^ 0xFFFFu64, 1u64) }
+  else { jitEncMovWide(JO_MOVZ, false, d, lo, 0u64) }
+}
+
+inline fun jitMovImm32Second(d: U64, v: U64): U64 {
+  val lo = v & 0xFFFFu64
+  val hi = (v >> 16u64) & 0xFFFFu64
+  if (hi == 0u64 || lo == 0u64 || hi == 0xFFFFu64 || lo == 0xFFFFu64) { 0u64 }
+  else { jitEncMovWide(JO_MOVK, false, d, hi, 1u64) }
+}
+
+// ADD/SUB 12-bit immediate predicate (optionally shifted by 12)
+inline fun jitImm12Ok(v: U64): Bool =
+  v < 4096u64 || ((v & 0xFFFu64) == 0u64 && v < 0x100_0000u64)
+
+// imm12 field for a value accepted by jitImm12Ok (shifted form when v >= 4096).
+inline fun jitImmField(v: U64): U64 = if (v < 4096u64) { v } else { v >> 12u64 }
+
+// ---------------------------------------------------------------------------------------------
+// 4. PC-relative branch patching (CVE-2026-115893 defense: never truncate a displacement)
+// ---------------------------------------------------------------------------------------------
+
+// Branch class of a placeholder/patched word: 1 = B/BL (imm26), 2 = B.cond/CBZ/CBNZ (imm19),
+// 3 = TBZ/TBNZ (imm14), 0 = not a PC-relative branch.
+inline fun jitBranchClass(word: U64): U64 =
+  if ((word & 0x7C00_0000u64) == 0x1400_0000u64) { 1u64 }
+  else if ((word & 0xFF00_0010u64) == 0x5400_0000u64) { 2u64 }
+  else if ((word & 0x7E00_0000u64) == 0x3400_0000u64) { 2u64 }
+  else if ((word & 0x7E00_0000u64) == 0x3600_0000u64) { 3u64 }
+  else { 0u64 }
+
+// Number of signed displacement bits of a branch class.
+inline fun jitBranchBits(cls: U64): U64 =
+  if (cls == 1u64) { 26u64 } else if (cls == 2u64) { 19u64 } else if (cls == 3u64) { 14u64 } else { 0u64 }
+
+// True iff the word displacement `delta` (two's complement in U64) is representable in `bits`
+// signed bits: -2^(bits-1) <= delta < 2^(bits-1).
+inline fun jitDispFits(delta: U64, bits: U64): Bool =
+  if (bits == 0u64 || bits >= 64u64) { false } else {
+    val half = 1u64 << ((bits -% 1u64) & 63u64)
+    (delta +% half) < (half +% half)
+  }
+
+// Patching the displacement field of branch `word` with `delta` (in instruction words):
+// jitPatchFits says whether `word` is a PC-relative branch whose field holds `delta` exactly;
+// when it does not, the caller fails the compilation and leaves the word alone (never a
+// silent wrap). jitPatchField is the patched word (meaningful only when jitPatchFits holds).
+inline fun jitPatchFits(word: U64, delta: U64): Bool = jitDispFits(delta, jitBranchBits(jitBranchClass(word)))
+
+inline fun jitPatchField(word: U64, delta: U64): U64 {
+  val cls = jitBranchClass(word)
+  if (cls == 1u64) { (word & 0xFC00_0000u64) | (delta & 0x3FF_FFFFu64) }
+  else if (cls == 2u64) { (word & 0xFF00_001Fu64) | ((delta & 0x7_FFFFu64) << 5u64) }
+  else { (word & 0xFFF8_001Fu64) | ((delta & 0x3FFFu64) << 5u64) }
+}
+
+// Sign-extended displacement decoded from a patched branch word (used by the laws).
+inline fun jitBranchDisp(word: U64): U64 {
+  val cls = jitBranchClass(word)
+  if (cls == 1u64) {
+    val f = word & 0x3FF_FFFFu64
+    if ((f & 0x200_0000u64) != 0u64) { f | 0xFFFF_FFFF_FC00_0000u64 } else { f }
+  } else if (cls == 2u64) {
+    val f = (word >> 5u64) & 0x7_FFFFu64
+    if ((f & 0x4_0000u64) != 0u64) { f | 0xFFFF_FFFF_FFF8_0000u64 } else { f }
+  } else if (cls == 3u64) {
+    val f = (word >> 5u64) & 0x3FFFu64
+    if ((f & 0x2000u64) != 0u64) { f | 0xFFFF_FFFF_FFFF_C000u64 } else { f }
+  } else { 0u64 }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 4b. Bit-packed work records (CVE-2026-115889 defense: no silent bit-packing wraparound)
+// ---------------------------------------------------------------------------------------------
+
+// Patch record word: kind (JP_*) in bits 24..31, target (bytecode index / trap code) in 0..23.
+// jitPatchPackOk is the emitter's guard; anything outside it fails the function instead.
+inline fun jitPatchPackOk(kind: U64, target: U64): Bool = kind < 4u64 && target <= 0xFF_FFFFu64
+inline fun jitPatchPack(kind: U64, target: U64): U64 = (kind << 24u64) | target
+inline fun jitPatchKind(kt: U64): U64 = kt >> 24u64
+inline fun jitPatchTarget(kt: U64): U64 = kt & 0xFF_FFFFu64
+
+// Slow bounds-stub record word: effective-address register in bits 0..4, access width in 8..11.
+inline fun jitSlowPack(reg: U64, width: U64): U64 = (reg & 31u64) | (width << 8u64)
+inline fun jitSlowReg(info: U64): U64 = info & 31u64
+inline fun jitSlowWidth(info: U64): U64 = (info >> 8u64) & 15u64
+// The slow stub's exact limit adjustment: MEMLIM + (8 - width).
+inline fun jitSlowAddImm(width: U64): U64 = (8u64 -% width) & 7u64
+
+// ---------------------------------------------------------------------------------------------
+// 6. br_table clamp (CVE-2026-115893 defense) and division guards
+// ---------------------------------------------------------------------------------------------
+
+// `cmp sel, N; csel idx, sel, N, lo`: the jump-table index is always <= N (the default entry).
+inline fun jitBrTableIndex(sel: U32, n: U32): U32 = if (sel < n) { sel } else { n }

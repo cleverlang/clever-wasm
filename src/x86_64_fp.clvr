@@ -1,0 +1,263 @@
+package clever_wasm
+
+// Scalar SSE. Legacy mandatory prefixes precede REX, including MOVD/Q.
+// XMM0..2 cache the first three operands. Deeper expressions borrow XMM2.
+// XMM4..15 hold loop-weighted locals, saved around SysV and Wasm calls.
+private inline fun xScalar(wide: Bool): U64 = if (wide) { 0xF2u64 } else { 0xF3u64 }
+private inline fun xPacked(wide: Bool): U64 = if (wide) { 0x66u64 } else { 0u64 }
+inline fun xFpHome(h: U64): Bool = h >= 20u64 && h < 32u64
+
+fun xFpMem(code: &mut Slice<U8>, st: &mut JitState, load: Bool, wide: Bool, r: U64, idx: U64, disp: U64) {
+  val base = if (idx == XR_RSP) { XR_RSP } else { XR_MEMBASE }
+  xB(code, st, xScalar(wide))
+  xRex(code, st, false, r, idx, base, false)
+  xB(code, st, 0x0Fu64)
+  xB(code, st, if (load) { 0x10u64 } else { 0x11u64 })
+  xMemSib(code, st, r, base, idx, 0u64, disp)
+}
+
+private fun xFpBits(code: &mut Slice<U8>, st: &mut JitState, wide: Bool, d: U64, bits: U64) {
+  xMovImm(code, st, XR_S1, bits)
+  xSse(code, st, 0x66u64, 0x6Eu64, wide, d, XR_S1)
+}
+
+fun xFpRead(code: &mut Slice<U8>, st: &mut JitState, p: U64, wide: Bool, tmp: U64): U64 {
+  val k = st.vk[p & 255u64]
+  val v = st.vv[p & 255u64]
+  if (k == K_FREG32 || k == K_FREG64) { return v }
+  if (k == K_LOCAL) {
+    val h = xLocalHome(st, v)
+    if (xFpHome(h)) { return h & 15u64 }
+    if (h == LH_MEM.toU64()) {
+      xFpMem(code, st, true, wide, tmp, XR_RSP, xLocalSlot(st, v) *% 8u64)
+      return tmp
+    }
+  }
+  if (k == K_HOME && p >= XJIT_NCANON) {
+    xFpMem(code, st, true, wide, tmp, XR_RSP, xOpSlot(st, p) *% 8u64)
+  } else {
+    val r = xSrc(code, st, p, XR_S1)
+    xSse(code, st, 0x66u64, 0x6Eu64, wide, tmp, r)
+  }
+  tmp
+}
+
+fun xFpCopy(code: &mut Slice<U8>, st: &mut JitState, wide: Bool, d: U64, r: U64) {
+  if (d != r) { xSse(code, st, xScalar(wide), 0x10u64, false, d, r) }
+}
+
+fun xFpDest(code: &mut Slice<U8>, st: &mut JitState, p: U64): U64 {
+  if (p < 3u64) { return p }
+  if (st.vk[2] == K_FREG32 || st.vk[2] == K_FREG64) { xMaterialize(code, st, 2u64) }
+  2u64
+}
+
+fun xFpFinish(code: &mut Slice<U8>, st: &mut JitState, p: U64, wide: Bool, d: U64) {
+  if (p < 3u64) {
+    st.vk[p & 255u64] = if (wide) { K_FREG64 } else { K_FREG32 }
+    st.vv[p & 255u64] = d
+    st.depth = p +% 1u64
+  } else {
+    val r = xDst(st, p, JNOLOCAL)
+    xSse(code, st, 0x66u64, 0x7Eu64, wide, d, r)
+    xFinish(code, st, p, r, JNOLOCAL, false)
+  }
+}
+
+fun xFpSave(code: &mut Slice<U8>, st: &mut JitState, restore: Bool) {
+  for (k in 0u64 until 12u64) {
+    if (k >= st.fpCallCount) { break }
+    val x = st.fpCallLocal[k].toU64()
+    xFpMem(code, st, restore, st.localFp[x & 1023u64] == LF_F64, xLocalHome(st, x) & 15u64,
+           XR_RSP, xLocalSlot(st, x) *% 8u64)
+  }
+}
+
+private fun xFpCmp(code: &mut Slice<U8>, st: &mut JitState, wide: Bool, a: U64, b: U64) {
+  xSse(code, st, xPacked(wide), 0x2Eu64, false, a, b)
+}
+
+// Arithmetic, rounding and precision changes canonicalize NaNs like float_ops.
+// Bit-preserving operations (including copysign) deliberately bypass this path.
+private fun xFpCanon(code: &mut Slice<U8>, st: &mut JitState, wide: Bool, d: U64) {
+  xFpCmp(code, st, wide, d, d)
+  val ordered = xJccRel(code, st, 11u64)
+  xFpBits(code, st, wide, d, if (wide) { F64_CANON_NAN } else { F32_CANON_NAN.toU64() })
+  xPatchRel32(code, st, ordered, st.pos)
+}
+
+fun xFpCompare(code: &mut Slice<U8>, st: &mut JitState, op: U64) {
+  val wide = op >= 0x61u64
+  val k = op -% (if (wide) { 0x61u64 } else { 0x5Bu64 })
+  val p = st.depth -% 2u64
+  val tmp = xFpDest(code, st, p)
+  val a = xFpRead(code, st, p, wide, tmp)
+  val b = xFpRead(code, st, p +% 1u64, wide, 3u64)
+  val d = xDst(st, p, JNOLOCAL)
+  if (k == 2u64 || k == 4u64) { xFpCmp(code, st, wide, b, a) }
+  else { xFpCmp(code, st, wide, a, b) }
+  if (k < 2u64) {
+    // SETcc and MOVZX preserve flags for the second test.
+    xSetccZext(code, st, if (k == 0u64) { XC_E } else { XC_NE }, d)
+    xSetccZext(code, st, if (k == 0u64) { 11u64 } else { 10u64 }, XR_S1)
+    xAluRR(code, st, false, if (k == 0u64) { 0x21u64 } else { 0x09u64 }, d, XR_S1)
+  } else {
+    xSetccZext(code, st, if (k < 4u64) { XC_A } else { XC_AE }, d)
+  }
+  xFinish(code, st, p, d, JNOLOCAL, false)
+}
+
+fun xFpMath(code: &mut Slice<U8>, st: &mut JitState, op: U64) {
+  val wide = op >= 0x99u64
+  val k = op -% (if (wide) { 0x99u64 } else { 0x8Bu64 })
+  val p = st.depth -% (if (k < 7u64) { 1u64 } else { 2u64 })
+  val d = xFpDest(code, st, p)
+  val a = xFpRead(code, st, p, wide, d)
+  val sign = if (wide) { 0x8000_0000_0000_0000u64 } else { 0x8000_0000u64 }
+  val packed = xPacked(wide)
+  val scalar = xScalar(wide)
+  if (k < 2u64) {
+    xFpCopy(code, st, wide, d, a)
+    xFpBits(code, st, wide, 3u64, if (k == 0u64) { sign -% 1u64 } else { sign })
+    xSse(code, st, packed, if (k == 0u64) { 0x54u64 } else { 0x57u64 }, false, d, 3u64)
+  } else if (k <= 5u64) {
+    xSse(code, st, 0x66u64, if (wide) { 0x3A0Bu64 } else { 0x3A0Au64 }, false, d, a)
+    xB(code, st, if (k == 2u64) { 10u64 } else if (k == 3u64) { 9u64 } else if (k == 4u64) { 11u64 } else { 8u64 })
+  } else if (k == 6u64) {
+    xSse(code, st, scalar, 0x51u64, false, d, a)
+  } else {
+    xFpCopy(code, st, wide, d, a)
+    if (k == 13u64) {
+      // ((a xor b) & magnitudeMask) xor b. Keep b intact even for aliased locals.
+      if (p >= 2u64 && (st.vk[1] == K_FREG32 || st.vk[1] == K_FREG64)) { xMaterialize(code, st, 1u64) }
+      val b = xFpRead(code, st, p +% 1u64, wide, if (p == 1u64) { 2u64 } else { 1u64 })
+      xSse(code, st, packed, 0x57u64, false, d, b)
+      xFpBits(code, st, wide, 3u64, sign -% 1u64)
+      xSse(code, st, packed, 0x54u64, false, d, 3u64)
+      xSse(code, st, packed, 0x57u64, false, d, b)
+    } else {
+      val b = xFpRead(code, st, p +% 1u64, wide, 3u64)
+      if (k <= 10u64) {
+        val inst = if (k == 7u64) { 0x58u64 } else if (k == 8u64) { 0x5Cu64 }
+                   else if (k == 9u64) { 0x59u64 } else { 0x5Eu64 }
+        xSse(code, st, scalar, inst, false, d, b)
+      } else {
+        // Equal numbers are bit-identical except for zero. OR selects -0
+        // for min, AND selects +0 for max. Unordered always yields canonical NaN.
+        xFpCmp(code, st, wide, d, b)
+        val nan = xJccRel(code, st, 10u64)
+        val unequal = xJccRel(code, st, XC_NE)
+        xSse(code, st, packed, if (k == 11u64) { 0x56u64 } else { 0x54u64 }, false, d, b)
+        xPatchRel32(code, st, unequal, st.pos)
+        val keep = xJccRel(code, st, if (k == 11u64) { XC_BE } else { XC_AE })
+        xFpCopy(code, st, wide, d, b)
+        val done = xJmpRel(code, st)
+        xPatchRel32(code, st, nan, st.pos)
+        xFpBits(code, st, wide, d, if (wide) { F64_CANON_NAN } else { F32_CANON_NAN.toU64() })
+        xPatchRel32(code, st, keep, st.pos)
+        xPatchRel32(code, st, done, st.pos)
+      }
+    }
+  }
+  if (k >= 2u64 && k <= 10u64) { xFpCanon(code, st, wide, d) }
+  xFpFinish(code, st, p, wide, d)
+}
+
+fun xFpTrunc(code: &mut Slice<U8>, work: &mut Slice<U32>, st: &mut JitState, op: U64) {
+  val sat = op >= 0xF5u64
+  val k = if (sat) { op -% 0xF5u64 } else if (op <= 0xABu64) { op -% 0xA8u64 } else { op -% 0xAEu64 +% 4u64 }
+  val big = k >= 4u64
+  val wide = (k & 2u64) != 0u64
+  val unsigned = (k & 1u64) != 0u64
+  val p = st.depth -% 1u64
+  val tmp = xFpDest(code, st, p)
+  val a = xFpRead(code, st, p, wide, tmp)
+  val d = xDst(st, p, JNOLOCAL)
+  // Only f64 -> i32 signed has representable values between MIN-1 and MIN.
+  val exponent = (if (wide) { 1023u64 } else { 127u64 }) +% (if (big) { 63u64 } else { 31u64 })
+  val shift = if (wide) { 52u64 } else { 23u64 }
+  val pow = exponent << shift
+  val hi = if (unsigned) { (exponent +% 1u64) << shift } else { pow }
+  val lo = if (unsigned) { if (wide) { 0xBFF0_0000_0000_0000u64 } else { 0xBF80_0000u64 } }
+           else if (k == 2u64) { 0xC1E0_0000_0020_0000u64 }
+           else { pow | (if (wide) { 0x8000_0000_0000_0000u64 } else { 0x8000_0000u64 }) }
+  val below = if (unsigned || k == 2u64) { XC_BE } else { XC_B }
+  var nan = 0u64
+  var low = 0u64
+  var high = 0u64
+  xFpBits(code, st, wide, 3u64, lo)
+  xFpCmp(code, st, wide, a, 3u64)
+  if (sat) {
+    xMovImmNoFlags(code, st, d, 0u64)
+    nan = xJccRel(code, st, 10u64)
+    if (!unsigned) { xMovImmNoFlags(code, st, d, if (big) { 0x8000_0000_0000_0000u64 } else { 0x8000_0000u64 }) }
+    low = xJccRel(code, st, below)
+  } else { xTrapJcc(code, work, st, below, 3u64) }
+  xFpBits(code, st, wide, 3u64, hi)
+  xFpCmp(code, st, wide, a, 3u64)
+  if (sat) {
+    val mask = if (big) { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0xFFFF_FFFFu64 }
+    xMovImmNoFlags(code, st, d, if (unsigned) { mask } else { mask >> 1u64 })
+    high = xJccRel(code, st, XC_AE)
+  } else { xTrapJcc(code, work, st, XC_AE, 3u64) }
+  if (big && unsigned) {
+    // Subtraction is exact in [2^63, 2^64). Restore bit 63 after CVTT.
+    xFpBits(code, st, wide, 3u64, pow)
+    xFpCmp(code, st, wide, a, 3u64)
+    val small = xJccRel(code, st, XC_B)
+    xFpCopy(code, st, wide, 2u64, a)
+    xSse(code, st, xScalar(wide), 0x5Cu64, false, 2u64, 3u64)
+    xSse(code, st, xScalar(wide), 0x2Cu64, true, d, 2u64)
+    xMovImm(code, st, XR_S1, 0x8000_0000_0000_0000u64)
+    xAluRR(code, st, true, 0x09u64, d, XR_S1)
+    val done = xJmpRel(code, st)
+    xPatchRel32(code, st, small, st.pos)
+    xSse(code, st, xScalar(wide), 0x2Cu64, true, d, a)
+    xPatchRel32(code, st, done, st.pos)
+  } else {
+    xSse(code, st, xScalar(wide), 0x2Cu64, big || unsigned, d, a)
+  }
+  if (sat) {
+    xPatchRel32(code, st, nan, st.pos)
+    xPatchRel32(code, st, low, st.pos)
+    xPatchRel32(code, st, high, st.pos)
+  }
+  xFinish(code, st, p, d, JNOLOCAL, false)
+}
+
+fun xFpConvert(code: &mut Slice<U8>, st: &mut JitState, op: U64) {
+  val p = st.depth -% 1u64
+  val wide = op >= 0xB7u64
+  val d = xFpDest(code, st, p)
+  if (op == 0xB6u64 || op == 0xBBu64) {
+    val r = xFpRead(code, st, p, !wide, d)
+    xSse(code, st, xScalar(!wide), 0x5Au64, false, d, r)
+    xFpCanon(code, st, wide, d)
+  } else {
+    val k = op -% (if (wide) { 0xB7u64 } else { 0xB2u64 })
+    val r = xSrc(code, st, p, XR_S0)
+    if (k == 3u64) {
+      // For high unsigned inputs halve with a sticky low bit, round once,
+      // then multiply by two exactly. Never convert via a wider FP format.
+      xTestRR(code, st, true, r, r)
+      val small = xJccRel(code, st, 9u64)
+      xMov64(code, st, XR_S0, r)
+      xMov32(code, st, XR_S1, r)
+      xAluRI(code, st, false, 4u64, XR_S1, 1u64)
+      xShiftImm(code, st, true, 5u64, XR_S0, 1u64)
+      xAluRR(code, st, true, 0x09u64, XR_S0, XR_S1)
+      xSse(code, st, xScalar(wide), 0x2Au64, true, d, XR_S0)
+      xSse(code, st, xScalar(wide), 0x58u64, false, d, d)
+      val done = xJmpRel(code, st)
+      xPatchRel32(code, st, small, st.pos)
+      xSse(code, st, xScalar(wide), 0x2Au64, true, d, r)
+      xPatchRel32(code, st, done, st.pos)
+    } else if (k == 1u64) {
+      xMov32(code, st, XR_S0, r)
+      xSse(code, st, xScalar(wide), 0x2Au64, true, d, XR_S0)
+    } else {
+      xSse(code, st, xScalar(wide), 0x2Au64, k == 2u64, d, r)
+    }
+  }
+  xFpFinish(code, st, p, wide, d)
+}

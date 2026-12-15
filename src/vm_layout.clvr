@@ -1,0 +1,335 @@
+package clever_wasm
+
+// Deterministic Fuel-Metered WebAssembly 2.0 Compiled-Bytecode Interpreter.
+// Zero `unsafe`, zero heap allocation, 100% `@noabort(strict)`.
+//
+// Architecture:
+//   1. `vmLoad` first runs `validateModule` (untrusted Wasm NEVER executes unless valid!),
+//      then compiles each function body into compact 2-word flat bytecode inside the caller's
+//      `vmBuf: &mut Slice<U64>` workspace with pre-resolved branch/if/else/br_table targets,
+//      canonicalized function type IDs for `call_indirect`, initialized globals, table entries,
+//      and active data segments in caller's `mem: &mut Slice<U8>`.
+//   2. `vmCall` executes the compiled bytecode with strict instruction fuel metering,
+//      checked call/value stack bounds, overflow-free memory bounds checks, and zero-UB
+//      arithmetic (`src/ops.clvr`), returning structured trap codes instead of crashing host.
+
+// ---- Workspace Layout Constants (in U64 words of `vmBuf`) ----
+const VM_MAGIC: U64         = 0x5741534D_434C5631u64
+const VM_MIN_WORDS: U64     = 43040u64
+
+// Header slots (0..31)
+const HDR_MAGIC: U64         = 0u64
+const HDR_NUM_TYPES: U64     = 1u64
+const HDR_NUM_FUNCS: U64     = 2u64
+const HDR_NUM_GLOBALS: U64   = 3u64
+const HDR_NUM_EXPORTS: U64   = 4u64
+const HDR_MEM_PAGES: U64     = 5u64
+const HDR_MEM_MAX_PAGES: U64 = 6u64
+const HDR_HAS_MEM: U64       = 7u64
+const HDR_TABLE_LEN: U64     = 8u64
+const HDR_START_FUNC: U64    = 9u64
+const HDR_CODE_LEN: U64      = 10u64
+const HDR_BRTAB_LEN: U64     = 11u64
+const HDR_FUEL_REM: U64      = 12u64
+const HDR_LAST_NRES: U64     = 13u64
+const HDR_MEM_HAS_MAX: U64   = 14u64
+const HDR_NUM_IMPORTED_FUNCS: U64 = 15u64
+// A suspended interpreter call. Function ordinal + 1, or zero when inactive.
+const HDR_HOST_FUNC: U64 = 16u64
+const HDR_HOST_BASE: U64 = 17u64
+const HDR_HOST_PC: U64 = 18u64
+const HDR_HOST_END: U64 = 19u64
+const HDR_HOST_FP: U64 = 20u64
+const HDR_HOST_CSP: U64 = 21u64
+const HDR_HOST_ROOT: U64 = 22u64
+const HDR_HOST_NRES: U64 = 23u64
+
+// Keep globals and the register-indexed table and function bases within ARM64 LDR imm12.
+const OFF_GLOBALS: U64       = 32u64     // 512 globals
+const OFF_TABLE: U64         = 544u64    // 2048 funcrefs
+const OFF_FUNCS: U64         = 2592u64   // 2048 two-word descriptors
+const OFF_TYPES: U64         = 6688u64   // 512 canonical IDs with i32 parameter masks
+const OFF_EXPORTS: U64       = 7200u64   // 512 two-word exports
+const OFF_VSTACK: U64        = 8224u64
+const OFF_CSTACK: U64        = 24608u64  // 1024 two-word frames
+const OFF_BRTAB: U64         = 26656u64
+const OFF_CODE: U64          = 43040u64  // 2 words per instruction to vmBuf.len
+
+const VM_TABLE_CAP: U32      = 2048u32
+const VM_VSTACK_CAP: U32     = 16384u32
+const VM_CSTACK_CAP: U32     = 1024u32
+const VM_BRTAB_CAP: U32      = 16384u32
+const VM_NULL_REF: U64       = 0xFFFF_FFFF_FFFF_FFFFu64
+const VM_NO_START: U64       = 0xFFFF_FFFFu64
+const MAX_FIXUPS: U32        = 16384u32
+
+// Internal synthesized VM opcodes (distinct from Wasm 0x00..0xCF)
+const OP_JMP: U8             = 0xF0u8   // unconditional jump to w1 (else -> end)
+const OP_IF_JZ: U8           = 0xF1u8   // pop i32; if == 0 jump to w1
+const OP_MEM_COPY: U8        = 0xF2u8
+const OP_MEM_FILL: U8        = 0xF3u8
+const OP_FUNC_END: U8        = 0xF4u8   // implicit function return at end of body
+const OP_TRUNC_SAT_F32_S: U8 = 0xF5u8   // 0xFC 0
+const OP_TRUNC_SAT_F32_U: U8 = 0xF6u8   // 0xFC 1
+const OP_TRUNC_SAT_F64_S: U8 = 0xF7u8   // 0xFC 2
+const OP_TRUNC_SAT_F64_U: U8 = 0xF8u8   // 0xFC 3
+const OP_TRUNC_SAT_I64_F32_S: U8 = 0xF9u8 // 0xFC 4
+const OP_TRUNC_SAT_I64_F32_U: U8 = 0xFAu8 // 0xFC 5
+const OP_TRUNC_SAT_I64_F64_S: U8 = 0xFBu8 // 0xFC 6
+const OP_TRUNC_SAT_I64_F64_U: U8 = 0xFCu8 // 0xFC 7
+
+@noabort(strict)
+fun readLe32Buf(buf: &Slice<U8>, p: U64): U64 {
+  val b0 = if (p < buf.len) { buf[p].toU64() } else { 0u64 }
+  val b1 = if (p +% 1u64 < buf.len) { buf[p +% 1u64].toU64() } else { 0u64 }
+  val b2 = if (p +% 2u64 < buf.len) { buf[p +% 2u64].toU64() } else { 0u64 }
+  val b3 = if (p +% 3u64 < buf.len) { buf[p +% 3u64].toU64() } else { 0u64 }
+  b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64)
+}
+
+@noabort(strict)
+fun readLe64Buf(buf: &Slice<U8>, p: U64): U64 =
+  readLe32Buf(buf, p) | (readLe32Buf(buf, p +% 4u64) << 32u64)
+
+// Metadata grows down from the end of the workspace, bytecode grows up.
+// Each segment descriptor holds a payload word offset and a live length.
+const HDR_TABLE_META: U64 = 24u64
+const HDR_ELEMS: U64 = 25u64
+const HDR_DATA: U64 = 26u64
+const OP_CALL_TABLE: U8 = 0xE0u8
+const OP_BULK: U8 = 0xE1u8
+const OP_REF_LOCALS: U8 = 0xE2u8
+
+// Pack/unpack instruction word 0: op (8b) | aux1 (16b) | aux2 (16b) | aux3 (24b)
+@noabort(strict)
+fun packInsn0(op: U8, aux1: U32, aux2: U32, aux3: U32): U64 =
+  op.toU64() | ((aux1.toU64() & 0xFFFFu64) << 8u64) | ((aux2.toU64() & 0xFFFFu64) << 24u64) | ((aux3.toU64() & 0xFF_FFFFu64) << 40u64)
+
+@noabort(strict)
+fun insnOp(w0: U64): U8 = (w0 & 0xFFu64).truncU8()
+@noabort(strict)
+fun insnAux1(w0: U64): U32 = ((w0 >> 8u64) & 0xFFFFu64).truncU32()
+@noabort(strict)
+fun insnAux2(w0: U64): U32 = ((w0 >> 24u64) & 0xFFFFu64).truncU32()
+@noabort(strict)
+fun insnAux3(w0: U64): U32 = ((w0 >> 40u64) & 0xFF_FFFFu64).truncU32()
+
+// Pack/unpack br_table entry: targetPc (32b) | arity (16b) | targetHeight (16b)
+@noabort(strict)
+fun packBrEntry(targetPc: U32, arity: U32, targetHeight: U32): U64 =
+  targetPc.toU64() | ((arity.toU64() & 0xFFFFu64) << 32u64) | ((targetHeight.toU64() & 0xFFFFu64) << 48u64)
+
+// Safe vmBuf word read/write helpers
+@noabort(strict)
+fun vmGet(vmBuf: &Slice<U64>, idx: U64): U64 =
+  if (idx < vmBuf.len) { vmBuf[idx] } else { 0u64 }
+
+@noabort(strict)
+fun vmSet(vmBuf: &mut Slice<U64>, idx: U64, v: U64) {
+  if (idx < vmBuf.len) { vmBuf[idx] = v }
+}
+
+// Compile-time state used while lowering a validated module into `vmBuf`.
+data CompileState(
+  // Type signatures (same compact pool as validator)
+  val typeParamOff: Array<U16, 512>,
+  val typeParamLen: Array<U16, 512>,
+  val typeResOff: Array<U16, 512>,
+  val typeResLen: Array<U16, 512>,
+  val typeCanon: Array<U16, 512>,
+  val sigPool: Array<U8, 8192>,
+  val numTypes: U32,
+  val sigUsed: U32,
+
+  // Functions
+  val funcTypeIdx: Array<U16, 2048>,
+  val numFuncs: U32,
+
+  // Compilation cursors
+  val codeLen: U32,
+  val codeCap: U32,
+  val brTabLen: U32,
+
+  // Per-function control frames for target resolution
+  val cKind: Array<U8, 1024>,
+  val cHeight: Array<U16, 1024>,       // operand stack height relative to fp
+  val cLabelArity: Array<U16, 1024>,
+  val cParamCnt: Array<U16, 1024>,
+  val cResCnt: Array<U16, 1024>,
+  val cStartPc: Array<U32, 1024>,      // loop start pc or if_jz pc
+  val cElseJmpPc: Array<U32, 1024>,    // else jump pc
+  val cUnreach: Array<U8, 1024>,
+  val cSp: U32,
+  val curStackH: U32,                 // current operand stack height relative to fp
+
+  // Forward branch fixups
+  val fixSlot: Array<U32, 16384>,
+  val fixFrame: Array<U16, 16384>,
+  val fixKind: Array<U8, 16384>,       // 0 = insn w1, 1 = brTab low 32b
+  val numFixups: U32
+)
+
+@noabort(strict)
+fun initCompileState(codeCap: U32): CompileState = CompileState(
+  [0u16; 512], [0u16; 512], [0u16; 512], [0u16; 512], [0u16; 512],
+  [0u8; 8192], 0u32, 0u32,
+  [0u16; 2048], 0u32,
+  0u32, codeCap, 0u32,
+  [0u8; 1024], [0u16; 1024], [0u16; 1024], [0u16; 1024], [0u16; 1024],
+  [0u32; 1024], [0u32; 1024], [0u8; 1024], 0u32, 0u32,
+  [0u32; 16384], [0u16; 16384], [0u8; 16384], 0u32
+)
+
+@noabort(strict)
+fun typesEqual(cs: &CompileState, a: U32, b: U32): Bool {
+  val ia = a.toU64(); val ib = b.toU64()
+  if (ia >= 512u64 || ib >= 512u64) { return false }
+  val pa = cs.typeParamLen[ia & 511u64]; val pb = cs.typeParamLen[ib & 511u64]
+  val ra = cs.typeResLen[ia & 511u64]; val rb = cs.typeResLen[ib & 511u64]
+  if (pa != pb || ra != rb) { return false }
+  val pOffA = cs.typeParamOff[ia & 511u64].toU32(); val pOffB = cs.typeParamOff[ib & 511u64].toU32()
+  var k = 0u32
+  val nP = pa.toU32()
+  while (k < nP) decreases (nP - k) {
+    val xa = (pOffA +% k).toU64(); val xb = (pOffB +% k).toU64()
+    if (xa >= 8192u64 || xb >= 8192u64) { return false }
+    if (cs.sigPool[xa & 8191u64] != cs.sigPool[xb & 8191u64]) { return false }
+    k = k +% 1u32
+  }
+  val rOffA = cs.typeResOff[ia & 511u64].toU32(); val rOffB = cs.typeResOff[ib & 511u64].toU32()
+  var r = 0u32
+  val nR = ra.toU32()
+  while (r < nR) decreases (nR - r) {
+    val xa = (rOffA +% r).toU64(); val xb = (rOffB +% r).toU64()
+    if (xa >= 8192u64 || xb >= 8192u64) { return false }
+    if (cs.sigPool[xa & 8191u64] != cs.sigPool[xb & 8191u64]) { return false }
+    r = r +% 1u32
+  }
+  true
+}
+
+@noabort(strict)
+fun emitInsn(cs: &mut CompileState, vmBuf: &mut Slice<U64>, w0: U64, w1: U64): (U32, U32) {
+  if (cs.codeLen >= cs.codeCap) { return (0u32, ERR_WORKSPACE_TOO_SMALL) }
+  val pc = cs.codeLen
+  val base = OFF_CODE +% (pc.toU64() *% 2u64)
+  if (base +% 1u64 >= vmBuf.len) { return (0u32, ERR_WORKSPACE_TOO_SMALL) }
+  vmBuf[base] = w0
+  vmBuf[base +% 1u64] = w1
+  cs.codeLen = pc +% 1u32
+  (pc, WASM_OK)
+}
+
+@noabort(strict)
+fun patchInsnW1(vmBuf: &mut Slice<U64>, pc: U32, w1: U64) {
+  val idx = OFF_CODE +% (pc.toU64() *% 2u64) +% 1u64
+  if (idx < vmBuf.len) { vmBuf[idx] = w1 }
+}
+
+@noabort(strict)
+fun addFixup(cs: &mut CompileState, slot: U32, frameIdx: U32, kind: U8): U32 {
+  if (cs.numFixups >= MAX_FIXUPS) { return ERR_CAPACITY_EXCEEDED }
+  val fi = cs.numFixups.toU64()
+  cs.fixSlot[fi & 16383u64] = slot
+  cs.fixFrame[fi & 16383u64] = (frameIdx & 0xFFFFu32).truncU16()
+  cs.fixKind[fi & 16383u64] = kind
+  cs.numFixups = cs.numFixups +% 1u32
+  WASM_OK
+}
+
+@noabort(strict)
+fun resolveFixups(cs: &mut CompileState, vmBuf: &mut Slice<U64>, frameIdx: U32, targetPc: U32) {
+  val f16 = (frameIdx & 0xFFFFu32).truncU16()
+  val nFix = cs.numFixups
+  var i = 0u32
+  while (i < nFix) decreases (nFix - i) {
+    val ii = i.toU64()
+    if (ii < 16384u64 && cs.fixFrame[ii & 16383u64] == f16) {
+      val slot = cs.fixSlot[ii & 16383u64]
+      if (cs.fixKind[ii & 16383u64] == 0u8) {
+        patchInsnW1(vmBuf, slot, targetPc.toU64())
+      } else {
+        val bIdx = OFF_BRTAB +% slot.toU64()
+        if (bIdx < vmBuf.len) {
+          val old = vmBuf[bIdx]
+          vmBuf[bIdx] = (old & 0xFFFF_FFFF_0000_0000u64) | targetPc.toU64()
+        }
+      }
+      // Mark resolved
+      cs.fixFrame[ii & 16383u64] = 0xFFFFu16
+    }
+    i = i +% 1u32
+  }
+}
+
+// Evaluate a validated constant expression.
+@noabort(strict)
+fun evalConstExpr(buf: &Slice<U8>, pos: U64, end: U64, vmBuf: &Slice<U64>): (U64, U64, U32) {
+  var values: Array<U64, 1024> = [0u64; 1024]
+  var depth = 0u64
+  var p = pos
+  while (p < end && p < buf.len) decreases (end - p) {
+    val prev = p
+    val op = buf[p]
+    p = p +% 1u64
+    if (op == 0x0Bu8) {
+      if (depth != 1u64) { return (0u64, pos, ERR_BAD_CONST_EXPR) }
+      return (values[0], p, WASM_OK)
+    }
+    val narrow = op >= 0x6Au8 && op <= 0x6Cu8
+    if (narrow || (op >= 0x7Cu8 && op <= 0x7Eu8)) {
+      if (depth < 2u64) { return (0u64, pos, ERR_BAD_CONST_EXPR) }
+      depth = depth -% 1u64
+      val a = values[(depth -% 1u64) & 1023u64]
+      val b = values[depth & 1023u64]
+      val result = if (op == 0x6Au8 || op == 0x7Cu8) { a +% b }
+                   else if (op == 0x6Bu8 || op == 0x7Du8) { a -% b } else { a *% b }
+      values[(depth -% 1u64) & 1023u64] = if (narrow) { result & 0xFFFF_FFFFu64 } else { result }
+    } else {
+      var v = 0u64
+      if (op == 0x41u8) {
+        val (bits, p1, ok) = decodeI32Bits(buf, p, end)
+        if (!ok) { return (0u64, pos, ERR_BAD_LEB128) }
+        v = bits.toU64(); p = p1
+      } else if (op == 0x42u8) {
+        val (bits, p1, ok) = decodeI64Bits(buf, p, end)
+        if (!ok) { return (0u64, pos, ERR_BAD_LEB128) }
+        v = bits; p = p1
+      } else if (op == 0x43u8) {
+        if (p +% 4u64 > end) { return (0u64, pos, ERR_TRUNCATED) }
+        v = readLe32Buf(buf, p); p = p +% 4u64
+      } else if (op == 0x44u8) {
+        if (p +% 8u64 > end) { return (0u64, pos, ERR_TRUNCATED) }
+        v = readLe64Buf(buf, p); p = p +% 8u64
+      } else if (op == 0xD0u8) {
+        if (p >= end) { return (0u64, pos, ERR_TRUNCATED) }
+        v = VM_NULL_REF; p = p +% 1u64
+      } else if (op == 0xD2u8) {
+        val (fIdx, p1, ok) = decodeU32(buf, p, end)
+        if (!ok) { return (0u64, pos, ERR_BAD_LEB128) }
+        v = fIdx.toU64(); p = p1
+      } else if (op == 0x23u8) {
+        val (gIdx, p1, ok) = decodeU32(buf, p, end)
+        if (!ok) { return (0u64, pos, ERR_BAD_LEB128) }
+        v = vmGet(vmBuf, OFF_GLOBALS +% gIdx.toU64()); p = p1
+      } else {
+        return (0u64, pos, ERR_BAD_CONST_EXPR)
+      }
+      if (depth >= 1024u64) { return (0u64, pos, ERR_CAPACITY_EXCEEDED) }
+      values[depth & 1023u64] = v
+      depth = depth +% 1u64
+    }
+    if (p <= prev) { return (0u64, pos, ERR_BAD_CONST_EXPR) }
+  }
+  (0u64, pos, ERR_TRUNCATED)
+}
+
+@noabort(strict)
+fun adjStack(cs: &mut CompileState, pops: U32, pushes: U32) {
+  if (cs.cSp > 0u32) {
+    val top = (cs.cSp -% 1u32).toU64()
+    if (top < 1024u64 && cs.cUnreach[top & 1023u64] != 0u8) { return }
+  }
+  val afterPop = if (cs.curStackH >= pops) { cs.curStackH -% pops } else { 0u32 }
+  cs.curStackH = afterPop +% pushes
+}

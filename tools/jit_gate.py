@@ -20,7 +20,16 @@ import time
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 GATE = os.path.join(ROOT, "out", "gate")
-JIT_SOURCES = ["src/jit_arm64.clvr", "src/jit_cfg.clvr", "src/jit_api.clvr"]
+ARM64_SOURCES = [
+    "src/arm64_enc.clvr",
+    "src/arm64_state.clvr",
+    "src/arm64_alu.clvr",
+    "src/arm64_mem.clvr",
+    "src/arm64_fp.clvr",
+    "src/arm64_inline_call.clvr",
+    "src/arm64_fn.clvr",
+]
+JIT_SOURCES = ARM64_SOURCES + ["src/jit_cfg.clvr", "src/jit_api.clvr"]
 TRAP_NAMES = {0: "ok", 1: "unreachable", 2: "integer divide by zero", 3: "integer overflow (INT_MIN / -1)",
               4: "out-of-bounds memory access", 5: "out of fuel", 6: "call stack exhausted",
               7: "value stack exhausted", 8: "call_indirect: index out of table", 9: "call_indirect: null entry",
@@ -135,7 +144,7 @@ def safety():
     for k, e in by_file.items():
         if e["remaining_checks"]:
             problems.append(f"{k}: {e['remaining_checks']} remaining checks")
-    for f in ("src/jit_arm64.clvr", "src/jit_cfg.clvr", "src/jit_api.clvr"):
+    for f in JIT_SOURCES:
         if f not in by_file:
             problems.append(f"{f}: no function in the compiled program (attribution failed)")
     ts = res["trust_rows"].get("checked/trap sites", "")
@@ -232,9 +241,10 @@ def receipts():
     w("")
     w("| Gate | Result |")
     w("|---|---|")
-    jit_rows = [S["trust_by_file"][f] for f in JIT_SOURCES]
+    traps = {f: S["trust_by_file"][f]["remaining_checks"] for f in JIT_SOURCES}
+    arm64_traps = sum(traps[f] for f in ARM64_SOURCES)
     w(f"| `clever c src/jit_api.clvr --require-noabort` (JIT TU) and `src/api.clvr` (interpreter TU) | **pass** (both built in this run) |")
-    w(f"| Trap sites in `jit_arm64` / `jit_cfg` / `jit_api` | **{jit_rows[0]['remaining_checks']} / {jit_rows[1]['remaining_checks']} / {jit_rows[2]['remaining_checks']}** (`clever checks`: {S['checks_total_line']}) |")
+    w(f"| Trap sites in `arm64_*` / `jit_cfg` / `jit_api` | **{arm64_traps} / {traps['src/jit_cfg.clvr']} / {traps['src/jit_api.clvr']}** (`clever checks`: {S['checks_total_line']}) |")
     w(f"| `unsafe` in the JIT sources | **{sum(S['sources'][f]['unsafe'] for f in JIT_SOURCES)}** (comments stripped; all of `src/`: {sum(v['unsafe'] for v in S['sources'].values())}) |")
     w(f"| Heap allocation | **0** heap constructs in the JIT sources; generated C: {sum(g['malloc'] + g['calloc'] + g['realloc'] + g['free'] for g in S['generated_c'].values())} allocator calls, {sum(g['__builtin_trap'] + g['abort'] + g['exit'] for g in S['generated_c'].values())} trap/abort/exit calls |")
     w(f"| `@noabort(strict)` exports | **{sum(e['noabort_strict'] for e in S['exports'])}/{len(S['exports'])}** |")
