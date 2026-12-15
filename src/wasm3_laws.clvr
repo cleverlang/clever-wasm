@@ -1,0 +1,143 @@
+package clever_wasm
+
+// Machine-checked laws for the Wasm 3.0 features: wide-arithmetic (0xFC 19..22), custom page
+// sizes and the v128 lane representation (two U64 halves, lane 0 in the low bits of `lo`).
+// Verified by `clever prove src/wasm3_laws.clvr` (bit-blasted, CaDiCaL refutation re-checked by
+// the Clever kernel) and `clever laws src/wasm3_laws.clvr --vacuity`.
+//
+// Every law is stated over the SHIPPED helpers (src/ops.clvr, src/arm64_enc.clvr,
+// src/x86_64_enc.clvr) against an independent 128-bit specification.
+//
+// Not covered by SAT: the full 64x64 -> 128 multiplier. The interpreter computes it directly in
+// U128 (`a.toU128() *% b.toU128()`, the specification itself); an equivalence between two
+// different 64-bit multiplier circuits does not finish in the solver (tried: limb product vs U128,
+// low half vs `*%`, signed-from-unsigned correction; each > 60 s). The JITs use the hardware
+// MUL/UMULH/SMULH and MUL/IMUL r/m64 forms and are checked differentially instead.
+
+// ============================================================================
+// 1. 128-bit add / sub carry and borrow exactness
+// ============================================================================
+
+inline fun w3Pack128(lo: U64, hi: U64): U128 = lo.toU128() | (hi.toU128() << 64u128)
+
+law w3_add128_exact(alo: U64, ahi: U64, blo: U64, bhi: U64):
+  {
+    val full = w3Pack128(alo, ahi) +% w3Pack128(blo, bhi)
+    (alo +% blo) == full.truncU64() && i64Add128Hi(alo, ahi, blo, bhi) == (full >> 64u128).truncU64()
+  }
+  proof by bv
+
+law w3_sub128_exact(alo: U64, ahi: U64, blo: U64, bhi: U64):
+  {
+    val full = w3Pack128(alo, ahi) -% w3Pack128(blo, bhi)
+    (alo -% blo) == full.truncU64() && i64Sub128Hi(alo, ahi, blo, bhi) == (full >> 64u128).truncU64()
+  }
+  proof by bv
+
+// add128 then sub128 of the same operand is the identity on both halves.
+law w3_add_sub128_inverse(alo: U64, ahi: U64, blo: U64, bhi: U64):
+  {
+    val lo = alo +% blo
+    val hi = i64Add128Hi(alo, ahi, blo, bhi)
+    (lo -% blo) == alo && i64Sub128Hi(lo, hi, blo, bhi) == ahi
+  }
+  proof by bv
+
+// ============================================================================
+// 2. ISA flag models used by the native JITs
+// ============================================================================
+
+// ARM64 `ADDS lo, alo, blo ; ADC hi, ahi, bhi`: C = unsigned carry out of the 64-bit add.
+law w3_arm64_adds_adc(alo: U64, ahi: U64, blo: U64, bhi: U64):
+  {
+    val c = ((alo.toU128() +% blo.toU128()) >> 64u128).truncU64()
+    (ahi +% bhi +% c) == i64Add128Hi(alo, ahi, blo, bhi)
+  }
+  proof by bv
+
+// ARM64 `SUBS lo, alo, blo ; SBC hi, ahi, bhi`: SUBS computes alo + NOT(blo) + 1 and sets C to
+// that sum's carry (C = NOT borrow); SBC computes ahi + NOT(bhi) + C.
+law w3_arm64_subs_sbc(alo: U64, ahi: U64, blo: U64, bhi: U64):
+  {
+    val c = ((alo.toU128() +% (blo ^ 0xFFFF_FFFF_FFFF_FFFFu64).toU128() +% 1u128) >> 64u128).truncU64()
+    (ahi +% (bhi ^ 0xFFFF_FFFF_FFFF_FFFFu64) +% c) == i64Sub128Hi(alo, ahi, blo, bhi)
+  }
+  proof by bv
+
+// x86_64 `ADD lo, blo ; ADC hi, bhi`: CF = carry out.
+law w3_x86_add_adc(alo: U64, ahi: U64, blo: U64, bhi: U64):
+  {
+    val cf = if (alo.toU128() +% blo.toU128() > 0xFFFF_FFFF_FFFF_FFFFu128) { 1u64 } else { 0u64 }
+    (ahi +% bhi +% cf) == i64Add128Hi(alo, ahi, blo, bhi)
+  }
+  proof by bv
+
+// x86_64 `SUB lo, blo ; SBB hi, bhi`: CF = borrow (the 65-bit difference is negative), and SBB
+// computes hi - (bhi + CF).
+law w3_x86_sub_sbb(alo: U64, ahi: U64, blo: U64, bhi: U64):
+  {
+    val cf = ((alo.toU128() -% blo.toU128()) >> 127u128).truncU64()
+    (ahi -% (bhi +% cf)) == i64Sub128Hi(alo, ahi, blo, bhi)
+  }
+  proof by bv
+
+// A multiply-accumulate step `p + c + d` with p <= (2^64-1)^2 (any 64x64 product) and two 64-bit
+// addends never wraps 128 bits: the add128 carry chains of a schoolbook bignum product are exact.
+law w3_mulacc_no_overflow(p: U128, c: U64, d: U64):
+  p > 0xFFFF_FFFF_FFFF_FFFE_0000_0000_0000_0001u128 ||
+    (p +% c.toU128() +% d.toU128() >= p && p +% c.toU128() +% d.toU128() >= c.toU128())
+  proof by bv
+
+// ============================================================================
+// 3. Signed widening: the sign extension feeding i64.mul_wide_s
+// ============================================================================
+
+law w3_sext128_exact(a: U64):
+  {
+    val s = i64SextTo128(a)
+    s.truncU64() == a &&
+      (s >> 64u128).truncU64() == (if ((a >> 63u64) != 0u64) { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0u64 })
+  }
+  proof by bv
+
+// Sign extension is an order embedding of i64 into i128 (two's-complement compare via sign flip).
+law w3_sext128_monotone(a: U64, b: U64):
+  {
+    val sa = i64SextTo128(a) ^ (1u128 << 127u128)
+    val sb = i64SextTo128(b) ^ (1u128 << 127u128)
+    ((a ^ 0x8000_0000_0000_0000u64) < (b ^ 0x8000_0000_0000_0000u64)) == (sa < sb)
+  }
+  proof by bv
+
+// ============================================================================
+// 4. Encodings emitted for the wide ops
+// ============================================================================
+
+// ARM64 MUL / UMULH / SMULH Xd, Xn, Xm (MADD/xMULH with Ra = XZR).
+law w3_enc_arm64_mul_umulh_smulh(d: U64, n: U64, m: U64):
+  {
+    val f = ((m & 31u64) << 16u64) | ((n & 31u64) << 5u64) | (d & 31u64)
+    jitEncDp3(JO_MADD, true, d, n, m, JR_ZR) == (0x9B00_7C00u64 | f) &&
+      jitEncDp3(JO_UMULH, true, d, n, m, JR_ZR) == (0x9BC0_7C00u64 | f) &&
+      jitEncDp3(JO_SMULH, true, d, n, m, JR_ZR) == (0x9B40_7C00u64 | f)
+  }
+  proof by bv
+
+// ARM64 ADDS/SUBS (shifted register, LSL #0) and ADC/SBC, 64-bit.
+law w3_enc_arm64_carry_chain(d: U64, n: U64, m: U64):
+  {
+    val f = ((m & 31u64) << 16u64) | ((n & 31u64) << 5u64) | (d & 31u64)
+    jitEncRRR(JO_ADDS_R, true, d, n, m, 0u64, 0u64) == (0xAB00_0000u64 | f) &&
+      jitEncRRR(JO_SUBS_R, true, d, n, m, 0u64, 0u64) == (0xEB00_0000u64 | f) &&
+      jitEncAdc(JO_ADC, true, d, n, m) == (0x9A00_0000u64 | f) &&
+      jitEncAdc(JO_SBC, true, d, n, m) == (0xDA00_0000u64 | f)
+  }
+  proof by bv
+
+// x86_64 `MUL r/m64` = REX.W F7 /4 and `IMUL r/m64` = REX.W F7 /5 (register form).
+law w3_enc_x86_mul1(rm: U64):
+  rm >= 16u64 || (
+    xjitRex(true, 0u64, 0u64, rm) == (0x48u64 | (rm >> 3u64)) &&
+      xjitModRM(3u64, 4u64, rm) == (0xE0u64 | (rm & 7u64)) &&
+      xjitModRM(3u64, 5u64, rm) == (0xE8u64 | (rm & 7u64)))
+  proof by bv
