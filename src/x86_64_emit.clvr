@@ -635,9 +635,70 @@ private fun xEmitCompare(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Sl
   if (fuse != JNOLOCAL) { 1u64 } else { 0u64 }
 }
 
+// XMM home of an FP-homed local operand of the given width, or 16.
+private fun xFpLocalReg(st: &JitState, p: U64, wide: Bool): U64 {
+  val pi = p & 255u64
+  if (st.vk[pi] != K_LOCAL) { return 16u64 }
+  val x = st.vv[pi]
+  val h = xLocalHome(st, x)
+  val tag = if (wide) { LF_F64 } else { LF_F32 }
+  if (xFpHome(h) && st.localFp[x & 1023u64] == tag) { h & 15u64 } else { 16u64 }
+}
+
+// `local.get a; local.get b; f.gt|f.lt; local.tee c; select` over operands {a, b}, fused into an
+// FP-homed local. x86 MAXS{S,D} s1, s2 = (s1 > s2) ? s1 : s2 and MINS{S,D} s1, s2 = (s1 < s2) ? s1 : s2
+// are exactly Wasm `select(s1, s2, s1 > s2)` / `select(s1, s2, s1 < s2)`, including NaN and +-0
+// (an unordered or equal comparison selects s2 bit-for-bit). Swapped operands flip max <-> min:
+// select(b, a, a > b) = select(b, a, b < a). The deferred K_LOCAL entries still name a and b, so
+// their values are the ones the comparison read. The tee'd condition stays materialized.
+private fun xTryFpMinMaxSelect(code: &mut Slice<U8>, work: &Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState,
+                               i: U64, p0: U64, fuse: U64, tee: Bool): Bool {
+  if (fuse == JNOLOCAL || st.inInline != 0u64 || i < 4u64 || i >= st.codeLen) { return false }
+  val tw = xInsnW0(vmBuf, st.codeStart +% i -% 1u64)
+  val cpc = st.codeStart +% i -% 2u64
+  val cop = xInsnW0(vmBuf, cpc) & 255u64
+  if ((tw & 255u64) != 0x22u64 || st.vk[(p0 +% 2u64) & 255u64] != K_LOCAL ||
+      st.vv[(p0 +% 2u64) & 255u64] != xInsnW1(vmBuf, st.codeStart +% i -% 1u64)) { return false }
+  if (cop != 0x5Du64 && cop != 0x5Eu64 && cop != 0x63u64 && cop != 0x64u64) { return false }
+  if ((xInsnW0(vmBuf, cpc -% 1u64) & 255u64) != 0x20u64 || (xInsnW0(vmBuf, cpc -% 2u64) & 255u64) != 0x20u64) { return false }
+  for (k in 0u64 until 4u64) {
+    if ((jwRead(work, JW_INFO +% i -% k) & JI_JOIN) != 0u64) { return false }
+  }
+  val wide = cop >= 0x63u64
+  val gt = cop == 0x5Eu64 || cop == 0x64u64
+  val a = xInsnW1(vmBuf, cpc -% 2u64)
+  val b = xInsnW1(vmBuf, cpc -% 1u64)
+  val v1 = st.vv[p0 & 255u64]
+  val v2 = st.vv[(p0 +% 1u64) & 255u64]
+  if (!((v1 == a && v2 == b) || (v1 == b && v2 == a))) { return false }
+  val r1 = xFpLocalReg(st, p0, wide)
+  val r2 = xFpLocalReg(st, p0 +% 1u64, wide)
+  val hf = xLocalHome(st, fuse)
+  val tag = if (wide) { LF_F64 } else { LF_F32 }
+  if (r1 >= 16u64 || r2 >= 16u64 || !xFpHome(hf) || st.localFp[fuse & 1023u64] != tag) { return false }
+  xFlushLocal(code, st, fuse, p0)
+  val isMax = (v1 == a) == gt
+  xVexRR(code, st, false, 1u64, if (wide) { 3u64 } else { 2u64 }, if (isMax) { 0x5Fu64 } else { 0x5Du64 },
+         hf & 15u64, r1, r2)
+  if (p0 == st.guardedSubPos) { st.guardedSubPos = JNOLOCAL }
+  if (p0 == st.guardedAddrPos) { st.guardedAddrPos = JNOLOCAL }
+  xForgetGuard(st, fuse)
+  xForgetSpill(st, fuse)
+  if (st.lastStLocal == fuse) { xClearMemSt(st) }
+  if (tee) {
+    st.vk[p0 & 255u64] = K_LOCAL
+    st.vv[p0 & 255u64] = fuse
+    st.depth = p0 +% 1u64
+  } else {
+    st.depth = p0
+  }
+  true
+}
+
 private fun xEmitSelect(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState, i: U64): U64 {
   val p0 = st.depth -% 3u64
   val (fuse, tee) = xFuseTarget(work, vmBuf, st, i)
+  if (xTryFpMinMaxSelect(code, work, vmBuf, st, i, p0, fuse, tee)) { return 1u64 }
   if (fuse != JNOLOCAL) { xFlushLocal(code, st, fuse, p0) }
   val d = xDst(st, p0, fuse)
   val rTrue = xSrc(code, st, p0, XR_S0)
@@ -3037,7 +3098,14 @@ private fun xEmitCallIndirect(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf
     xPatchRel32(code, st, miss, st.pos)
   }
   xMov32(code, st, XR_S0, rs)
-  xAluRI(code, st, true, 7u64, XR_S0, st.tableLim)
+  if (st.mutableTable != 0u64) {
+    // table.grow (or a re-entrant import) can change the length after compilation.
+    xCmpRM(code, st, true, XR_S0, XR_CTX, xVmOff(HDR_TABLE_LEN))
+    xTrapJcc(code, work, st, XC_AE, 8u64)
+    xAluRI(code, st, true, 7u64, XR_S0, VM_TABLE_CAP.toU64())
+  } else {
+    xAluRI(code, st, true, 7u64, XR_S0, st.tableLim)
+  }
   xTrapJcc(code, work, st, XC_AE, 8u64)
   // r10 = vmBuf[OFF_TABLE + r10]
   xRex(code, st, true, XR_S0, XR_S0, XR_CTX, false)
@@ -4796,7 +4864,7 @@ private fun xNarrowArgs(vmBuf: &Slice<U64>, f: U64, flags: U64): U64 {
 const X_UNIQUE: U64 = JW_SLOW +% JIT_MAX_FUNCS
 const X_MOD_FP: U64 = X_UNIQUE +% 512u64
 
-private fun xModuleFacts(vm: &Slice<U64>, work: &mut Slice<U32>, st: &JitState) {
+private fun xModuleFacts(vm: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState) {
   // SEC_TABLE always allocates a descriptor, even for a fixed table.
   // Accept the legacy layout or a matching table-zero descriptor. Scan
   // all bytecode, including functions that will run in the interpreter.
@@ -4806,6 +4874,16 @@ private fun xModuleFacts(vm: &Slice<U64>, work: &mut Slice<U32>, st: &JitState) 
   var immutable = st.tableLim != 0u64 && tableZero
   var fp = false
   val len = vmGet(vm, HDR_CODE_LEN)
+  // Imports can re-enter the VM. Bulk table ops 12 (init), 14 (copy), 15 (grow) and 17 (fill)
+  // and table.set make call_indirect read the live table length (as the ARM64 backend does).
+  st.mutableTable = if (vmGet(vm, HDR_NUM_IMPORTED_FUNCS) != 0u64) { 1u64 } else { 0u64 }
+  for (pc in 0u64 until len) {
+    if (pc >= ((vm.len -% OFF_CODE) >> 1u64)) { break }
+    val w = xInsnW0(vm, pc)
+    val sub = (w >> 8u64) & 65535u64
+    if ((w & 255u64) == 0x26u64 || ((w & 255u64) == OP_BULK.toU64() &&
+        (sub == 12u64 || sub == 14u64 || sub == 15u64 || sub == 17u64))) { st.mutableTable = 1u64 }
+  }
   for (pc in 0u64 until len) {
     if (pc >= ((vm.len -% OFF_CODE) >> 1u64)) { break }
     val w = xInsnW0(vm, pc)
