@@ -9,6 +9,7 @@ cc=${CC:-clang}
 flags=(-std=c11 -O3 -mcpu=native -Iout/jit -Ijit)
 "$cc" "${flags[@]}" -c jit/fiber_arm64.S -o out/jit/fiber_arm64.o
 "$cc" "${flags[@]}" -Wall -Wextra -Werror -c jit/unkernel_host.c -o out/jit/unkernel_host.o
-objects=(out/jit/cw_interp.o out/jit/cw_jit.o out/jit/jit_host.o out/jit/jit_cache.o out/jit/fiber_arm64.o out/jit/unkernel_host.o)
+"$cc" "${flags[@]}" -Wall -Wextra -Werror -c jit/unkernel_kwemu_jit.c -o out/jit/unkernel_kwemu_jit.o
+objects=(out/jit/unkernel_kwemu_jit.o out/jit/cw_interp.o out/jit/cw_jit.o out/jit/jit_host.o out/jit/jit_cache.o out/jit/fiber_arm64.o out/jit/unkernel_host.o)
 "$cc" "${flags[@]}" "${objects[@]}" -o out/unkernel_host
 echo "build_unkernel: ok -> out/unkernel_host"
