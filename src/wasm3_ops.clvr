@@ -1,0 +1,225 @@
+package clever_wasm
+
+// Wasm 3.0 exception handling + `threads` (0xFE atomics) word-level semantics.
+//
+// Every function here is pure, total and `@noabort(strict)`: the validator, the bytecode compiler
+// and the interpreter call exactly these definitions, and src/wasm3_eh_threads_laws.clvr proves
+// their properties by bit-blasting (`proof by bv`). Zero `unsafe`, zero heap.
+
+// ---- 0xFE atomic sub-opcode classification ----
+//
+//   0x00 memory.atomic.notify   0x01 memory.atomic.wait32   0x02 memory.atomic.wait64
+//   0x03 atomic.fence
+//   0x10 + 7*g + k  for group g in 0..8 and width slot k in 0..6, where
+//     g: 0 load, 1 store, 2 rmw.add, 3 rmw.sub, 4 rmw.and, 5 rmw.or, 6 rmw.xor, 7 rmw.xchg, 8 rmw.cmpxchg
+//     k: 0 i32, 1 i64, 2 i32 8_u, 3 i32 16_u, 4 i64 8_u, 5 i64 16_u, 6 i64 32_u
+const ATOMIC_NOTIFY: U32  = 0x00u32
+const ATOMIC_WAIT32: U32  = 0x01u32
+const ATOMIC_WAIT64: U32  = 0x02u32
+const ATOMIC_FENCE: U32   = 0x03u32
+const ATOMIC_FIRST: U32   = 0x10u32
+const ATOMIC_LAST: U32    = 0x4Eu32
+
+const AG_LOAD: U32    = 0u32
+const AG_STORE: U32   = 1u32
+const AG_ADD: U32     = 2u32
+const AG_SUB: U32     = 3u32
+const AG_AND: U32     = 4u32
+const AG_OR: U32      = 5u32
+const AG_XOR: U32     = 6u32
+const AG_XCHG: U32    = 7u32
+const AG_CMPXCHG: U32 = 8u32
+
+@noabort(strict)
+fun atomicSubValid(sub: U32): Bool =
+  sub <= ATOMIC_FENCE || (sub >= ATOMIC_FIRST && sub <= ATOMIC_LAST)
+
+// Group (load/store/rmw op) of a memory-access atomic (sub in 0x10..0x4E).
+@noabort(strict)
+fun atomicGroup(sub: U32): U32 = (sub -% ATOMIC_FIRST) / 7u32
+
+// Width slot k (0..6) of a memory-access atomic (sub in 0x10..0x4E).
+@noabort(strict)
+fun atomicSlot(sub: U32): U32 = (sub -% ATOMIC_FIRST) % 7u32
+
+// log2 of the access width in bytes (= the only legal memarg alignment), for every valid sub
+// except atomic.fence (which has no memarg).
+@noabort(strict)
+fun atomicWidthLog2(sub: U32): U32 =
+  if (sub == ATOMIC_NOTIFY || sub == ATOMIC_WAIT32) { 2u32 }
+  else if (sub == ATOMIC_WAIT64) { 3u32 }
+  else {
+    val k = atomicSlot(sub)
+    if (k == 0u32 || k == 6u32) { 2u32 }
+    else if (k == 1u32) { 3u32 }
+    else if (k == 2u32 || k == 4u32) { 0u32 }
+    else { 1u32 }
+  }
+
+// Whether the operand/result value type of a memory-access atomic is i64.
+@noabort(strict)
+fun atomicIs64(sub: U32): Bool {
+  val k = atomicSlot(sub)
+  k == 1u32 || k == 4u32 || k == 5u32 || k == 6u32
+}
+
+// Threads spec: atomic memargs must have alignment EXACTLY equal to the natural alignment.
+@noabort(strict)
+fun checkAtomicAlign(align: U32, sub: U32): Bool =
+  sub != ATOMIC_FENCE && atomicSubValid(sub) && align == atomicWidthLog2(sub)
+
+// All-ones mask of an access of 2^log2w bytes (log2w in 0..3).
+@noabort(strict)
+fun atomicWidthMask(log2w: U32): U64 =
+  if (log2w == 0u32) { 0xFFu64 }
+  else if (log2w == 1u32) { 0xFFFFu64 }
+  else if (log2w == 2u32) { 0xFFFF_FFFFu64 }
+  else { 0xFFFF_FFFF_FFFF_FFFFu64 }
+
+// Runtime natural-alignment check on the (overflow-free, U64) effective address.
+@noabort(strict)
+fun atomicAligned(ea: U64, log2w: U32): Bool =
+  (ea & ((1u64 << (log2w.toU64() & 63u64)) -% 1u64)) == 0u64
+
+// Read-modify-write result written back to memory: computed in 64 bits, wrapped to the width.
+@noabort(strict)
+fun atomicRmwNew(group: U32, old: U64, v: U64, log2w: U32): U64 {
+  val r =
+    if (group == AG_ADD) { old +% v }
+    else if (group == AG_SUB) { old -% v }
+    else if (group == AG_AND) { old & v }
+    else if (group == AG_OR) { old | v }
+    else if (group == AG_XOR) { old ^ v }
+    else { v }
+  r & atomicWidthMask(log2w)
+}
+
+// cmpxchg: `expected` is wrapped to the access width before comparing with the loaded value; the
+// replacement is stored (wrapped) only on equality. The instruction's result is always `old`.
+@noabort(strict)
+fun atomicCmpxchgNew(old: U64, expected: U64, repl: U64, log2w: U32): U64 {
+  val m = atomicWidthMask(log2w)
+  if ((old & m) == (expected & m)) { repl & m } else { old & m }
+}
+
+// memory.atomic.wait result in a single-agent store, for an already bounds/alignment-checked
+// address of SHARED memory: 1 = "not-equal", 2 = "timed-out" (finite timeout: nothing can
+// notify), 0 = "would block forever" (the caller traps with TRAP_WAIT_DEADLOCK).
+@noabort(strict)
+fun atomicWaitResult(loaded: U64, expected: U64, timeout: U64, is64: Bool): U32 {
+  val m = if (is64) { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0xFFFF_FFFFu64 }
+  if ((loaded & m) != (expected & m)) { 1u32 }
+  else if ((timeout >> 63u64) == 0u64) { 2u32 }
+  else { 0u32 }
+}
+
+// ---- Exception references ----
+//
+// An exnref is a tagged index into the fixed-capacity exception store (EXN_SLOTS slots reserved
+// at the top of `vmBuf`); null is the shared VM_NULL_REF. The tag bits make a stray i64 that
+// happens to equal an exnref merely keep a slot alive in the conservative collector (never free
+// one that is reachable).
+const EXN_SLOTS: U32       = 256u32
+const EXN_REF_TAG: U64     = 0x4558_4E00_0000_0000u64   // "EXN\0" in the top 32 bits
+const EXN_REF_TAG_MASK: U64 = 0xFFFF_FFFF_0000_0000u64
+const EXN_NONE: U32        = 0xFFFF_FFFFu32
+
+@noabort(strict)
+fun exnRefMake(slot: U32): U64 = EXN_REF_TAG | slot.toU64()
+
+@noabort(strict)
+fun exnRefIs(v: U64): Bool =
+  (v & EXN_REF_TAG_MASK) == EXN_REF_TAG && (v & 0xFFFF_FFFFu64) < EXN_SLOTS.toU64()
+
+@noabort(strict)
+fun exnRefSlot(v: U64): U32 = (v & 0xFFFF_FFFFu64).truncU32()
+
+// Exception slot header word: tag (bits 0..31) | payload count (bits 32..47) | LIVE (48) | MARK (49)
+const EXN_LIVE: U64 = 0x1_0000_0000_0000u64
+const EXN_MARK: U64 = 0x2_0000_0000_0000u64
+
+@noabort(strict)
+fun exnHeader(tag: U32, n: U32): U64 =
+  tag.toU64() | ((n.toU64() & 0xFFFFu64) << 32u64) | EXN_LIVE
+
+@noabort(strict)
+fun exnHeaderTag(h: U64): U32 = (h & 0xFFFF_FFFFu64).truncU32()
+
+@noabort(strict)
+fun exnHeaderCount(h: U64): U32 = ((h >> 32u64) & 0xFFFFu64).truncU32()
+
+// ---- try_table regions & catch clauses ----
+//
+// Each try_table compiles to a static region [start, end) of bytecode pcs plus `nCatch` clauses
+// stored as two consecutive br-table words: a branch entry (target pc | arity | height) and a
+// clause word (kind | tag << 8). Regions are recorded in open order, so scanning them backwards
+// meets the innermost enclosing try_table first.
+const CATCH_TAG: U32         = 0u32
+const CATCH_TAG_REF: U32     = 1u32
+const CATCH_ALL: U32         = 2u32
+const CATCH_ALL_REF: U32     = 3u32
+const MAX_EH_REGIONS: U32    = 4096u32
+const MAX_TAGS: U32          = 1024u32
+
+@noabort(strict)
+fun ehRegionPack(start: U32, end: U32): U64 = start.toU64() | (end.toU64() << 32u64)
+
+@noabort(strict)
+fun ehRegionContains(region: U64, pc: U32): Bool =
+  (region & 0xFFFF_FFFFu64) <= pc.toU64() && pc.toU64() < (region >> 32u64)
+
+@noabort(strict)
+fun ehClausePack(kind: U32, tag: U32): U64 = (kind.toU64() & 0xFFu64) | (tag.toU64() << 8u64)
+
+@noabort(strict)
+fun ehClauseMatches(clause: U64, tag: U32): Bool {
+  val kind = clause & 0xFFu64
+  kind == CATCH_ALL.toU64() || kind == CATCH_ALL_REF.toU64() ||
+    ((kind == CATCH_TAG.toU64() || kind == CATCH_TAG_REF.toU64()) && (clause >> 8u64) == tag.toU64())
+}
+
+@noabort(strict)
+fun ehClauseIsRef(clause: U64): Bool {
+  val kind = clause & 0xFFu64
+  kind == CATCH_TAG_REF.toU64() || kind == CATCH_ALL_REF.toU64()
+}
+
+@noabort(strict)
+fun ehClausePushesPayload(clause: U64): Bool {
+  val kind = clause & 0xFFu64
+  kind == CATCH_TAG.toU64() || kind == CATCH_TAG_REF.toU64()
+}
+
+// Values a matching handler leaves for its label: the payload (catch / catch_ref) plus the
+// exnref (catch_ref / catch_all_ref).
+@noabort(strict)
+fun ehHandlerArity(clause: U64, nPayload: U32): U32 {
+  val base = if (ehClausePushesPayload(clause)) { nPayload } else { 0u32 }
+  if (ehClauseIsRef(clause)) { base +% 1u32 } else { base }
+}
+
+// A handler may land only if its label's operand area fits in the value stack.
+@noabort(strict)
+fun ehLandOk(fp: U32, tgtH: U32, arity: U32, cap: U32): Bool =
+  tgtH <= cap && fp <= cap -% tgtH && arity <= cap -% (fp +% tgtH)
+
+// Limits flag byte: tables accept 0x00/0x01; memories additionally accept the `threads` shared
+// form 0x03 (shared + max). 0x02 (shared without max) is rejected: shared memories need a max.
+@noabort(strict)
+fun limitsFlagsOk(flags: U8, isMem: Bool): Bool =
+  flags == 0x00u8 || flags == 0x01u8 || (isMem && flags == 0x03u8)
+
+@noabort(strict)
+fun limitsShared(flags: U8): Bool = (flags & 0x02u8) != 0u8
+
+// (values popped, values pushed) of a memory-access atomic (every valid sub except the fence).
+@noabort(strict)
+fun atomicStackEffect(sub: U32): (U32, U32) {
+  if (sub == ATOMIC_NOTIFY) { return (2u32, 1u32) }
+  if (sub == ATOMIC_WAIT32 || sub == ATOMIC_WAIT64) { return (3u32, 1u32) }
+  val g = atomicGroup(sub)
+  if (g == AG_LOAD) { (1u32, 1u32) }
+  else if (g == AG_STORE) { (2u32, 0u32) }
+  else if (g == AG_CMPXCHG) { (3u32, 1u32) }
+  else { (2u32, 1u32) }
+}

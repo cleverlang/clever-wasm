@@ -24,7 +24,7 @@ fun vmExec(
   initialFuel: U64,
   outRes: &mut Slice<U64>
 ): U32 =
-  vmExecFrom(vmBuf, mem, funcIdx, args, nArgs, 0u32, 0u32, initialFuel, outRes)
+  vmExecFromMode(vmBuf, mem, funcIdx, args, nArgs, 0u32, 0u32, initialFuel, outRes, true)
 
 // Execute `funcIdx` as if it had been called from an interpreter frame whose callee
 // value-stack base is `fp0` and whose call depth is `csp0` (the ARM64 JIT's exact
@@ -41,9 +41,28 @@ fun vmExecFrom(
   csp0: U32,
   initialFuel: U64,
   outRes: &mut Slice<U64>
+): U32 =
+  vmExecFromMode(vmBuf, mem, funcIdx, args, nArgs, fp0, csp0, initialFuel, outRes, false)
+
+// `pureInterp`: every frame below this call is an interpreter frame on `vmBuf`'s value stack
+// (true for the interpreter API, false for the JITs' per-call fallback, whose native frames may
+// hold exnrefs the exception store's collector cannot see).
+@noabort(strict)
+fun vmExecFromMode(
+  vmBuf: &mut Slice<U64>,
+  mem: &mut Slice<U8>,
+  funcIdx: U32,
+  args: &Slice<U64>,
+  nArgs: U32,
+  fp0: U32,
+  csp0: U32,
+  initialFuel: U64,
+  outRes: &mut Slice<U64>,
+  pureInterp: Bool
 ): U32 {
   if (vmBuf.len < VM_MIN_WORDS) { return ERR_WORKSPACE_TOO_SMALL }
   if (vmGet(vmBuf, HDR_MAGIC) != VM_MAGIC) { return ERR_BAD_FUNC_INDEX }
+  vmSet(vmBuf, HDR_EXN_GC_OK, if (pureInterp && csp0 == 0u32 && fp0 == 0u32) { 1u64 } else { 0u64 })
   val nFuncs = vmGet(vmBuf, HDR_NUM_FUNCS)
   if (funcIdx.toU64() >= nFuncs) { return ERR_BAD_FUNC_INDEX }
 
@@ -167,6 +186,168 @@ private fun vmBulk(vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>, memBytes: U64,
     }
   }
   (sp -% 3u32, WASM_OK)
+}
+
+// ---- Wasm 3.0 exception store (fixed capacity, inside vmBuf) ----
+
+@noabort(strict)
+fun exnSlotWords(vmBuf: &Slice<U64>): U64 = vmGet(vmBuf, HDR_W3_INFO) & 0xFFFFu64
+
+@noabort(strict)
+fun exnSlotBase(vmBuf: &Slice<U64>, slot: U32): U64 =
+  vmGet(vmBuf, HDR_EXN_POOL) +% slot.toU64() *% exnSlotWords(vmBuf)
+
+// Mark the slot `v` refers to if `v` looks like a live exnref. Returns true if newly marked.
+@noabort(strict)
+private fun exnMarkWord(vmBuf: &mut Slice<U64>, v: U64): Bool {
+  if (!exnRefIs(v)) { return false }
+  val b = exnSlotBase(vmBuf, exnRefSlot(v))
+  val h = vmGet(vmBuf, b)
+  if ((h & EXN_LIVE) == 0u64 || (h & EXN_MARK) != 0u64) { return false }
+  vmSet(vmBuf, b, h | EXN_MARK)
+  true
+}
+
+// Conservative mark-sweep over the only places an exnref can live when every frame is an
+// interpreter frame: the value stack [0, sp), the globals, and the payloads of live exceptions.
+// (exnref tables are rejected at load.) A word that merely looks like an exnref keeps its slot.
+@noabort(strict)
+private fun exnCollect(vmBuf: &mut Slice<U64>, sp: U32) {
+  val sw = exnSlotWords(vmBuf)
+  for (i in 0u64 until sp.toU64()) { exnMarkWord(vmBuf, vmGet(vmBuf, OFF_VSTACK +% i)) }
+  val nG = vmGet(vmBuf, HDR_NUM_GLOBALS)
+  for (g in 0u64 until 512u64) {
+    if (g >= nG) { break }
+    exnMarkWord(vmBuf, vmGet(vmBuf, OFF_GLOBALS +% g))
+  }
+  // Transitive closure through payloads: each round marks at least one new slot or stops.
+  for (round in 0u64 until EXN_SLOTS.toU64()) {
+    var changed = false
+    for (s in 0u64 until EXN_SLOTS.toU64()) {
+      val b = exnSlotBase(vmBuf, s.truncU32())
+      val h = vmGet(vmBuf, b)
+      if ((h & EXN_MARK) != 0u64) {
+        val n = exnHeaderCount(h).toU64()
+        for (k in 0u64 until n) {
+          if (k +% 1u64 >= sw) { break }
+          if (exnMarkWord(vmBuf, vmGet(vmBuf, b +% 1u64 +% k))) { changed = true }
+        }
+      }
+    }
+    if (!changed) { break }
+  }
+  for (s in 0u64 until EXN_SLOTS.toU64()) {
+    val b = exnSlotBase(vmBuf, s.truncU32())
+    val h = vmGet(vmBuf, b)
+    vmSet(vmBuf, b, if ((h & EXN_MARK) != 0u64) { h & ~EXN_MARK } else { 0u64 })
+  }
+}
+
+// Allocate a free exception slot, collecting first if the store is full and that is sound.
+@noabort(strict)
+private fun exnAlloc(vmBuf: &mut Slice<U64>, sp: U32): U32 {
+  if (vmGet(vmBuf, HDR_EXN_POOL) == 0u64) { return EXN_NONE }
+  for (attempt in 0u32 until 2u32) {
+    for (s in 0u32 until EXN_SLOTS) {
+      if ((vmGet(vmBuf, exnSlotBase(vmBuf, s)) & EXN_LIVE) == 0u64) { return s }
+    }
+    if (attempt == 0u32) {
+      if (vmGet(vmBuf, HDR_EXN_GC_OK) == 0u64) { return EXN_NONE }
+      exnCollect(vmBuf, sp)
+    }
+  }
+  EXN_NONE
+}
+
+// Without any catch_ref / catch_all_ref clause no exnref can ever be materialized, so a caught
+// or escaping exception is unreachable afterwards and its slot is freed at once.
+@noabort(strict)
+private fun exnRelease(vmBuf: &mut Slice<U64>, slot: U32) {
+  if ((vmGet(vmBuf, HDR_W3_INFO) & W3_HAS_REF_CATCH) == 0u64) { vmSet(vmBuf, exnSlotBase(vmBuf, slot), 0u64) }
+}
+
+// Innermost try_table handler of the static region table that covers `pc` and catches `tag`.
+// Returns (found, branch entry, clause word).
+@noabort(strict)
+fun ehFindHandler(vmBuf: &Slice<U64>, pc: U32, tag: U32): (Bool, U64, U64) {
+  val tab = vmGet(vmBuf, HDR_EH_REGIONS)
+  val nR = vmGet(vmBuf, HDR_EH_NREGIONS)
+  var r = if (nR > MAX_EH_REGIONS.toU64()) { MAX_EH_REGIONS.toU64() } else { nR }
+  while (r > 0u64) decreases (r) {
+    r = r -% 1u64
+    if (ehRegionContains(vmGet(vmBuf, tab +% r *% 2u64), pc)) {
+      val info = vmGet(vmBuf, tab +% r *% 2u64 +% 1u64)
+      val off = info & 0xFFFF_FFFFu64
+      val nc = info >> 32u64
+      for (c in 0u64 until VM_BRTAB_CAP.toU64()) {
+        if (c >= nc) { break }
+        val ent = vmGet(vmBuf, OFF_BRTAB +% off +% c *% 2u64)
+        val cl = vmGet(vmBuf, OFF_BRTAB +% off +% c *% 2u64 +% 1u64)
+        if (ehClauseMatches(cl, tag)) { return (true, ent, cl) }
+      }
+    }
+  }
+  (false, 0u64, 0u64)
+}
+
+// Little-endian load of 2^log2w bytes at an already bounds-checked address.
+@noabort(strict)
+private fun atomicLoadLe(mem: &Slice<U8>, ea: U64, log2w: U32): U64 {
+  val w = 1u64 << (log2w.toU64() & 3u64)
+  var v = 0u64
+  for (k in 0u64 until 8u64) {
+    if (k >= w) { break }
+    val a = ea +% k
+    if (a < mem.len) { v = v | (mem[a].toU64() << (k *% 8u64)) }
+  }
+  v
+}
+
+@noabort(strict)
+private fun atomicStoreLe(mem: &mut Slice<U8>, ea: U64, log2w: U32, v: U64) {
+  val w = 1u64 << (log2w.toU64() & 3u64)
+  for (k in 0u64 until 8u64) {
+    if (k >= w) { break }
+    val a = ea +% k
+    if (a < mem.len) { mem[a] = (v >> (k *% 8u64)).truncU8() }
+  }
+}
+
+// One memory-access atomic on the top `nPop` stack values. Returns (result, trap).
+@noabort(strict)
+private fun vmAtomic(vmBuf: &Slice<U64>, mem: &mut Slice<U8>, memBytes: U64, sub: U32, off: U32,
+                     sp: U32, nPop: U32): (U64, U32) {
+  val top = OFF_VSTACK +% sp.toU64()
+  val addr = vmGet(vmBuf, top -% nPop.toU64()).truncU32()
+  val log2w = atomicWidthLog2(sub)
+  val lim = if (memBytes <= mem.len) { memBytes } else { mem.len }
+  // Threads spec order (reference interpreter and V8): alignment, then bounds.
+  val ea = effectiveAddr(addr, off)
+  if (!atomicAligned(ea, log2w)) { return (0u64, TRAP_UNALIGNED_ATOMIC) }
+  if (!checkMemBounds(addr, off, 1u64 << (log2w.toU64() & 3u64), lim)) { return (0u64, TRAP_MEM_OOB) }
+  if (sub == ATOMIC_NOTIFY) {
+    // No other agent can be waiting: zero waiters woken.
+    return (0u64, WASM_OK)
+  }
+  val old = atomicLoadLe(mem, ea, log2w)
+  if (sub == ATOMIC_WAIT32 || sub == ATOMIC_WAIT64) {
+    if ((vmGet(vmBuf, HDR_W3_INFO) & W3_MEM_SHARED) == 0u64) { return (0u64, TRAP_WAIT_UNSHARED) }
+    val r = atomicWaitResult(old, vmGet(vmBuf, top -% 2u64), vmGet(vmBuf, top -% 1u64), sub == ATOMIC_WAIT64)
+    if (r == 0u32) { return (0u64, TRAP_WAIT_DEADLOCK) }
+    return (r.toU64(), WASM_OK)
+  }
+  val g = atomicGroup(sub)
+  if (g == AG_LOAD) { return (old, WASM_OK) }
+  if (g == AG_STORE) {
+    atomicStoreLe(mem, ea, log2w, vmGet(vmBuf, top -% 1u64) & atomicWidthMask(log2w))
+    return (0u64, WASM_OK)
+  }
+  if (g == AG_CMPXCHG) {
+    atomicStoreLe(mem, ea, log2w, atomicCmpxchgNew(old, vmGet(vmBuf, top -% 2u64), vmGet(vmBuf, top -% 1u64), log2w))
+    return (old, WASM_OK)
+  }
+  atomicStoreLe(mem, ea, log2w, atomicRmwNew(g, old, vmGet(vmBuf, top -% 1u64), log2w))
+  (old, WASM_OK)
 }
 
 @noabort(strict)
@@ -847,6 +1028,92 @@ fun vmRunFrames(vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>, pc0: U32, end0: U32
         else if (op == 0xC3u8) { i64Extend16S(a) }
         else { i64Extend32S(a) }
       vmSet(vmBuf, OFF_VSTACK +% (sp -% 1u32).toU64(), r)
+    } else if (op == OP_TRY_MARK) {
+      // try_table entry: handlers are static pc regions, nothing to do at run time.
+    } else if (op == OP_ATOMIC) {
+      val sub = insnAux1(w0)
+      val (nPop, nPush) = atomicStackEffect(sub)
+      if (sp < nPop) { return TRAP_VALUE_STACK_OVERFLOW }
+      val (r, tr) = vmAtomic(vmBuf, mem, curMemBytes, sub, w1.truncU32(), sp, nPop)
+      if (tr != WASM_OK) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return tr }
+      sp = sp -% nPop
+      if (nPush != 0u32) {
+        vmSet(vmBuf, OFF_VSTACK +% sp.toU64(), r)
+        sp = sp +% 1u32
+      }
+    } else if (op == OP_THROW || op == OP_THROW_REF) {
+      var slot = EXN_NONE
+      if (op == OP_THROW) {
+        val n = insnAux1(w0)
+        if (sp < n) { return TRAP_VALUE_STACK_OVERFLOW }
+        slot = exnAlloc(vmBuf, sp)
+        if (slot == EXN_NONE) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return TRAP_EXN_STORE_FULL }
+        val b = exnSlotBase(vmBuf, slot)
+        val nCopy = if (n.toU64() < exnSlotWords(vmBuf)) { n } else { 0u32 }
+        vmSet(vmBuf, b, exnHeader(w1.truncU32(), nCopy))
+        for (k in 0u64 until nCopy.toU64()) {
+          vmSet(vmBuf, b +% 1u64 +% k, vmGet(vmBuf, OFF_VSTACK +% (sp -% n).toU64() +% k))
+        }
+        sp = sp -% n
+      } else {
+        if (sp == 0u32) { return TRAP_VALUE_STACK_OVERFLOW }
+        sp = sp -% 1u32
+        val ref = vmGet(vmBuf, OFF_VSTACK +% sp.toU64())
+        if (!exnRefIs(ref) || (vmGet(vmBuf, exnSlotBase(vmBuf, exnRefSlot(ref))) & EXN_LIVE) == 0u64) {
+          vmSet(vmBuf, HDR_FUEL_REM, fuel)
+          return TRAP_NULL_EXNREF
+        }
+        slot = exnRefSlot(ref)
+      }
+      val sb = exnSlotBase(vmBuf, slot)
+      val tag = exnHeaderTag(vmGet(vmBuf, sb))
+      // Unwind: search the throwing frame, then each caller at its call site, down to csp0.
+      var throwPc = pc -% 1u32
+      var handled = false
+      var steps = if (csp >= csp0) { csp -% csp0 +% 1u32 } else { 1u32 }
+      while (steps > 0u32) decreases (steps) {
+        steps = steps -% 1u32
+        val (found, ent, cl) = ehFindHandler(vmBuf, throwPc, tag)
+        if (found) {
+          val nPay = exnHeaderCount(vmGet(vmBuf, sb))
+          val arity = ehHandlerArity(cl, nPay)
+          val tgtH = ((ent >> 48u64) & 0xFFFFu64).truncU32()
+          if (!ehLandOk(fp, tgtH, arity, VM_VSTACK_CAP)) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return TRAP_VALUE_STACK_OVERFLOW }
+          var at = fp +% tgtH
+          if (ehClausePushesPayload(cl)) {
+            for (k in 0u64 until nPay.toU64()) {
+              vmSet(vmBuf, OFF_VSTACK +% at.toU64() +% k, vmGet(vmBuf, sb +% 1u64 +% k))
+            }
+            at = at +% nPay
+          }
+          if (ehClauseIsRef(cl)) {
+            vmSet(vmBuf, OFF_VSTACK +% at.toU64(), exnRefMake(slot))
+            at = at +% 1u32
+          } else {
+            exnRelease(vmBuf, slot)
+          }
+          sp = at
+          pc = (ent & 0xFFFF_FFFFu64).truncU32()
+          handled = true
+          break
+        }
+        if (csp <= csp0) { break }
+        csp = csp -% 1u32
+        val csBase = OFF_CSTACK +% (csp.toU64() *% 2u64)
+        val cw0 = vmGet(vmBuf, csBase)
+        val cw1 = vmGet(vmBuf, csBase +% 1u64)
+        pc = (cw0 & 0xFFFF_FFFFu64).truncU32()
+        codeEnd = (cw0 >> 32u64).truncU32()
+        fp = (cw1 & 0xFFFF_FFFFu64).truncU32()
+        curNumRes = (cw1 >> 32u64).truncU32()
+        throwPc = pc -% 1u32
+      }
+      if (!handled) {
+        exnRelease(vmBuf, slot)
+        vmSet(vmBuf, HDR_FUEL_REM, fuel)
+        vmSet(vmBuf, HDR_MEM_PAGES, curMemPages)
+        return TRAP_UNCAUGHT_EXN
+      }
     } else {
       vmSet(vmBuf, HDR_FUEL_REM, fuel)
       return ERR_UNSUPPORTED_RUNTIME

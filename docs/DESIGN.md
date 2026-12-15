@@ -75,8 +75,16 @@ On `call` / `call_indirect`, the callee's frame pointer is set directly to `sp -
 | `9` | `TRAP_INDIRECT_CALL_NULL` | `call_indirect` target slot uninitialized (`ref.null`) |
 | `10` | `TRAP_INDIRECT_CALL_TYPE` | `call_indirect` runtime signature mismatch |
 | `11` | `TRAP_TABLE_OOB` | Active element segment out of table bounds |
+| `12` | `TRAP_UNCAUGHT_EXN` | Wasm 3.0 `throw` / `throw_ref` escaped the outermost frame |
+| `13` | `TRAP_NULL_EXNREF` | `throw_ref` of a null `exnref` |
+| `14` | `TRAP_UNALIGNED_ATOMIC` | `0xFE` atomic access at a non-naturally-aligned effective address |
+| `15` | `TRAP_EXN_STORE_FULL` | More than 256 simultaneously live exceptions (fixed-capacity exception store) |
+| `16` | `TRAP_WAIT_UNSHARED` | `memory.atomic.wait32/64` on a non-shared memory |
+| `17` | `TRAP_WAIT_DEADLOCK` | Infinite `memory.atomic.wait` on an equal value (no other agent can notify) |
 | `20..26` | `ERR_*` | Loader/API errors (export not found, arg count, workspace/buffer too small, unsupported runtime op) |
-| `100..147` | `ERR_*` | Strict Wasm 2.0 binary/type/stack validation errors |
+| `100..150` | `ERR_*` | Strict Wasm 3.0 binary/type/stack validation errors (`148` tag index, `149` bad tag, `150` bad catch clause) |
+
+Wasm 3.0 exception handling and `threads` atomics are specified in [`WASM3_EH_THREADS.md`](WASM3_EH_THREADS.md).
 
 ---
 
