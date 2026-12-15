@@ -2340,8 +2340,11 @@ private fun xDsLanes(s: &mut XDs): U64 {
         }
         if (t == 0u64) { clsA = s.cls[x & 255u64]; clsB = s.cls[y & 255u64] }
         else if (s.cls[x & 255u64] != clsA || s.cls[y & 255u64] != clsB) { return 2u64 }
-        val la = s.lane[x & 255u64]
-        val lb = if (k == 2u64) { s.lane[y & 255u64] } else { 4u64 }
+        // Follow the most recently computed operand (the higher class), so a chain
+        // keeps one layout and each older operand is permuted once (and cached).
+        val newer = k == 2u64 && s.cls[y & 255u64] > s.cls[x & 255u64]
+        val la = s.lane[(if (newer) { y } else { x }) & 255u64]
+        val lb = if (k == 2u64) { s.lane[(if (newer) { x } else { y }) & 255u64] } else { 4u64 }
         val l = if (la < 4u64) { la } else { lb }
         if (l < 4u64) {
           if (((used >> (l & 3u64)) & 1u64) != 0u64) { return 3u64 }
@@ -2618,6 +2621,40 @@ fun xTryDagSlpLoop(code: &mut Slice<U8>, work: &Slice<U32>, vm: &Slice<U64>, st:
     }
   }
   val bodyEnd = nIns
+  // Cost model (Zen 5: 2-cycle latency for every vector integer op, 1 for scalar ALU ops
+  // on six pipes, 3 for imul). One iteration costs the longer of its critical path and
+  // its issue time. Only a clear predicted win is vectorized: serial ARX chains such as
+  // a single ChaCha block are latency-bound in four lanes and stay scalar.
+  var vDepth: Array<U64, 128> = [0u64; 128]
+  var sDepth: Array<U64, 64> = [0u64; 64]
+  var vPath = 0u64
+  var sPath = 0u64
+  for (t in 0u64 until 256u64) {
+    if (t >= nIns) { break }
+    val da = vDepth[insA[t] & 127u64]
+    val db = if (insOp[t] < 32u64 && !xdsIsShift(insOp[t])) { vDepth[insB[t] & 127u64] } else { 0u64 }
+    val dv = (if (da > db) { da } else { db }) +% 2u64
+    vDepth[insDst[t] & 127u64] = dv
+    if (dv > vPath) { vPath = dv }
+    val d = insDst[t] & 127u64
+    if (insOp[t] < 32u64 && d < 64u64) {
+      val sa = sDepth[insA[t] & 63u64]
+      val sb = if (!xdsIsShift(insOp[t])) { sDepth[insB[t] & 63u64] } else { 0u64 }
+      // A shuffled operand reads the same scalar value as its class.
+      val ra = if (insA[t] >= s.nc) { sDepth[shufSrc[(insA[t] -% s.nc) & 63u64] & 63u64] } else { sa }
+      val rb = if (insOp[t] < 32u64 && !xdsIsShift(insOp[t]) && insB[t] >= s.nc) {
+        sDepth[shufSrc[(insB[t] -% s.nc) & 63u64] & 63u64] } else { sb }
+      val ds = (if (ra > rb) { ra } else { rb }) +% (if (insOp[t] == XDS_MUL) { 3u64 } else { 1u64 })
+      sDepth[d] = ds
+      if (ds > sPath) { sPath = ds }
+    }
+  }
+  // Ten scalar issue slots per eight cycles hold one op plus half a move or spill each.
+  val sIssue = (nOps *% 4u64 *% 3u64) / 10u64
+  val vIssue = (nIns +% 4u64) / 2u64
+  val vTime = (if (vPath > vIssue) { vPath } else { vIssue }) +% 2u64
+  val sTime = if (sPath > sIssue) { sPath } else { sIssue }
+  if (vTime *% 8u64 > sTime *% 7u64) { return xDsWhy(code, st, 24u64, (vTime << 8u64) | (sTime & 255u64)) }
   // Liveness. Inputs and constants are pinned for the whole loop. A carried class that
   // already has the input's lane order may take the input's register once the input
   // is dead. The others go through a temporary copy at the end of the iteration.
