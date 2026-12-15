@@ -1903,6 +1903,29 @@ def adv_exit_arms():
             local.get 0 i32.const 1 i32.add local.set 0 br 0
           end end
           local.get 3 local.get 0 i32.const 20 i32.shl i32.or"""),
+        "join_br": ("(param i32 i32 i32) (result i32) (local i32)", """
+          block loop
+            block
+              block
+                local.get 0 i32.load8_u i32.const 3 i32.and i32.eqz br_if 0
+                local.get 0 i32.load8_u local.get 2 i32.ne br_if 1
+                local.get 0 i32.const 7 i32.mul local.set 3
+              end
+              br 2
+            end
+            local.get 0 i32.const 1 i32.add local.tee 0 local.get 1 i32.lt_u br_if 0
+          end end
+          local.get 3 local.get 0 i32.const 16 i32.shl i32.xor"""),
+        "low_s": ("(param i32 i32 i32) (result i32) (local i32)", """
+          block
+            local.get 2 i32.const 9 i32.mul
+            loop
+              local.get 0 local.get 1 i32.ge_u br_if 1
+              local.get 0 i32.const 1 i32.add local.set 0 br 0
+            end
+            drop
+          end
+          i32.const 5 local.get 0 i32.const 3 i32.shl i32.add"""),
         "restart": ("(param i32 i32 i32) (result i32) (local i32)", """
           loop
             block
