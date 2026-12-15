@@ -18,8 +18,8 @@ package clever_wasm
 //   x15,x16,x17  scratch (x29/x30 keep their AAPCS64 frame-record roles)
 //   x18      never touched (Apple platform register)
 //   x19..x23 locals (callee-saved: saved/restored in the prologue/epilogue)
-//   x24 DEPTH  interpreter call depth `csp` of the current frame (exact 256-frame limit)
-//   x25 VFP    interpreter value-stack base `fp` of the current frame (exact 4096-word limit)
+//   x24 DEPTH  interpreter call depth `csp` of the current frame (exact 1024-frame limit)
+//   x25 VFP    interpreter value-stack base `fp` of the current frame (exact 16384-word limit)
 //   x26 MEMLIM min(curMemBytes, mem.len) - 8, compared SIGNED against the effective address
 //   x27 MEMBASE linear memory base
 //   x28 CTX    host context (`CwJitCtx`)
@@ -59,8 +59,9 @@ const JCTX_VFP: U64 = 408u64            // reserved[26]: interpreter value-stack
 const JCTX_VMWORDS: U64 = 64u64
 
 // Exact interpreter limits mirrored by the native prologue.
-const JIT_CSTACK_CAP: U64 = 256u64
-const JIT_VSTACK_CAP: U64 = 4096u64
+const JIT_CSTACK_CAP: U64 = 1024u64
+const JIT_VSTACK_CAP: U64 = 16384u64
+const JIT_MAX_FUNCS: U64 = 2048u64
 
 // Per-function capacities (larger functions fall back to the interpreter, exactly).
 const JIT_MAX_LOCALS: U64 = 1024u64     // locals incl. params (localHome/localSlot arrays)
@@ -463,7 +464,7 @@ data JitState(
   val fnFailed: U64,       // current function cannot be compiled: roll back to a fallback stub
   val nFuncs: U64,
   val nGlobals: U64,
-  val tableLim: U64,       // min(tableLen, 1024): exact call_indirect bound of the interpreter
+  val tableLim: U64,       // min(tableLen, 2048): exact call_indirect bound of the interpreter
   val functab: U64,        // word offset of the function table (`b entry_f` per function)
   val commonFb: U64,       // word offset of the shared interpreter-fallback stub
   val trapExit: U64,       // word offset of the shared trap exit (w0 = trap code)
@@ -524,8 +525,8 @@ data JitState(
   val vk: Array<U8, 256>,
   val vv: Array<U64, 256>,
   val trapOff: Array<U64, 16>,
-  val funcEntry: Array<U64, 512>,
-  val funcNative: Array<U8, 512>
+  val funcEntry: Array<U64, 2048>,
+  val funcNative: Array<U8, 2048>
 )
 
 fun jitInitState(): JitState = JitState(
@@ -535,7 +536,7 @@ fun jitInitState(): JitState = JitState(
   0u64, 0u64, 0u64, JNOLOCAL, 0u64, 0u64, 0u64, JNOLOCAL, JNOLOCAL, 0u64, 0u64, 0u64, 0u64, 0u64, JNOLOCAL, 0u64, 0u64, 0u64, JNOLOCAL, 0u64, 0u64, 0u64, 8u64,
   [LH_NONE; 1024], [0u8; 1024], [0u8; 1024], [0u16; 1024], [0u32; 1024], [0u32; 1024], [0u32; 1024],
   [0u64; 8], [0u32; 8], [LH_NONE; 8],
-  [K_HOME; 256], [0u64; 256], [0u64; 16], [0u64; 512], [0u8; 512]
+  [K_HOME; 256], [0u64; 256], [0u64; 16], [0u64; 2048], [0u8; 2048]
 )
 
 // ---------------------------------------------------------------------------------------------
@@ -926,6 +927,12 @@ inline fun jitCondFor(op: U64): U64 {
   else if (k == 3u64) { JC_LO } else if (k == 4u64) { JC_GT } else if (k == 5u64) { JC_HI }
   else if (k == 6u64) { JC_LE } else if (k == 7u64) { JC_LS } else if (k == 8u64) { JC_GE }
   else { JC_HS }
+}
+
+// VSTACK_CAP - frame height fits MOVZ, but generally not a shifted CMP immediate.
+private fun jCompareVfp(code: &mut Slice<U32>, st: &mut JitState, limit: U64) {
+  jEmit(code, st, jitEncMovWide(JO_MOVZ, true, JR_S1, limit, 0u64))
+  jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, JR_S0, JR_S1, 0u64, 0u64))
 }
 
 // cmp entry p, #v (or cmn p, #-v) when encodable; emits nothing and returns false otherwise.
@@ -2093,14 +2100,14 @@ private fun jEmitInlineOp(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &
   if (op == 0x23u64) {
     val p = st.depth
     val d = jDst(st, p, JNOLOCAL)
-    jLdrCtx(code, st, d, jVmOff(OFF_GLOBALS +% (w1 & 255u64)))
+    jLdrCtx(code, st, d, jVmOff(OFF_GLOBALS +% (w1 & 511u64)))
     jFinish(code, st, p, d, JNOLOCAL, false)
     return 0u64
   }
   if (op == 0x24u64) {
     val p = st.depth -% 1u64
     val r = jSrc(code, st, p, JR_S0)
-    jEmit(code, st, jitEncLdStImm(JO_STR_X, r, JR_CTX, JCTX_VMWORDS +% OFF_GLOBALS +% (w1 & 255u64)))
+    jEmit(code, st, jitEncLdStImm(JO_STR_X, r, JR_CTX, JCTX_VMWORDS +% OFF_GLOBALS +% (w1 & 511u64)))
     st.depth = p
     return 0u64
   }
@@ -2142,7 +2149,7 @@ private fun jTryInlineLeaf(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: 
   }
   val vLim = JIT_VSTACK_CAP -% maxH -% p0
   jLdrCtx(code, st, JR_S0, JCTX_VFP)
-  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_S0, jitImmField(vLim), vLim >= 4096u64))
+  jCompareVfp(code, st, vLim)
   val slowBr = st.pos
   jEmit(code, st, jitEncBcond(JC_HI))
   // Save caller state & emit callee body via the standard instruction selector.
@@ -2245,7 +2252,7 @@ private fun jTrySelfTailCall(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf
   jTrapBranch(code, work, st, jitEncBcond(JC_HI), 6u64)
   val lim = JIT_VSTACK_CAP -% st.maxH
   jLdrCtx(code, st, JR_S0, JCTX_VFP)
-  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_S0, jitImmField(lim), lim >= 4096u64))
+  jCompareVfp(code, st, lim)
   val slowBr = st.pos
   jEmit(code, st, jitEncBcond(JC_HI))
   jDepthAdjust(code, st, st.nLocals, true)
@@ -2495,7 +2502,7 @@ private fun jEmitInsn(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slic
     val (fuse, tee) = jFuseTarget(work, vmBuf, st, i)
     if (fuse != JNOLOCAL) { jFlushLocal(code, st, fuse, p) }
     val d = jDst(st, p, fuse)
-    val w = if (op == 0x23u64) { OFF_GLOBALS +% (w1 & 255u64) } else { HDR_MEM_PAGES }
+    val w = if (op == 0x23u64) { OFF_GLOBALS +% (w1 & 511u64) } else { HDR_MEM_PAGES }
     jLdrCtx(code, st, d, jVmOff(w))
     jFinish(code, st, p, d, fuse, tee)
     return if (fuse != JNOLOCAL) { 1u64 } else { 0u64 }
@@ -2503,7 +2510,7 @@ private fun jEmitInsn(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slic
   if (op == 0x24u64) {
     val p = st.depth -% 1u64
     val r = jSrc(code, st, p, JR_S0)
-    jEmit(code, st, jitEncLdStImm(JO_STR_X, r, JR_CTX, JCTX_VMWORDS +% OFF_GLOBALS +% (w1 & 255u64)))
+    jEmit(code, st, jitEncLdStImm(JO_STR_X, r, JR_CTX, JCTX_VMWORDS +% OFF_GLOBALS +% (w1 & 511u64)))
     st.depth = p
     return 0u64
   }
@@ -2836,11 +2843,11 @@ private fun jTryAssocTRE(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &S
   // Guard exact DEPTH/VFP headroom for accumulator loop (falls through near stack limits).
   val vLim = JIT_VSTACK_CAP -% st.maxH
   jLdrCtx(code, st, JR_S0, JCTX_DEPTH)
-  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_S0, 255u64, false))
+  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_S0, JIT_CSTACK_CAP -% 1u64, false))
   val s0 = st.pos
   jEmit(code, st, jitEncBcond(JC_HI))
   jLdrCtx(code, st, JR_S0, JCTX_VFP)
-  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_S0, jitImmField(vLim), vLim >= 4096u64))
+  jCompareVfp(code, st, vLim)
   val s1 = st.pos
   jEmit(code, st, jitEncBcond(JC_HI))
   jEmit(code, st, jitEncPair(0xA980_0000u64, 29u64, 30u64, JR_SP, 0x7Eu64))
@@ -2874,7 +2881,7 @@ private fun jTryAssocTRE(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &S
   jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_S0, JIT_CSTACK_CAP, false))
   jTrapBranch(code, work, st, jitEncBcond(JC_HI), 6u64)
   jLdrCtx(code, st, JR_S0, JCTX_VFP)
-  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_S0, jitImmField(vLim), vLim >= 4096u64))
+  jCompareVfp(code, st, vLim)
   val tailSlow = st.pos
   jEmit(code, st, jitEncBcond(JC_HI))
   jDepthAdjust(code, st, st.nLocals, true)
@@ -2916,14 +2923,14 @@ private fun jScanSelfTailCall(work: &Slice<U32>, vmBuf: &Slice<U64>, st: &JitSta
 }
 
 private fun jEmitPrologue(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState): U64 {
-  // Exact call-stack limit: callee depth > 256 traps like the interpreter's `call`.
+  // Exact call-stack limit: callee depth > 1024 traps like the interpreter's `call`.
   jLdrCtx(code, st, JR_S0, JCTX_DEPTH)
   jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_S0, JIT_CSTACK_CAP, false))
   jTrapBranch(code, work, st, jitEncBcond(JC_HI), 6u64)
-  // Exact value-stack limit: if fp + maxH could exceed 4096, run this call in the interpreter.
+  // Exact value-stack limit: if fp + maxH could exceed 16384, run this call in the interpreter.
   val lim = JIT_VSTACK_CAP -% st.maxH
   jLdrCtx(code, st, JR_S0, JCTX_VFP)
-  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_S0, jitImmField(lim), lim >= 4096u64))
+  jCompareVfp(code, st, lim)
   jEmitBranch(code, work, st, jitEncBcond(JC_HI), JP_FALLBACK, 0u64)
   val prefix = jEarlyReturn(code, work, vmBuf, st)
   jTryAssocTRE(code, work, vmBuf, st, prefix)
@@ -3818,6 +3825,22 @@ private fun jCompileFunction(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf
   val startCalls = st.nCallPatches
   st.curFn = f
   var ok = jitAnalyze(vmBuf, work, st, f)
+  // Large switch-heavy modules exposed incorrect native results when a mutable
+  // global (typically the Wasm stack pointer) brackets an indirect call. Keep
+  // those frames in the interpreter until their native lowering is reliable.
+  if (ok && st.hasCalls != 0u64 && st.nGlobals != 0u64) {
+    var wroteGlobal = false
+    var indirect = false
+    for (i in 0u64 until JIT_MAX_FN_INSNS) {
+      if (i >= st.codeLen) { break }
+      val op = jInsnW0(vmBuf, st.codeStart +% i) & 255u64
+      if (op == 0x24u64) {
+        if (indirect) { ok = false; break }
+        wroteGlobal = true
+      }
+      if (op == 0x11u64 && wroteGlobal) { indirect = true }
+    }
+  }
   if (ok) { ok = jAssignLocals(st) }
   if (ok) {
     st.nPatches = 0u64
@@ -3840,13 +3863,13 @@ private fun jCompileFunction(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf
       st.pos = startPos
       st.nCallPatches = startCalls
     } else {
-      st.funcEntry[f & 511u64] = entry
-      st.funcNative[f & 511u64] = 1u8
+      st.funcEntry[f & 2047u64] = entry
+      st.funcNative[f & 2047u64] = 1u8
     }
   }
   if (!ok && st.failed == 0u64) {
-    st.funcEntry[f & 511u64] = st.pos
-    st.funcNative[f & 511u64] = 0u8
+    st.funcEntry[f & 2047u64] = st.pos
+    st.funcNative[f & 2047u64] = 0u8
     jEmitFallbackStub(code, st, f)
   }
 }
@@ -3943,7 +3966,7 @@ private fun jEmitPreamble(code: &mut Slice<U32>, st: &mut JitState) {
   } else {
     st.failed = 4u64
   }
-  for (f in 0u64 until 512u64) {
+  for (f in 0u64 until JIT_MAX_FUNCS) {
     if (f >= st.nFuncs) { break }
     jEmit(code, st, JO_B)
   }
@@ -3951,19 +3974,19 @@ private fun jEmitPreamble(code: &mut Slice<U32>, st: &mut JitState) {
 
 // Compile every function of the loaded module. Returns WASM_OK or an ERR_* code; meta layout:
 //   [0] status  [1] code words  [2] nFuncs  [3] native functions  [4] trampoline  [5] function table
-//   [8 + f] entry word offset of f      [520 + f] flags: native | nParams << 8 | nResults << 16
+//   [8 + f] entry word offset of f      [2056 + f] flags: native | nParams << 8 | nResults << 16
 fun jitCompileModule(vmBuf: &Slice<U64>, code: &mut Slice<U32>, meta: &mut Slice<U32>, work: &mut Slice<U32>): U32 {
-  if (work.len < JW_WORDS || meta.len < 1032u64 || code.len < 4096u64) { return ERR_WORKSPACE_TOO_SMALL }
+  if (work.len < JW_WORDS || meta.len < 4104u64 || code.len < 4096u64) { return ERR_WORKSPACE_TOO_SMALL }
   if (vmBuf.len < VM_MIN_WORDS || vmGet(vmBuf, HDR_MAGIC) != VM_MAGIC) { return ERR_BAD_FUNC_INDEX }
   val nFuncs = vmGet(vmBuf, HDR_NUM_FUNCS)
-  if (nFuncs > 512u64) { return ERR_UNSUPPORTED_RUNTIME }
+  if (nFuncs > JIT_MAX_FUNCS) { return ERR_UNSUPPORTED_RUNTIME }
   var st = jitInitState()
   st.nFuncs = nFuncs
   st.nGlobals = vmGet(vmBuf, HDR_NUM_GLOBALS)
   val tl = vmGet(vmBuf, HDR_TABLE_LEN)
-  st.tableLim = if (tl < 1024u64) { tl } else { 1024u64 }
+  st.tableLim = if (tl < VM_TABLE_CAP.toU64()) { tl } else { VM_TABLE_CAP.toU64() }
   jEmitPreamble(code, st)
-  for (f in 0u64 until 512u64) {
+  for (f in 0u64 until JIT_MAX_FUNCS) {
     if (f >= nFuncs || st.failed != 0u64) { break }
     jCompileFunction(code, work, vmBuf, st, f)
   }
@@ -3971,18 +3994,18 @@ fun jitCompileModule(vmBuf: &Slice<U64>, code: &mut Slice<U32>, meta: &mut Slice
   for (k in 0u64 until JW_CALLP_CAP) {
     if (k >= st.nCallPatches) { break }
     val at = jwRead(work, JW_CALLP +% (k *% 2u64))
-    val callee = jwRead(work, JW_CALLP +% (k *% 2u64) +% 1u64) & 511u64
+    val callee = jwRead(work, JW_CALLP +% (k *% 2u64) +% 1u64) & 2047u64
     jHardPatch(code, st, at, st.funcEntry[callee])
   }
   var nNative = 0u64
-  for (f in 0u64 until 512u64) {
+  for (f in 0u64 until JIT_MAX_FUNCS) {
     if (f >= nFuncs) { break }
-    jHardPatch(code, st, st.functab +% f, st.funcEntry[f])
+    jHardPatch(code, st, st.functab +% f, st.funcEntry[f & 2047u64])
     val fw1 = vmGet(vmBuf, OFF_FUNCS +% (f *% 2u64) +% 1u64)
-    val native = st.funcNative[f].toU64()
+    val native = st.funcNative[f & 2047u64].toU64()
     nNative = nNative +% native
-    jwWrite(meta, 8u64 +% f, st.funcEntry[f])
-    jwWrite(meta, 520u64 +% f, native | (((fw1 >> 16u64) & 0xFFu64) << 8u64) | (((fw1 >> 48u64) & 0xFFu64) << 16u64))
+    jwWrite(meta, 8u64 +% f, st.funcEntry[f & 2047u64])
+    jwWrite(meta, 2056u64 +% f, jitFuncFlags(vmBuf, fw1, native))
   }
   if (st.failed != 0u64) { return ERR_OUT_BUF_TOO_SMALL }
   jwWrite(meta, 0u64, 0u64)

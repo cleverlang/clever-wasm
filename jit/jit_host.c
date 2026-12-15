@@ -21,7 +21,8 @@
 #define HDR_NUM_FUNCS 2u
 #define HDR_MEM_PAGES 5u
 #define HDR_LAST_NRES 13u
-#define OFF_FUNCS 288u
+#define CW_JIT_XARGS 1
+#include "jit_host_imports.h"
 
 typedef struct {
     uintptr_t code_lo;
@@ -81,7 +82,10 @@ static void refresh_memlim(CwJitCtx *ctx) {
 
 static uint32_t h_call(uint32_t f, uint64_t fp, uint64_t depth, CwJitCtx *ctx) {
     uint64_t *vm = ctx_vm(ctx);
-    uint32_t np = (uint32_t)((vm[OFF_FUNCS + 2u * f + 1u] >> 16) & 0xFFFFu);
+    uint64_t sig = vm[OFF_FUNCS + 2u * f + 1u];
+    uint32_t np = (uint32_t)((sig >> 16) & 0xFFFFu);
+    if (f < vm[HDR_NUM_IMPORTED_FUNCS])
+        return call_import(ctx, f, fp, depth, np, (uint32_t)(sig >> 48));
     uint64_t args[32] = {0}, res[8] = {0};
     memcpy(args, ctx->args, 8u * sizeof(uint64_t));
     if (np > 8u) {
@@ -93,6 +97,7 @@ static uint32_t h_call(uint32_t f, uint64_t fp, uint64_t depth, CwJitCtx *ctx) {
         mprotect(ctx->mem + old_bytes, (size_t)(ctx->mem_len - old_bytes), PROT_READ | PROT_WRITE);
     uint32_t rc = clever_wasm_jit_interp_call(vm, ctx->vm_words, ctx->mem, ctx->mem_len, f, args, 32,
                                               np > 32 ? 32 : np, (uint32_t)fp, (uint32_t)depth, res, 8);
+    rc = finish_imports(ctx, vm, rc, res);
     uint64_t actual = vm[HDR_MEM_PAGES] * WASM_PAGE;
     if (actual > ctx->mem_len) actual = ctx->mem_len;
     if (ctx->mem_len > actual)
@@ -203,6 +208,7 @@ int cw_jit_init(CwJit *j, uint64_t vm_words, uint64_t mem_len) {
 uint32_t cw_jit_load(CwJit *j, const uint8_t *wasm, size_t len) {
     if (j->mem_len > 0) mprotect(j->mem, (size_t)j->mem_len, PROT_READ | PROT_WRITE);
     uint32_t rc = clever_wasm_load(wasm, len, j->vm, j->vm_words, j->mem, j->mem_len);
+    rc = finish_imports(j->ctx, j->vm, rc, j->ctx->results);
     uint64_t active = (rc == 0) ? j->vm[HDR_MEM_PAGES] * WASM_PAGE : 0;
     if (active > j->mem_len) active = j->mem_len;
     if (j->mem_len > active) mprotect(j->mem + active, (size_t)(j->mem_len - active), PROT_NONE);
@@ -266,7 +272,9 @@ uint32_t cw_jit_call(CwJit *j, uint32_t func, const uint64_t *args, uint32_t nar
     if (img && fuel == 0 && func < img->meta[CW_META_NFUNCS]) {
         uint32_t flags = img->meta[CW_META_FLAGS(func)];
         uint32_t np = (flags >> 8) & 0xFFu, nr = (flags >> 16) & 0xFFu, mask = flags >> 24;
-        int ok = np == nargs && np <= 8 && nr <= 8;
+        uint64_t sig = j->vm[OFF_FUNCS + 2u * func + 1u];
+        int ok = np == nargs && np <= 8 && nr <= 8 &&
+                 np == ((sig >> 16) & 0xffffu) && nr == (sig >> 48);
         for (uint32_t k = 0; ok && k < np; k++)
             if (((mask >> k) & 1u) && (args[k] >> 32) != 0) ok = 0; /* not canonical i32 */
         if (ok) {
@@ -299,6 +307,7 @@ uint32_t cw_jit_call(CwJit *j, uint32_t func, const uint64_t *args, uint32_t nar
         mprotect(j->mem + old_bytes, (size_t)(j->mem_len - old_bytes), PROT_READ | PROT_WRITE);
     uint32_t rc = clever_wasm_call(j->vm, j->vm_words, j->mem, j->mem_len, func, nargs ? args : &none, nargs,
                                    nargs, fuel ? fuel : UINT64_MAX, out, 8);
+    rc = finish_imports(j->ctx, j->vm, rc, out);
     uint64_t actual = j->vm[HDR_MEM_PAGES] * WASM_PAGE;
     if (actual > j->mem_len) actual = j->mem_len;
     if (j->mem_len > actual)

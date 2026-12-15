@@ -52,7 +52,11 @@ def run_batch(jit_test, wasm_path, calls, require_native):
     """calls: list of (export, [args], expect) with expect in {None, 'trap', 'ok', int status}."""
     lines = "".join(f"{e} {' '.join(str(a) for a in args)}\n" for e, args, _ in calls)
     cmd = [jit_test, "--batch"] + (["--require-native"] if require_native else []) + [wasm_path]
-    r = subprocess.run(cmd, input=lines, capture_output=True, text=True)
+    # Large batches can fill both stdin and stdout pipes on macOS.
+    with tempfile.TemporaryFile(mode="w+") as batch:
+        batch.write(lines)
+        batch.seek(0)
+        r = subprocess.run(cmd, stdin=batch, capture_output=True, text=True)
     if r.returncode not in (0, 1):
         raise RuntimeError(f"jit_test failed ({r.returncode}) on {wasm_path}:\n{r.stdout}\n{r.stderr}")
     out = [l for l in r.stdout.splitlines() if not l.startswith("batch ")]
@@ -765,7 +769,7 @@ def adv_fastpaths():
         (if (result i32) (i32.lt_u (local.get 0) (i32.const 1))
           (then (local.get 1))
           (else (i32.add (i32.const 1) (call $down (i32.sub (local.get 0) (i32.const 1)) (local.get 1))))))""")
-    calls.extend(("down", [n, 11], 6 if n > 256 else 0) for n in (0, 1, 255, 256, 257))
+    calls.extend(("down", [n, 11], 6 if n > 1024 else 0) for n in (0, 1, 255, 256, 257, 1023, 1024, 1025))
     return ('(module (memory 1) (func $inc (param i32) (result i32) (i32.add (local.get 0) (i32.const 1)))\n'
             + "\n".join(fs) + ")"), calls
 

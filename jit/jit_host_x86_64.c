@@ -20,7 +20,7 @@
 #define HDR_NUM_FUNCS 2u
 #define HDR_MEM_PAGES 5u
 #define HDR_LAST_NRES 13u
-#define OFF_FUNCS 288u
+#include "jit_host_imports.h"
 
 static uint64_t *ctx_vm(CwJitCtx *ctx) { return (uint64_t *)(void *)ctx + CW_JIT_CTX_WORDS; }
 
@@ -34,11 +34,15 @@ static void refresh_memlim(CwJitCtx *ctx) {
 
 static uint32_t h_call(uint32_t f, uint64_t fp, uint64_t depth, CwJitCtx *ctx) {
     uint64_t *vm = ctx_vm(ctx);
-    uint32_t np = (uint32_t)((vm[OFF_FUNCS + 2u * f + 1u] >> 16) & 0xFFFFu);
+    uint64_t sig = vm[OFF_FUNCS + 2u * f + 1u];
+    uint32_t np = (uint32_t)((sig >> 16) & 0xFFFFu);
+    if (f < vm[HDR_NUM_IMPORTED_FUNCS])
+        return call_import(ctx, f, fp, depth, np, (uint32_t)(sig >> 48));
     uint64_t args[8], res[8] = {0};
     memcpy(args, ctx->args, sizeof args);
     uint32_t rc = clever_wasm_jit_x86_64_interp_call(vm, ctx->vm_words, ctx->mem, ctx->mem_len, f, args, 8,
                                                      np > 8 ? 8 : np, (uint32_t)fp, (uint32_t)depth, res, 8);
+    rc = finish_imports(ctx, vm, rc, res);
     memcpy(ctx->results, res, sizeof res);
     refresh_memlim(ctx);
     return rc;
@@ -125,7 +129,8 @@ int cw_jit_init(CwJit *j, uint64_t vm_words, uint64_t mem_len) {
 }
 
 uint32_t cw_jit_load(CwJit *j, const uint8_t *wasm, size_t len) {
-    return clever_wasm_load(wasm, len, j->vm, j->vm_words, j->mem, j->mem_len);
+    uint32_t rc = clever_wasm_load(wasm, len, j->vm, j->vm_words, j->mem, j->mem_len);
+    return finish_imports(j->ctx, j->vm, rc, j->ctx->results);
 }
 
 uint32_t cw_jit_compile(CwJit *j, const uint8_t *wasm, size_t len) {
@@ -181,7 +186,9 @@ uint32_t cw_jit_call(CwJit *j, uint32_t func, const uint64_t *args, uint32_t nar
     if (img && fuel == 0 && func < img->meta[CW_META_NFUNCS]) {
         uint32_t flags = img->meta[CW_META_FLAGS(func)];
         uint32_t np = (flags >> 8) & 0xFFu, nr = (flags >> 16) & 0xFFu, mask = flags >> 24;
-        int ok = np == nargs && np <= 8 && nr <= 8;
+        uint64_t sig = j->vm[OFF_FUNCS + 2u * func + 1u];
+        int ok = np == nargs && np <= 8 && nr <= 8 &&
+                 np == ((sig >> 16) & 0xffffu) && nr == (sig >> 48);
         for (uint32_t k = 0; ok && k < np; k++)
             if (((mask >> k) & 1u) && (args[k] >> 32) != 0) ok = 0; /* not canonical i32 */
         if (ok) {
@@ -203,6 +210,7 @@ uint32_t cw_jit_call(CwJit *j, uint32_t func, const uint64_t *args, uint32_t nar
     uint64_t out[8] = {0};
     uint32_t rc = clever_wasm_call(j->vm, j->vm_words, j->mem, j->mem_len, func, nargs ? args : &none, nargs,
                                    nargs, fuel ? fuel : UINT64_MAX, out, 8);
+    rc = finish_imports(j->ctx, j->vm, rc, out);
     uint32_t nr = (uint32_t)j->vm[HDR_LAST_NRES];
     if (rc == 0) {
         if (nr > 8) nr = 8;
