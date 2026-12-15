@@ -48,7 +48,7 @@ def wat2wasm(wat, td, name):
     return out
 
 
-def run_batch(jit_test, wasm_path, calls, require_native):
+def run_batch(jit_test, wasm_path, calls, require_native, *, global_callback=False):
     """calls: list of (export, [args], expect) with expect in {None, 'trap', 'ok', int status}."""
     lines = "".join(f"{e} {' '.join(str(a) for a in args)}\n" for e, args, _ in calls)
     cmd = [jit_test, "--batch"] + (["--require-native"] if require_native else []) + [wasm_path]
@@ -56,7 +56,8 @@ def run_batch(jit_test, wasm_path, calls, require_native):
     with tempfile.TemporaryFile(mode="w+") as batch:
         batch.write(lines)
         batch.seek(0)
-        r = subprocess.run(cmd, stdin=batch, capture_output=True, text=True)
+        env = dict(os.environ, CW_TEST_GLOBAL_CALLBACK="1") if global_callback else None
+        r = subprocess.run(cmd, stdin=batch, capture_output=True, text=True, env=env)
     if r.returncode not in (0, 1):
         raise RuntimeError(f"jit_test failed ({r.returncode}) on {wasm_path}:\n{r.stdout}\n{r.stderr}")
     out = [l for l in r.stdout.splitlines() if not l.startswith("batch ")]
@@ -1325,6 +1326,389 @@ def adv_ir_edges():
     return wat, calls
 
 
+def adv_call_pressure():
+    # More than twelve declared locals keeps the native leaves out of the
+    # inliner. Three distinct nonzero-offset bases exercise x15, x14, x13.
+    funcs = [f"""(memory 1 2)
+      (type $pair (func (result i32 f64)))
+      (table 1 funcref) (elem (i32.const 0) $panic)
+      (func $panic (type $pair) (local {"i32 " * 13})
+        i32.const 8 i32.const 99 i32.store i32.const 12 f64.const 3.5)
+      (func $grow (local {"i32 " * 13}) i32.const 1 memory.grow drop)
+      (func $cache (param i32 i32 i32) (local {"i32 " * 10})
+        i32.const 16
+        local.get 0 i32.load offset=4
+        local.get 1 i32.load offset=8 i32.add
+        local.get 2 i32.load offset=12 i32.add i32.store)
+      (func $map (local $i i32) (local $acc f64) (local {"i32 " * 11})
+        (loop $again
+          local.get $acc local.get $i f64.load offset=1024
+          f64.const 1.125 f64.mul f64.add local.set $acc
+          local.get $i i32.const 8 i32.add local.tee $i
+          i32.const 136 i32.lt_u br_if $again)
+        i32.const 32 local.get $acc f64.store)"""]
+    calls = []
+    # Keep more than nine GP and eight FP intervals across a helper, so
+    # x29 and volatile homes must coexist. Observe every value separately.
+    banks = ["i64"] * 17 + ["f64"] * 22
+    decl = " ".join(f"(local $v{i} {ty})" for i, ty in enumerate(banks))
+    init = " ".join(f"{ty}.const {i + 11} local.set $v{i}" for i, ty in enumerate(banks))
+    update = " ".join(f"local.get $v{i} {ty}.const {i + 1} {ty}.add local.set $v{i}"
+                      for i, ty in enumerate(banks))
+    stores = " ".join(f"i32.const {1024 + 8*i} local.get $v{i} {ty}.store"
+                      for i, ty in enumerate(banks))
+    for name, body in (
+        ("panic", "call $panic drop drop unreachable"),
+        ("indirect", "i32.const 0 call_indirect (type $pair) drop drop unreachable"),
+        ("grow", "i32.const 1 memory.grow drop"),
+        ("nested", "call $grow"),
+        ("banks", "i32.const 1024 i32.const 1040 i32.const 1056 call $cache call $map"),
+    ):
+        funcs.append(f"""(func (export "{name}") (param $when i32) (result i64 f64)
+          (local $n i32) {decl}
+          {init} i32.const 7 local.set $n
+          (loop $hot
+            {update}
+            {stores}
+            local.get $n local.get $when i32.eq if {body} end
+            local.get $n i32.const 1 i32.sub local.tee $n br_if $hot)
+          {stores}
+          local.get $v9 local.get $v34)""")
+        for when in (0, 1, 4, 7):
+            calls.append((name, [when], int(bool(when) and name in ("panic", "indirect"))))
+    # Two disjoint sets reuse the same physical homes. Each needs 16
+    # volatile FP saves beyond d8..d15. The second grow hits the page limit.
+    decl = " ".join(f"(local $f{i} f64)" for i in range(48))
+    phases = []
+    for base in (0, 24):
+        regs = range(base, base + 24)
+        init = " ".join(f"f64.const {i + 1}.25 local.set $f{i}" for i in regs)
+        update = " ".join(f"local.get $f{i} f64.const 1.5 f64.mul local.set $f{i}" for i in regs)
+        stores = " ".join(f"i32.const {i * 8} local.get $f{i} f64.store" for i in regs)
+        phases.append(f"""{init} i32.const 3 local.set $n
+          (loop $phase
+            {update}
+            local.get $n i32.const 2 i32.eq if
+              i32.const {512 + base} i32.const 1 memory.grow i32.store
+            end
+            local.get $n i32.const 1 i32.sub local.tee $n br_if $phase)
+          {stores}""")
+    funcs.append(f'(func (export "phases") (local $n i32) {decl} {" ".join(phases)})')
+    calls.append(("phases", [], 0))
+    return "(module\n" + "\n".join(funcs) + ")", calls
+
+
+def adv_pinned():
+    # table.size forces the helper through the interpreter. The driver compares
+    # every global word even when no result survives a trap.
+    wat = """(module
+      (import "test" "mutate" (func $host (param i32)))
+      (global $g (mut i64) (i64.const 0x8877665544332211))
+      (table 1 funcref) (memory 1)
+      (func $write (param i64) local.get 0 global.set $g)
+      (func $slow (param i32)
+        table.size 0 drop global.get $g i64.const 123 i64.add global.set $g
+        local.get 0 if unreachable end)
+      (func (export "fallback") (param i32) (result i64 i64)
+        global.get $g i64.const -7 global.set $g local.get 0 call $slow global.get $g)
+      (func (export "callback") (param i32) (result i64 i64)
+        global.get $g i64.const -11 global.set $g local.get 0 call $host global.get $g)
+      (func (export "snapshot") (param i64) (result i64 i64 i64)
+        global.get $g local.get 0 call $write global.get $g
+        i64.const 999 global.set $g global.get $g)
+      (func (export "pending") (result i64 i64)
+        global.get $g global.get $g i64.const 8 i64.sub global.set $g global.get $g)
+      (func (export "fault") i64.const -99 global.set $g i32.const 65536 i32.load drop)
+      (func $rec (export "rec") (param i32) (result i64)
+        global.get $g i64.const 13 i64.add global.set $g
+        local.get 0 if (result i64)
+          global.get $g local.get 0 i32.const 1 i32.sub call $rec i64.xor
+        else global.get $g end))"""
+    calls = [(name, [v], v) for name in ("callback", "fallback") for v in (0, 1)]
+    calls += [("snapshot", [M64], 0), ("pending", [], 0), ("fault", [], 4)]
+    calls += [("rec", [n], 6 if n > 1024 else 0) for n in (0, 1, 2, 127, 1024, 1025)]
+    return wat, calls
+
+
+def adv_unique_table():
+    wat = """(module
+      (type $t (func (param i64) (result i64)))
+      (table 4 funcref) (elem (i32.const 1) $wrong $target)
+      (func $wrong (result i32) i32.const 42)
+      (func $target (type $t) local.get 0 i64.const 7 i64.mul)
+      (func (export "dispatch") (param i32 i64) (result i64)
+        local.get 1 local.get 1 local.get 0 call_indirect (type $t) i64.add))"""
+    return wat, [("dispatch", [i, M64], status) for i, status in
+                 ((0, 9), (1, 10), (2, 0), (3, 9), (4, 8), (0xffffffff, 8), (0x100000002, 0))]
+
+
+def adv_changed_table():
+    wat = """(module
+      (type $t (func (result i32)))
+      (table 1 2 funcref) (elem (i32.const 0) $a) (elem declare func $b)
+      (func $a (type $t) i32.const 1)
+      (func $b (type $t) i32.const 2)
+      (func $change i32.const 0 ref.func $b table.set 0
+        ref.func $a i32.const 1 table.grow 0 drop)
+      (func (export "changed") (param i32) (result i32)
+        call $change local.get 0 call_indirect (type $t)))"""
+    return wat, [("changed", [i], 0) for i in (0, 1)]
+
+
+def adv_flag_shift():
+    funcs, calls = [], []
+    for bits in (32, 64):
+        t = f"i{bits}"
+        mask = (1 << bits) - 1
+        vectors = [(0, 0), (mask, 1), (mask, mask), (0, 1), (13, 13),
+                   (1, mask), (mask >> 1, 1), (0xabcdef1234567890 & mask, 12345)]
+        ext = "i64.extend_i32_u" if bits == 64 else ""
+        for label, body, result in (
+            ("carry", f"{t}.add local.tee 2 local.get 0 {t}.lt_u", "i32"),
+            ("reverse", f"{t}.add local.set 2 local.get 1 local.get 2 {t}.gt_u", "i32"),
+            ("borrow", f"{t}.sub local.set 2 local.get 0 local.get 1 {t}.lt_u", "i32"),
+            ("adc", f"{t}.add local.set 2 local.get 2 local.get 1 {t}.lt_u {ext} {t}.add", t),
+            ("sbc", f"{t}.sub local.set 2 local.get 1 local.get 0 {t}.gt_u {ext} {t}.sub", t),
+            ("alias", f"{t}.add local.tee 0 local.get 0 {t}.lt_u", "i32")):
+            name = f"{label}{bits}"
+            acc = "local.get 0" if label in ("adc", "sbc") else ""
+            funcs.append(f'(func (export "{name}") (param {t} {t}) (result {result} {t}) '
+                         f'(local {t}) {acc} local.get 0 local.get 1 {body} local.get 2)')
+            calls.extend((name, list(v), 0) for v in vectors)
+        for shift in ("shl", "shr_s", "shr_u", "rotl", "rotr"):
+            # A deferred local must retain its old value across reassignment.
+            name = f"snapshot_{shift}{bits}"
+            funcs.append(f'(func (export "{name}") (param {t} {t}) (result {t}) '
+                         f'local.get 0 {t}.const 3 {t}.{shift} local.get 1 local.set 0 '
+                         f'local.get 0 {t}.xor)')
+            calls.extend((name, list(v), 0) for v in vectors)
+            for op in ("xor", "or", "and", "bic", "orn", "add", "sub"):
+                name = f"{shift}_{op}{bits}"
+                logic = {"bic": "and", "orn": "or"}.get(op, op)
+                invert = f"{t}.const -1 {t}.xor" if op in ("bic", "orn") else ""
+                funcs.append(f'(func (export "{name}") (param {t} {t}) (result {t}) '
+                             f'local.get 0 local.get 1 local.get 0 {t}.xor {t}.const {bits+7} '
+                             f'{t}.{shift} {invert} {t}.{logic})')
+                calls.extend((name, list(v), 0) for v in vectors)
+    return "(module " + " ".join(funcs) + ")", calls
+
+
+def adv_ranges():
+    funcs = ['(func $panic i32.const 0 i32.const 99 i32.store unreachable)']
+    calls = []
+    ge = "local.get 0 local.get 1 i32.ge_u"
+    check = ge + " if unreachable end"
+    signed = "local.get 0 i32.const 0 i32.lt_s local.get 0 local.get 1 i32.ge_s i32.or"
+    for name, expr in (("signed", signed), ("reverse", signed.replace(
+            "local.get 0 i32.const 0 i32.lt_s", "i32.const 0 local.get 0 i32.gt_s")),
+            ("mixed", check + " " + signed)):
+        funcs.append(f'(func (export "{name}") (param i32 i32) {expr} if unreachable end)')
+        for bound in (0, 1, 10, 0x7fffffff, 0x80000000, M32):
+            for x in (0, M32, 0x80000000, (bound-1) & M32, bound):
+                calls.append((name, [x, bound], 0 if x < bound < 2**31 else "trap"))
+    for name, change in (("index", "local.get 2 local.set 0"), ("bound", "local.get 2 local.set 1"),
+                         ("fused", "local.get 0 local.get 2 i32.add local.set 0")):
+        funcs.append(f'(func (export "{name}") (param i32 i32 i32) {check} {change} {check})')
+        calls.extend([(name, [2, 4, 2], 0 if name == "index" else "trap"),
+                      (name, [2, 4, 4], 0 if name == "bound" else "trap")])
+    for bound in (0, 7, 0x7fffffff, 0x80000000):
+        expr = signed.replace("local.get 1", f"i32.const {bound}")
+        funcs.append(f'''(func (export "const{bound}") (param i32)
+            block {expr} br_if 0 return end unreachable)''')
+        for x in (0, (bound-1) & M32, bound, M32):
+            calls.append((f"const{bound}", [x], 0 if x < bound < 2**31 else "trap"))
+    funcs.append(f"""(func (export "signed_branch") (param i32 i32)
+        block local.get 0 i32.const 0 i32.lt_s br_if 0
+        {check} local.get 0 local.get 1 i32.ge_s br_if 0
+        {check} return end call $panic unreachable)""")
+    for x in (0, 1, M32):
+        for bound in (0, 1, 2, M32):
+            calls.append(("signed_branch", [x, bound], 0 if x < bound < 2**31 else "trap"))
+    four = " ".join(f"local.get {k} i32.const 7 i32.ge_u br_if 0" for k in range(4))
+    funcs.append(f"""(func (export "four") (param i32 i32 i32 i32)
+        block {four} {four.replace('const 7', 'const 8')} return end call $panic unreachable)
+      (func (export "join") (param i32 i32 i32)
+        block local.get 2 br_if 0 {check} end {check})
+      (func (export "inverted") (param i32 i32)
+        local.get 0 local.get 1 i32.lt_u if {check} return end call $panic unreachable)
+      (func (export "loop") (param i32 i32 i32)
+        block loop {ge} br_if 1 {check}
+          local.get 0 local.get 2 i32.ge_u if unreachable end
+          local.get 0 i32.const 1 i32.add local.set 0 br 0 end end)""")
+    calls.append(("four", [1, 2, 3, 4], 0))
+    for k in range(4):
+        calls.append(("four", [7 if j == k else 0 for j in range(4)], "trap"))
+    for x in (0, 4, M32):
+        calls.append(("inverted", [x, 4], 0 if x < 4 else "trap"))
+        for flag in (0, 1):
+            calls.append(("join", [x, 4, flag], 0 if x < 4 else "trap"))
+    calls.extend([("loop", [4, 4, 0], 0), ("loop", [0, 8, 8], 0), ("loop", [1, 8, 7], "trap")])
+    return "(module (memory 1) " + " ".join(funcs) + ")", calls
+
+
+def adv_vectors():
+    import struct
+
+    funcs, calls, data = [], [], []
+    counts = (0, 1, 2, 3, 4, 5, 7, 8, 17)
+    for bits, fmt, nan in ((32, "f", 0x7fa12345), (64, "d", 0xfff0123412341234)):
+        t, w = f"f{bits}", bits // 8
+        start = bits * 64
+        raw = b"".join(nan.to_bytes(w, "little") if x is None else struct.pack("<" + fmt, x)
+                       for x in [1e20, 1, -1e20, 1, -0., 0., 2., -3., None, 4., -0., 8.] * 10)
+        payload = "".join(f"\\{b:02x}" for b in raw)
+        data.append(f'(data (i32.const {start}) "{payload}")')
+        name = f"butterfly{bits}"
+        funcs.append(f"""(func ${name} (export "{name}") (param $a i32) (param $b i32)
+          (param $n i32) (param $tw i32) (param $stride i32)
+          (local $ar {t}) (local $ai {t}) (local $br {t}) (local $bi {t})
+          (local $wr {t}) (local $wi {t}) (local $u {t}) (local $v {t})
+          local.get $n i32.eqz if return end
+          loop
+            local.get $a {t}.load local.set $ar
+            local.get $a {t}.load offset={w} local.set $ai
+            local.get $b {t}.load local.set $br
+            local.get $b {t}.load offset={w} local.set $bi
+            local.get $tw {t}.load local.set $wr
+            local.get $tw {t}.load offset={w} local.set $wi
+            local.get $br local.get $wr {t}.mul local.get $bi local.get $wi {t}.mul {t}.sub local.set $u
+            local.get $bi local.get $wr {t}.mul local.get $br local.get $wi {t}.mul {t}.add local.set $v
+            local.get $a local.get $ar local.get $u {t}.add {t}.store
+            local.get $a local.get $ai local.get $v {t}.add {t}.store offset={w}
+            local.get $b local.get $ar local.get $u {t}.sub {t}.neg {t}.store
+            local.get $b local.get $ai local.get $v {t}.sub {t}.abs {t}.store offset={w}
+            local.get $a i32.const {2*w} i32.add local.set $a
+            local.get $b i32.const {2*w} i32.add local.set $b
+            local.get $tw local.get $stride i32.add local.set $tw
+            local.get $n i32.const 1 i32.sub local.tee $n br_if 0 end)""")
+        fixed = f"fixed{bits}"
+        funcs.append(funcs[-1].replace(name, fixed).replace("local.get $stride", f"i32.const {4*w}"))
+        for n in counts:
+            calls.append((fixed, [start, start+40*w, n, start+80*w, 0], 0))
+            if n:
+                calls.append((fixed, [start, start+40*w, n, 65537-(4*n-2)*w, 0], "trap"))
+            for a, b, stride in [(start, start+40*w, 2*w), (start, start, 0),
+                                 (start, start+w, 4*w), (65536-2*w*n, start, 2*w),
+                                 (start, start+40*w, 0), (start, start+40*w, 4*w)]:
+                calls.append((name, [a, b, n, start+80*w, stride], 0))
+            if n:
+                calls.append((name, [start, 65537-2*w*n, n, start+80*w, 2*w], "trap"))
+        calls.append((name, [start, start+40*w, 7, 65536-8*w, 2*w], "trap"))
+        calls.append((name, [start, start+40*w, 7, start+80*w, M32-3000], "trap"))
+        series = f"series{bits}"
+        funcs.append(f"""(func (export "{series}") (param $a i32) (param $b i32) (param $n i32)
+          (local $u {t}) (local $v {t}) (local $tmp {t}) (local $rate {t})
+          local.get $n i32.eqz if return end
+          {t}.const 0.3 local.set $u {t}.const -0.1 local.set $v
+          local.get $a {t}.load local.set $rate
+          loop
+            local.get $b local.get $a {t}.load local.get $u {t}.mul local.get $v {t}.add {t}.store
+            local.get $u local.get $rate {t}.mul local.set $tmp
+            local.get $v local.get $rate {t}.mul local.get $u {t}.sub local.set $u
+            local.get $tmp local.get $v {t}.add local.set $v
+            local.get $a i32.const {w} i32.add local.set $a
+            local.get $b i32.const {w} i32.add local.set $b
+            local.get $n i32.const 1 i32.sub local.tee $n br_if 0 end
+          i32.const 0 local.get $u {t}.store i32.const 8 local.get $v {t}.store)""")
+        for n in counts:
+            for a in (start, start+8*w, start+7*w):
+                for b in (a+w, start+40*w):
+                    calls.append((series, [a, b, n], 0))
+        # Four complex in-place streams, with an intermediate store/reload
+        # and a loop-invariant sign choice. Include partial and exact aliases.
+        radix = f"radix{bits}"
+        names = "abcdefgh"
+        temps = " ".join(f"(local ${c} {t})" for c in names)
+        loads = " ".join(f"local.get {k//2} {t}.load offset={k%2*w} local.set ${c}"
+                         for k, c in enumerate(names))
+        stores = []
+        for k, (ab, cd) in enumerate(zip(("ae", "bf", "ae", "bf", "ae", "bf", "ae", "bf"),
+                                        ("cg", "dh", "dh", "cg", "cg", "dh", "dh", "cg"))):
+            op = "sub" if k & 2 else "add"
+            combine = "sub" if k in (3, 4, 5, 6) else "add"
+            stores.append(f"""local.get {k//2} local.get ${ab[0]} local.get ${ab[1]} {t}.{op}
+                local.get ${cd[0]} local.get ${cd[1]} {t}.{op} {t}.{combine} {t}.store offset={k%2*w}""")
+        inc = " ".join(f"local.get {k} i32.const {2*w} i32.add local.set {k}" for k in range(4))
+        funcs.append(f"""(func (export "{radix}") (param i32 i32 i32 i32 i32 i32) {temps}
+            local.get 4 i32.eqz if return end loop {loads}
+            local.get 0 local.get $a {t}.store
+            local.get 0 {t}.load local.set $a
+            local.get 5 if (result {t}) local.get $b {t}.neg else local.get $b end local.set $b
+            {' '.join(stores)} {inc}
+            local.get 4 i32.const 1 i32.sub local.tee 4 br_if 0 end)""")
+        for n in counts:
+            for flag in (0, 1):
+                for dest in (start, start+w, start+108*w):
+                    calls.append((radix, [start, start+36*w, start+72*w, dest, n, flag], 0))
+            if n:
+                calls.append((radix, [start, start+36*w, start+72*w, 65537-2*n*w, n, 0], "trap"))
+        for m in (2, 3, 4):
+            red = f"reduce{bits}_{m}"
+            locals_ = " ".join(f"(local $s{k} {t})" for k in range(m))
+            sums = " ".join(f"""local.get $s{k} local.get $p {t}.load offset={k*w}
+                        {t}.const {k+1} {t}.mul {t}.add local.set $s{k}""" for k in range(m))
+            save = " ".join(f"i32.const {k*w} local.get $s{k} {t}.store" for k in range(m))
+            funcs.append(f"""(func (export "{red}") (param $p i32) (param $n i32) {locals_}
+              local.get $n i32.eqz if return end loop {sums}
+              local.get $p i32.const {w} i32.add local.set $p
+              local.get $n i32.const -1 i32.add local.tee $n br_if 0 end {save})""")
+            calls.extend((red, [start, n], 0) for n in counts)
+    # Keep caller FP values live across a non-inlineable vector leaf.
+    keep = " ".join(f"(local $v{i} f32)" for i in range(20))
+    init = " ".join(f"local.get 0 f32.load offset={4*i} local.set $v{i}" for i in range(20))
+    save = " ".join(f"i32.const {4*i} local.get $v{i} f32.store" for i in range(20))
+    funcs.append(f"""(func (export "caller") (param i32) {keep} {init}
+      local.get 0 i32.const 2208 i32.const 17 i32.const 2368 i32.const 8 call $butterfly32
+      {save})""")
+    calls.append(("caller", [2048], 0))
+    funcs.append("""(func (export "mix") (param $a i32) (param $b i32) (param $n i32)
+      (local $i i32) (local $p i32) (local $x i32) (local $y i32) (local $sum i32)
+      local.get $n i32.eqz if return end loop
+        local.get $a local.get $i i32.const 3 i32.shl i32.add local.tee $p i32.load local.set $x
+        local.get $p i32.load offset=4 local.get $x i32.const 35 i32.shl i32.xor local.set $y
+        local.get $b local.get $i i32.const 3 i32.shl i32.add local.tee $p
+        local.get $y i32.const 5 i32.shr_s local.get $x i32.add i32.store
+        local.get $p local.get $x i32.const 9 i32.shr_u local.get $y i32.or
+        i32.const 255 i32.and i32.const 3 i32.mul local.get $x i32.sub i32.store offset=4
+        local.get $sum local.get $y i32.add local.set $sum
+        local.get $i i32.const 1 i32.add local.tee $i local.get $n i32.lt_u br_if 0 end
+        i32.const 0 local.get $sum i32.store i32.const 4 local.get $y i32.store)""")
+    for n in counts:
+        for b in (2048, 2052, 8192, 65536-8*n):
+            calls.append(("mix", [2048, b, n], 0))
+    # Five advancing streams require a pointer beyond x0..x3. The four
+    # destinations must be checked against each other as well as the input.
+    writes = " ".join(f"""local.get {k} local.get $i i32.const 2 i32.shl i32.add
+        local.get $x i32.const {k} i32.add i32.store""" for k in range(1, 5))
+    funcs.append(f"""(func (export "scatter") (param i32 i32 i32 i32 i32 i32)
+      (local $i i32) (local $x i32)
+      block loop
+        local.get $i local.get 5 i32.ge_u br_if 1
+        local.get 0 local.get $i i32.const 2 i32.shl i32.add i32.load local.set $x
+        {writes}
+        local.get $i i32.const 1 i32.add local.set $i br 0 end end)""")
+    # The memory accumulator is observable through both a final tee and
+    # memory. An overlapping reduction cell must take the scalar path.
+    funcs.append("""(func (export "cells") (param $p i32) (param $a i32) (param $b i32)
+      (param $n i32) (local $x f64) (local $s f64)
+      local.get $n i32.eqz if return end loop
+        local.get $a local.get $p f64.load local.tee $x local.get $a f64.load f64.add f64.store
+        local.get $b local.get $x local.get $x f64.mul local.get $b f64.load f64.add
+        local.tee $s f64.store
+        local.get $p i32.const 8 i32.add local.set $p
+        local.get $n i32.const 1 i32.sub local.tee $n br_if 0 end
+        i32.const 64 local.get $s f64.store)""")
+    for n in counts:
+        for dest in (9000, 8708, 2052, 65536-4*n):
+            calls.append(("scatter", [2048, 8192, 8448, 8704, dest, n], 0))
+        for a in (128, 136, 4104, 65528):
+            calls.append(("cells", [4096, a, 136, n], 0))
+        if n:
+            calls.append(("scatter", [2048, 8192, 8448, 8704, 65537-4*n, n], "trap"))
+            calls.append(("cells", [4096, 128, 65529, n], "trap"))
+    return "(module (memory 1) " + " ".join(data + funcs) + ")", calls
+
+
 def suite_adversarial(td, jit_test, tally):
     for name, fn, native in (("memory", adv_memory, True), ("bigmem", adv_bigmem, True), ("div", adv_div, True),
                              ("control", adv_control, True), ("calls", adv_calls, False),
@@ -1332,10 +1716,14 @@ def suite_adversarial(td, jit_test, tally):
                              ("ifconv", adv_ifconv, True), ("notfuse", adv_notfuse, True),
                              ("fastpaths", adv_fastpaths, True), ("arm64_abi", adv_arm64_abi, True),
                              ("ir", adv_ir, True), ("ir_edges", adv_ir_edges, True),
-                             ("ir_frames", adv_ir_frames, True), ("ir_pressure", adv_ir_pressure, True)):
+                             ("ir_frames", adv_ir_frames, True), ("ir_pressure", adv_ir_pressure, True),
+                             ("call_pressure", adv_call_pressure, True), ("pinned", adv_pinned, True),
+                             ("unique_table", adv_unique_table, True), ("changed_table", adv_changed_table, True),
+                             ("ranges", adv_ranges, True), ("vectors", adv_vectors, True), ("flag_shift", adv_flag_shift, True)):
         wat, calls = fn()
         p = wat2wasm(wat, td, f"adv_{name}")
-        tally.add("adversarial", run_batch(jit_test, p, calls, require_native=native), group=name)
+        tally.add("adversarial", run_batch(jit_test, p, calls, require_native=native,
+                                             global_callback=name == "pinned"), group=name)
 
 
 # --------------------------------------------------------------------------------------------
