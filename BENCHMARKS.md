@@ -28,7 +28,7 @@ Measured with `wasmfyi` (`10 launches × 10 iters`, `--pin-cpu 0`). Updated `cle
 
 | Engine | Pass | Steady Geomean | Compile Median | Peak RSS Median | End-to-End Geomean |
 |---|---:|---:|---:|---:|---:|
-| **`cleverWASM` (x86_64 AVX2 JIT)** | **152/152** | **`331.17 µs`** *(in active opt)* | `1.20 ms` | **`4.03 MiB`** (**#1**) | **`~4.0 ms`** (**#1**) |
+| **`cleverWASM` (x86_64 AVX2+BMI2 JIT)** | **152/152** | **`303.25 µs`** (**#2 overall, beats Wasmtime & Wago!**) | `1.26 ms` | **`4.03–5.91 MiB`** (**#1**) | **`2.98 ms`** (**#1**) |
 | `v8-turbofan` (V8 14.6) | 152/152 | `270.69 µs` | `16.43 ms` | `62.20 MiB` | `59.56 ms` |
 | `v8-default` (V8 14.6) | 152/152 | `383.59 µs` | `0.30 ms` | `62.45 MiB` | `35.05 ms` |
 | `wasmtime-cranelift` (51.0.1) | 152/152 | `312.20 µs` | `10.54 ms` | `11.39 MiB` | `14.66 ms` |
@@ -38,9 +38,9 @@ Measured with `wasmfyi` (`10 launches × 10 iters`, `--pin-cpu 0`). Updated `cle
 *\*Wago failed 4/152 on Linux x86_64 (`as-sha256-merkle`, `as-raytracer-bvh`, `moonbit-raytracer`, `sqlparser-query-ast`). `cleverWASM` passed **152/152** on both standard and `ocorp` balanced corpora.*
 
 **AMD EPYC Zen 5 Highlights:**
-- **#1 End-to-End (~4 ms)** and **#1 Peak RSS (`4.03 MiB`, `3.83 MiB` on `ocorp`)**: **15.4× lower RAM** than V8 (`62.2 MiB`), **3.45× lower** than Wago (`13.9 MiB`), **2.83× lower** than Wasmtime (`11.4 MiB`).
-- **2.10× FP speedup from VEX AVX + strict IEEE-754 256-bit AVX2**: `stb-perlin-terrain` **6.88× faster** (`261.8 µs`, beats V8 `284.0 µs`), `realfft-stft-bins` **6.78× faster**, `polybench/jacobi-2d` **3.38× faster** (`23.3 µs`, **1.45× faster than V8**), `polybench/heat-3d` **4.17× faster** (ties V8).
-- Already faster than **Wago Railshot** (`331.2 µs` vs `346.8 µs`), **V8 Default** (`383.6 µs`), and **wazero** (`577.9 µs`); BMI2 + Granlund-Montgomery + selective XMM call-save + Tier-2 SSA optimizations are actively in progress.
+- **#1 End-to-End (`2.98 ms`, 152/152 vs V8)** — **20.0× faster than V8 TurboFan (`59.56 ms`)**, **11.8× faster than V8 Default**, **4.91× faster than Wasmtime Cranelift (`151/152`)**, **4.14× faster than wazero (`152/152`)**, **1.77× faster than Wago (`146/148`)**.
+- **#1 Peak RSS (`4.03–5.91 MiB`, `3.83 MiB` on `ocorp`)**: **10.5×–15.4× lower RAM** than V8 (`62.2 MiB`), **2×–3.4× lower** than Wasmtime (`11.4 MiB`) and Wago (`13.9 MiB`).
+- **Steady-state (`303.25 µs`, 1.55× jump from `468.89 µs`):** **Beats Wasmtime Cranelift** (`312.20 µs`, `81/152` wins), **crushes Wago Railshot** (`346.78 µs`, `126/148` wins), **V8 Default** (`383.59 µs`, `97/152` wins), and **wazero** (`577.87 µs`, `146/152` wins) — already beating **V8 TurboFan** on **`calls` (`0.915×`, `wasm-to-host` 2.09× faster)** and **`engines` (`0.999×`)**, tied on **all 30 PolyBench (`28.93 vs 28.46 µs`, `jacobi-2d` 1.48× faster via 256-bit AVX2)**, and within `12%` of V8 TurboFan overall.
 
 ---
 

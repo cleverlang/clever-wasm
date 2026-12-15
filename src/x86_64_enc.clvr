@@ -220,10 +220,21 @@ fun xHardPatchRel32(code: &mut Slice<U8>, st: &mut JitState, site: U64, target: 
 
 fun xPatchRecord(work: &mut Slice<U32>, st: &mut JitState, site: U64, kind: U64, target: U64) {
   val k = st.nPatches
-  if (k >= JW_PATCH_CAP || !jitPatchPackOk(kind, target)) { st.fnFailed = 1u64; return }
+  if (k >= JW_PATCH_CAP || !(jitPatchPackOk(kind, target) || (kind == JP_TAB32 && target < st.codeLen))) { st.fnFailed = 1u64; return }
   jwWrite(work, JW_PATCH +% (k *% 2u64), site)
   jwWrite(work, JW_PATCH +% (k *% 2u64) +% 1u64, jitPatchPack(kind, target))
   st.nPatches = k +% 1u64
+}
+
+fun xPatchU32(code: &mut Slice<U8>, st: &mut JitState, site: U64, v: U64) {
+  val s1 = site +% 1u64
+  val s2 = site +% 2u64
+  val s3 = site +% 3u64
+  if (site >= code.len || s1 >= code.len || s2 >= code.len || s3 >= code.len) { st.fnFailed = 1u64; return }
+  code[site] = (v & 0xFFu64).truncU8()
+  code[s1] = ((v >> 8u64) & 0xFFu64).truncU8()
+  code[s2] = ((v >> 16u64) & 0xFFu64).truncU8()
+  code[s3] = ((v >> 24u64) & 0xFFu64).truncU8()
 }
 
 fun xCallPatch(work: &mut Slice<U32>, st: &mut JitState, site: U64, callee: U64) {
@@ -236,8 +247,12 @@ fun xCallPatch(work: &mut Slice<U32>, st: &mut JitState, site: U64, callee: U64)
 
 fun xClearLastSt(st: &mut JitState) {
   st.lastStLocal = JNOLOCAL
+  st.lastGlobIdx = JNOLOCAL
   st.guardedSubPos = JNOLOCAL
   st.guardedAddrPos = JNOLOCAL
+  st.spillKey[0] = JNOLOCAL
+  st.spillKey[1] = JNOLOCAL
+  for (k in 0u64 until 8u64) { st.cacheKey[k] = 0u64 }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -357,6 +372,34 @@ fun xCmpRM(code: &mut Slice<U8>, st: &mut JitState, is64: Bool, r: U64, base: U6
   xMemDisp(code, st, r, base, disp)
 }
 
+// ALU reg, [base + disp]: op = 0x03 ADD, 0x0B OR, 0x23 AND, 0x2B SUB, 0x33 XOR, 0x3B CMP
+fun xAluRMDisp(code: &mut Slice<U8>, st: &mut JitState, is64: Bool, op: U64, reg: U64, base: U64, disp: U64) {
+  xRex(code, st, is64, reg, 0u64, base, false)
+  xB(code, st, op)
+  xMemDisp(code, st, reg, base, disp)
+}
+
+// ALU reg, [base + idx*(1<<scale) + disp]: op = 0x03 ADD, 0x0B OR, 0x23 AND, 0x2B SUB, 0x33 XOR, 0x3B CMP
+fun xAluRM(code: &mut Slice<U8>, st: &mut JitState, is64: Bool, op: U64, reg: U64, base: U64, idx: U64, scale: U64, disp: U64) {
+  xRex(code, st, is64, reg, idx, base, false)
+  xB(code, st, op)
+  xMemSib(code, st, reg, base, idx, scale, disp)
+}
+
+// ALU [base + idx*(1<<scale) + disp], imm (ext: 0=ADD, 1=OR, 4=AND, 5=SUB, 6=XOR, 7=CMP)
+fun xAluMISib(code: &mut Slice<U8>, st: &mut JitState, is64: Bool, ext: U64, base: U64, idx: U64, scale: U64, disp: U64, imm: U64) {
+  xRex(code, st, is64, 0u64, idx, base, false)
+  if (xjitDisp8Fits(imm)) {
+    xB(code, st, 0x83u64)
+    xMemSib(code, st, ext, base, idx, scale, disp)
+    xB(code, st, imm)
+  } else {
+    xB(code, st, 0x81u64)
+    xMemSib(code, st, ext, base, idx, scale, disp)
+    xU32(code, st, imm)
+  }
+}
+
 fun xAluMI(code: &mut Slice<U8>, st: &mut JitState, is64: Bool, ext: U64, base: U64, disp: U64, imm: U64) {
   xRex(code, st, is64, 0u64, 0u64, base, false)
   if (xjitDisp8Fits(imm)) {
@@ -407,6 +450,15 @@ fun xLeaSib(code: &mut Slice<U8>, st: &mut JitState, is64: Bool, dst: U64, base:
   xRex(code, st, is64, dst, idx, base, false)
   xB(code, st, 0x8Du64)
   xMemSib(code, st, dst, base, idx, scale, disp)
+}
+
+// lea dst, [idx*(1<<scale) + disp32] (no base register; caller guarantees idx != XR_RSP)
+fun xLeaScaled(code: &mut Slice<U8>, st: &mut JitState, is64: Bool, dst: U64, idx: U64, scale: U64, disp: U64) {
+  xRex(code, st, is64, dst, idx, 0u64, false)
+  xB(code, st, 0x8Du64)
+  xB(code, st, xjitModRM(0u64, dst, 4u64))
+  xB(code, st, xjitSIB(scale, idx, 5u64))
+  xU32(code, st, disp)
 }
 
 fun xLeaRip(code: &mut Slice<U8>, st: &mut JitState, dst: U64): U64 {
@@ -482,6 +534,43 @@ fun xNot(code: &mut Slice<U8>, st: &mut JitState, is64: Bool, dst: U64) {
   xRex(code, st, is64, 0u64, 0u64, dst, false)
   xB(code, st, 0xF7u64)
   xB(code, st, xjitModRM(3u64, 2u64, dst))
+}
+
+fun xNeg(code: &mut Slice<U8>, st: &mut JitState, is64: Bool, dst: U64) {
+  xRex(code, st, is64, 0u64, 0u64, dst, false)
+  xB(code, st, 0xF7u64)
+  xB(code, st, xjitModRM(3u64, 3u64, dst))
+}
+
+// Single-operand widening multiply: rdx:rax = rax * rm (unsigned: F7 /4, signed: F7 /5)
+fun xMul1(code: &mut Slice<U8>, st: &mut JitState, is64: Bool, signed: Bool, rm: U64) {
+  xRex(code, st, is64, 0u64, 0u64, rm, false)
+  xB(code, st, 0xF7u64)
+  xB(code, st, xjitModRM(3u64, if (signed) { 5u64 } else { 4u64 }, rm))
+}
+
+// Double-precision shift: shld (0F A4) / shrd (0F AC) dst, src, imm
+fun xShdImm(code: &mut Slice<U8>, st: &mut JitState, is64: Bool, right: Bool, dst: U64, src: U64, imm: U64) {
+  xRex(code, st, is64, src, 0u64, dst, false)
+  xB(code, st, 0x0Fu64)
+  xB(code, st, if (right) { 0xACu64 } else { 0xA4u64 })
+  xB(code, st, xjitModRM(3u64, src, dst))
+  xB(code, st, imm & (if (is64) { 63u64 } else { 31u64 }))
+}
+
+// movzx dst32, src8 / src16 (zero-extends to 64 bits)
+fun xMovzxR(code: &mut Slice<U8>, st: &mut JitState, width: U64, dst: U64, src: U64) {
+  xRex(code, st, false, dst, 0u64, src, width == 1u64 && src >= 4u64)
+  xB(code, st, 0x0Fu64)
+  xB(code, st, if (width == 1u64) { 0xB6u64 } else { 0xB7u64 })
+  xB(code, st, xjitModRM(3u64, dst, src))
+}
+
+// movsxd dst64, dword [base + idx*(1<<scale) + disp]
+fun xMovsxdSib(code: &mut Slice<U8>, st: &mut JitState, dst: U64, base: U64, idx: U64, scale: U64, disp: U64) {
+  xRex(code, st, true, dst, idx, base, false)
+  xB(code, st, 0x63u64)
+  xMemSib(code, st, dst, base, idx, scale, disp)
 }
 
 fun xBitCnt(code: &mut Slice<U8>, st: &mut JitState, is64: Bool, op2: U64, dst: U64, src: U64) {
@@ -614,4 +703,21 @@ fun xSse(code: &mut Slice<U8>, st: &mut JitState, prefix: U64, op: U64, w: Bool,
   if (op > 255u64) { xB(code, st, op >> 8u64) }
   xB(code, st, op & 255u64)
   xB(code, st, xjitModRM(3u64, r, b))
+}
+
+// Scalar SSE load/store with [base + disp] (no SIB needed for base != rsp)
+fun xFpMemDisp(code: &mut Slice<U8>, st: &mut JitState, load: Bool, wide: Bool, r: U64, base: U64, disp: U64) {
+  xB(code, st, if (wide) { 0xF2u64 } else { 0xF3u64 })
+  xRex(code, st, false, r, 0u64, base, false)
+  xB(code, st, 0x0Fu64)
+  xB(code, st, if (load) { 0x10u64 } else { 0x11u64 })
+  xMemDisp(code, st, r, base, disp)
+}
+
+// 128-bit unaligned XMM load/store with [base + disp] (for full XMM preservation in cold stubs)
+fun xMovupsDisp(code: &mut Slice<U8>, st: &mut JitState, load: Bool, r: U64, base: U64, disp: U64) {
+  xRex(code, st, false, r, 0u64, base, false)
+  xB(code, st, 0x0Fu64)
+  xB(code, st, if (load) { 0x10u64 } else { 0x11u64 })
+  xMemDisp(code, st, r, base, disp)
 }
