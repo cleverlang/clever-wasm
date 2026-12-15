@@ -4181,15 +4181,285 @@ private fun xEmitEpilogue(code: &mut Slice<U8>, st: &mut JitState, hasTail: Bool
   xRet(code, st)
 }
 
+// ---- Loop-scoped promotion of read-only memory locals -------------------------------------------
+// A memory-homed GPR local that a call-free, single-entry loop only reads is loaded once into a
+// register R before the loop label and homed in R while the loop [h, e] (h = header, e = last
+// back-edge) is emitted. Memory is never written inside the loop, so it stays exact and the
+// loop exits need no write-back. R is free over [h, e]: no stack position the loop reaches, no
+// global, constant or call-live spill home, no local whose live interval meets [h, e] and no
+// other promotion over an overlapping range. Plans live in work[X_LOOP_PLAN]: a count, then per
+// plan h, e, x, R and a state (0 pending, 1 active, 2 done; +4 when R was in callerRegMask before).
+const X_LOOP_PLAN: U64 = X_MOD_FP +% 16u64
+const X_LOOP_MAXPLANS: U64 = 16u64
+const X_LOOP_MAXLOOPS: U64 = 64u64
+const X_LOOP_MAXLEN: U64 = 4096u64
+
+inline fun xLoopPlanAt(k: U64, f: U64): U64 = X_LOOP_PLAN +% 1u64 +% k *% 5u64 +% f
+
+// Straight-line ops that never call out (no Wasm, host or C-helper call, no table op).
+inline fun xLoopOpCallFree(op: U64): Bool =
+  op <= 0x0Fu64 || (op >= 0x1Au64 && op <= 0x1Cu64) || (op >= 0x20u64 && op <= 0x24u64) ||
+    (op >= 0x28u64 && op <= 0x3Fu64) || (op >= 0x41u64 && op <= 0xC4u64) ||
+    op == 0xF0u64 || op == 0xF1u64 || (op >= 0xF4u64 && op <= 0xFCu64)
+
+// Branch target (instruction index) k of the branch at j, or JNOLOCAL.
+private fun xBranchTarget(vmBuf: &Slice<U64>, st: &JitState, j: U64, k: U64): U64 {
+  val pc = st.codeStart +% j
+  val w = xInsnW0(vmBuf, pc)
+  val op = w & 255u64
+  var t = JNOLOCAL
+  if (op == 0x0Cu64 || op == 0x0Du64 || op == 0xF0u64 || op == 0xF1u64) {
+    if (k == 0u64) { t = xInsnW1(vmBuf, pc) }
+  } else if (op == 0x0Eu64) {
+    if (k <= ((w >> 24u64) & 65535u64)) { t = vmGet(vmBuf, OFF_BRTAB +% (w >> 40u64) +% k) & 0xFFFF_FFFFu64 }
+  }
+  if (t == JNOLOCAL || t < st.codeStart) { JNOLOCAL } else { t -% st.codeStart }
+}
+
+// Closed intervals [f, l] and [h, e] share an instruction (law xjit_interval_meet_exact).
+inline fun xIntervalsMeet(f: U64, l: U64, h: U64, e: U64): Bool = f <= e && h <= l
+
+// A canonical operand position is free for a loop-wide home when the loop's operand mask, which
+// covers every position below maxD + 1, leaves it clear (law xjit_loop_reg_above_stack).
+inline fun xLoopPosFree(opMask: U64, maxD: U64, pos: U64): Bool =
+  (((opMask | (if (maxD +% 1u64 >= XJIT_NCANON) { 63u64 } else { (1u64 << ((maxD +% 1u64) & 7u64)) -% 1u64 })) >> (pos & 7u64)) & 1u64) == 0u64
+
+private fun xRegBusyOver(work: &Slice<U32>, st: &JitState, r: U64, h: U64, e: U64, nPlan: U64): Bool {
+  for (g in 0u64 until 256u64) {
+    if (g >= st.nGlobals) { break }
+    if (st.globalReg[g].toU64() == r) { return true }
+  }
+  for (c in 0u64 until 4u64) {
+    if (c >= st.nConstRegs) { break }
+    if (st.constReg[c].toU64() == r) { return true }
+  }
+  for (q in 0u64 until 4u64) {
+    if (q >= st.spillRegs) { break }
+    if (xjitSavedReg(st.spillReg +% q) == r) { return true }
+  }
+  for (y in 0u64 until JIT_MAX_LOCALS) {
+    if (y >= st.nLocals) { break }
+    val yi = y & 1023u64
+    if (st.localHome[yi].toU64() == r && xIntervalsMeet(st.localFirst[yi].toU64(), st.localLast[yi].toU64(), h, e)) {
+      return true
+    }
+  }
+  for (k in 0u64 until X_LOOP_MAXPLANS) {
+    if (k >= nPlan) { break }
+    if (jwRead(work, xLoopPlanAt(k, 3u64)) == r &&
+        xIntervalsMeet(jwRead(work, xLoopPlanAt(k, 0u64)), jwRead(work, xLoopPlanAt(k, 1u64)), h, e)) { return true }
+  }
+  false
+}
+
+private fun xPlanLoopPromotions(work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState) {
+  jwWrite(work, X_LOOP_PLAN, 0u64)
+  if (st.inInline != 0u64) { return }
+  val len = st.codeLen
+  // 1. Loops: header h and last back-edge e.
+  var lh: Array<U64, 64> = [0u64; 64]
+  var le: Array<U64, 64> = [0u64; 64]
+  var nLoops = 0u64
+  for (j in 0u64 until JIT_MAX_FN_INSNS) {
+    if (j >= len) { break }
+    if ((jwRead(work, JW_INFO +% j) & JI_REACHED) != 0u64) {
+      for (k in 0u64 until 2049u64) {
+        val t = xBranchTarget(vmBuf, st, j, k)
+        if (t == JNOLOCAL) { break }
+        if (t <= j) {
+          var found = false
+          for (q in 0u64 until X_LOOP_MAXLOOPS) {
+            if (q >= nLoops) { break }
+            if (lh[q] == t) { found = true; if (j > le[q]) { le[q] = j } }
+          }
+          if (!found && nLoops < X_LOOP_MAXLOOPS) {
+            lh[nLoops & 63u64] = t
+            le[nLoops & 63u64] = j
+            nLoops = nLoops +% 1u64
+          }
+        }
+      }
+    }
+  }
+  if (nLoops == 0u64) { return }
+  var done: Array<U8, 64> = [0u8; 64]
+  var nPlan = 0u64
+  for (round in 0u64 until X_LOOP_MAXLOOPS) {
+    if (round >= nLoops || nPlan >= X_LOOP_MAXPLANS) { break }
+    // Innermost (shortest) loops first.
+    var best = X_LOOP_MAXLOOPS
+    var bestLen = JNOLOCAL
+    for (q in 0u64 until X_LOOP_MAXLOOPS) {
+      if (q >= nLoops) { break }
+      if (done[q] == 0u8 && le[q] -% lh[q] < bestLen) { best = q; bestLen = le[q] -% lh[q] }
+    }
+    if (best >= X_LOOP_MAXLOOPS) { break }
+    done[best & 63u64] = 1u8
+    val h = lh[best & 63u64]
+    val e = le[best & 63u64]
+    if (e -% h <= X_LOOP_MAXLEN && e < len && (jwRead(work, JW_INFO +% h) & JI_JOIN) != 0u64) {
+      // 2. Call-free body, the operand positions it reaches, and read-only candidates.
+      var ok = true
+      var opMask = 0u64
+      var maxD = 0u64
+      var cx: Array<U64, 8> = [JNOLOCAL; 8]
+      var cn: Array<U64, 8> = [0u64; 8]
+      for (d in 0u64 until X_LOOP_MAXLEN +% 1u64) {
+        val j = h +% d
+        if (j > e || !ok) { break }
+        val inf = jwRead(work, JW_INFO +% j)
+        if ((inf & JI_REACHED) != 0u64) {
+          val pc = st.codeStart +% j
+          val op = xInsnW0(vmBuf, pc) & 255u64
+          if (!xLoopOpCallFree(op)) { ok = false }
+          opMask = opMask | jwRead(work, JW_LABEL +% j)
+          val dj = (inf & JI_HMASK) -% st.nLocals
+          if (dj > maxD) { maxD = dj }
+          if (op == 0x20u64) {
+            val x = xInsnW1(vmBuf, pc)
+            if (x < st.nLocals && st.localFp[x & 1023u64] == 0u8 && st.localHome[x & 1023u64] == LH_MEM) {
+              var slotK = 8u64
+              for (k in 0u64 until 8u64) {
+                if (cx[k] == x) { slotK = k; break }
+                if (cx[k] == JNOLOCAL && slotK == 8u64) { slotK = k; break }
+              }
+              if (slotK < 8u64) { cx[slotK] = x; cn[slotK] = cn[slotK] +% 1u64 }
+            }
+          }
+        }
+      }
+      if (ok) {
+        val dAfter = if (e +% 1u64 < len) { (jwRead(work, JW_INFO +% e +% 1u64) & JI_HMASK) -% st.nLocals } else { 0u64 }
+        if (dAfter > maxD) { maxD = dAfter }
+        // Drop locals written in the loop.
+        for (d in 0u64 until X_LOOP_MAXLEN +% 1u64) {
+          val j = h +% d
+          if (j > e) { break }
+          val pc = st.codeStart +% j
+          val op = xInsnW0(vmBuf, pc) & 255u64
+          if (op == 0x21u64 || op == 0x22u64) {
+            val x = xInsnW1(vmBuf, pc)
+            for (k in 0u64 until 8u64) { if (cx[k] == x) { cn[k] = 0u64 } }
+          }
+        }
+        // Drop locals another plan already promotes over an overlapping range.
+        for (k in 0u64 until 8u64) {
+          for (q in 0u64 until X_LOOP_MAXPLANS) {
+            if (q >= nPlan) { break }
+            if (jwRead(work, xLoopPlanAt(q, 2u64)) == cx[k] &&
+                xIntervalsMeet(jwRead(work, xLoopPlanAt(q, 0u64)), jwRead(work, xLoopPlanAt(q, 1u64)), h, e)) { cn[k] = 0u64 }
+          }
+        }
+        var any = false
+        for (k in 0u64 until 8u64) { if (cn[k] != 0u64) { any = true } }
+        // 3. Single entry: every branch into [h, e] starts inside [h, e].
+        if (any) {
+          for (j in 0u64 until JIT_MAX_FN_INSNS) {
+            if (j >= len || !any) { break }
+            if ((j < h || j > e) && (jwRead(work, JW_INFO +% j) & JI_REACHED) != 0u64) {
+              for (k in 0u64 until 2049u64) {
+                val t = xBranchTarget(vmBuf, st, j, k)
+                if (t == JNOLOCAL) { break }
+                if (t >= h && t <= e) { any = false; break }
+              }
+            }
+          }
+        }
+        // 4. Registers, hottest candidate first.
+        for (step in 0u64 until 8u64) {
+          if (!any || nPlan >= X_LOOP_MAXPLANS) { break }
+          var bk = 8u64
+          var bc = 0u64
+          for (k in 0u64 until 8u64) { if (cn[k] > bc) { bk = k; bc = cn[k] } }
+          if (bk >= 8u64) { break }
+          val x = cx[bk & 7u64]
+          cn[bk & 7u64] = 0u64
+          var r = 16u64
+          var sIdx = 4u64
+          for (c in 0u64 until 11u64) {
+            if (r < 16u64) { break }
+            var cand = 16u64
+            var si = 4u64
+            if (c == 0u64) { cand = XR_R9 }
+            else if (c <= XJIT_NCANON) {
+              val pos = XJIT_NCANON -% c
+              if (xLoopPosFree(opMask, maxD, pos)) { cand = xjitOpReg(pos) }
+            } else if (c -% XJIT_NCANON -% 1u64 < 4u64) {
+              // Only callee-saved registers the prologue already saves (the frame stays as laid out).
+              si = c -% XJIT_NCANON -% 1u64
+              if (((st.savedRegs >> si) & 1u64) != 0u64) { cand = xjitSavedReg(si) }
+            }
+            if (cand < 16u64 && !xRegBusyOver(work, st, cand, h, e, nPlan)) { r = cand; sIdx = si }
+          }
+          if (r < 16u64) {
+            jwWrite(work, xLoopPlanAt(nPlan, 0u64), h)
+            jwWrite(work, xLoopPlanAt(nPlan, 1u64), e)
+            jwWrite(work, xLoopPlanAt(nPlan, 2u64), x)
+            jwWrite(work, xLoopPlanAt(nPlan, 3u64), r)
+            jwWrite(work, xLoopPlanAt(nPlan, 4u64), 0u64)
+            nPlan = nPlan +% 1u64
+            // r9 joins callerRegMask for the whole function, as an r9 local home does, so leaf
+            // clobber summaries include it. Canonical registers are in every summary already and
+            // join callerRegMask only while their loop is emitted (xLoopEnter / xLoopLeave).
+            if (r == XR_R9) { st.callerRegMask = st.callerRegMask | (1u64 << XR_R9) }
+          }
+        }
+      }
+    }
+  }
+  jwWrite(work, X_LOOP_PLAN, nPlan)
+}
+
+// At the header bind: load each pending plan's local on the fallthrough path, then home it in R.
+private fun xLoopEnter(code: &mut Slice<U8>, work: &mut Slice<U32>, st: &mut JitState, i: U64, live: Bool) {
+  val n = jwRead(work, X_LOOP_PLAN)
+  for (k in 0u64 until X_LOOP_MAXPLANS) {
+    if (k >= n) { break }
+    if (jwRead(work, xLoopPlanAt(k, 0u64)) == i && jwRead(work, xLoopPlanAt(k, 4u64)) == 0u64) {
+      if (live && st.inInline == 0u64) {
+        val x = jwRead(work, xLoopPlanAt(k, 2u64))
+        val r = jwRead(work, xLoopPlanAt(k, 3u64)) & 15u64
+        xKillReg(st, r)
+        xLdLocalSp(code, st, r, x, 0u64)
+        st.localHome[x & 1023u64] = r.truncU8()
+        val had = ((st.callerRegMask >> r) & 1u64) != 0u64
+        st.callerRegMask = st.callerRegMask | (1u64 << r)
+        jwWrite(work, xLoopPlanAt(k, 4u64), if (had) { 5u64 } else { 1u64 })
+      } else {
+        jwWrite(work, xLoopPlanAt(k, 4u64), 2u64)
+      }
+    }
+  }
+}
+
+// Before instruction i (or at the end with i = JNOLOCAL): return locals of finished loops to memory.
+private fun xLoopLeave(work: &mut Slice<U32>, st: &mut JitState, i: U64) {
+  val n = jwRead(work, X_LOOP_PLAN)
+  for (k in 0u64 until X_LOOP_MAXPLANS) {
+    if (k >= n) { break }
+    val state = jwRead(work, xLoopPlanAt(k, 4u64))
+    if ((state & 3u64) == 1u64 && jwRead(work, xLoopPlanAt(k, 1u64)) < i) {
+      val x = jwRead(work, xLoopPlanAt(k, 2u64))
+      val r = jwRead(work, xLoopPlanAt(k, 3u64)) & 15u64
+      if ((state & 4u64) == 0u64) { st.callerRegMask = st.callerRegMask & ((1u64 << r) ^ 0xFFFF_FFFF_FFFF_FFFFu64) }
+      st.localHome[x & 1023u64] = LH_MEM
+      xForgetSpill(st, x)
+      jwWrite(work, xLoopPlanAt(k, 4u64), 2u64)
+    }
+  }
+}
+
 fun xBindBlock(code: &mut Slice<U8>, work: &mut Slice<U32>, st: &mut JitState, i: U64, inf: U64) {
   val h = inf & JI_HMASK
   if ((inf & JI_JOIN) != 0u64) {
-    if (st.live != 0u64) { xCanon(code, st, st.depth) }
+    val wasLive = st.live != 0u64
+    if (wasLive) { xCanon(code, st, st.depth) }
     st.depth = h -% st.nLocals
     for (p in 0u64 until JIT_MAX_DEPTH) {
       if (p >= st.depth) { break }
       st.vk[p & 255u64] = K_HOME
     }
+    if (jwRead(work, X_LOOP_PLAN) != 0u64) { xLoopEnter(code, work, st, i, wasLive) }
     jwWrite(work, JW_LABEL +% i, st.pos)
     st.live = 1u64
     xClearAll(st)
@@ -4219,8 +4489,10 @@ private fun xEmitBody(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice
                       prefix: U64, tailTop: U64, leafClobber: &Array<U64, 2048>) {
   val len = st.codeLen
   var skip = prefix
+  val promoted = jwRead(work, X_LOOP_PLAN) != 0u64
   for (i in 0u64 until JIT_MAX_FN_INSNS) {
     if (i >= len || st.fnFailed != 0u64 || st.failed != 0u64) { break }
+    if (promoted) { xLoopLeave(work, st, i) }
     if (skip > 0u64) {
       skip = skip -% 1u64
     } else {
@@ -4242,6 +4514,7 @@ private fun xEmitBody(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice
       }
     }
   }
+  if (promoted) { xLoopLeave(work, st, JNOLOCAL) }
 }
 
 private fun xThreadLabel(work: &Slice<U32>, vmBuf: &Slice<U64>, st: &JitState, tgt: U64): U64 {
@@ -4781,6 +5054,8 @@ private fun xCompileFunction(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf:
   val hasTail = ok && inlined == 0u64 && xHasSelfTailCall(work, vmBuf, st)
   val sig = xSignature(work, vmBuf, f)
   if (ok) { ok = xAssignLocals(work, st, hasTail, maxCallArgs, sig) }
+  jwWrite(work, X_LOOP_PLAN, 0u64)
+  if (ok) { xPlanLoopPromotions(work, vmBuf, st) }
   if (ok) {
     st.nPatches = 0u64
     st.nSlow = 0u64 // tracks inlined bytecode count in xEmitBody (matches xAnalyzeExtras!)
