@@ -1,0 +1,309 @@
+package clever_wasm
+
+// Machine-checked formal laws (`proof by bv`) for the Zen 5 Tier-2 SSA WasmIR x86_64 backend
+// (`src/ir_x86_64.clvr`).
+//
+// Verified by bit-blasting with CaDiCaL and LRAT proof checking in the Clever kernel, with
+// zero vacuous guards (`clever laws src/ir_x86_64_laws.clvr --vacuity`):
+//   1. Flat IR arena disjointness & bounds inside the x86_64 `work` workspace
+//   2. x86_64 GPR & XMM register bank partitioning and ABI reservation soundness
+//   3. Unified parallel-copy location space disjointness & 16-byte frame alignment
+//   4. 3-input LEA, scaled-index LEA, small-constant multiply, and zext32 addressing soundness
+//   5. BMI1 `andn` and BMI2 `rorx` rotate-left equivalence (i32 & i64)
+//   6. Signed range-check fusion, call-save weight saturation, and condition-code involutions
+
+// ==== 1. Flat IR arena disjointness & bounds inside x86_64 workspace =========================
+
+law irx_arena_bounds_disjoint(i0: U64, b0: U64):
+  {
+    val i = i0 & 16383u64
+    val b = b0 & 1023u64
+    val ok_regions =
+      IRW_META >= JW_LABEL &&
+      IRW_META +% IR_MAX_INSTS <= IRW_AB &&
+      IRW_AB +% IR_MAX_INSTS <= IRW_CUSE &&
+      IRW_CUSE +% IR_MAX_INSTS <= IRW_IMMLO &&
+      IRW_IMMLO +% IR_MAX_INSTS <= IRW_IMMHI &&
+      IRW_IMMHI +% IR_MAX_INSTS <= IRW_LINK &&
+      IRW_LINK +% IR_MAX_INSTS <= IRW_ALLOC &&
+      IRW_ALLOC +% IR_MAX_INSTS <= IRW_LIVE &&
+      IRW_LIVE +% IR_MAX_INSTS <= IRW_ALIAS &&
+      IRW_ALIAS +% IR_MAX_INSTS <= IRW_BHEAD &&
+      IRW_BHEAD +% IR_MAX_BLOCKS <= IRW_BTERM &&
+      IRW_BTERM +% IR_MAX_BLOCKS <= IRW_BSUCC &&
+      IRW_BSUCC +% IR_MAX_BLOCKS <= IRW_BDOM &&
+      IRW_BDOM +% IR_MAX_BLOCKS <= IRW_BDOM2 &&
+      IRW_BDOM2 +% IR_MAX_BLOCKS <= IRW_BLOOP &&
+      IRW_BLOOP +% IR_MAX_BLOCKS <= IRW_BRANGE &&
+      IRW_BRANGE +% IR_MAX_BLOCKS <= IRW_BPOS &&
+      IRW_BPOS +% IR_MAX_BLOCKS <= IRW_BPRE &&
+      IRW_BPRE +% IR_MAX_BLOCKS <= IRW_PRED &&
+      IRW_PRED +% IR_MAX_EDGES <= IRW_ARGS &&
+      IRW_ARGS +% IR_MAX_ARGS <= IRW_BCBLK &&
+      IRW_BCBLK +% IR_MAX_BC <= IRW_GVN &&
+      IRW_GVN +% IR_GVN_SIZE <= IRW_UNDO &&
+      IRW_UNDO +% IR_MAX_ARGS <= IRW_PATCH &&
+      IRW_PATCH +% IR_MAX_PATCHES *% 2u64 <= IRW_SCRATCH &&
+      IRW_SCRATCH +% 56320u64 <= JW_SLOW &&
+      JW_SLOW +% JIT_MAX_FUNCS == X_UNIQUE &&
+      X_UNIQUE +% 512u64 == X_MOD_FP &&
+      X_MOD_FP < JW_WORDS
+    val ok_idx = (i >= IR_MAX_INSTS || IRW_ALIAS +% i < IRW_BHEAD) &&
+                 (IRW_BPRE +% b < IRW_PRED)
+    ok_regions && ok_idx
+  }
+  proof by bv
+
+// ==== 2. x86_64 GPR & XMM register bank partitioning & reserved registers ====================
+
+law irx_gpr_banks_disjoint(r0: U64):
+  {
+    val r = r0 & 15u64
+    val bit = 1u64 << r
+    val reserved = (1u64 << XR_RSP) | (1u64 << XR_S0) | (1u64 << XR_S1) |
+                   (1u64 << XR_MEMBASE) | (1u64 << XR_CTX)
+    val inCaller = (IRX_GCALLER & bit) != 0u64
+    val inSaved = (IRX_GSAVED & bit) != 0u64
+    val inSaveCaller = (IRX_GSAVE_CALLER & bit) != 0u64
+    val inReserved = (reserved & bit) != 0u64
+    !(inCaller && inSaved) &&
+      (!inSaveCaller || inCaller) &&
+      (!inReserved || (!inCaller && !inSaved)) &&
+      (inCaller || inSaved || inReserved)
+  }
+  proof by bv
+
+law irx_fpr_banks_disjoint(r0: U64):
+  {
+    val r = r0 & 15u64
+    val bit = 1u64 << r
+    val inCaller = (IRX_FCALLER & bit) != 0u64
+    val inSaved = (IRX_FSAVED & bit) != 0u64
+    val inSaveCaller = (IRX_FSAVE_CALLER & bit) != 0u64
+    val isScratch = r == IRX_FP_SCRATCH
+    !(inCaller && inSaved) &&
+      (!inSaveCaller || inCaller) &&
+      (!isScratch || (!inCaller && !inSaved)) &&
+      (inCaller || inSaved || isScratch)
+  }
+  proof by bv
+
+law irx_abi_opreg_in_caller(p0: U64, q0: U64):
+  p0 >= XJIT_NCANON || q0 >= XJIT_NCANON || {
+    val rp = xjitOpReg(p0)
+    val rq = xjitOpReg(q0)
+    val bit = 1u64 << (rp & 15u64)
+    rp < 16u64 && (IRX_GCALLER & bit) != 0u64 && (IRX_GSAVED & bit) == 0u64 &&
+      (p0 == q0 || rp != rq)
+  }
+  proof by bv
+
+law irx_abi_savedreg_in_gsaved(i0: U64, j0: U64):
+  i0 >= 4u64 || j0 >= 4u64 || {
+    val ri = xjitSavedReg(i0)
+    val rj = xjitSavedReg(j0)
+    val bit = 1u64 << (ri & 15u64)
+    ri < 16u64 && (IRX_GSAVED & bit) != 0u64 && (IRX_GCALLER & bit) == 0u64 &&
+      (i0 == j0 || ri != rj)
+  }
+  proof by bv
+
+// ==== 3. Unified parallel-copy location spaces & 16-byte stack frame alignment ===============
+
+law irx_location_spaces_disjoint(g0: U64, f0: U64, s0: U64, c0: U64, k0: U64):
+  s0 >= 480u64 || c0 >= 64u64 || k0 >= IR_MAX_INSTS || {
+    val g = g0 & 15u64
+    val f = 32u64 +% (f0 & 15u64)
+    val s = IRX_SLOT +% s0
+    val c = IRX_CTX +% c0
+    val k = IRX_CONST +% k0
+    g < 32u64 && f < IRX_SLOT && s < IRX_CTX && c < IRX_CONST && k < 0x1_0000u64
+  }
+  proof by bv
+
+law irx_frame_stack_16b_aligned(s0: U64, x0: U64, p0: U64, hasCalls: Bool):
+  {
+    val nSpills = s0 & 511u64
+    val nXmm = x0 & 7u64
+    val nPushes = p0 & 7u64
+    val raw = nSpills *% 8u64 +% nXmm *% 16u64
+    val pad = (hasCalls || raw != 0u64) && ((raw +% nPushes *% 8u64) & 15u64) == 0u64
+    val bytes = if (pad) { raw +% 8u64 } else { raw }
+    nSpills > 480u64 || nXmm > 6u64 || nPushes > 4u64 ||
+      (bytes >= raw &&
+       ((!hasCalls && raw == 0u64) || ((8u64 +% nPushes *% 8u64 +% bytes) & 15u64) == 0u64))
+  }
+  proof by bv
+
+// ==== 4. 3-input LEA, scaled LEA, small-const mul, and zext32 addressing =====================
+
+law irx_lea_add_equiv_i32(a: U32, b: U32, disp: U32):
+  {
+    val leaAB = (a.toU64() +% b.toU64()) & 0xFFFF_FFFFu64
+    val leaAD = (a.toU64() +% disp.toU64()) & 0xFFFF_FFFFu64
+    leaAB == i32Add(a, b).toU64() && leaAD == i32Add(a, disp).toU64()
+  }
+  proof by bv
+
+law irx_lea_add_equiv_i64(a: U64, b: U64, disp32: U32):
+  {
+    val sext = i64ExtendI32S(disp32)
+    xjitDisp32Fits(sext) && (a +% b == i64Add(a, b)) && (a +% sext == i64Add(a, sext))
+  }
+  proof by bv
+
+law irx_lea_scaled_add_i32(a: U32, b: U32, s: U32):
+  s < 1u32 || s > 3u32 || {
+    val scale = 1u32 << (s & 31u32)
+    i32Add(b, i32Shl(a, s)) == (b +% a *% scale)
+  }
+  proof by bv
+
+law irx_lea_scaled_add_i64(a: U64, b: U64, s: U64):
+  s < 1u64 || s > 3u64 || {
+    val scale = 1u64 << (s & 63u64)
+    i64Add(b, i64Shl(a, s)) == (b +% a *% scale)
+  }
+  proof by bv
+
+law irx_lea_small_mul_i32(a: U32):
+  {
+    i32Mul(a, 3u32) == (a +% (a << 1u32)) &&
+      i32Mul(a, 5u32) == (a +% (a << 2u32)) &&
+      i32Mul(a, 9u32) == (a +% (a << 3u32))
+  }
+  proof by bv
+
+law irx_lea_small_mul_i64(a: U64):
+  {
+    i64Mul(a, 3u64) == (a +% (a << 1u64)) &&
+      i64Mul(a, 5u64) == (a +% (a << 2u64)) &&
+      i64Mul(a, 9u64) == (a +% (a << 3u64))
+  }
+  proof by bv
+
+law irx_zext32_mem_addr_nowrap(a: U32, off: U32):
+  {
+    val ea = a.toU64() +% off.toU64()
+    val fitsGuard = ea < 0x2_0000_0000u64
+    val dispOk = off > 0x7FFF_FFFFu32 || xjitDisp32Fits(off.toU64())
+    fitsGuard && dispOk
+  }
+  proof by bv
+
+// ==== 5. BMI1 `andn` and BMI2 `rorx` rotate-left equivalences (i32 & i64) ====================
+
+law irx_bmi1_andn_equiv_i32(a: U32, b: U32):
+  i32And(a, i32Xor(b, 0xFFFF_FFFFu32)) == ((b ^ 0xFFFF_FFFFu32) & a)
+  proof by bv
+
+law irx_bmi1_andn_equiv_i64(a: U64, b: U64):
+  i64And(a, i64Xor(b, 0xFFFF_FFFF_FFFF_FFFFu64)) == ((b ^ 0xFFFF_FFFF_FFFF_FFFFu64) & a)
+  proof by bv
+
+law irx_bmi2_rorx_rotl_equiv_i32(a: U32, k: U32):
+  i32Rotl(a, k) == i32Rotr(a, (0u32 -% k) & 31u32)
+  proof by bv
+
+law irx_bmi2_rorx_rotl_equiv_i64(a: U64, k: U64):
+  i64Rotl(a, k) == i64Rotr(a, (0u64 -% k) & 63u64)
+  proof by bv
+
+// ==== 6. Signed range-check fusion, call-save saturation & condition involutions =============
+
+law irx_signed_range_fusion_i32(x: U32, n: U32):
+  n > 0x7FFF_FFFFu32 || i32Or(i32LtS(x, 0u32), i32GeS(x, n)) == i32GeU(x, n)
+  proof by bv
+
+law irx_signed_range_fusion_i64(x: U64, n: U64):
+  n > 0x7FFF_FFFF_FFFF_FFFFu64 || i32Or(i64LtS(x, 0u64), i64GeS(x, n)) == i64GeU(x, n)
+  proof by bv
+
+law irx_call_save_weight_saturates(prev0: U64, depth0: U64):
+  {
+    val prev = prev0 & 0x3FFF_FFFFu64
+    val depth = depth0 & 255u64
+    val d = if (depth > 4u64) { 4u64 } else { depth }
+    val w = 1u64 << d
+    val sum = prev +% w
+    val sat = if (sum > 0x3FFF_FFFFu64) { 0x3FFF_FFFFu64 } else { sum }
+    w >= 1u64 && w <= 16u64 && sat >= prev && sat <= 0x3FFF_FFFFu64
+  }
+  proof by bv
+
+law irx_cond_invert_swap_involutive(c0: U64):
+  {
+    val c = c0 & 15u64
+    xjitInvertCond(xjitInvertCond(c)) == c && xjitSwapCond(xjitSwapCond(c)) == c
+  }
+  proof by bv
+
+// ==== 7. Wave-2 Zen 5 lowering laws (3-input LEA, bit-mask zext, byte-load cmp, align16) =====
+
+law irx_lea3_add_scaled_disp_i32(a: U32, b: U32, disp: U32, s0: U32):
+  {
+    val s = s0 & 3u32
+    val scale = 1u32 << s
+    val lea3 = a +% b *% scale +% disp
+    val leaSub = a +% b *% scale -% disp
+    lea3 == i32Add(i32Add(a, i32Shl(b, s)), disp) &&
+      leaSub == i32Sub(i32Add(a, i32Shl(b, s)), disp)
+  }
+  proof by bv
+
+law irx_and_mask_zext_equiv(x: U64, m0: U64):
+  {
+    val m = m0 & 0xFFFF_FFFFu64
+    i64And(x, 0xFFFF_FFFFu64) == (x & 0xFFFF_FFFFu64) &&
+      i64And(x, 0xFFu64) == (x & 0xFFu64) &&
+      i64And(x, 0xFFFFu64) == (x & 0xFFFFu64) &&
+      i64And(x, m) == ((x & 0xFFFF_FFFFu64) & m)
+  }
+  proof by bv
+
+law irx_load8u_cmp_signed_unsigned_equiv(b0: U32, imm0: U32):
+  {
+    val b = b0 & 255u32
+    val imm = imm0 & 255u32
+    i32LtS(b, imm) == i32LtU(b, imm) &&
+      i32LeS(b, imm) == i32LeU(b, imm) &&
+      i32GtS(b, imm) == i32GtU(b, imm) &&
+      i32GeS(b, imm) == i32GeU(b, imm)
+  }
+  proof by bv
+
+law irx_align16_pad_bounds(pos: U64):
+  {
+    val rem = (16u64 -% (pos & 15u64)) & 15u64
+    rem <= 15u64 && ((pos +% rem) & 15u64) == 0u64
+  }
+  proof by bv
+
+law irx_pred_lt_implies_sub1_ge_i32(x: U32, y: U32):
+  i32LtS(x, y) == 0u32 || (i32GeS(i32Sub(y, 1u32), x) == 1u32 && i32LeS(x, i32Sub(y, 1u32)) == 1u32)
+  proof by bv
+
+law irx_pred_lt_implies_sub1_ge_i64(x: U64, y: U64):
+  i64LtS(x, y) == 0u32 || (i64GeS(y -% 1u64, x) == 1u32 && i64LeS(x, y -% 1u64) == 1u32)
+  proof by bv
+
+law irx_indvar_nonneg_step_i32(x: U32, bound: U32):
+  i32LtS(x, 0u32) != 0u32 || i32LtS(x, bound) == 0u32 ||
+    (i32GeS(i32Add(x, 1u32), 0u32) == 1u32 && i32LtS(i32Add(x, 1u32), 0u32) == 0u32)
+  proof by bv
+
+law irx_range_and_fold_u32(x: U32, lo: U32, hi: U32):
+  i32LeU(lo, hi) == 0u32 || i32And(i32GeU(x, lo), i32LeU(x, hi)) == i32LeU(i32Sub(x, lo), i32Sub(hi, lo))
+  proof by bv
+
+law irx_range_and_fold_s32(x: U32, lo: U32, hi: U32):
+  i32LeS(lo, hi) == 0u32 || i32And(i32GeS(x, lo), i32LeS(x, hi)) == i32LeU(i32Sub(x, lo), i32Sub(hi, lo))
+  proof by bv
+
+law irx_range_or_fold_u32(x: U32, lo: U32, hi: U32):
+  i32LeU(lo, hi) == 0u32 || i32Or(i32LtU(x, lo), i32GtU(x, hi)) == i32GtU(i32Sub(x, lo), i32Sub(hi, lo))
+  proof by bv
+
+law irx_range_or_fold_s32(x: U32, lo: U32, hi: U32):
+  i32LeS(lo, hi) == 0u32 || i32Or(i32LtS(x, lo), i32GtS(x, hi)) == i32GtU(i32Sub(x, lo), i32Sub(hi, lo))
+  proof by bv
