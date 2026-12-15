@@ -671,15 +671,24 @@ private fun xTryFpMinMaxSelect(code: &mut Slice<U8>, work: &Slice<U32>, vmBuf: &
   val v1 = st.vv[p0 & 255u64]
   val v2 = st.vv[(p0 +% 1u64) & 255u64]
   if (!((v1 == a && v2 == b) || (v1 == b && v2 == a))) { return false }
+  xFpMinMaxTo(code, st, p0, wide, xMinMaxOpcode(v1 == a, gt), fuse, tee)
+}
+
+// select(v1, v2, a > b) / select(v1, v2, a < b) with {v1, v2} = {a, b} as VMAXS/VMINS v1, v2.
+// The instruction returns its second source on equal or unordered inputs, exactly as select
+// does when the strict comparison is false (law xjit_minmax_select_exact).
+inline fun xMinMaxOpcode(v1IsA: Bool, gt: Bool): U64 =
+  if (v1IsA == gt) { 0x5Fu64 } else { 0x5Du64 }
+
+private fun xFpMinMaxTo(code: &mut Slice<U8>, st: &mut JitState, p0: U64, wide: Bool, opc: U64,
+                        fuse: U64, tee: Bool): Bool {
   val r1 = xFpLocalReg(st, p0, wide)
   val r2 = xFpLocalReg(st, p0 +% 1u64, wide)
   val hf = xLocalHome(st, fuse)
   val tag = if (wide) { LF_F64 } else { LF_F32 }
   if (r1 >= 16u64 || r2 >= 16u64 || !xFpHome(hf) || st.localFp[fuse & 1023u64] != tag) { return false }
   xFlushLocal(code, st, fuse, p0)
-  val isMax = (v1 == a) == gt
-  xVexRR(code, st, false, 1u64, if (wide) { 3u64 } else { 2u64 }, if (isMax) { 0x5Fu64 } else { 0x5Du64 },
-         hf & 15u64, r1, r2)
+  xVexRR(code, st, false, 1u64, if (wide) { 3u64 } else { 2u64 }, opc, hf & 15u64, r1, r2)
   if (p0 == st.guardedSubPos) { st.guardedSubPos = JNOLOCAL }
   if (p0 == st.guardedAddrPos) { st.guardedAddrPos = JNOLOCAL }
   xForgetGuard(st, fuse)
@@ -693,6 +702,33 @@ private fun xTryFpMinMaxSelect(code: &mut Slice<U8>, work: &Slice<U32>, vmBuf: &
     st.depth = p0
   }
   true
+}
+
+// local.get v1; local.get v2; local.get a; local.get b; f{32,64}.{gt,lt}; select; local.set/tee x
+private fun xTryFpMinMaxDirect(code: &mut Slice<U8>, work: &Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState,
+                               i: U64, op: U64): U64 {
+  if (op != 0x5Du64 && op != 0x5Eu64 && op != 0x63u64 && op != 0x64u64) { return 0u64 }
+  if (st.inInline != 0u64 || st.depth < 4u64 || i +% 2u64 >= st.codeLen) { return 0u64 }
+  if (xPeekNext(work, vmBuf, st, i) != 0x1Bu64) { return 0u64 }
+  if ((jwRead(work, JW_INFO +% i +% 1u64) & JI_JOIN) != 0u64 ||
+      (jwRead(work, JW_INFO +% i +% 2u64) & JI_JOIN) != 0u64) { return 0u64 }
+  val (fuse, tee) = xFuseTarget(work, vmBuf, st, i +% 1u64)
+  if (fuse == JNOLOCAL) { return 0u64 }
+  val p0 = st.depth -% 4u64
+  for (k in 0u64 until 4u64) {
+    if (st.vk[(p0 +% k) & 255u64] != K_LOCAL) { return 0u64 }
+  }
+  val v1 = st.vv[p0 & 255u64]
+  val v2 = st.vv[(p0 +% 1u64) & 255u64]
+  val a = st.vv[(p0 +% 2u64) & 255u64]
+  val b = st.vv[(p0 +% 3u64) & 255u64]
+  if (!((v1 == a && v2 == b) || (v1 == b && v2 == a))) { return 0u64 }
+  val wide = op >= 0x63u64
+  val gt = op == 0x5Eu64 || op == 0x64u64
+  st.depth = p0 +% 2u64
+  if (xFpMinMaxTo(code, st, p0, wide, xMinMaxOpcode(v1 == a, gt), fuse, tee)) { return 2u64 }
+  st.depth = p0 +% 4u64
+  0u64
 }
 
 private fun xEmitSelect(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState, i: U64): U64 {
@@ -3546,7 +3582,10 @@ private fun xEmitInsnCore(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &S
   if (op == 0x43u64 || op == 0x44u64) { xPushV(st, K_CONST, w1); return 0u64 }
   // Fused VEX AVX scalar FP dispatch (implemented in src/x86_64_fp.clvr)
   if (op == 0x2Au64 || op == 0x2Bu64 || op == 0x38u64 || op == 0x39u64) { return xFpMemInsn(code, work, vmBuf, st, i, op, w1) }
-  if (op >= 0x5Bu64 && op <= 0x66u64) { return xFpCompare(code, work, vmBuf, st, i, op) }
+  if (op >= 0x5Bu64 && op <= 0x66u64) {
+    val mm = xTryFpMinMaxDirect(code, work, vmBuf, st, i, op)
+    if (mm != 0u64) { return mm }
+    return xFpCompare(code, work, vmBuf, st, i, op) }
   if (op >= 0x8Bu64 && op <= 0xA6u64) { return xFpMath(code, work, vmBuf, st, i, op) }
   if ((op >= 0xA8u64 && op <= 0xABu64) || (op >= 0xAEu64 && op <= 0xB1u64) ||
       (op >= 0xF5u64 && op <= 0xFCu64)) {

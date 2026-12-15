@@ -5,8 +5,8 @@ Runs every suite of run_jit_diff.py (conformance, adversarial, matrix, fuzz) aga
 `out/jit_test_x86_64 --batch`, plus an x86_64 lowering suite that targets the Zen 5 peepholes
 with edge operands:
 
-  minmax   select(a, b, f.gt|f.lt(a, b)) with a tee'd condition, both operand orders, set and tee
-           fusion, f32 and f64, over NaN payloads, +-0, +-inf, denormals and ordinary values
+  minmax   select(a, b, f.gt|f.lt|f.ge|f.le(a, b)) with a tee'd or a direct condition, both operand
+           orders, set and tee fusion (also over an input), f32 and f64, over NaN payloads, +-0, +-inf, denormals and ordinary values
   rmw      read-modify-write integer ALU on linear memory (add/sub/and/or/xor, register and
            immediate operands, i32 and i64, every width) including out-of-bounds traps
   fpmem    scalar FP arithmetic with a linear-memory operand (add/sub/mul/div, f32 and f64)
@@ -40,11 +40,20 @@ def _minmax_module():
     for ty, ity, edges in (("f32", "i32", F32_EDGES), ("f64", "i64", F64_EDGES)):
         for cmp in ("gt", "lt", "ge", "le"):
             for order in ("ab", "ba"):
-                for fuse in ("set", "tee"):
+                for fuse in ("set", "tee", "dset", "dtee", "dself"):
                     name = f"mm_{ty}_{cmp}_{order}_{fuse}"
                     v1, v2 = (3, 4) if order == "ab" else (4, 3)
                     # locals: 3 a, 4 b, 5 c (i32 cond), 6 n (counter), 7 r (result)
-                    if fuse == "set":
+                    if fuse == "dset":
+                        body_sel = f"local.get {v1} local.get {v2} local.get 3 local.get 4 {ty}.{cmp} select local.set 7"
+                    elif fuse == "dtee":
+                        body_sel = (f"local.get {v1} local.get {v2} local.get 3 local.get 4 {ty}.{cmp} "
+                                    f"select local.tee 7 local.set 3")
+                    elif fuse == "dself":
+                        # result written over one of its own inputs, then kept in r
+                        body_sel = (f"local.get {v1} local.get {v2} local.get 3 local.get 4 {ty}.{cmp} select local.set 4 "
+                                    f"local.get 4 local.set 7")
+                    elif fuse == "set":
                         body_sel = f"local.get {v1} local.get {v2} local.get 3 local.get 4 {ty}.{cmp} local.tee 5 select local.set 7"
                     else:
                         # second select mirrors the swapped form: select(b, t, t < b)
