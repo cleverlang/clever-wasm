@@ -180,3 +180,113 @@ law w3_pages_access_in_bounds(addr: U64, width: U64, pages: U64, small: Bool):
     addr +% width > limit || (addr < limit || width == 0u64) && addr +% width >= addr
   }
   proof by bv
+
+// ============================================================================
+// 6. mul_wide: low/high halves (Lean; a 64x64 multiplier is out of reach for SAT)
+// ============================================================================
+
+// The low half the interpreter, AOT-C and both JITs produce (`a *% b`, MUL / IMUL low word) is the
+// low 64 bits of the exact 128-bit product.
+law w3_mul_wide_lo_exact(a: U64, b: U64):
+  (a.toU128() *% b.toU128()).truncU64() == a *% b
+  proof by lean:
+    intro a b
+    have h : ((a.toBitVec.setWidth 128) * (b.toBitVec.setWidth 128)).setWidth 64 = (a * b).toBitVec := by
+      apply BitVec.eq_of_toNat_eq
+      simp only [BitVec.toNat_setWidth, BitVec.toNat_mul, UInt64.toBitVec_mul]
+      rw [Nat.mod_mod_of_dvd _ (by decide : 2 ^ 64 ∣ 2 ^ 128)]
+      have ha : a.toNat < 340282366920938463463374607431768211456 := by have := a.toNat_lt; omega
+      have hb : b.toNat < 340282366920938463463374607431768211456 := by have := b.toNat_lt; omega
+      simp [Nat.mod_eq_of_lt ha, Nat.mod_eq_of_lt hb]
+    simp [h]
+
+// Signed high half == unsigned high half minus the two's-complement corrections (SMULH vs UMULH,
+// IMUL vs MUL): relates i64.mul_wide_s to i64.mul_wide_u for all inputs.
+law w3_mul_wide_s_hi_correction(a: U64, b: U64):
+  i64MulWideSHi(a, b) ==
+    i64MulWideUHi(a, b) -% (if ((a >> 63u64) != 0u64) { b } else { 0u64 }) -% (if ((b >> 63u64) != 0u64) { a } else { 0u64 })
+  proof by lean:
+    intro a b
+    have hsx : ∀ x : UInt64, («clever_wasm::i64SextTo128» x).toNat =
+        x.toNat + (if 9223372036854775808 ≤ x.toNat then 340282366920938463444927863358058659840 else 0) := by
+      intro x
+      have hx := x.toNat_lt
+      unfold «clever_wasm::i64SextTo128»
+      by_cases hneg : 9223372036854775808 ≤ x.toNat
+      · have hc : ((x >>> (63 : UInt64)) != (0 : UInt64)) = true := by
+          simp only [bne_iff_ne, ne_eq]
+          intro h0
+          have := congrArg UInt64.toNat h0
+          simp [UInt64.toNat_shiftRight] at this
+          omega
+        rw [if_pos hc, if_pos hneg]
+        have hdis : x.toBitVec.setWidth 128 &&& ((18446744073709551615#128) <<< (64#128)) = 0#128 := by
+          rw [BitVec.shiftLeft_eq']
+          ext i hi
+          simp only [BitVec.getElem_and, BitVec.getElem_setWidth, BitVec.getElem_shiftLeft, BitVec.getElem_zero]
+          by_cases h : i < 64
+          · simp [h]
+          · simp [h]
+            intro h2
+            exact absurd (BitVec.getLsbD_of_ge x.toBitVec i (by omega)) (by simp [h2])
+        rw [← BitVec.add_eq_or_of_and_eq_zero _ _ hdis, BitVec.toNat_add, BitVec.toNat_setWidth,
+          BitVec.shiftLeft_eq']
+        simp
+        omega
+      · have hc : ((x >>> (63 : UInt64)) != (0 : UInt64)) = false := by
+          simp only [bne_eq_false_iff_eq]
+          apply UInt64.toNat_inj.mp
+          simp [UInt64.toNat_shiftRight]
+          omega
+        rw [if_neg (by simp [hc]), if_neg hneg]
+        simp [BitVec.toNat_setWidth]
+        omega
+    have hcond : ∀ x : UInt64, ((x >>> (63 : UInt64)) != (0 : UInt64)) = decide (9223372036854775808 ≤ x.toNat) := by
+      intro x
+      have hx := x.toNat_lt
+      by_cases hneg : 9223372036854775808 ≤ x.toNat
+      · simp only [hneg, decide_true, bne_iff_ne, ne_eq]
+        intro h0
+        have := congrArg UInt64.toNat h0
+        simp [UInt64.toNat_shiftRight] at this
+        omega
+      · simp only [hneg, decide_false, bne_eq_false_iff_eq]
+        apply UInt64.toNat_inj.mp
+        simp [UInt64.toNat_shiftRight]
+        omega
+    have t1 : ∀ x : BitVec 128, (x >>> (64#128)).toNat = x.toNat / 18446744073709551616 := by
+      intro x
+      rw [BitVec.ushiftRight_eq', BitVec.toNat_ushiftRight]
+      simp [Nat.shiftRight_eq_div_pow]
+    have ha := a.toNat_lt
+    have hb := b.toNat_lt
+    have t2 : (a.toBitVec.setWidth 128 * b.toBitVec.setWidth 128).toNat = a.toNat * b.toNat := by
+      rw [BitVec.toNat_mul, BitVec.toNat_setWidth, BitVec.toNat_setWidth]
+      simp only [UInt64.toNat_toBitVec]
+      have h1 : a.toNat % 2 ^ 128 = a.toNat := Nat.mod_eq_of_lt (by omega)
+      have h2 : b.toNat % 2 ^ 128 = b.toNat := Nat.mod_eq_of_lt (by omega)
+      rw [h1, h2]
+      apply Nat.mod_eq_of_lt
+      have : a.toNat * b.toNat ≤ 18446744073709551615 * 18446744073709551615 :=
+        Nat.mul_le_mul (by omega) (by omega)
+      omega
+    have hL : («clever_wasm::i64MulWideSHi» a b).toNat =
+        (((a.toNat + (if 9223372036854775808 ≤ a.toNat then 340282366920938463444927863358058659840 else 0)) *
+          (b.toNat + (if 9223372036854775808 ≤ b.toNat then 340282366920938463444927863358058659840 else 0)))
+          % 340282366920938463463374607431768211456 / 18446744073709551616) % 18446744073709551616 := by
+      unfold «clever_wasm::i64MulWideSHi»
+      simp only [UInt64.toNat_ofBitVec, BitVec.toNat_setWidth]
+      rw [t1, BitVec.toNat_mul, hsx a, hsx b]
+    have hU : («clever_wasm::i64MulWideUHi» a b).toNat = (a.toNat * b.toNat / 18446744073709551616) % 18446744073709551616 := by
+      unfold «clever_wasm::i64MulWideUHi»
+      simp only [UInt64.toNat_ofBitVec, BitVec.toNat_setWidth]
+      rw [t1, t2]
+    simp only [beq_iff_eq, hcond]
+    apply UInt64.toNat_inj.mp
+    rw [UInt64.toNat_sub, UInt64.toNat_sub, hL, hU]
+    simp only [decide_eq_true_eq]
+    repeat' split
+    all_goals
+      simp only [Nat.add_zero, Nat.add_mul, Nat.mul_add, UInt64.toNat_zero] at *
+      generalize a.toNat * b.toNat = X at *
+      omega

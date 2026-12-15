@@ -471,6 +471,57 @@ def gen_wide_fuzz(rng, fid):
     return wat, ev
 
 
+def gen_wide_loop(rng, fid):
+    """A counted loop whose body feeds wide ops from locals and writes both halves back to locals
+    (local.set / local.tee): the pattern where a JIT homes loop-carried locals in the registers
+    the wide ops read and write. Returns (wat_func, python_eval)."""
+    nloc = 6  # locals 0..2 are params (a, b, n), 3..5 extra
+    stmts, evs = [], []
+    for _ in range(rng.randint(2, 6)):
+        op = rng.choice(["add128", "sub128", "mul_wide_u", "mul_wide_s"])
+        n_in = 4 if op in ("add128", "sub128") else 2
+        srcs = [rng.choice([0, 1, 3, 4, 5]) for _ in range(n_in)]
+        hi_dst, lo_dst = rng.choice([0, 1, 3, 4, 5]), rng.choice([0, 1, 3, 4, 5])
+        tee = rng.random() < 0.4
+        code = " ".join(f"local.get {x}" for x in srcs) + f" i64.{op} local.set {hi_dst}"
+        if tee:
+            code += f" local.tee {lo_dst} local.get {rng.choice([0, 1, 3, 4, 5])} i64.xor local.set {lo_dst}"
+        else:
+            code += f" local.set {lo_dst}"
+        stmts.append(code)
+        f = {"add128": o_add128, "sub128": o_sub128, "mul_wide_u": o_mul_wide_u, "mul_wide_s": o_mul_wide_s}[op]
+        xsrc = int(code.split()[-4]) if tee else None
+
+        def ev(l, f=f, srcs=srcs, hi_dst=hi_dst, lo_dst=lo_dst, tee=tee, xsrc=xsrc):
+            lo, hi = f(*[l[x] for x in srcs])
+            l[hi_dst] = hi
+            if tee:
+                l[lo_dst] = lo
+                l[lo_dst] = lo ^ l[xsrc]
+            else:
+                l[lo_dst] = lo
+        evs.append(ev)
+    body = "\n        ".join(stmts)
+    wat = (f'  (func (export "g{fid}") (param i64 i64 i64) (result i64 i64) (local i64 i64 i64)\n'
+           f'    (local.set 2 (i64.and (local.get 2) (i64.const 15)))\n'
+           f'    (block $done (loop $top\n'
+           f'      (br_if $done (i64.eqz (local.get 2)))\n'
+           f'        {body}\n'
+           f'      (local.set 2 (i64.sub (local.get 2) (i64.const 1)))\n'
+           f'      (br $top)))\n'
+           f'    local.get 0 local.get 3 i64.xor local.get 1 local.get 4 i64.xor local.get 5 i64.add)\n')
+
+    def run(a):
+        l = list(a) + [0, 0, 0]
+        l[2] &= 15
+        while l[2]:
+            for e in evs:
+                e(l)
+            l[2] -= 1
+        return [(l[0] ^ l[3]) & M64, ((l[1] ^ l[4]) + l[5]) & M64]
+    return wat, run
+
+
 def suite_wide(td, args, tally, rng):
     sigs = {"add128": (4, 2), "sub128": (4, 2), "mul_wide_u": (2, 2), "mul_wide_s": (2, 2),
             "add128_const": (2, 2), "sub128_hi_only": (4, 1), "mul_lo_only": (2, 1), "mul_xor": (2, 1),
@@ -518,6 +569,23 @@ def suite_wide(td, args, tally, rng):
     def fuzz_oracle(exp, a):
         return False, evals[int(exp[1:])](a)
     check_module(tally, "wide", td, "wide_fuzz", wat, sigs, calls, fuzz_oracle, args)
+
+    # Loop-carried locals around wide ops (register-homed locals in the JITs).
+    funcs, evals = [], []
+    for k in range(nf):
+        w, ev = gen_wide_loop(rng, k)
+        funcs.append(w)
+        evals.append(ev)
+    wat = "(module\n" + "".join(funcs) + ")"
+    sigs = {f"g{k}": (3, 2) for k in range(nf)}
+    calls = []
+    for k in range(nf):
+        for _ in range(3):
+            calls.append((f"g{k}", [rng.choice(EDGES64 + [rng.getrandbits(64)]) for _ in range(2)] + [rng.randrange(16)]))
+
+    def loop_oracle(exp, a):
+        return False, evals[int(exp[1:])](a)
+    check_module(tally, "wide", td, "wide_loop", wat, sigs, calls, loop_oracle, args)
 
 
 # ---------------------------------------------------------------------------------------------
