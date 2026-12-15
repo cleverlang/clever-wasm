@@ -20,15 +20,7 @@ import time
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 GATE = os.path.join(ROOT, "out", "gate")
-ARM64_SOURCES = [
-    "src/arm64_enc.clvr",
-    "src/arm64_state.clvr",
-    "src/arm64_alu.clvr",
-    "src/arm64_mem.clvr",
-    "src/arm64_fp.clvr",
-    "src/arm64_inline_call.clvr",
-    "src/arm64_fn.clvr",
-]
+ARM64_SOURCES = sorted(os.path.relpath(f, ROOT) for f in glob.glob(os.path.join(ROOT, "src", "arm64_*.clvr")))
 JIT_SOURCES = ARM64_SOURCES + ["src/jit_cfg.clvr", "src/jit_api.clvr"]
 TRAP_NAMES = {0: "ok", 1: "unreachable", 2: "integer divide by zero", 3: "integer overflow (INT_MIN / -1)",
               4: "out-of-bounds memory access", 5: "out of fuel", 6: "call stack exhausted",

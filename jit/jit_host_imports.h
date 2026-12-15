@@ -36,7 +36,7 @@ static uint32_t call_import(CwJitCtx *ctx, uint32_t f, uint64_t fp, uint64_t dep
 
 /* A start function, metered call or interpreter fallback may itself call imports.
  * Resume the same frame with its remaining fuel, without replaying side effects. */
-static uint32_t finish_imports(CwJitCtx *ctx, uint64_t *vm, uint32_t rc, uint64_t *out) {
+static uint32_t finish_imports(CwJitCtx *ctx, uint64_t *vm, uint32_t rc, uint64_t *out, uint64_t out_len) {
     while (rc == 24u && ctx->h_host_call && ctx->vm_words >= OFF_VSTACK + VM_VSTACK_CAP &&
            vm[HDR_HOST_FUNC] != 0) {
         uint64_t f = vm[HDR_HOST_FUNC] - 1u, base = vm[HDR_HOST_BASE];
@@ -49,7 +49,7 @@ static uint32_t finish_imports(CwJitCtx *ctx, uint64_t *vm, uint32_t rc, uint64_
         rc = ctx->h_host_call(ctx->host_ud, (uint32_t)f, args, np, ctx->results, nr);
         if (rc) return rc;
         memcpy(args, ctx->results, nr * sizeof(uint64_t));
-        rc = clever_wasm_resume_host(vm, ctx->vm_words, ctx->mem, ctx->mem_len, out, 8);
+        rc = clever_wasm_resume_host(vm, ctx->vm_words, ctx->mem, ctx->mem_len, out, out_len);
     }
     return rc;
 }

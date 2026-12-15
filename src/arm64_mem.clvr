@@ -132,7 +132,9 @@ private fun jPairMem(code: &mut Slice<U32>, st: &mut JitState, opc: U64, rt: U64
                      addr: U64, scaled: U64, sh: U64): Bool {
   val at = st.pos -% 1u64
   val base = jitMemPairBase(opc)
-  if (base == 0u64 || at >= code.len || st.failed != 0u64) { return false }
+  // Pair loads only: a faulting STP needs a 7-instruction 2-branch page guard,
+  // which is strictly slower than two independent STR instructions on Apple Silicon.
+  if (base == 0u64 || (opc & 0x0040_0000u64) == 0u64 || at >= code.len || st.failed != 0u64) { return false }
   val prev = code[at].toU64()
   if ((prev & 0xFFC0_03E0u64) != (opc | (addr << 5u64))) { return false }
   val first = prev & 31u64
@@ -140,28 +142,12 @@ private fun jPairMem(code: &mut Slice<U32>, st: &mut JitState, opc: U64, rt: U64
   val rev = a > scaled
   val lo = if (rev) { scaled } else { a }
   if (lo > 63u64 || (if (rev) { a } else { scaled }) != lo +% 1u64) { return false }
+  if (first == rt) { return false }
   val pair = jitEncPair(base, if (rev) { rt } else { first }, if (rev) { first } else { rt }, addr, lo)
-  if ((opc & 0x0040_0000u64) != 0u64) {
-    if (first == rt) { return false }
-    // Run the normal destination invalidations for Rt2 as well.
-    st.pos = at
-    jEmit(code, st, jitEncLdStImm(opc, rt, addr, scaled))
-    code[at] = pair.truncU32()
-  } else {
-    // A faulting STP may commit neither half. Only pair inside one 4 KiB
-    // region (Wasm pages are 64 KiB). Replay both stores in original order
-    // near a boundary, including unaligned starts. x16 is reserved scratch.
-    if ((opc & 0x0400_0000u64) == 0u64 && (first == JR_S0 || rt == JR_S0)) { return false }
-    st.pos = at
-    jEmit(code, st, jitEncBitfield(JO_UBFM, false, JR_S0, addr, 0u64, 11u64))
-    val limit = 4096u64 -% ((lo +% 2u64) << (sh & 3u64))
-    jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, JR_S0, limit, false))
-    jEmit(code, st, jitPatchField(jitEncBcond(JC_HI), 3u64))
-    jEmit(code, st, pair)
-    jEmit(code, st, jitPatchField(JO_B, 3u64))
-    jEmit(code, st, prev)
-    jEmit(code, st, jitEncLdStImm(opc, rt, addr, scaled))
-  }
+  // Run the normal destination invalidations for Rt2 as well.
+  st.pos = at
+  jEmit(code, st, jitEncLdStImm(opc, rt, addr, scaled))
+  code[at] = pair.truncU32()
   true
 }
 
@@ -183,8 +169,9 @@ private fun jEmitMemOp(code: &mut Slice<U32>, st: &mut JitState, p: U64, off: U6
     return
   }
   val uOff = off & 0xFFFF_FFFFu64
+  val isPairLoad = (immOpc & 0x0040_0000u64) != 0u64 && jitMemPairBase(immOpc) != 0u64
   if (uOff == 0u64 && (st.vk[pi] != K_LOCAL || st.guardedOff != 0u64 ||
-      st.inIfConv != 0u64 || jitMemPairBase(immOpc) == 0u64)) {
+      st.inIfConv != 0u64 || !isPairLoad)) {
     val rb = jSrc(code, st, p, JR_S0)
     jEmit(code, st, jitEncLdStReg(regOpc ^ 0x2000u64, rt, JR_MEMBASE, rb))
     return
@@ -198,23 +185,6 @@ private fun jEmitMemOp(code: &mut Slice<U32>, st: &mut JitState, p: U64, off: U6
       for (k in 0u64 until 3u64) {
         val r = JR_S2 -% k
         if (k != 0u64 && (r < 8u64 +% st.inlineRegs || ((st.callerRegMask >> (r & 31u64)) & 1u64) != 0u64)) { break }
-        // A zero offset can use UXTW directly. Delay allocating the
-        // physical base until a second adjacent access actually arrives.
-        if (st.baseLocal[k] == lx && st.baseHi[k] == JNOLOCAL && st.baseAge[k] +% 1u64 == st.pos &&
-            uOff == (1u64 << sh) && st.pos > 0u64 && st.pos <= code.len) {
-          val prev = jwRead(code, st.pos -% 1u64)
-          val first = prev & 31u64
-          val rb = (prev >> 16u64) & 31u64
-          if (prev == jitEncLdStReg(regOpc ^ 0x2000u64, first, JR_MEMBASE, rb) &&
-              jitMemPairBase(immOpc) != 0u64 && rb == jLocalHome(st, lx)) {
-            st.pos = st.pos -% 1u64
-            jEmit(code, st, jitEncAddExt(r, JR_MEMBASE, rb, 2u64, 0u64))
-            st.baseLocal[k] = lx
-            st.baseHi[k] = hi
-            st.baseAge[k] = st.pos
-            jEmit(code, st, jitEncLdStImm(immOpc, first, r, 0u64))
-          }
-        }
         if (st.baseLocal[k] == lx && st.baseHi[k] == hi) {
           if (st.baseAge[k] +% 1u64 == st.pos && jPairMem(code, st, immOpc, rt, r, lo >> sh, sh)) {
             st.baseAge[k] = st.pos
@@ -231,11 +201,35 @@ private fun jEmitMemOp(code: &mut Slice<U32>, st: &mut JitState, p: U64, off: U6
       val addr = JR_S2 -% victim
       val rb = jSrc(code, st, p, JR_S0)
       if (uOff == 0u64) {
-        st.baseLocal[slot] = lx
-        st.baseAge[slot] = st.pos
-        st.baseHi[slot] = JNOLOCAL
+        // Record in auxiliary slot 3 without evicting live cached bases in slots 0..2.
+        st.baseLocal[3] = lx
+        st.baseAge[3] = st.pos
+        st.baseHi[3] = JNOLOCAL
         jEmit(code, st, jitEncLdStReg(regOpc ^ 0x2000u64, rt, JR_MEMBASE, rb))
         return
+      }
+      // Promote an immediately preceding zero-offset load into a paired LDP.
+      if (isPairLoad && uOff == (1u64 << sh) && st.baseLocal[3] == lx &&
+          st.baseAge[3] +% 1u64 == st.pos && st.pos > 0u64 && st.pos <= code.len) {
+        val prev = jwRead(code, st.pos -% 1u64)
+        val first = prev & 31u64
+        val prb = (prev >> 16u64) & 31u64
+        if (prev == jitEncLdStReg(regOpc ^ 0x2000u64, first, JR_MEMBASE, prb) &&
+            prb == jLocalHome(st, lx) && first != rt && first != addr && rt != addr) {
+          st.pos = st.pos -% 1u64
+          jEmit(code, st, jitEncAddExt(addr, JR_MEMBASE, prb, 2u64, 0u64))
+          st.baseLocal[slot] = lx
+          st.baseHi[slot] = 0u64
+          st.baseLocal[3] = JNOLOCAL
+          jEmit(code, st, jitEncLdStImm(immOpc, first, addr, 0u64))
+          if (jPairMem(code, st, immOpc, rt, addr, 1u64, sh)) {
+            st.baseAge[slot] = st.pos
+            return
+          }
+          st.baseAge[slot] = st.pos
+          jEmit(code, st, jitEncLdStImm(immOpc, rt, addr, 1u64))
+          return
+        }
       }
       jEmit(code, st, jitEncAddExt(addr, JR_MEMBASE, rb, 2u64, 0u64))
       if (hi != 0u64) {
