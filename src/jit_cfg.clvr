@@ -70,6 +70,8 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
   st.maxDepth = 0u64
   st.callLive = 0u64
   st.hasCalls = 0u64
+  st.callW = 0u64
+  st.fpSpillBase = JNOLOCAL
   if (f >= st.nFuncs || ce <= cs || ce > vmGet(vmBuf, HDR_CODE_LEN)) { return false }
   val len = ce -% cs
   if (len > JIT_MAX_FN_INSNS || nParams > JIT_MAX_PARAMS || nResults > JIT_MAX_ARGS) { return false }
@@ -105,6 +107,10 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
       val w0 = vmGet(vmBuf, OFF_CODE +% (pc *% 2u64))
       val w1 = vmGet(vmBuf, OFF_CODE +% (pc *% 2u64) +% 1u64)
       val op = w0 & 0xFFu64
+      if (op == 0x2Au64 || op == 0x2Bu64 || op == 0x43u64 || op == 0x44u64 ||
+          (op >= 0x8Bu64 && op <= 0xA6u64) || (op >= 0xB2u64 && op <= 0xBFu64)) {
+        st.fpSpillBase = 0u64
+      }
       val a1 = (w0 >> 8u64) & 0xFFFFu64
       val a2 = (w0 >> 24u64) & 0xFFFFu64
       val a3 = (w0 >> 40u64) & 0xFF_FFFFu64
@@ -214,12 +220,14 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
   // exact call-crossing via prefix sum of calls, and top loop-weighted multi-insn constants for hoisting.
   for (x in 0u64 until JIT_MAX_LOCALS) {
     if (x >= nLocals) { break }
+    st.localFp[x & 1023u64] = 0u8
     st.localFirst[x & 1023u64] = if (x < nParams) { 0u32 } else { 0xFFFF_FFFFu32 }
     st.localLast[x & 1023u64] = 0u32
     st.localMustZero[x & 1023u64] = 0u8
     st.localCallSafe[x & 1023u64] = 0u8
   }
   for (c in 0u64 until 8u64) {
+    st.fpConstW[c] = 0u64
     st.constVal[c] = 0u64
     st.constW[c] = 0u32
     st.constReg[c] = LH_NONE
@@ -241,9 +249,12 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
       val w1 = vmGet(vmBuf, OFF_CODE +% (pc *% 2u64) +% 1u64)
       if (op == 0x10u64 || op == 0x11u64 || op == 0x40u64 || op == 0xF2u64 || op == 0xF3u64) {
         calls = calls +% 1u64
+        st.callW = st.callW +% (1u64 << (if (d > 6u64) { 12u64 } else { (d *% 2u64) & 63u64 }))
       }
       if (op == 0x20u64 || op == 0x21u64 || op == 0x22u64) {
         val x = w1 & 1023u64
+        val ty = (jInsnW0(vmBuf, pc) >> 8u64) & 255u64
+        st.localFp[x] = if (ty == 0x7Du64) { LF_F32 } else if (ty == 0x7Cu64) { LF_F64 } else { 0u8 }
         val dd = if (d > 6u64) { 6u64 } else { d }
         val nw = st.localW[x].toU64() +% (1u64 << ((dd *% 2u64) & 63u64))
         st.localW[x] = if (nw > 0xFFFF_FFFFu64) { 0xFFFF_FFFFu32 } else { nw.truncU32() }
@@ -253,7 +264,9 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
           if (op == 0x20u64) { st.localMustZero[x] = 1u8 }
         }
         st.localLast[x] = (i & 0xFFFF_FFFFu64).truncU32()
-      } else if (op == 0x41u64 || op == 0x42u64 || op == 0x43u64 || op == 0x44u64) {
+      } else if (op == 0x43u64 || op == 0x44u64) {
+        if (d != 0u64) { jFpCandidate(st, w1, op == 0x44u64, d) }
+      } else if (op == 0x41u64 || op == 0x42u64) {
         // Multi-instruction constant candidate (>= 2 ARM64 insns to materialize)
         val needMulti = w1 >= 65536u64 && ((w1 & 0xFFFF_FFFF_FFFF_0000u64) != 0xFFFF_FFFF_FFFF_0000u64)
         if (needMulti) {

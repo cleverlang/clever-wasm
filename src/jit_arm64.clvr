@@ -23,6 +23,9 @@ package clever_wasm
 //   x26 MEMLIM min(curMemBytes, mem.len) - 8, compared SIGNED against the effective address
 //   x27 MEMBASE linear memory base
 //   x28 CTX    host context (`CwJitCtx`)
+//   v0..v7     FP operands and temporaries, canonicalized at control-flow joins
+//   v8..v15    FP locals/constants (callee-saved low 64 bits)
+//   v16..v31   FP locals/constants (caller-saved)
 
 // ---------------------------------------------------------------------------------------------
 // 1. Register & ABI constants
@@ -511,6 +514,16 @@ data JitState(
   val nConstRegs: U64,     // number of hoisted loop-invariant constant registers
   val callerRegMask: U64,  // bitmask of caller-saved x8..x14 used by locals/constants
   val nCanon: U64,         // canonical operand registers (8 normally, 4 in register-heavy leaves)
+  val localFp: Array<U8, 1024>,
+  val callW: U64,
+  val fpSpillBase: U64,   // optional slots for evicted v0..v7 operands below nCanon
+  val fpPairs: U64,
+  val fpCallCount: U64,
+  val fpCallLocal: Array<U16, 16>,
+  val fpConstW: Array<U64, 8>,
+  val fpConstBits: Array<U64, 8>,
+  val fpConstWide: Array<U8, 8>,
+  val fpConstReg: Array<U8, 8>,
   val localHome: Array<U8, 1024>,
   val localCallSafe: Array<U8, 1024>,
   val localMustZero: Array<U8, 1024>,
@@ -533,6 +546,8 @@ fun jitInitState(): JitState = JitState(
   0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
   0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
   0u64, 0u64, 0u64, JNOLOCAL, 0u64, 0u64, 0u64, JNOLOCAL, JNOLOCAL, 0u64, 0u64, 0u64, 0u64, 0u64, JNOLOCAL, 0u64, 0u64, 0u64, JNOLOCAL, 0u64, 0u64, 0u64, 8u64,
+  [0u8; 1024], 0u64, JNOLOCAL, 0u64, 0u64, [0u16; 16],
+  [0u64; 8], [0u64; 8], [0u8; 8], [LH_NONE; 8],
   [LH_NONE; 1024], [0u8; 1024], [0u8; 1024], [0u16; 1024], [0u32; 1024], [0u32; 1024], [0u32; 1024],
   [0u64; 8], [0u32; 8], [LH_NONE; 8],
   [K_HOME; 256], [0u64; 256], [0u64; 16], [0u64; 512], [0u8; 512]
@@ -672,9 +687,9 @@ private inline fun jVmOff(w: U64): U64 = (JCTX_VMWORDS +% w) *% 8u64
 // 9. Virtual operand stack
 // ---------------------------------------------------------------------------------------------
 
-private inline fun jOpSlot(st: &JitState, p: U64): U64 = st.opSlotBase +% (p -% st.nCanon)
-private inline fun jLocalHome(st: &JitState, x: U64): U64 = st.localHome[x & 1023u64].toU64()
-private inline fun jLocalSlot(st: &JitState, x: U64): U64 = st.localSlot[x & 1023u64].toU64()
+inline fun jOpSlot(st: &JitState, p: U64): U64 = st.opSlotBase +% (p -% st.nCanon)
+inline fun jLocalHome(st: &JitState, x: U64): U64 = st.localHome[x & 1023u64].toU64()
+inline fun jLocalSlot(st: &JitState, x: U64): U64 = st.localSlot[x & 1023u64].toU64()
 
 private fun jPush(st: &mut JitState, kind: U8, v: U64) {
   val p = st.depth
@@ -693,15 +708,22 @@ private fun jFindConstReg(st: &JitState, v: U64): U64 {
 }
 
 // Copy the value of entry `p` into register `d` (no scratch registers used).
-private fun jLoadTo(code: &mut Slice<U32>, st: &mut JitState, p: U64, d: U64) {
+fun jLoadTo(code: &mut Slice<U32>, st: &mut JitState, p: U64, d: U64) {
   val pi = p & 255u64
   val k = st.vk[pi]
-  if (k == K_HOME) {
+  if (k == K_FREG32 || k == K_FREG64) {
+    jEmit(code, st, jitEncFmovFromFp(k == K_FREG64, d, st.vv[pi]))
+  } else if (k == K_FPSLOT) {
+    jLdrSp(code, st, d, st.fpSpillBase +% p)
+  } else if (k == K_HOME) {
     if (p < st.nCanon) { jMov(code, st, d, p) } else { jLdrSp(code, st, d, jOpSlot(st, p)) }
   } else if (k == K_LOCAL) {
     val x = st.vv[pi]
     val h = jLocalHome(st, x)
-    if (h < 31u64) { jMov(code, st, d, h) } else { jLdrSp(code, st, d, jLocalSlot(st, x)) }
+    if (jFpHome(h)) { jEmit(code, st, jitEncFmovFromFp(st.localFp[x & 1023u64] == LF_F64, d, h)) }
+    else if (h == LH_MEM.toU64() && st.localFp[x & 1023u64] == LF_F32) {
+      jEmit(code, st, jitEncLdStImm(0xB940_0000u64, d, JR_SP, jLocalSlot(st, x) *% 2u64))
+    } else if (h < 31u64) { jMov(code, st, d, h) } else { jLdrSp(code, st, d, jLocalSlot(st, x)) }
   } else if (k == K_CONST) {
     val cr = jFindConstReg(st, st.vv[pi])
     if (cr < 31u64) { jMov(code, st, d, cr) } else { jMovImm(code, st, d, st.vv[pi]) }
@@ -737,12 +759,15 @@ private fun jClearLastSt(st: &mut JitState) {
   st.guardedAddrPos = JNOLOCAL
 }
 
-private fun jMaterialize(code: &mut Slice<U32>, st: &mut JitState, p: U64) {
+fun jMaterialize(code: &mut Slice<U32>, st: &mut JitState, p: U64) {
   val pi = p & 255u64
   if (st.vk[pi] == K_HOME) { return }
   if (p < st.nCanon) {
     if (st.lastStLocal != JNOLOCAL && p == st.lastStReg) { jClearLastSt(st) }
     jLoadTo(code, st, p, p)
+  } else if (st.vk[pi] == K_FREG32 || st.vk[pi] == K_FREG64) {
+    // Scalar S writes zero the high half, so D stores preserve canonical bits.
+    jEmit(code, st, jitEncLdStImm(0xFD00_0000u64, st.vv[pi], JR_SP, jOpSlot(st, p)))
   } else {
     val r = jSrc(code, st, p, JR_S0)
     jStrSp(code, st, r, jOpSlot(st, p))
@@ -773,7 +798,9 @@ fun jFlushLocal(code: &mut Slice<U32>, st: &mut JitState, x: U64, n: U64) {
     val pi = p & 255u64
     if (st.vk[pi] == K_LOCAL) {
       val y = st.vv[pi]
-      if (y == x || (hx < 31u64 && jLocalHome(st, y) == hx)) { jMaterialize(code, st, p) }
+      if (y == x && st.inInline == 0u64 && st.localFp[y & 1023u64] != 0u8) {
+        jFpSnapshot(code, st, p, x)
+      } else if (y == x || (hx < 31u64 && jLocalHome(st, y) == hx)) { jMaterialize(code, st, p) }
     }
   }
 }
@@ -821,13 +848,20 @@ fun jDst(st: &JitState, p: U64, fuse: U64): U64 {
 }
 
 fun jFinish(code: &mut Slice<U32>, st: &mut JitState, p: U64, reg: U64, fuse: U64, tee: Bool) {
+  // A fused load can populate x15 after jFlushLocal, then replace its own
+  // address local (or a different local sharing the same physical home).
+  if (st.lastBaseLocal != JNOLOCAL && fuse != JNOLOCAL &&
+      (fuse == st.lastBaseLocal || reg == jLocalHome(st, st.lastBaseLocal))) {
+    st.lastBaseLocal = JNOLOCAL
+  }
   if (st.lastStLocal != JNOLOCAL && (reg == st.lastStReg || fuse == st.lastStLocal)) { st.lastStLocal = JNOLOCAL }
   if (p == st.guardedSubPos) { st.guardedSubPos = JNOLOCAL }
   if (p == st.guardedAddrPos) { st.guardedAddrPos = JNOLOCAL }
   if (fuse != JNOLOCAL) {
     val h = jLocalHome(st, fuse)
     if (h == LH_NONE.toU64()) { st.fnFailed = 1u64; return }
-    if (h >= 31u64) { jStrSp(code, st, reg, jLocalSlot(st, fuse)) }
+    if (jFpHome(h)) { jEmit(code, st, jitEncFmovToFp(st.localFp[fuse & 1023u64] == LF_F64, h, reg)) }
+    else if (h >= 31u64) { jStrSp(code, st, reg, jLocalSlot(st, fuse)) }
     if (tee) {
       st.vk[p & 255u64] = K_LOCAL
       st.vv[p & 255u64] = fuse
@@ -1300,6 +1334,7 @@ private fun jEmitCompare(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &S
     val p1 = pa -% 2u64
     var c = JC_EQ
     if (isEqz) { val ok = jCmpImm(code, st, pa, 0u64, is64) } else { c = jEmitCmp(code, st, pa, pa +% 1u64, is64, cond0) }
+    if (jFpSelect(code, st, p1, c, JNOLOCAL, false)) { return 1u64 }
     val r1 = jSrc(code, st, p1, JR_S0)
     val r2 = jSrc(code, st, p1 +% 1u64, JR_S1)
     val d = jDst(st, p1, JNOLOCAL)
@@ -1677,6 +1712,7 @@ private fun jEmitUnary(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Sli
   val p = st.depth -% 1u64
   val (fuse, tee) = jFuseTarget(work, vmBuf, st, i)
   if (fuse != JNOLOCAL) { jFlushLocal(code, st, fuse, p) }
+  val v = if (op == 0x69u64 || op == 0x7Bu64) { jFpScratch(code, st, p, 32u64) } else { 0u64 }
   val ra = jSrc(code, st, p, JR_S0)
   val d = jDst(st, p, fuse)
   if (op == 0x67u64 || op == 0x79u64) {
@@ -1686,10 +1722,10 @@ private fun jEmitUnary(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Sli
     jEmit(code, st, jitEncDp1(JO_RBIT, op == 0x7Au64, JR_S2, ra))
     jEmit(code, st, jitEncDp1(JO_CLZ, op == 0x7Au64, d, JR_S2))
   } else if (op == 0x69u64 || op == 0x7Bu64) {
-    jEmit(code, st, jitEncSimd(if (op == 0x7Bu64) { JO_FMOV_D_X } else { JO_FMOV_S_W }, 0u64, ra))
-    jEmit(code, st, jitEncSimd(JO_CNT_8B, 0u64, 0u64))
-    jEmit(code, st, jitEncSimd(JO_ADDV_B, 0u64, 0u64))
-    jEmit(code, st, jitEncSimd(JO_FMOV_W_S, d, 0u64))
+    jEmit(code, st, jitEncSimd(if (op == 0x7Bu64) { JO_FMOV_D_X } else { JO_FMOV_S_W }, v, ra))
+    jEmit(code, st, jitEncSimd(JO_CNT_8B, v, v))
+    jEmit(code, st, jitEncSimd(JO_ADDV_B, v, v))
+    jEmit(code, st, jitEncSimd(JO_FMOV_W_S, d, v))
   } else if (op == 0xA7u64) {
     jEmit(code, st, jitEncRRR(JO_ORR_R, false, d, JR_ZR, ra, 0u64, 0u64))
   } else if (op == 0xACu64 || op == 0xC4u64) {
@@ -1714,6 +1750,7 @@ private fun jEmitSelect(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Sl
   if (fuse != JNOLOCAL) { jFlushLocal(code, st, fuse, p1) }
   val rc = jSrc(code, st, pc, JR_S0)
   jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, rc, 0u64, false))
+  if (jFpSelect(code, st, p1, JC_NE, fuse, tee)) { return if (fuse != JNOLOCAL) { 1u64 } else { 0u64 } }
   val r1 = jSrc(code, st, p1, JR_S0)
   val r2 = jSrc(code, st, p1 +% 1u64, JR_S1)
   val d = jDst(st, p1, fuse)
@@ -1729,7 +1766,9 @@ private fun jEmitLocalSet(code: &mut Slice<U32>, st: &mut JitState, x: U64, tee:
   if (h == LH_NONE.toU64()) { st.fnFailed = 1u64; return }
   if (!(st.vk[pi] == K_LOCAL && st.vv[pi] == x)) {
     jFlushLocal(code, st, x, p)
-    if (h < 31u64) {
+    if (st.inInline == 0u64 && st.localFp[x & 1023u64] != 0u8) {
+      jFpSet(code, st, x, p)
+    } else if (h < 31u64) {
       jLoadTo(code, st, p, h)
     } else {
       val r = jSrc(code, st, p, JR_S0)
@@ -1908,6 +1947,13 @@ private fun jEmitLoad(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slic
   val p = st.depth -% 1u64
   val (fuse, tee) = jFuseTarget(work, vmBuf, st, i)
   if (fuse != JNOLOCAL) { jFlushLocal(code, st, fuse, p) }
+  if (op == 0x2Au64 || op == 0x2Bu64) {
+    val wide = op == 0x2Bu64
+    val d = jFpDst(code, st, p, fuse, 32u64)
+    jEmitMemOp(code, st, p, off, if (wide) { 0xFC60_6800u64 } else { 0xBC60_6800u64 },
+               if (wide) { 0xFD40_0000u64 } else { 0xBD40_0000u64 }, jitLoadShift(op), d)
+    return jFpFinish(code, st, p, wide, d, fuse, tee)
+  }
   // 1-slot store-to-load forwarding: exact same (local, off, full-width i32/i64) right after a store.
   if (st.lastStLocal != JNOLOCAL && st.vk[p & 255u64] == K_LOCAL && st.vv[p & 255u64] == st.lastStLocal &&
       off == st.lastStOff && ((st.lastStOp == 0x36u64 && op == 0x28u64) || (st.lastStOp == 0x37u64 && op == 0x29u64))) {
@@ -1935,6 +1981,16 @@ private fun jEmitStore(code: &mut Slice<U32>, work: &mut Slice<U32>, st: &mut Ji
   val pb = pv -% 1u64
   val guardedRaw = st.guardedKind == 1u64 && st.guardedLocal != JNOLOCAL && st.vk[pb & 255u64] == K_LOCAL && st.vv[pb & 255u64] == st.guardedLocal
   val guardedScaled = st.guardedKind == 2u64 && pb == st.guardedAddrPos
+  if (op == 0x38u64 || op == 0x39u64) {
+    val wide = op == 0x39u64
+    val r = jFpSrc(code, st, pv, wide, 32u64)
+    jEmitMemOp(code, st, pb, off, if (wide) { 0xFC20_6800u64 } else { 0xBC20_6800u64 },
+               if (wide) { 0xFD00_0000u64 } else { 0xBD00_0000u64 }, jitStoreShift(op), r)
+    st.lastStLocal = JNOLOCAL
+    if (pb == st.guardedAddrPos) { st.guardedAddrPos = JNOLOCAL }
+    st.depth = pb
+    return
+  }
   // A constant 0 is stored from the zero register (Rt = 31 is WZR/XZR in a store).
   val pvi = pv & 255u64
   val rv = if (st.vk[pvi] == K_CONST && st.vv[pvi] == 0u64) { JR_ZR } else { jSrc(code, st, pv, JR_S1) }
@@ -2401,7 +2457,8 @@ private fun jEmitInsn(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slic
   val a2 = (w0 >> 24u64) & 0xFFFFu64
   val a3 = (w0 >> 40u64) & 0xFF_FFFFu64
   if (op == 0x20u64) { jPush(st, K_LOCAL, w1); return 0u64 }
-  if (op == 0x41u64 || op == 0x42u64 || op == 0x43u64 || op == 0x44u64) { jPush(st, K_CONST, w1); return 0u64 }
+  if (op == 0x43u64 || op == 0x44u64) { jFpConst(code, st, op == 0x44u64, w1); return 0u64 }
+  if (op == 0x41u64 || op == 0x42u64) { jPush(st, K_CONST, w1); return 0u64 }
   if (op == 0x21u64 || op == 0x22u64) { jEmitLocalSet(code, st, w1, op == 0x22u64); return 0u64 }
   if ((op >= 0x6Au64 && op <= 0x78u64) || (op >= 0x7Cu64 && op <= 0x8Au64)) {
     return jEmitBinop(code, work, vmBuf, st, i, op)
@@ -2479,11 +2536,17 @@ private fun jEmitInsn(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slic
   }
   if (op == 0x10u64) {
     if (jTrySelfTailCall(code, work, vmBuf, st, i, w1, a1, a2)) { return 0u64 }
-    if (jTryInlineLeaf(code, work, vmBuf, st, w1, a1, a2)) { return 0u64 }
-    jEmitCall(code, work, st, w1, a1, a2)
+    jFpCall(code, st, i, false, a1)
+    if (!jTryInlineLeaf(code, work, vmBuf, st, w1, a1, a2)) { jEmitCall(code, work, st, w1, a1, a2) }
+    jFpCall(code, st, i, true, 0u64)
     return 0u64
   }
-  if (op == 0x11u64) { jEmitCallIndirect(code, work, st, a1, a2, w1 & 0xFFFFu64); return 0u64 }
+  if (op == 0x11u64) {
+    jFpCall(code, st, i, false, a1 +% 1u64)
+    jEmitCallIndirect(code, work, st, a1, a2, w1 & 0xFFFFu64)
+    jFpCall(code, st, i, true, 0u64)
+    return 0u64
+  }
   if (op == 0x1Au64) { st.depth = st.depth -% 1u64; return 0u64 }
   if (op == 0x1Bu64) { return jEmitSelect(code, work, vmBuf, st, i) }
   if (op == 0x23u64 || op == 0x3Fu64) {
@@ -2506,7 +2569,9 @@ private fun jEmitInsn(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slic
   if (op == 0x40u64) {
     jClearLastSt(st)
     val p = st.depth -% 1u64
+    jFpCall(code, st, i, false, 1u64)
     jEmitHelperCall(code, st, 1u64, JCTX_H_GROW)
+    jFpCall(code, st, i, true, 0u64)
     if (p < st.nCanon) { jMov(code, st, p, 0u64) } else { jStrSp(code, st, 0u64, jOpSlot(st, p)) }
     st.vk[p & 255u64] = K_HOME
     st.depth = p +% 1u64
@@ -2514,7 +2579,9 @@ private fun jEmitInsn(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slic
   }
   if (op == 0xF2u64 || op == 0xF3u64) {
     jClearLastSt(st)
+    jFpCall(code, st, i, false, 3u64)
     jEmitHelperCall(code, st, 3u64, if (op == 0xF2u64) { JCTX_H_COPY } else { JCTX_H_FILL })
+    jFpCall(code, st, i, true, 0u64)
     jTrapBranch(code, work, st, jitEncCbz(true, false, 0u64), 4u64)
     return 0u64
   }
@@ -2550,6 +2617,7 @@ private fun jAssignLocals(st: &mut JitState): Bool {
     st.localHome[x & 1023u64] = if (st.localW[x & 1023u64] != 0u32) { LH_MEM } else { LH_NONE }
     st.localSlot[x & 1023u64] = 0u16
   }
+  jAssignFp(st)
   // Leaf functions with many locals and modest stack depth use nCanon = 4 (x0..x3) so x4..x7 become 4 extra free registers!
   // Plus unused x_k for k >= max(maxDepth, nParams, nResults).
   val use4 = st.leaf != 0u64 && st.nParams <= 4u64 && st.nResults <= 4u64 && n > 16u64 && st.maxDepth <= 5u64
@@ -2591,7 +2659,7 @@ private fun jAssignLocals(st: &mut JitState): Bool {
       if (x >= n) { break }
       val xi = x & 1023u64
       val w = st.localW[xi].toU64()
-      if (st.localHome[xi] == LH_MEM && tried[xi] == 0u8 && w > bw) { best = x; bw = w }
+      if (st.localFp[xi] == 0u8 && st.localHome[xi] == LH_MEM && tried[xi] == 0u8 && w > bw) { best = x; bw = w }
     }
     if (best == JNOLOCAL) { break }
     val bi = best & 1023u64
@@ -2690,8 +2758,19 @@ private fun jAssignLocals(st: &mut JitState): Bool {
       slot = slot +% 1u64
     }
   }
+  for (k in 0u64 until 16u64) {
+    if (k >= st.fpCallCount) { break }
+    st.localSlot[st.fpCallLocal[k].toU64() & 1023u64] = slot.truncU16()
+    slot = slot +% 1u64
+  }
   st.opSlotBase = slot
   if (st.maxDepth > st.nCanon) { slot = slot +% (st.maxDepth -% st.nCanon) }
+  // Deep FP expressions may exhaust the eight scratch registers. Reserve
+  // homes for low positions only if this fits the existing frame limit.
+  if (st.fpSpillBase != JNOLOCAL && st.maxDepth >= 8u64 && slot +% st.nCanon <= JIT_MAX_SLOTS) {
+    st.fpSpillBase = slot
+    slot = slot +% st.nCanon
+  } else { st.fpSpillBase = JNOLOCAL }
   st.nSlots = slot
   slot <= JIT_MAX_SLOTS
 }
@@ -2944,6 +3023,7 @@ private fun jEmitPrologue(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &
       k = k +% 1u64
     }
   }
+  jFpPairs(code, st, st.fpPairs, false)
   val fb = jFrameBytes(st)
   if (fb > 0u64) { jAddImm(code, st, true, true, JR_SP, JR_SP, fb) }
   // Tail-call re-entry: re-check leading early-return prefix (if any) and bind updated params.
@@ -2974,7 +3054,18 @@ private fun jEmitPrologue(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &
   for (x in 0u64 until JIT_MAX_LOCALS) {
     if (x >= st.nLocals) { break }
     val h = jLocalHome(st, x)
-    if (x < st.nParams) {
+    if (jFpHome(h)) {
+      if (x < st.nParams) {
+        val wide = st.localFp[x & 1023u64] == LF_F64
+        if (x < JIT_MAX_ARGS) { jEmit(code, st, jitEncFmovToFp(wide, h, x)) }
+        else {
+          jLdrCtx(code, st, JR_S0, JCTX_XARGS +% ((x -% JIT_MAX_ARGS) *% 8u64))
+          jEmit(code, st, jitEncFmovToFp(wide, h, JR_S0))
+        }
+      } else if (st.localMustZero[x & 1023u64] != 0u8) {
+        jEmit(code, st, jitEncFmovToFp(true, h, JR_ZR))
+      }
+    } else if (x < st.nParams) {
       if (x < JIT_MAX_ARGS) {
         if (h < 31u64) { jMov(code, st, h, x) } else if (h == LH_MEM.toU64()) { jStrSp(code, st, x, jLocalSlot(st, x)) }
       } else {
@@ -2996,12 +3087,14 @@ private fun jEmitPrologue(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &
     val cr = st.constReg[c].toU64()
     if (cr < 31u64) { jMovImm(code, st, cr, st.constVal[c]) }
   }
+  jFpConstants(code, st, false)
   prefix
 }
 
 private fun jEmitEpilogue(code: &mut Slice<U32>, st: &mut JitState) {
   val fb = jFrameBytes(st)
   if (fb > 0u64) { jAddImm(code, st, false, true, JR_SP, JR_SP, fb) }
+  jFpPairs(code, st, st.fpPairs, true)
   val ns = jSavedCount(st)
   // Pop in reverse push order: a trailing single first, then pairs from the last.
   var k = ns
@@ -3872,6 +3965,8 @@ private fun jEmitPreamble(code: &mut Slice<U32>, st: &mut JitState) {
   jEmit(code, st, jitEncPair(pre, 23u64, 24u64, JR_SP, 0x7Eu64))
   jEmit(code, st, jitEncPair(pre, 21u64, 22u64, JR_SP, 0x7Eu64))
   jEmit(code, st, jitEncPair(pre, 19u64, 20u64, JR_SP, 0x7Eu64))
+  // A trap unwinds all native frames directly to this saved SP.
+  jFpPairs(code, st, 4u64, false)
   jMov(code, st, JR_CTX, 0u64)
   jAddImm(code, st, false, true, JR_S0, JR_SP, 0u64)
   jEmit(code, st, jitEncLdStImm(JO_STR_X, JR_S0, JR_CTX, JCTX_ENTRY_SP >> 3u64))
@@ -3893,6 +3988,7 @@ private fun jEmitPreamble(code: &mut Slice<U32>, st: &mut JitState) {
   }
   jEmit(code, st, jitEncMovWide(JO_MOVZ, false, 0u64, 0u64, 0u64))
   val exitAt = st.pos
+  jFpPairs(code, st, 4u64, true)
   jEmit(code, st, jitEncPair(post, 19u64, 20u64, JR_SP, 2u64))
   jEmit(code, st, jitEncPair(post, 21u64, 22u64, JR_SP, 2u64))
   jEmit(code, st, jitEncPair(post, 23u64, 24u64, JR_SP, 2u64))
