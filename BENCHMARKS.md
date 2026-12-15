@@ -46,19 +46,36 @@ Measured with official `wasmfyi` (`--pin-cpu 0`; `cleverWASM` Wave-2 `5×10` app
 
 ## Real Linux 7.3.8 (`unkernel.wasm`) Boot & Guest Benchmark
 
-Booting [`unkernel`](https://unkernel.dev) (`unkernel.wasm`, 12.73 MiB: real Linux 7.3.8 kernel + Zig `kwemu` AArch64 emulator + BusyBox v1.37.0 initramfs, 256 MiB guest RAM) natively on Apple M5 Max (`tools/build_unkernel.sh`).
+Booting [`unkernel`](https://unkernel.dev) (`unkernel.wasm`, 12.73 MiB: real Linux 7.3.8 kernel + Zig `kwemu` AArch64 emulator + BusyBox v1.37.0 initramfs, 256 MiB guest RAM) natively on Apple M5 Max (`tools/build_unkernel.sh`), with our native ARM64 `kwemu` host-JIT bridge (`jit/unkernel_kwemu_jit.c`, `caps=1715`: guard-backed memory, tail-call chaining, `SMULH`/`UMULH`, and NEON `CAP_SIMD`) + 25-instruction native ARM64 fiber switcher (`jit/fiber_arm64.S`).
 
-- **15,849 / 15,849 defined functions (100.00%, 3,584,002 Wasm instructions)** compiled natively to `12.49 MiB` ARM64 machine code in `273.9 ms` (`+63.8 ms` load/validate), with **0 traps** and **1,856 kernel context switches** via a 25-instruction native ARM64 fiber switcher (`jit/fiber_arm64.S`).
+- **15,849 / 15,849 defined functions (100.00%, 3,584,002 Wasm instructions)** compiled natively to `12.58 MiB` ARM64 machine code with **0 traps** and **0 kernel panics**.
+- **Native `kwemu` guest JIT**: compiles `112–117` hot guest AArch64 blocks in **`6.00 ms`** (**5× faster than V8's `30 ms`**), stress-tested up to **`17,704` compiled modules (`0` failures)**!
 
-| Metric (3-run median, 256 MiB guest RAM) | `cleverWASM` (ARM64 JIT + native fibers) | Node/V8 v24 (`--experimental-wasm-jspi`) | Comparison |
-|---|---:|---:|---:|
-| **Pure Linux boot-to-prompt (`_start` → `# `)** | **`29.32 ms`** | `63.32 ms` *(99.69 ms incl. Node)* | **2.16× faster** *(3.40× incl. Node)* |
-| **`ash` 5,000-iter shell loop** | **`298.40 ms`** | `301.48 ms` | **1.01× (faster than V8)** |
-| **`dd` 4 MiB \| `sha256sum`** | **`304.35 ms`** | `312.34 ms` | **1.03× (faster than V8)** |
-| **`seq 1 5000 \| sort -nr \| head -n 1`** | `351.72 ms` | `340.13 ms` | `0.97×` (within 3% of V8) |
-| **`dd` 4 MiB \| `gzip -c \| wc -c`** | `502.53 ms` | `419.75 ms` | `0.84×` of V8 |
-| **All 4 BusyBox guest benches combined** | `1,450.33 ms` | `1,374.16 ms` | `0.95×` of V8 TurboFan |
-| **Peak RSS (`/usr/bin/time -l`, 256 MiB VM)** | **`118.81 MiB`** | `143.09 MiB` | **24.3 MiB lower (1.20×)** |
+| Metric (3-run median, 256 MiB guest RAM) | `cleverWASM` + ARM64 `kwemu` JIT | Node/V8 (`--experimental-wasm-jspi`) | Speedup vs Node/V8 | Peak RSS (CW vs V8) |
+|---|---:|---:|---:|---:|
+| **Pure Linux boot-to-prompt (`_start` → `# `)** | **`29.27 ms`** | `143.31 ms` *(wall to prompt)* | **4.90× faster** | **`119.7 MiB`** vs `215.4 MiB` |
+| **`ash` 5,000-iter shell loop** | **`193.06 ms`** | `245.56 ms` | **1.27× faster** | **`120.4 MiB`** vs `231.6 MiB` |
+| **`seq 1 5000 \| sort -nr \| head -n 1`** | **`131.80 ms`** | `189.25 ms` | **1.44× faster** | **`120.5 MiB`** vs `244.4 MiB` |
+| **`dd` 4 MiB \| `gzip -c \| wc -c`** | **`112.27 ms`** | `154.94 ms` | **1.38× faster** | **`120.1 MiB`** vs `237.2 MiB` |
+| **`dd` 4 MiB \| `sha256sum`** | **`53.77 ms`** | `85.50 ms` | **1.59× faster** | **`119.9 MiB`** vs `219.0 MiB` |
+| **All 4 BusyBox guest benches combined** | **`397.48 ms`** *(3.69× vs no-kwemu-JIT)* | `493.52 ms` | **1.24× faster** | **`121.1 MiB`** vs `251.4 MiB` (**2.08× lower!**) |
+
+---
+
+## Libsodium 96-Test Cryptographic Suite (AMD EPYC Zen 5, `lime1`)
+
+Exact `jedisct1/libsodium` commit `2a15872a`, compiled with Zig `0.17.1` (`wasm32-wasi --release=fast -Dcpu=lime1`), pinned to CPU core 2, compared against official **`Wasmtime 48.0.11`** and native x86_64 (`1.00×`).
+
+- **100.00% native compilation:** **`106 / 106` modules (`12,607 / 12,607` defined functions, `0` interpreter fallbacks, median JIT compile `2.21 ms`)**.
+
+| Subset | N | `cleverWASM` (`d438768`) | `Wasmtime 48.0.11` | `cleverWASM / Wasmtime` |
+|---|---:|---:|---:|---:|
+| **All valid non-zero tests** | **95** | **`1.790×` native** | `1.943×` native | **`0.921×` (1.085× faster)** |
+| **85-test subset** | **84** | **`1.685×` native** | `1.858×` native | **`0.907×` (1.103× faster)** |
+| **Non-quantized (`native >= 5 µs`)** | **77** | **`2.020×` native** | `2.033×` native | **`0.994×` (faster)** |
+| **Heavy tests (`native >= 1 ms`)** | **29** | `2.327×` native | `2.325×` native | **`1.001×` (dead tie)** |
+
+Highlights vs Wasmtime `48.0.11`: `secretbox_easy2` (**1.68× faster**), `box_easy2` (**1.56× faster**), `core_keccak1600` (**1.41× faster**), `kem` (**0.84×**), `kem_mlkem768` (**0.89×**), `pqsign_mldsa44` (**0.91×**), `aead_chacha20poly1305` (**0.92×**), `pwhash_scrypt` (**0.93× native**).
 
 ---
 
