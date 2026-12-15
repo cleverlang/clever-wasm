@@ -70,8 +70,69 @@ private fun irFuse(w: &mut Slice<U32>, b: U64, v: U64, branch: Bool) {
   val op = irOp(w, v)
   val c = irC(w, v)
   if (op == IR_CMP || (op == IR_UNOP && (c == 0x45u64 || c == 0x50u64)) ||
-      (branch && op == IR_BINOP && (c == 0x71u64 || c == 0x83u64))) {
+      (branch && op == IR_BINOP && (c == 0x71u64 || c == 0x83u64)) || irIsChain(w, v)) {
     irSetAFlags(w, v, irAFlags(w, v) | IRA_FUSED)
+  }
+}
+
+// Boolean leaves a conditional-compare chain can test: integer compares and eqz.
+inline fun irCondLeaf(w: &Slice<U32>, v: U64): Bool {
+  val op = irOp(w, v)
+  val c = irC(w, v)
+  (op == IR_CMP && c < 0x5Bu64) || (op == IR_UNOP && (c == 0x45u64 || c == 0x50u64))
+}
+
+inline fun irChainOp(w: &Slice<U32>, v: U64): Bool =
+  irOp(w, v) == IR_BINOP && irTy(w, v) == IR_TY_I32 && (irC(w, v) == 0x71u64 || irC(w, v) == 0x72u64)
+
+// i32.and/or of two absorbed 0/1 conditions, at most one of them a chain.
+// Only chain construction fuses an and/or operand of another and/or.
+inline fun irIsChain(w: &Slice<U32>, v: U64): Bool {
+  val a = irA(w, v)
+  val z = irB(w, v)
+  irChainOp(w, v) && a != z && irFused(w, a) && irFused(w, z) &&
+    (irCondLeaf(w, a) || irChainOp(w, a)) && (irCondLeaf(w, z) || irChainOp(w, z)) &&
+    !(irChainOp(w, a) && irChainOp(w, z))
+}
+
+// Chain links below v, bounded so emission can buffer the whole chain.
+private fun irChainDepth(w: &Slice<U32>, v: U64): U64 {
+  var x = v
+  for (d in 0u64 until 16u64) {
+    if (!irIsChain(w, x)) { return d }
+    x = if (irChainOp(w, irA(w, x))) { irA(w, x) } else if (irChainOp(w, irB(w, x))) { irB(w, x) } else { IR_NONE }
+    if (x == IR_NONE) { return d +% 1u64 }
+  }
+  16u64
+}
+
+// 1: claimable leaf, 2: claimable chain, 0: neither.
+private fun irChainable(w: &Slice<U32>, b: U64, v: U64): U64 {
+  if (!irSingle(w, b, v) || irFused(w, v)) { return 0u64 }
+  if (irCondLeaf(w, v)) { return 1u64 }
+  if (irIsChain(w, v) && irChainDepth(w, v) < 12u64) { return 2u64 }
+  0u64
+}
+
+// Forward order builds chains bottom-up: a linear and/or tree of compares
+// lowers to one compare, conditional compares and a single flag consumer.
+private fun irClaimChains(w: &mut Slice<U32>, b: U64) {
+  var i = irFirst(w, b)
+  for (j in 0u64 until IR_MAX_INSTS) {
+    if (i == IR_NONE) { break }
+    if (irChainOp(w, i) && irA(w, i) != irB(w, i)) {
+      val ka = irChainable(w, b, irA(w, i))
+      val kz = irChainable(w, b, irB(w, i))
+      if (ka != 0u64 && kz != 0u64 && (ka == 1u64 || kz == 1u64)) {
+        irMarkFused(w, irA(w, i))
+        irMarkFused(w, irB(w, i))
+      }
+    }
+    i = irNext(w, i)
+  }
+  if (irTermKind(w, b) == TERM_BR_IF) {
+    val c = irCondVal(w, b)
+    if (c < IR_MAX_INSTS && irSingle(w, b, c) && irIsChain(w, c)) { irMarkFused(w, c) }
   }
 }
 
@@ -110,6 +171,7 @@ private fun irNumber(w: &mut Slice<U32>, ir: &mut IrState) {
     val first = ord +% 1u64
     irSetBlockStart(w, b, first)
     if (irTermKind(w, b) == TERM_BR_IF) { irFuse(w, b, irCondVal(w, b), true) }
+    irClaimChains(w, b)
     // Match consumers first so an absorbed producer cannot claim another input.
     var i = irLast(w, b)
     for (j in 0u64 until IR_MAX_INSTS) {
