@@ -212,7 +212,12 @@ def main():
     ap.add_argument("--json", default="")
     ap.add_argument("--only", default="")
     ap.add_argument("--keep", default="")
+    ap.add_argument("--raw-seeds", action="store_true",
+                    help="keep the shared driver's NaN and +-1e20 adversarial seeds (x86 NaN payloads and the "
+                         "default-NaN sign then differ from the canonicalizing interpreter)")
     args = ap.parse_args()
+    if args.raw_seeds:
+        base.adv_vectors = _adv_vectors
     tally = base.Tally()
     with tempfile.TemporaryDirectory(prefix="cw-jitdiff-x86-") as td:
         if args.keep:
