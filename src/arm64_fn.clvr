@@ -1538,16 +1538,24 @@ private fun jGlobalEffects(work: &Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitSt
   for (k in 0u64 until 4u64) { st.globalWritten[k] = written[k] }
 }
 
-private fun jTier2Size(vm: &Slice<U64>, st: &JitState): Bool {
-  if (st.codeLen >= 24u64) { return true }
-  for (i in 0u64 until 24u64) {
+// Return bit 0 if the function has a loop or self-recursion, bit 1 if it has
+// non-trivial FP arithmetic (8+ ops), and bit 2 if FP arithmetic dominates
+// (>= 12.5% of bytecode, where Tier-2's 31-reg FP SSA allocator shines).
+private fun jTier2Kind(vm: &Slice<U64>, st: &JitState): U64 {
+  var hasLoop = 0u64
+  var fpOps = 0u64
+  for (i in 0u64 until IR_MAX_BC) {
     if (i >= st.codeLen) { break }
     val pc = st.codeStart +% i
     val op = jInsnW0(vm, pc) & 255u64
-    // A self-call is also a back edge, including recursive tail loops.
-    if ((op == 0x10u64 && jInsnW1(vm, pc) == st.curFn) || irBackTarget(vm, pc, op) <= pc) { return true }
+    if (hasLoop == 0u64 && ((op == 0x10u64 && jInsnW1(vm, pc) == st.curFn) || irBackTarget(vm, pc, op) <= pc)) {
+      hasLoop = 1u64
+    }
+    if (op >= 0x8Bu64 && op <= 0xA6u64) { fpOps = fpOps +% 1u64 }
   }
-  false
+  val hasFp = if (fpOps >= 8u64) { 2u64 } else { 0u64 }
+  val fpDense = if (fpOps >= 8u64 && fpOps *% 8u64 >= st.codeLen) { 4u64 } else { 0u64 }
+  hasLoop | hasFp | fpDense
 }
 
 // Inlined helpers have their own full save area. Unknown targets,
@@ -1582,6 +1590,7 @@ private fun jCompileFunction(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf
   st.inInline = 0u64
   st.fuseLimit = 0u64
   var ok = jitAnalyze(vmBuf, work, st, f)
+  var hasSimd = false
   if (ok && wave == 0u64 && st.leaf == 0u64) { return }
   if (ok) {
     st.baseClobber = 0u64
@@ -1591,16 +1600,29 @@ private fun jCompileFunction(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf
     // The SIMD matcher needs actual register homes. Keep them for Tier 1
     // if the IR compiler declines the function or rolls back emission.
     val assigned = jAssignLocals(st)
+    hasSimd = assigned && jHasSimdLoop(code, work, vmBuf, st)
+    var t1Mem = 0u64
+    if (assigned && !hasSimd) {
+      for (x in 0u64 until JIT_MAX_LOCALS) {
+        if (x >= st.nLocals) { break }
+        if (st.localHome[x & 1023u64] == LH_MEM) { t1Mem = t1Mem +% 1u64 }
+      }
+    }
     val tre = st.nParams == 1u64 && st.nLocals == 1u64 && st.nResults == 1u64 && st.codeLen <= 16u64
-    if (st.codeLen <= IR_MAX_BC && !tre && !(assigned && jHasSimdLoop(code, work, vmBuf, st)) && st.nLocals +% st.maxDepth <= IR_MAX_VARS &&
-        jTier2Size(vmBuf, st)) {
+    val t2Kind = if (!tre && !hasSimd && st.codeLen <= 4096u64 && st.nLocals +% st.maxDepth <= IR_MAX_VARS) {
+      jTier2Kind(vmBuf, st)
+    } else { 0u64 }
+    val t2FpDense = (t2Kind & 4u64) != 0u64
+    val t2Fit = t2Kind != 0u64 && (if (t2FpDense) { st.codeLen <= 4096u64 && t1Mem <= 40u64 }
+      else { st.codeLen <= (if (t1Mem > 4u64) { 1024u64 } else { 1536u64 }) && t1Mem <= 10u64 })
+    if (t2Fit) {
       val saved = st.savedRegs
       val pairs = st.fpPairs
       val slots = st.nSlots
       val tail = st.hasTailCall
       val leaf = st.leaf
       val calls = st.hasCalls
-      if (irCompileFnArm64(code, work, vmBuf, st, f)) {
+      if (irCompileFnArm64(code, work, vmBuf, st, f, t2FpDense)) {
         st.funcEntry[f & 32767u64] = startPos
         st.funcNative[f & 32767u64] = 1u8
         return
@@ -1675,7 +1697,7 @@ private fun jCompileFunction(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf
     } else {
       jPublishLeaf(work, st, f)
       st.funcEntry[f & 32767u64] = entry
-      st.funcNative[f & 32767u64] = 1u8
+      st.funcNative[f & 32767u64] = if (hasSimd) { 3u8 } else { 1u8 }
     }
   }
   if (!ok && st.failed == 0u64) {
@@ -2018,7 +2040,7 @@ fun jitCompileModule(vmBuf: &Slice<U64>, code: &mut Slice<U32>, meta: &mut Slice
     if (f >= nFuncs) { break }
     jHardPatch(code, st, st.functab +% f, st.funcEntry[f & 32767u64])
     val fw1 = vmGet(vmBuf, OFF_FUNCS +% (f *% 2u64) +% 1u64)
-    val native = st.funcNative[f & 32767u64].toU64()
+    val native = st.funcNative[f & 32767u64].toU64() & 1u64
     nNative = nNative +% native
     jwWrite(meta, 8u64 +% f, st.funcEntry[f & 32767u64])
     jwWrite(meta, 8u64 +% JIT_MAX_FUNCS +% f, jitFuncFlags(vmBuf, fw1, native))

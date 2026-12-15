@@ -605,7 +605,7 @@ fun irDominatorGVN(w: &mut Slice<U32>, st: &JitState, ir: &mut IrState) {
   // Other phases reuse this arena between functions. Clear on first
   // use as well as stamp wrap so stale entries cannot become candidates.
   // Keep the table size stable across passes as new address nodes appear.
-  val mask = if (st.codeLen <= 128u64) { 2047u64 } else if (st.codeLen <= 512u64) { 4095u64 } else { 16383u64 }
+  val mask = if (st.codeLen <= 64u64) { 511u64 } else if (st.codeLen <= 128u64) { 2047u64 } else if (st.codeLen <= 512u64) { 4095u64 } else { 16383u64 }
   if (ir.gvnStamp == 0u64 || ir.gvnStamp == IR_NONE) {
     for (k in 0u64 until IR_GVN_SIZE) {
       if (k > mask) { break }
@@ -836,19 +836,35 @@ private fun irNaturalLoop(w: &mut Slice<U32>, st: &JitState, ir: &mut IrState, h
   if (pre == IR_NO_BLK || inside[pre & 1023u64] != 0u8 || irTermKind(w, pre) != TERM_JMP ||
       irSucc0(w, pre) != h || !irDominates(w, ir, pre, h)) { return }
   irSetPreheader(w, h, pre)
+  // Pressure-aware LICM: do not re-hoist inner-loop preheaders out of an
+  // outer loop that contains 2+ sibling inner loops (which would make
+  // sequential inner loops' invariants simultaneously live and cause spills),
+  // and cap non-constant hoisted values per loop to stay within register capacity.
+  var innerLoops = 0u64
+  for (q in 1u64 until IR_MAX_BLOCKS) {
+    if (q >= n) { break }
+    if ((irBFlags(w, members[q & 1023u64].toU64()) & 1u64) != 0u64) { innerLoops = innerLoops +% 1u64 }
+  }
+  if (innerLoops >= 2u64) { return }
+  val maxHoist = 16u64
+  var hoisted = 0u64
   for (round in 0u64 until 3u64) {
     var changed = false
     for (q in 0u64 until IR_MAX_BLOCKS) {
-      if (q >= n) { break }
+      if (q >= n || hoisted >= maxHoist) { break }
       val b = members[q & 1023u64].toU64()
       var i = irFirst(w, b)
       for (j in 0u64 until IR_MAX_INSTS) {
-        if (i == IR_NONE) { break }
+        if (i == IR_NONE || hoisted >= maxHoist) { break }
         val next = irNext(w, i)
         if (irMovable(w, st, ir, i, pre)) {
-          irUnlinkInst(w, i)
-          irAppendInst(w, pre, i)
-          changed = true
+          val isConst = irOp(w, i) == IR_CONST
+          if (isConst || hoisted < maxHoist) {
+            irUnlinkInst(w, i)
+            irAppendInst(w, pre, i)
+            if (!isConst) { hoisted = hoisted +% 1u64 }
+            changed = true
+          }
         }
         i = next
       }
@@ -935,12 +951,15 @@ private inline fun irRawMemory(w: &Slice<U32>, i: U64): Bool =
   (irAFlags(w, i) & IRA_DEAD) == 0u64 &&
   ((irOp(w, i) == IR_LOAD && irB(w, i) == 0u64) || (irOp(w, i) == IR_STORE && irImmHi(w, i) == 0u64))
 
-fun irMaterializeMemBases(w: &mut Slice<U32>, ir: &mut IrState) {
-  // Tag counts by block. Traverse the original links so inserted bases
-  // never become candidates or disturb the second pass.
+fun irMaterializeMemBases(w: &mut Slice<U32>, ir: &mut IrState): Bool {
+  // Count raw memory uses of each base address across the entire function
+  // so 2+ loads/stores sharing a base across dominated blocks reuse one
+  // IR_MEM_BASE, while single-use loop-variant accesses avoid extra register
+  // pressure by using scratch x16 in irMemory.
+  var added = false
   for (i in 0u64 until IR_MAX_INSTS) {
     if (i >= ir.nInsts) { break }
-    irSetScratch(w, i, IR_NONE)
+    irSetScratch(w, i, 0u64)
   }
   for (b in 0u64 until IR_MAX_BLOCKS) {
     if (b >= ir.nBlocks) { break }
@@ -949,27 +968,31 @@ fun irMaterializeMemBases(w: &mut Slice<U32>, ir: &mut IrState) {
       if (i == IR_NONE) { break }
       if (irRawMemory(w, i)) {
         val a = irA(w, i)
-        val old = irScratch(w, a)
-        irSetScratch(w, a, if ((old & IR_NONE) == b) { old +% 65536u64 } else { irPair(b, 1u64) })
+        if (a < IR_MAX_INSTS) { irSetScratch(w, a, irScratch(w, a) +% 1u64) }
       }
       i = irNext(w, i)
     }
-    i = irFirst(w, b)
+  }
+  for (b in 0u64 until IR_MAX_BLOCKS) {
+    if (b >= ir.nBlocks) { break }
+    var i = irFirst(w, b)
     for (j in 0u64 until IR_MAX_INSTS) {
       if (i == IR_NONE || ir.nInsts >= IR_MAX_INSTS) { break }
       if (irRawMemory(w, i)) {
         val a = irA(w, i)
-        if (irOp(w, a) != IR_CONST && (irImmLo(w, i) != 0u64 || irScratch(w, a) >= 0x2_0000u64 ||
-            irLoopDepth(w, irBlock(w, a)) < irLoopDepth(w, b))) {
-          val off = irImmLo(w, i)
-          val load = irOp(w, i) == IR_LOAD
-          val op = irC(w, i)
-          val shift = if (load) { jitLoadShift(op) } else { jitStoreShift(op) }
-          val indexed = (irLoopDepth(w, b) != 0u64 || off >= 4096u64) &&
-            (off >= (4096u64 << (shift & 63u64)) || (off & ((1u64 << (shift & 63u64)) -% 1u64)) != 0u64)
+        val off = irImmLo(w, i)
+        val load = irOp(w, i) == IR_LOAD
+        val op = irC(w, i)
+        val shift = if (load) { jitLoadShift(op) } else { jitStoreShift(op) }
+        val indexed = (irLoopDepth(w, b) != 0u64 || off >= 4096u64) &&
+          (off >= (4096u64 << (shift & 63u64)) || (off & ((1u64 << (shift & 63u64)) -% 1u64)) != 0u64)
+        val multi = a < IR_MAX_INSTS && irScratch(w, a) >= 2u64
+        val hoistable = irLoopDepth(w, irBlock(w, a)) < irLoopDepth(w, b)
+        if (irOp(w, a) != IR_CONST && (indexed || multi || hoistable)) {
           val mb = irEmit(w, ir, b, if (indexed) { IR_MEM_OFF } else { IR_MEM_BASE }, IR_TY_I64, IR_PURE,
                           if (indexed) { IR_NONE } else { a }, IR_NONE, IR_NONE, if (indexed) { off } else { 0u64 })
-          if (mb == IR_NONE) { return }
+          if (mb == IR_NONE) { return added }
+          added = true
           irUnlinkInst(w, mb)
           irInsertBefore(w, b, i, mb)
           irSetA(w, i, mb)
@@ -984,6 +1007,7 @@ fun irMaterializeMemBases(w: &mut Slice<U32>, ir: &mut IrState) {
       i = irNext(w, i)
     }
   }
+  added
 }
 
 // Each instruction enters the queue at most once, including cyclic phis.
@@ -1055,15 +1079,18 @@ fun irOptimizeFunc(work: &mut Slice<U32>, st: &JitState, ir: &mut IrState) {
   if (ir.failed != 0u64) { return }
   irDetectLoopsAndLICM(work, st, ir)
   if (ir.failed != 0u64) { return }
-  irMaterializeMemBases(work, ir)
+  val addedBases = irMaterializeMemBases(work, ir)
   if (ir.failed != 0u64) { return }
-  irDominatorGVN(work, st, ir)
-  irFoldAndSimplify(work, ir)
-  if (ir.failed != 0u64) { return }
-  irDetectLoopsAndLICM(work, st, ir)
-  if (ir.failed != 0u64) { return }
-  // Sibling blocks can hoist identical bases to a common preheader.
-  if (ir.hasLoops != 0u64) { irDominatorGVN(work, st, ir) }
+  if (addedBases) {
+    irDominatorGVN(work, st, ir)
+    if (ir.failed != 0u64) { return }
+    if (ir.hasLoops != 0u64) {
+      irDetectLoopsAndLICM(work, st, ir)
+      if (ir.failed != 0u64) { return }
+      // Sibling blocks can hoist identical bases to a common preheader.
+      irDominatorGVN(work, st, ir)
+    }
+  }
   irDCE(work, ir)
   // Threading newly empty arms can remove the last use of a condition.
   if (irJumpThread(work, ir, true) && ir.failed == 0u64) { irDCE(work, ir) }

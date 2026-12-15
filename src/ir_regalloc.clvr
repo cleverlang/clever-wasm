@@ -66,7 +66,7 @@ private fun irFuseBinary(w: &mut Slice<U32>, b: U64, i: U64) {
 }
 
 private fun irFuse(w: &mut Slice<U32>, b: U64, v: U64, branch: Bool) {
-  if (irUses(w, v) != 1u64 || irBlock(w, v) != b) { return }
+  if (irUses(w, v) != 1u64 || irBlock(w, v) != b || (irAFlags(w, v) & IRA_CARRY_CSET) != 0u64) { return }
   val op = irOp(w, v)
   val c = irC(w, v)
   if (op == IR_CMP || (op == IR_UNOP && (c == 0x45u64 || c == 0x50u64)) ||
@@ -83,6 +83,77 @@ private inline fun irCallCostAt(w: &Slice<U32>, ord: U64): U64 =
 private inline fun irWeight(depth: U64): U64 =
   1u64 << ((if (depth > 4u64) { 4u64 } else { depth }) & 63u64)
 
+private fun irFuseCarry(w: &mut Slice<U32>, b: U64) {
+  var i = irFirst(w, b)
+  for (j in 0u64 until IR_MAX_INSTS) {
+    if (i == IR_NONE) { break }
+    val next = irNext(w, i)
+    if (irOp(w, i) == IR_BINOP && !irFp(w, i) && !irFused(w, i) &&
+        (irAFlags(w, i) & IRA_CARRY_ADC) == 0u64 &&
+        !irFused(w, irA(w, i)) && !irFused(w, irB(w, i))) {
+      val k = irBinKind(w, i)
+      if (k <= 1u64 && next != IR_NONE && !irFused(w, next) && irOp(w, next) == IR_CMP) {
+        val wide = irWide(w, i)
+        val lt = if (wide) { 0x54u64 } else { 0x49u64 }
+        val gt = lt +% 2u64
+        val c = irC(w, next)
+        val a = irA(w, i)
+        val bop = irB(w, i)
+        val matched = if (k == 0u64) {
+          (c == lt && irA(w, next) == i && (irB(w, next) == a || irB(w, next) == bop)) ||
+          (c == gt && irB(w, next) == i && (irA(w, next) == a || irA(w, next) == bop))
+        } else {
+          (c == lt && irA(w, next) == a && irB(w, next) == bop) ||
+          (c == gt && irA(w, next) == bop && irB(w, next) == a)
+        }
+        if (matched) {
+          irSetAFlags(w, i, irAFlags(w, i) | IRA_SET_FLAGS)
+          irSetAFlags(w, next, irAFlags(w, next) | IRA_CARRY_CSET)
+          if (irUses(w, next) == 1u64) {
+            var ext = IR_NONE
+            var carryVal = next
+            var n2 = irNext(w, next)
+            if (n2 != IR_NONE && !irFused(w, n2) && irOp(w, n2) == IR_UNOP &&
+                irC(w, n2) == 0xADu64 && irA(w, n2) == next && irUses(w, n2) == 1u64) {
+              ext = n2
+              carryVal = n2
+              n2 = irNext(w, n2)
+            }
+            if (n2 != IR_NONE && !irFused(w, n2) && irOp(w, n2) == IR_BINOP && !irFp(w, n2) &&
+                irBinKind(w, n2) == k && irWide(w, n2) == irWide(w, carryVal) &&
+                !irFused(w, irA(w, n2)) && !irFused(w, irB(w, n2))) {
+              val directAdc = if (k == 0u64) { irA(w, n2) == carryVal || irB(w, n2) == carryVal }
+                              else { irB(w, n2) == carryVal }
+              if (directAdc) {
+                irMarkFused(w, next)
+                if (ext != IR_NONE) { irMarkFused(w, ext) }
+                irSetAFlags(w, n2, irAFlags(w, n2) | IRA_CARRY_ADC)
+              } else if (irUses(w, n2) == 1u64 && irA(w, n2) != carryVal && irB(w, n2) != carryVal) {
+                // Match (a_hi + b_hi) + carry -> ADC d, a_hi, b_hi (or (a_hi - b_hi) - borrow -> SBC)
+                val n3 = irNext(w, n2)
+                if (n3 != IR_NONE && !irFused(w, n3) && irOp(w, n3) == IR_BINOP && !irFp(w, n3) &&
+                    irBinKind(w, n3) == k && irWide(w, n3) == irWide(w, carryVal) &&
+                    !irFused(w, irA(w, n3)) && !irFused(w, irB(w, n3))) {
+                  val pairAdc = if (k == 0u64) {
+                    (irA(w, n3) == n2 && irB(w, n3) == carryVal) || (irB(w, n3) == n2 && irA(w, n3) == carryVal)
+                  } else { irA(w, n3) == n2 && irB(w, n3) == carryVal }
+                  if (pairAdc) {
+                    irMarkFused(w, next)
+                    if (ext != IR_NONE) { irMarkFused(w, ext) }
+                    irMarkFused(w, n2)
+                    irSetAFlags(w, n3, irAFlags(w, n3) | IRA_CARRY_ADC)
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    i = next
+  }
+}
+
 private fun irNumber(w: &mut Slice<U32>, ir: &mut IrState) {
   var ord = 0u64
   var calls = 0u64
@@ -90,12 +161,35 @@ private fun irNumber(w: &mut Slice<U32>, ir: &mut IrState) {
   // Reverse postorder puts definitions before uses on every forward path.
   val startRank = irOrderReachable(w, ir, true)
   jwWrite(w, IRW_BCBLK +% IR_MAX_BLOCKS, 0u64)
+  // Mark diverging trap blocks, including JMPs to empty trap blocks, so cold
+  // panic/bounds-check calls never pollute hot loop liveness or call costs.
+  for (b in 0u64 until IR_MAX_BLOCKS) {
+    if (b >= ir.nBlocks) { break }
+    val fl = irBFlags(w, b) & (IRB_COLD_TRAP ^ 0xFFFFu64)
+    if ((fl & 4u64) != 0u64 && irTermKind(w, b) == TERM_TRAP) { irSetBFlags(w, b, fl | IRB_COLD_TRAP) }
+    else { irSetBFlags(w, b, fl) }
+  }
+  for (pass in 0u64 until 4u64) {
+    var prop = false
+    for (b in 0u64 until IR_MAX_BLOCKS) {
+      if (b >= ir.nBlocks) { break }
+      val fl = irBFlags(w, b)
+      if ((fl & (4u64 | IRB_COLD_TRAP)) == 4u64 && irTermKind(w, b) == TERM_JMP) {
+        val s = irSucc0(w, b)
+        if ((irBFlags(w, s) & IRB_COLD_TRAP) != 0u64 && irFirst(w, s) == IR_NONE) {
+          irSetBFlags(w, b, fl | IRB_COLD_TRAP)
+          prop = true
+        }
+      }
+    }
+    if (!prop) { break }
+  }
   var count = 0u64
   for (wave in 0u64 until 2u64) {
     for (rank in 0u64 until IR_MAX_BLOCKS) {
       if (startRank +% rank >= ir.nBlocks) { break }
       val b = irScratch(w, 1024u64 +% startRank +% rank)
-      if ((irBFlags(w, b) & 4u64) != 0u64 && (irTermKind(w, b) == TERM_TRAP) == (wave == 1u64)) {
+      if ((irBFlags(w, b) & 4u64) != 0u64 && ((irBFlags(w, b) & IRB_COLD_TRAP) != 0u64) == (wave == 1u64)) {
         irSetBcBlk(w, count, b)
         count = count +% 1u64
       }
@@ -105,7 +199,7 @@ private fun irNumber(w: &mut Slice<U32>, ir: &mut IrState) {
   for (idx in 0u64 until IR_MAX_BLOCKS) {
     if (idx >= count) { break }
     val b = irBcBlk(w, idx)
-    val cold = irTermKind(w, b) == TERM_TRAP
+    val cold = (irBFlags(w, b) & IRB_COLD_TRAP) != 0u64
     var coldCall = 0u64
     val first = ord +% 1u64
     irSetBlockStart(w, b, first)
@@ -117,6 +211,7 @@ private fun irNumber(w: &mut Slice<U32>, ir: &mut IrState) {
       if (irOp(w, i) == IR_BINOP && !irFp(w, i) && !irFused(w, i)) { irFuseBinary(w, b, i) }
       i = irPrev(w, i)
     }
+    irFuseCarry(w, b)
     i = irFirst(w, b)
     for (j in 0u64 until IR_MAX_INSTS) {
       if (i == IR_NONE) { break }
@@ -126,7 +221,9 @@ private fun irNumber(w: &mut Slice<U32>, ir: &mut IrState) {
       // SSA rename undo storage is dead. Record calls local to this trap path.
       jwWrite(w, IRW_UNDO +% ord, coldCall)
       if ((irFlags(w, i) & IR_CALL_FLAG) != 0u64) {
-        if (cold) { coldCall = ord } else { calls = calls +% 2u64 *% irWeight(irLoopDepth(w, b)) }
+        if (cold) { coldCall = ord }
+        else if (op == IR_MEM_GROW) { calls = calls +% 1u64 }
+        else { calls = calls +% 2u64 *% irWeight(irLoopDepth(w, b)) }
       }
       jwWrite(w, IRW_BCBLK +% IR_MAX_BLOCKS +% ord, calls)
       irSetOrd(w, i, ord)
@@ -152,7 +249,7 @@ private inline fun irExtend(w: &mut Slice<U32>, v: U64, at: U64) {
 }
 
 // Scratch [32768,45056) packs a reverse phi hint and maximum use depth.
-private inline fun irUseDepth(w: &Slice<U32>, v: U64): U64 =
+inline fun irUseDepth(w: &Slice<U32>, v: U64): U64 =
   irScratch(w, 32768u64 +% v) >> (16u64 & 63u64)
 
 private fun irLiveUse(w: &mut Slice<U32>, v: U64, at: U64, depth: U64) {
@@ -192,8 +289,10 @@ private fun irIntervals(w: &mut Slice<U32>, ir: &IrState) {
       if (i == IR_NONE) { break }
       val op = irOp(w, i)
       val at = if (irFused(w, i)) { irEndOrd(w, i) } else { irOrd(w, i) }
-      if (irHasA(op)) { irLiveUse(w, irA(w, i), at, depth) }
-      if (irHasB(op)) { irLiveUse(w, irB(w, i), at, depth) }
+      if ((irAFlags(w, i) & IRA_CARRY_CSET) == 0u64) {
+        if (irHasA(op)) { irLiveUse(w, irA(w, i), at, depth) }
+        if (irHasB(op)) { irLiveUse(w, irB(w, i), at, depth) }
+      }
       if (irHasC(op)) { irLiveUse(w, irC(w, i), at, depth) }
       if (irHasArgs(op)) {
         for (k in 0u64 until IR_MAX_BLOCKS) {
@@ -324,9 +423,13 @@ private fun irKeepConst(w: &Slice<U32>, i: U64): Bool {
   v >= 65536u64 && !jitImm12Ok(v) && !jitImm12Ok((0u64 -% v) & irIntMask(wide))
 }
 
-private fun irScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U16, 512>, fp: Bool, pinGlobal0: U64) {
+private fun irScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U16, 512>, fp: Bool, pinGlobal0: U64, callClobber: U64) {
   val caller = if (fp) { IR_FCALLER } else { IR_GCALLER }
-  val saved = if (fp) { IR_FSAVED } else if (pinGlobal0 != 0u64) { IR_GSAVED & 0xFBFF_FFFFu64 } else { IR_GSAVED }
+  val gSaved = (if (pinGlobal0 != 0u64) { IR_GSAVED & 0xFBFF_FFFFu64 } else { IR_GSAVED }) | 0x2000_0000u64
+  val saved = if (fp) { IR_FSAVED } else { gSaved }
+  val saveCaller = if (fp) { IR_FSAVE_CALLER } else { IR_GSAVE_CALLER }
+  val safeCaller = saveCaller & (callClobber ^ 0xFFFF_FFFFu64)
+  val clobCaller = saveCaller & callClobber
   // Stable counting sort. Counts become insertion cursors, then bucket ends.
   for (k in 0u64 until 16384u64) {
     if (k > ir.nTotalOrd) { break }
@@ -365,15 +468,18 @@ private fun irScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U16, 5
   for (k in 0u64 until IR_MAX_INSTS) {
     if (k >= count || ir.failed != 0u64) { break }
     val i = irScratch(w, 16384u64 +% k)
-    val cross = (irAFlags(w, i) & IRA_CROSS_CALL) != 0u64
-    val pool = if (cross) { saved } else { saved | caller }
+    val af = irAFlags(w, i)
+    val cross = (af & IRA_CROSS_CALL) != 0u64
+    val pinned = (af & IRA_PINNED) != 0u64
+    val pool = if (!cross) { saved | caller } else if (pinned) { saved } else { saved | safeCaller }
     var free = pool
-    var extra = if (fp) { IR_FSAVE_CALLER } else { IR_GSAVE_CALLER }
+    var extra = clobCaller
     var keep = 0u64
     var victim = IR_NONE
     var far = irEndOrd(w, i)
     val useW = jwRead(w, IRW_GVN +% i)
     var minDepth = irUseDepth(w, i)
+    var minW = useW
     val alias = irSafeAlias(w, i)
     val start = irStartOrd(w, i)
     for (j in 0u64 until 32u64) {
@@ -386,28 +492,35 @@ private fun irScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U16, 5
         free = free & (bit ^ 0xFFFF_FFFFu64)
         active[keep & 31u64] = v.truncU16()
         val depth = irUseDepth(w, v)
-        if ((pool & bit) != 0u64 && (depth < minDepth || (depth == minDepth && end > far))) {
+        val vw = jwRead(w, IRW_GVN +% v)
+        if ((pool & bit) != 0u64 &&
+            (depth < minDepth || (depth == minDepth && (vw < minW || (vw == minW && end > far))))) {
           victim = keep
           far = end
           minDepth = depth
+          minW = vw
         }
         keep = keep +% 1u64
       }
     }
     n = keep
     // Values used after a call on a trap path need unconditional preservation.
-    if (cross && free == 0u64 && extra != 0u64 && (irAFlags(w, i) & IRA_PINNED) == 0u64 &&
-        irOp(w, i) != IR_CONST && irUses(w, i) >= 3u64) {
+    if (cross && free == 0u64 && extra != 0u64 && !pinned && irOp(w, i) != IR_CONST) {
       val endOrd = irEndOrd(w, i)
       val cost = if (endOrd > start +% 1u64) { irCallCostAt(w, endOrd -% 1u64) -% irCallCostAt(w, start) } else { 0u64 }
-      if (useW > cost +% 2u64 && irAllocSlot(w, ir, ends, i)) {
+      val minUses = if (cost <= 2u64) { 2u64 } else { 3u64 }
+      if (irUses(w, i) >= minUses && useW > cost +% 2u64 && irAllocSlot(w, ir, ends, i)) {
         free = extra
-        irSetAFlags(w, i, irAFlags(w, i) | IRA_CALL_SAVE)
+        irSetAFlags(w, i, af | IRA_CALL_SAVE)
       }
     }
     if (free != 0u64) {
       var r = irHint(w, i, free)
-      if (r == IR_REG_NONE) { r = i64Ctz(if ((free & caller) != 0u64) { free & caller } else { free }) }
+      if (r == IR_REG_NONE) {
+        if ((free & caller) != 0u64) { r = i64Ctz(free & caller) }
+        else if (!fp && ir.hasCalls != 0u64 && (free & 0x2000_0000u64) != 0u64) { r = 29u64 }
+        else { r = i64Ctz(free) }
+      }
       irSetReg(w, i, r)
       active[n & 31u64] = i.truncU16()
       n = n +% 1u64
@@ -502,7 +615,8 @@ private fun irConditionalLatch(w: &mut Slice<U32>, ir: &IrState, b: U64, h: U64)
   var i = irPrev(w, test)
   for (j in 0u64 until IR_MAX_INSTS) {
     if (i == IR_NONE || irOp(w, i) != IR_BINOP || irFp(w, i) || !irSafeAlias(w, i) ||
-        irFused(w, i) || irFused(w, irA(w, i)) || irFused(w, irB(w, i))) { break }
+        irFused(w, i) || (irAFlags(w, i) & IRA_CARRY_ADC) != 0u64 ||
+        irFused(w, irA(w, i)) || irFused(w, irB(w, i))) { break }
     val phi = irScratch(w, 32768u64 +% i) & IR_NONE
     if (phi != IR_NONE && irBlock(w, phi) == h && irUses(w, i) == 2u64 &&
         (irA(w, i) == phi || irB(w, i) == phi) && irGprBit(w, phi) != 0u64 &&
@@ -544,7 +658,8 @@ private fun irCoalesceLatch(w: &mut Slice<U32>, b: U64) {
   }
   var i = irLast(w, b)
   for (k in 0u64 until IR_MAX_INSTS) {
-    if (i == IR_NONE || irOp(w, i) != IR_BINOP || irFp(w, i) || !irSafeAlias(w, i)) { break }
+    if (i == IR_NONE || irOp(w, i) != IR_BINOP || irFp(w, i) || !irSafeAlias(w, i) ||
+        (irAFlags(w, i) & IRA_CARRY_ADC) != 0u64) { break }
     val a = irA(w, i)
     val z = irB(w, i)
     if (irFused(w, a) || irFused(w, z)) { break }
@@ -558,16 +673,43 @@ private fun irCoalesceLatch(w: &mut Slice<U32>, b: U64) {
   }
 }
 
+private fun irCallClobberMask(w: &Slice<U32>, vmBuf: &Slice<U64>, st: &JitState, ir: &IrState): U64 {
+  if (ir.hasCalls == 0u64) { return 0u64 }
+  var mask = 0u64
+  for (b in 0u64 until IR_MAX_BLOCKS) {
+    if (b >= ir.nBlocks) { break }
+    if ((irBFlags(w, b) & (4u64 | IRB_COLD_TRAP)) == 4u64) {
+      var i = irFirst(w, b)
+      for (j in 0u64 until IR_MAX_INSTS) {
+        if (i == IR_NONE) { break }
+        val op = irOp(w, i)
+        if (irIsCall(op)) {
+          if (op == IR_CALL || op == IR_CALL_IND) {
+            val target = irImmHi(w, i) & IR_NONE
+            val callee = jCallTarget(st, if (op == IR_CALL) { 0x10u64 } else { 0x11u64 }, target)
+            if (callee >= st.nFuncs) { return 0xFFFF_FFFFu64 }
+            mask = mask | jDirectClobber(w, callee, irC(w, i), jParamFp(w, vmBuf, callee))
+            if (mask == 0xFFFF_FFFFu64) { return mask }
+          } else { return 0xFFFF_FFFFu64 }
+        }
+        i = irNext(w, i)
+      }
+    }
+  }
+  mask
+}
+
 @noabort(strict)
-fun irRegAlloc(work: &mut Slice<U32>, st: &JitState, ir: &mut IrState): Bool {
+fun irRegAlloc(work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &JitState, ir: &mut IrState): Bool {
   if (ir.failed != 0u64 || work.len < JW_WORDS) { return false }
   irNumber(work, ir)
   irIntervals(work, ir)
+  val callClobber = irCallClobberMask(work, vmBuf, st, ir)
   // Compact the final save set above the parallel-copy scratch area.
   var saves = 0u64
   var ends: Array<U16, 512> = [0u16; 512]
-  irScan(work, ir, ends, false, st.pinGlobal0)
-  irScan(work, ir, ends, true, 0u64)
+  irScan(work, ir, ends, false, st.pinGlobal0, callClobber)
+  irScan(work, ir, ends, true, 0u64, callClobber)
   for (b in 0u64 until IR_MAX_BLOCKS) {
     if (b >= ir.nBlocks || ir.failed != 0u64) { break }
     if (irTermKind(work, b) == TERM_JMP) { irCoalesceLatch(work, b) }
