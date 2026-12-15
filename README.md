@@ -15,7 +15,7 @@ Pure general-purpose compilation (zero benchmark-specific matchers, strict IEEE-
 | Chip | `cleverWASM` Pass | Steady GM | vs Rivals (Steady) | Peak RSS Med | End-to-End GM |
 |---|---:|---:|---|---:|---:|
 | **Apple M5 Max (ARM64)** | **152/152** | `212.6 µs` | **25% faster than Wago** (`268.7 µs`), beats V8 on **PolyBench** (`19.1 vs 20.2 µs`) & **Calls** (`241 vs 469 µs`), within **4.6% of V8** (`203.2 µs`) & **2.6% of JSC** (`207.2 µs`) | **`3.70 MiB`** (**14.8× < V8**) | **`3.58 ms`** (**152/152 #1**, **14.5× < V8**) |
-| **AMD EPYC Zen 5 (x86_64)** | **152/152** *(+152/152 `ocorp`)* | `331.2 µs` | **Faster than Wago** (`346.8 µs`), **V8 Default** (`383.6 µs`), **wazero** (`577.9 µs`); **2.10× FP jump** via VEX AVX + 256-bit AVX2 | **`4.03 MiB`** (**15.4× < V8**) | **`~4.0 ms`** (**#1**, **14.6× < V8**) |
+| **AMD EPYC Zen 5 (x86_64)** | **152/152** *(+152/152 `ocorp`)* | **`303.3 µs`** | **Beats Wasmtime Cranelift** (`312.2 µs`, `81/152`), **Wago** (`346.8 µs`, `126/148`), **V8 Default** (`383.6 µs`), **wazero** (`577.9 µs`); beats V8 TurboFan on `calls` & `engines`, tied on PolyBench (`28.9 vs 28.5 µs`) | **`4.0–5.9 MiB`** (**10.5×–15× < V8**) | **`2.98 ms`** (**#1**, **20.0× < V8**) |
 
 ### Real Linux 7.3.8 (`unkernel.wasm`) on `cleverWASM`
 - Compiles **15,849 / 15,849** Linux 7.3.8 + `kwemu` functions (**100.00% native ARM64**) in `273.9 ms` (`0` traps, `0` panics).
