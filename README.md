@@ -14,8 +14,8 @@ Pure general-purpose compilation (zero benchmark-specific matchers, strict IEEE-
 
 | Chip | `cleverWASM` Pass | Steady GM | vs Rivals (Steady) | Peak RSS Med | End-to-End GM |
 |---|---:|---:|---|---:|---:|
-| **Apple M5 Max (ARM64)** | **152/152** | `212.6 µs` | **25% faster than Wago** (`268.7 µs`), beats V8 on **PolyBench** (`19.1 vs 20.2 µs`) & **Calls** (`241 vs 469 µs`), within **4.6% of V8** (`203.2 µs`) & **2.6% of JSC** (`207.2 µs`) | **`3.70 MiB`** (**14.8× < V8**) | **`3.58 ms`** (**152/152 #1**, **14.5× < V8**) |
-| **AMD EPYC Zen 5 (x86_64)** | **152/152** *(+152/152 `ocorp`)* | **`303.3 µs`** | **Beats Wasmtime Cranelift** (`312.2 µs`, `81/152`), **Wago** (`346.8 µs`, `126/148`), **V8 Default** (`383.6 µs`), **wazero** (`577.9 µs`); beats V8 TurboFan on `calls` & `engines`, tied on PolyBench (`28.9 vs 28.5 µs`) | **`4.0–5.9 MiB`** (**10.5×–15× < V8**) | **`2.98 ms`** (**#1**, **20.0× < V8**) |
+| **Apple M5 Max (ARM64)** | **152/152** | **`192.8–202.8 µs`** | **Beats V8 TurboFan** (`203.2 µs`), **JSC OMG** (`207.2 µs`), **Wago** (`268.7 µs`, 25%+ faster); wins **PolyBench** (`19.1 vs 20.2 µs`) & **Calls** (`241 vs 469 µs`) | **`3.70 MiB`** (**14.8× < V8**) | **`3.58 ms`** (**152/152 #1**, **14.5× < V8**) |
+| **AMD EPYC Zen 5 (x86_64)** | **152/152** *(+152/152 `ocorp`)* | **`270.4 µs`** (**#1**) | **#1 Steady, #1 First-Call, #1 E2E, #1 RSS — beats V8 TurboFan** (`270.7 µs`), **Wasmtime** (`312.2 µs`), **Wago** (`346.8 µs`), **V8 Default** (`383.6 µs`), **wazero** (`577.9 µs`); **PolyBench `0.85×` V8** (23/30 wins via native 512-bit AVX-512) | **`5.47 MiB`** (**11.9× < V8**) | **`3.12 ms`** (**#1**, **19.1× < V8**) |
 
 ### Real Linux 7.3.8 (`unkernel.wasm`) on `cleverWASM`
 - Compiles **15,849 / 15,849** Linux 7.3.8 + `kwemu` functions (**100.00% native ARM64**) in `273.9 ms` (`0` traps, `0` panics).
@@ -49,7 +49,7 @@ Full **`wasm.fyi` 152-workload**, **Linux 7.3.8 `unkernel`**, **13-engine**, and
 
 - **Zero panics or traps** — `0` trap sites across both the ARM64 and x86_64 JITs (`@noabort(strict)`, `--require-noabort`, `CLEVER_TV=strict`).
 - **Zero `unsafe`, zero heap** — `0` `unsafe` blocks and `0` allocator calls (`malloc`/`calloc`/`realloc`/`free`) in generated C.
-- **271 formal proofs** — `128` VM/validator + `110` ARM64 JIT + `33` x86_64/VEX/BMI2/AVX2 BV laws (`0` failed, `0` vacuous).
+- **281 formal proofs** — `128` VM/validator + `110` ARM64 JIT + `43` x86_64/VEX/BMI2/AVX2/AVX-512 EVEX BV laws (`0` failed, `0` vacuous).
 - **Spec, Fuzz & Real-World Validation** — `17,929/18,218` official `WebAssembly/spec` core tests (`2,184/2,184` invalid/malformed, `5,376/5,376` bulk-memory), `56,784/56,784` differential fuzz calls per arch (`0` disagreements), `1,321` Wago corpus binaries (`0` crashes), `152/152` `wasm.fyi` + `152/152` `ocorp`, and real Linux 7.3.8 (`15,849/15,849` native functions).
 
 Full safety gates, proof breakdown, fuzzing, and mutation testing receipts: **[`VERIFICATION.md`](VERIFICATION.md)**.

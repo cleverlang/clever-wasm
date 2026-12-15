@@ -1,10 +1,7 @@
 package clever_wasm
 
-// Strict IEEE-754 AVX2 256-bit loop vectorizer for AMD Zen 5 (`@noabort(strict)`, zero trap sites).
-//
-// Vectorizes guarded unit-stride WebAssembly loops (4x f64, 8x f32, 8x i32, 32B/64B copy & zero)
-// with ZERO FMA contraction, exact in-order IEEE-754 reductions, full 32-bit wrap / linear-memory
-// bounds / aliasing guards, and mandatory `vzeroupper` on every exit path from 256-bit YMM code.
+// Zen 5 AVX-512 / AVX2 loop vectorizer. Scalar additions preserve Wasm reduction
+// order, and each arithmetic instruction is emitted separately (no contraction).
 
 const XAVX_NO_REG: U64 = 16u64
 
@@ -42,44 +39,79 @@ private fun xAvxStore256(code: &mut Slice<U8>, st: &mut JitState, wide: Bool, is
   }
 }
 
-private fun xAvxBroadcast(code: &mut Slice<U8>, st: &mut JitState, wide: Bool, dstYmm: U64, srcXmm: U64) {
-  // vbroadcastsd (0x19) / vbroadcastss (0x18) from XMM reg (VEX.256.66.0F38.W0)
-  xAvxRR(code, st, true, 2u64, 1u64, if (wide) { 0x19u64 } else { 0x18u64 }, dstYmm, 0u64, srcXmm)
+// ---- EVEX full-vector moves and register operations ----
+
+private fun xEvexLoad512(code: &mut Slice<U8>, st: &mut JitState, wide: Bool, isFp: Bool,
+                         dst: U64, base: U64, disp: U64) {
+  val pp = if (!isFp) { 2u64 } else if (wide) { 1u64 } else { 0u64 }
+  xEvex512(code, st, wide && isFp, dst, 0u64, base, 0u64, 1u64, pp)
+  xB(code, st, if (isFp) { 0x10u64 } else { 0x6Fu64 })
+  xEvexMemDisp64(code, st, dst, base, disp)
 }
 
-private fun xAvxZero256(code: &mut Slice<U8>, st: &mut JitState, d: U64) {
-  xVAluRR(code, st, true, 0xEFu64, d, d, d) // vpxor ymm, ymm, ymm
+private fun xEvexStore512(code: &mut Slice<U8>, st: &mut JitState, wide: Bool, isFp: Bool,
+                          src: U64, base: U64, disp: U64) {
+  val pp = if (!isFp) { 2u64 } else if (wide) { 1u64 } else { 0u64 }
+  xEvex512(code, st, wide && isFp, src, 0u64, base, 0u64, 1u64, pp)
+  xB(code, st, if (isFp) { 0x11u64 } else { 0x7Fu64 })
+  xEvexMemDisp64(code, st, src, base, disp)
+}
+
+private fun xEvexRR(code: &mut Slice<U8>, st: &mut JitState, w: Bool, mmm: U64, pp: U64,
+                    op: U64, reg: U64, v: U64, rm: U64) {
+  xEvex512(code, st, w, reg, 0u64, rm, v, mmm, pp)
+  xB(code, st, op)
+  xB(code, st, xjitModRM(3u64, reg, rm))
+}
+
+private fun xVectorBroadcast(code: &mut Slice<U8>, st: &mut JitState, use512: Bool, wide: Bool, d: U64, src: U64) {
+  if (!use512) {
+    xAvxRR(code, st, true, 2u64, 1u64, if (wide) { 0x19u64 } else { 0x18u64 }, d, 0u64, src)
+    return
+  }
+  xEvexRR(code, st, wide, 2u64, 1u64, if (wide) { 0x19u64 } else { 0x18u64 }, d, 0u64, src)
+}
+
+private fun xVectorZero(code: &mut Slice<U8>, st: &mut JitState, use512: Bool, d: U64) {
+  if (!use512) { xAvxRR(code, st, true, 1u64, 1u64, 0xEFu64, d, d, d); return }
+  xEvexRR(code, st, false, 1u64, 1u64, 0xEFu64, d, d, d)
+}
+
+// Both vector widths use the same map, opcode, prefix and source order.
+private fun xAvxVecFields(op: U64, a: U64): (U64, U64, U64, U64) {
+  if (op >= 0x91u64) {
+    val pp = if (op >= 0x9Fu64) { 1u64 } else { 0u64 }
+    if (op == 0x91u64 || op == 0x9Fu64) { return (1u64, pp, 0x51u64, 0u64) }
+    val k = if (pp == 1u64) { op -% 0xA0u64 } else { op -% 0x92u64 }
+    val inst = if (k == 0u64) { 0x58u64 } else if (k == 1u64) { 0x5Cu64 }
+               else if (k == 2u64) { 0x59u64 } else { 0x5Eu64 }
+    return (1u64, pp, inst, a)
+  }
+  if (op >= 0x39u64 && op <= 0x3Fu64) { return (2u64, 1u64, op, a) }
+  if (op == 0x6Cu64) { return (2u64, 1u64, 0x40u64, a) }
+  val inst = if (op == 0x6Au64) { 0xFEu64 } else if (op == 0x6Bu64) { 0xFAu64 }
+             else if (op == 0x71u64) { 0xDBu64 } else if (op == 0x72u64) { 0xEBu64 } else { 0xEFu64 }
+  (1u64, 1u64, inst, a)
+}
+
+private fun xEvexEmitVecOp(code: &mut Slice<U8>, st: &mut JitState, op: U64, dst: U64, a: U64, b: U64) {
+  val (m, pp, inst, v) = xAvxVecFields(op, a)
+  xEvexRR(code, st, op >= 0x9Fu64, m, pp, inst, dst, v, b)
 }
 
 private fun xAvxEmitVecOp(code: &mut Slice<U8>, st: &mut JitState, op: U64, dst: U64, a: U64, b: U64) {
-  if (op == 0x91u64 || op == 0x9Fu64) {
-    // vsqrtps / vsqrtpd ymm_d, ymm_b (vvvv = 0)
-    xAvxRR(code, st, true, 1u64, if (op == 0x9Fu64) { 1u64 } else { 0u64 }, 0x51u64, dst, 0u64, b)
-  } else if (op >= 0x92u64 && op <= 0x95u64) {
-    val codeOp = if (op == 0x92u64) { 0x58u64 } else if (op == 0x93u64) { 0x5Cu64 }
-                 else if (op == 0x94u64) { 0x59u64 } else { 0x5Eu64 }
-    xAvxRR(code, st, true, 1u64, 0u64, codeOp, dst, a, b)
-  } else if (op >= 0xA0u64 && op <= 0xA3u64) {
-    val codeOp = if (op == 0xA0u64) { 0x58u64 } else if (op == 0xA1u64) { 0x5Cu64 }
-                 else if (op == 0xA2u64) { 0x59u64 } else { 0x5Eu64 }
-    xAvxRR(code, st, true, 1u64, 1u64, codeOp, dst, a, b)
-  } else if (op == 0x6Au64) {
-    xAvxRR(code, st, true, 1u64, 1u64, 0xFEu64, dst, a, b) // vpaddd
-  } else if (op == 0x6Bu64) {
-    xAvxRR(code, st, true, 1u64, 1u64, 0xFAu64, dst, a, b) // vpsubd
-  } else if (op == 0x6Cu64) {
-    xAvxRR(code, st, true, 2u64, 1u64, 0x40u64, dst, a, b) // vpmulld
-  } else if (op == 0x71u64) {
-    xAvxRR(code, st, true, 1u64, 1u64, 0xDBu64, dst, a, b) // vpand
-  } else if (op == 0x72u64) {
-    xAvxRR(code, st, true, 1u64, 1u64, 0xEBu64, dst, a, b) // vpor
-  } else if (op == 0x73u64) {
-    xAvxRR(code, st, true, 1u64, 1u64, 0xEFu64, dst, a, b) // vpxor
-  }
+  val (m, pp, inst, v) = xAvxVecFields(op, a)
+  xAvxRR(code, st, true, m, pp, inst, dst, v, b)
 }
 
 // Scalar AVX counterparts for in-place bounds-checked tail & aliased FP loops.
 private fun xAvxEmitScalarOp(code: &mut Slice<U8>, st: &mut JitState, op: U64, dst: U64, a: U64, b: U64) {
+  // For integer tails only the low dword is stored.
+  if (op < 0x91u64) {
+    val (m, pp, inst, v) = xAvxVecFields(op, a)
+    xAvxRR(code, st, false, m, pp, inst, dst, v, b)
+    return
+  }
   val wide = op >= 0x9Fu64
   val scalarPp = if (wide) { 3u64 } else { 2u64 }
   if (op == 0x91u64 || op == 0x9Fu64) {
@@ -101,7 +133,7 @@ private fun xAvxStoreScalar(code: &mut Slice<U8>, st: &mut JitState, wide: Bool,
 }
 
 // Strict IEEE-754 in-order horizontal sum of 4x f64 or 8x f32 from `vec` into scalar `acc`.
-// Uses `tmp0` and `tmp1` as scratch XMM registers (distinct from `acc` and `vec`).
+// tmp1 may alias vec. Both paths consume the entire low half before vextractf128.
 private fun xAvxReduceInOrder(code: &mut Slice<U8>, st: &mut JitState, wide: Bool,
                               acc: U64, vec: U64, tmp0: U64, tmp1: U64) {
   val scalarPp = if (wide) { 3u64 } else { 2u64 }
@@ -139,6 +171,15 @@ private fun xAvxReduceInOrder(code: &mut Slice<U8>, st: &mut JitState, wide: Boo
   }
 }
 
+private fun xEvexReduceInOrder(code: &mut Slice<U8>, st: &mut JitState, wide: Bool,
+                               acc: U64, vec: U64, tmp0: U64, tmp1: U64) {
+  xAvxReduceInOrder(code, st, wide, acc, vec, tmp0, tmp1)
+  // vextractf64x4 writes r/m. This is a bitwise extract for both element sizes.
+  xEvexRR(code, st, true, 3u64, 1u64, 0x1Bu64, vec, 0u64, tmp1)
+  xB(code, st, 1u64)
+  xAvxReduceInOrder(code, st, wide, acc, tmp1, tmp0, tmp1)
+}
+
 // ---- Loop analysis helpers ----
 
 private inline fun xAvxOp(vm: &Slice<U64>, pc: U64): U64 = xInsnW0(vm, pc) & 255u64
@@ -163,7 +204,20 @@ private inline fun xAvxCandGpr(k: U64): U64 =
   else { XR_R9 }
 
 // Recognize unit-stride address `[base +] (idx [<< scale]) [+ i32_const]` (with optional `local.tee` CSE).
-// Returns (nextPc, baseGpr, addConst, teeLocal, teeConst).
+// Keep distinct spilled bases distinct even though all have home LH_MEM.
+private fun xAvxBase(st: &JitState, loc: U64): U64 {
+  val h = xLocalHome(st, loc)
+  if (h == LH_MEM.toU64()) { 64u64 +% loc } else if (h < 16u64) { h } else { XAVX_NO_REG }
+}
+
+// Preheader pushes move the origin of every frame-relative slot.
+private fun xAvxReadBase(code: &mut Slice<U8>, st: &mut JitState, tag: U64, saved: U64, dst: U64): U64 {
+  if (tag < 64u64) { return tag }
+  xLdLocalSp(code, st, dst, tag -% 64u64, saved)
+  dst
+}
+
+// Returns (nextPc, baseTag, addConst, teeLocal, teeConst).
 private fun xAvxAddr(vm: &Slice<U64>, st: &JitState, pc: U64, end: U64,
                      idx: U64, scale: U64, pointers: U64,
                      teeLocs: &Array<U64, 4>, teeBases: &Array<U64, 4>,
@@ -185,14 +239,20 @@ private fun xAvxAddr(vm: &Slice<U64>, st: &JitState, pc: U64, end: U64,
         addC = (addC +% xInsnW1(vm, p)) & 0xFFFF_FFFFu64
         p = p +% 2u64
       }
+      if (p < end && xAvxOp(vm, p) == 0x22u64) {
+        val tl = xInsnW1(vm, p)
+        if (tl < st.nLocals && tl != idx && xAvxBase(st, tl) != XAVX_NO_REG) {
+          return (p +% 1u64, teeBases[t], addC, tl, addC)
+        }
+      }
       return (p, teeBases[t], addC, JNOLOCAL, 0u64)
     }
   }
   var p = pc
   var base = XAVX_NO_REG
   if (x != idx) {
-    base = xLocalHome(st, x)
-    if (base >= 16u64) { return (pc, XAVX_NO_REG, 0u64, JNOLOCAL, 0u64) }
+    base = xAvxBase(st, x)
+    if (base == XAVX_NO_REG) { return (pc, XAVX_NO_REG, 0u64, JNOLOCAL, 0u64) }
     p = p +% 1u64
     if (p >= end || xAvxOp(vm, p) != 0x20u64 || xInsnW1(vm, p) != idx) {
       return (pc, XAVX_NO_REG, 0u64, JNOLOCAL, 0u64)
@@ -211,8 +271,8 @@ private fun xAvxAddr(vm: &Slice<U64>, st: &JitState, pc: U64, end: U64,
     p = p +% 1u64
   } else if (p +% 1u64 < end && xAvxOp(vm, p) == 0x20u64 && xAvxOp(vm, p +% 1u64) == 0x6Au64) {
     val y = xInsnW1(vm, p)
-    base = xLocalHome(st, y)
-    if (y == idx || base >= 16u64) { return (pc, XAVX_NO_REG, 0u64, JNOLOCAL, 0u64) }
+    base = xAvxBase(st, y)
+    if (y == idx || base == XAVX_NO_REG) { return (pc, XAVX_NO_REG, 0u64, JNOLOCAL, 0u64) }
     p = p +% 2u64
   }
   // Optional `local.tee tmp` capturing `base + idx` before constant offset
@@ -220,7 +280,7 @@ private fun xAvxAddr(vm: &Slice<U64>, st: &JitState, pc: U64, end: U64,
   var teeConst = 0u64
   if (p < end && xAvxOp(vm, p) == 0x22u64 && scale == 0u64) {
     val tl = xInsnW1(vm, p)
-    if (tl < st.nLocals && tl != idx && xLocalHome(st, tl) < 16u64) {
+    if (tl < st.nLocals && tl != idx && xAvxBase(st, tl) != XAVX_NO_REG) {
       teeLoc = tl
       p = p +% 1u64
     }
@@ -233,7 +293,7 @@ private fun xAvxAddr(vm: &Slice<U64>, st: &JitState, pc: U64, end: U64,
     // Optional `local.tee tmp` capturing `base + idx + c` after constant offset
     if (teeLoc == JNOLOCAL && p < end && xAvxOp(vm, p) == 0x22u64 && scale == 0u64) {
       val tl = xInsnW1(vm, p)
-      if (tl < st.nLocals && tl != idx && xLocalHome(st, tl) < 16u64) {
+      if (tl < st.nLocals && tl != idx && xAvxBase(st, tl) != XAVX_NO_REG) {
         teeLoc = tl
         teeConst = addC
         p = p +% 1u64
@@ -256,7 +316,15 @@ private fun xAvxAdvanceIdx(code: &mut Slice<U8>, st: &mut JitState, ri: U64,
   }
 }
 
-private fun xAvxPopSaved(code: &mut Slice<U8>, st: &mut JitState, saved: &Array<U64, 8>, nSaved: U64) {
+private fun xAvxRestore(code: &mut Slice<U8>, st: &mut JitState, saved: &Array<U64, 8>, nSaved: U64,
+                        regs: &Array<U64, 16>, first: U64, spills: U64) {
+  if (spills != 0u64) {
+    for (j in 0u64 until 16u64) {
+      if (j >= spills) { break }
+      xVmovdquDisp(code, st, false, true, regs[(first +% j) & 15u64], XR_RSP, j *% 16u64)
+    }
+    xAluRI(code, st, true, 0u64, XR_RSP, spills *% 16u64)
+  }
   for (kk in 0u64 until 8u64) {
     if (kk >= nSaved) { break }
     val j = nSaved -% 1u64 -% kk
@@ -264,7 +332,148 @@ private fun xAvxPopSaved(code: &mut Slice<U8>, st: &mut JitState, saved: &Array<
   }
 }
 
-// Strict IEEE-754 AVX2 256-bit loop vectorizer. Returns true if an AVX2 fast path was emitted.
+// Recover a spilled stream's raw i32 address modulo 2^32 from its
+// initialized group pointer. The wrap test destroys S0 before the bounds
+// test, so both tests reconstruct it independently without another spill load.
+private fun xAvxGroupOffset(code: &mut Slice<U8>, st: &mut JitState, ptr: U64, delta: U64) {
+  xMov32(code, st, XR_S0, ptr)
+  xAluRR(code, st, false, 0x29u64, XR_S0, XR_MEMBASE)
+  if (delta != 0u64) { xAluRI(code, st, false, 0u64, XR_S0, delta & 0xFFFF_FFFFu64) }
+}
+
+// Form a scalar address with an unsigned, non-wrapping memory offset.
+private fun xAvxScalarPtr(code: &mut Slice<U8>, st: &mut JitState, base: U64, off: U64, saved: U64) {
+  val r = xAvxReadBase(code, st, base, saved, XR_S0)
+  xMov32(code, st, XR_S0, r)
+  val _ = xEA(code, st, XR_S0, off)
+  xAluRR(code, st, true, 0x01u64, XR_S0, XR_MEMBASE)
+}
+
+private fun xAvxAccLoad(vm: &Slice<U64>, at: U64, ptr: U64, load: U64, off: U64): Bool =
+  xAvxOp(vm, at) == 0x20u64 && xInsnW1(vm, at) == ptr && xAvxOp(vm, at +% 1u64) == load &&
+    (xInsnW1(vm, at +% 1u64) & 0xFFFF_FFFFu64) == off
+
+private fun xAvxGuardAccumulators(code: &mut Slice<U8>, st: &mut JitState, vm: &Slice<U64>,
+    nAcc: U64, accBase: &Array<U64, 2>, accOff: &Array<U64, 2>, accTee: &Array<U64, 2>,
+    carried: &Array<Bool, 2>, accVec: &Array<U64, 2>, nSaved: U64, width: U64, rRem: U64,
+    nStreams: U64, stGroup: &Array<U64, 8>, stAddC: &Array<U64, 8>, stMemOff: &Array<U64, 8>,
+    grpRefAddC: &Array<U64, 8>, grpRefOff: &Array<U64, 8>, grpPtr: &Array<U64, 8>,
+    nInv: U64, invLoad: &Array<Bool, 4>, invPc: &Array<U64, 4>, invOff: &Array<U64, 4>,
+    slow: &mut Array<U64, 128>, count: U64): U64 {
+  var ns = count
+  val wide = width == 8u64
+  // Check the full half-open byte ranges, including unaligned overlaps.
+  // No reduction state changes until every possible scalar trap is ruled out.
+  for (z in 0u64 until 2u64) {
+    if (z >= nAcc) { break }
+    val r = xAvxReadBase(code, st, accBase[z], nSaved, XR_S0)
+    xMov32(code, st, XR_S0, r)
+    val _ = xEA(code, st, XR_S0, accOff[z])
+    xAluRI(code, st, true, 0u64, XR_S0, width)
+    xLdCtx(code, st, XR_S1, JCTX_MEMLIM)
+    xAluRI(code, st, true, 0u64, XR_S1, 8u64)
+    xAluRR(code, st, true, 0x39u64, XR_S0, XR_S1)
+    slow[ns & 127u64] = xJccRel(code, st, XC_A); ns = ns +% 1u64
+    xAluRR(code, st, true, 0x01u64, XR_S0, XR_MEMBASE)
+    for (s in 0u64 until 8u64) {
+      if (s >= nStreams) { break }
+      val g = stGroup[s] & 7u64
+      val delta = stAddC[s] -% grpRefAddC[g] +% stMemOff[s] -% grpRefOff[g]
+      xLeaDisp(code, st, true, XR_S1, grpPtr[g], delta)
+      xAluRR(code, st, true, 0x39u64, XR_S0, XR_S1)
+      val before = xJccRel(code, st, XC_BE)
+      xAluRR(code, st, true, 0x01u64, XR_S1, rRem)
+      xAluRI(code, st, true, 0u64, XR_S1, width)
+      xAluRR(code, st, true, 0x39u64, XR_S0, XR_S1)
+      slow[ns & 127u64] = xJccRel(code, st, XC_B); ns = ns +% 1u64
+      xPatchRel32(code, st, before, st.pos)
+    }
+    // Two width-byte scalars overlap iff (a - b + width - 1) <u 2*width - 1.
+    for (k in 0u64 until 5u64) {
+      if (k >= nInv +% z) { break }
+      if (k >= nInv || invLoad[k & 3u64]) {
+        var other = accBase[0]
+        var off = accOff[0]
+        if (k < nInv) {
+          other = xAvxBase(st, xInsnW1(vm, invPc[k & 3u64]))
+          off = invOff[k & 3u64]
+        }
+        xPush(code, st, XR_S0)
+        xAvxScalarPtr(code, st, other, off, nSaved +% 1u64)
+        xPop(code, st, XR_S1)
+        xAluRR(code, st, true, 0x29u64, XR_S0, XR_S1)
+        xAluRI(code, st, true, 0u64, XR_S0, width *% 2u64 -% 1u64)
+        xAluRI(code, st, true, 7u64, XR_S0, width *% 2u64 -% 1u64)
+        slow[ns & 127u64] = xJccRel(code, st, XC_B); ns = ns +% 1u64
+        xMov64(code, st, XR_S0, XR_S1)
+      }
+    }
+  }
+  for (z in 0u64 until 2u64) {
+    if (z >= nAcc) { break }
+    if (carried[z]) {
+      val h = xLocalHome(st, accTee[z])
+      if (xFpHome(h)) { xFpCopy(code, st, wide, accVec[z], h & 15u64) }
+      else if (h < 16u64) { xVmovGpr(code, st, wide, true, accVec[z], h) }
+      else { xAvxLoadScalar(code, st, wide, accVec[z], XR_RSP, (nSaved +% xLocalSlot(st, accTee[z])) *% 8u64) }
+    } else {
+      xAvxScalarPtr(code, st, accBase[z], accOff[z], nSaved)
+      xAvxLoadScalar(code, st, wide, accVec[z], XR_S0, 0u64)
+    }
+  }
+
+  ns
+}
+
+private fun xAvxDeadAfter(vm: &Slice<U64>, st: &JitState, loc: U64, loopStart: U64, exit: U64): Bool {
+  var maxFwd = exit
+  var minBack = exit
+  var defPc = JNOLOCAL
+  for (j in 0u64 until 512u64) {
+    val pc = exit +% j
+    if (pc >= st.codeLen) { defPc = pc; break }
+    val w0 = xInsnW0(vm, st.codeStart +% pc)
+    val op = w0 & 255u64
+    val w1 = xInsnW1(vm, st.codeStart +% pc)
+    if (op == 0x20u64 && w1 == loc) { return false }
+    if ((op == 0x21u64 || op == 0x22u64) && w1 == loc && maxFwd <= pc) { defPc = pc; break }
+    if ((op == 0x0Fu64 || op == 0x00u64) && maxFwd <= pc) { defPc = pc; break }
+    if (op == 0x0Eu64) { return false }
+    if (op == 0x0Cu64 || op == 0x0Du64 || op == 0xF1u64) {
+      if (w1 < st.codeStart) { return false }
+      val tgt = w1 -% st.codeStart
+      if (tgt >= st.codeLen) { return false }
+      if (tgt > pc) {
+        if (tgt > maxFwd) { maxFwd = tgt }
+      } else {
+        if (tgt < minBack) { minBack = tgt }
+      }
+    }
+  }
+  if (defPc == JNOLOCAL) { return false }
+  if (minBack < loopStart) {
+    if (loopStart -% minBack > 512u64) { return false }
+    for (j in 0u64 until 512u64) {
+      val pc = minBack +% j
+      if (pc >= loopStart) { break }
+      val w0 = xInsnW0(vm, st.codeStart +% pc)
+      val op = w0 & 255u64
+      val w1 = xInsnW1(vm, st.codeStart +% pc)
+      if (op == 0x20u64 && w1 == loc) { return false }
+      if (op == 0x0Eu64) { return false }
+      if (op == 0x0Cu64 || op == 0x0Du64 || op == 0xF1u64) {
+        if (w1 < st.codeStart) { return false }
+        val tgt = w1 -% st.codeStart
+        if (tgt > defPc || tgt < minBack) { return false }
+      }
+    }
+  } else if (minBack < exit) {
+    return false
+  }
+  true
+}
+
+// Match one guarded Wasm loop and emit its vector tiers before the original scalar code.
 fun xTryEmitAvx2Loop(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64>,
                      st: &mut JitState, i: U64): Bool {
   if (st.depth != 0u64 || st.inInline != 0u64 || st.fuseLimit != 0u64 || i +% 8u64 >= st.codeLen) {
@@ -273,7 +482,7 @@ fun xTryEmitAvx2Loop(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64
   val pc = st.codeStart +% i
   if (xAvxOp(vm, pc) != 0x20u64) { return false }
   var back = 0u64
-  for (k in 1u64 until 72u64) {
+  for (k in 1u64 until 384u64) {
     if (i +% k +% 1u64 >= st.codeLen) { return false }
     val info = jwRead(work, JW_INFO +% i +% k)
     if ((info & (JI_JOIN | JI_REACHED)) != JI_REACHED) { return false }
@@ -291,29 +500,45 @@ fun xTryEmitAvx2Loop(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64
   var start = pc
   var set = back -% 3u64
   var boundAt = back -% 2u64
+  var midOnly = false
+  var counter = XAVX_NO_REG
   if (xAvxOp(vm, back) == 0x0Cu64) {
-    if (xAvxOp(vm, pc +% 2u64) != 0x4Fu64 || xAvxOp(vm, pc +% 3u64) != 0x0Du64 ||
-        xInsnW1(vm, pc +% 3u64) != back +% 1u64) { return false }
-    start = pc +% 4u64
     set = back -% 1u64
-    boundAt = pc +% 1u64
-    if (xAvxOp(vm, set) != 0x21u64 || xInsnW1(vm, set) != xInsnW1(vm, pc)) { return false }
+    if (xAvxOp(vm, set) != 0x21u64) { return false }
+    if (xAvxOp(vm, pc +% 2u64) == 0x4Fu64 && xAvxOp(vm, pc +% 3u64) == 0x0Du64 &&
+        xInsnW1(vm, pc +% 3u64) == back +% 1u64) {
+      if (xInsnW1(vm, set) != xInsnW1(vm, pc)) { return false }
+      start = pc +% 4u64
+      boundAt = pc +% 1u64
+    } else {
+      // An unconditional latch is safe only with a proven reachable mid exit.
+      midOnly = true
+    }
   } else if (latchTee) {
     set = back -% 1u64
   } else {
     val cmp = xAvxOp(vm, back -% 1u64)
     if (cmp != 0x49u64 && cmp != 0x47u64) { return false }
-    if (xAvxOp(vm, set) == 0x20u64 && xAvxOp(vm, set -% 1u64) == 0x21u64 &&
+    if (cmp == 0x47u64 && back >= pc +% 12u64 && xAvxOp(vm, boundAt) == 0x22u64 &&
+        xAvxOp(vm, back -% 3u64) == 0x6Au64 && xAvxOp(vm, back -% 4u64) == 0x41u64 &&
+        xInsnW1(vm, back -% 4u64) == 4u64 && xAvxOp(vm, back -% 5u64) == 0x20u64 &&
+        xInsnW1(vm, back -% 5u64) == xInsnW1(vm, boundAt) && xAvxOp(vm, back -% 7u64) == 0x21u64) {
+      // Independent element counter: ptr += 4*width; limit != (count += 4).
+      counter = xLocalHome(st, xInsnW1(vm, boundAt))
+      if (counter >= 16u64) { return false }
+      boundAt = back -% 6u64
+      set = back -% 7u64
+    } else if (xAvxOp(vm, set) == 0x20u64 && xAvxOp(vm, set -% 1u64) == 0x21u64 &&
         xInsnW1(vm, set) == xInsnW1(vm, set -% 1u64)) { set = set -% 1u64 }
     else if (xAvxOp(vm, set) != 0x22u64) { return false }
   }
   val idx = xInsnW1(vm, set)
   val ri = xLocalHome(st, idx)
-  val bound = if (latchTee) { 0u64 } else { xInsnW1(vm, boundAt) }
-  val literal = latchTee || xAvxOp(vm, boundAt) == 0x41u64
-  val rb = if (literal) { XAVX_NO_REG } else { xLocalHome(st, bound) }
+  val bound = if (latchTee || midOnly) { 0u64 } else { xInsnW1(vm, boundAt) }
+  val literal = midOnly || latchTee || xAvxOp(vm, boundAt) == 0x41u64
+  val rb = if (literal) { XAVX_NO_REG } else { xAvxBase(st, bound) }
   var end = set -% 3u64
-  if (end < start +% 3u64 || ri >= 16u64 || ri == XR_RSP || (!literal && (rb >= 16u64 || rb == ri || xAvxOp(vm, boundAt) != 0x20u64)) ||
+  if (end < start +% 3u64 || ri >= 16u64 || ri == XR_RSP || (!literal && (rb == XAVX_NO_REG || rb == ri || xAvxOp(vm, boundAt) != 0x20u64)) ||
       xAvxOp(vm, end) != 0x20u64 || xInsnW1(vm, end) != idx ||
       xAvxOp(vm, end +% 1u64) != 0x41u64 || xAvxOp(vm, end +% 2u64) != 0x6Au64) {
     return false
@@ -346,11 +571,11 @@ fun xTryEmitAvx2Loop(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64
 
   val sink = xAvxOp(vm, end -% 1u64)
   val target = xInsnW1(vm, end -% 1u64)
-  val reduce = sink == 0x21u64
+  val localReduce = sink == 0x21u64
   var store = sink
   var acc = XAVX_NO_REG
   var stop = end -% 1u64
-  if (reduce) {
+  if (localReduce) {
     val add = xAvxOp(vm, stop -% 1u64)
     if ((add != 0x92u64 && add != 0xA0u64) || xAvxOp(vm, start) != 0x20u64 ||
         xInsnW1(vm, start) != target || !xFpHome(xLocalHome(st, target))) { return false }
@@ -365,15 +590,55 @@ fun xTryEmitAvx2Loop(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64
   val wide = width == 8u64
   val step = if (countdown) { 1u64 } else { stepRaw }
   if (countdown && stride != width) { return false }
-  if (countToZero && step != width) { return false }
-  if (!countdown && !countToZero && step != 1u64 && step != width) { return false }
+  val unroll = if (step == width *% 4u64) { 4u64 } else if (step == width *% 3u64) { 3u64 } else if (step == width *% 2u64) { 2u64 } else { 1u64 }
+  if (unroll > 1u64 && (localReduce || countdown)) { return false }
+  if (unroll == 1u64 && step != width && (countToZero || step != 1u64)) { return false }
   val scale = if (step == 1u64 && !countdown) { shift } else { 0u64 }
   val load = if (store == 0x3Au64) { 0x2Du64 } else if (store == 0x3Bu64) { 0x2Fu64 } else { store -% 14u64 }
 
-  // Available YMM scratch registers (never touch any FP local's XMM register!).
+  // Separate complete statements before normalizing any addresses.
+  var stmtEnd: Array<U64, 8> = [0u64; 8]
+  var stmtStart: Array<U64, 8> = [0u64; 8]
+  var nStmt = 0u64
+  var mid = false
+  var midValue = 0u64
+  var midReg = XAVX_NO_REG
+  stmtStart[0] = start
+  if (!localReduce) {
+    for (k in 0u64 until 384u64) {
+      val at = start +% k
+      if (at >= end) { break }
+      if (xAvxOp(vm, at) == store) {
+        if (nStmt >= 8u64) { return false }
+        stmtEnd[nStmt & 7u64] = at
+        nStmt = nStmt +% 1u64
+        if (nStmt < 8u64) { stmtStart[nStmt & 7u64] = at +% 1u64 }
+      }
+    }
+    if (nStmt != unroll && nStmt != unroll *% 2u64) { return false }
+    stop = stmtEnd[0]
+    val second = stmtStart[1]
+    if (nStmt == unroll && unroll == 2u64 && second +% 4u64 < end && xAvxOp(vm, second) == 0x20u64 &&
+        xInsnW1(vm, second) == idx && xAvxOp(vm, second +% 2u64) == 0x46u64 &&
+        xAvxOp(vm, second +% 3u64) == 0x0Du64 && xInsnW1(vm, second +% 3u64) == back +% 1u64) {
+      mid = true
+      midValue = xInsnW1(vm, second +% 1u64)
+      val kind = xAvxOp(vm, second +% 1u64)
+      if (kind == 0x20u64) {
+        midReg = xAvxBase(st, midValue)
+        if (midReg == XAVX_NO_REG || midReg == ri) { return false }
+      } else if (kind != 0x41u64) { return false }
+      stmtStart[1] = second +% 4u64
+    }
+  }
+
+  if (midOnly && !mid) { return false }
+  if (counter < 16u64 && (counter == ri || counter == rb || unroll != 4u64)) { return false }
+
+  // Prefer unowned caller-saved registers before spilling any XMM homes.
   var freeYmm: Array<U64, 16> = [0u64; 16]
   var nFreeYmm = 0u64
-  for (r in 0u64 until 16u64) {
+  for (r in 0u64 until 10u64) {
     if (((st.fpCallerEnd >> r) & 1u64) == 0u64) {
       freeYmm[nFreeYmm & 15u64] = r
       nFreeYmm = nFreeYmm +% 1u64
@@ -381,44 +646,102 @@ fun xTryEmitAvx2Loop(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64
   }
   if (nFreeYmm < 4u64) { return false }
 
-  // Parse store address + expression body into a compact IR (up to 16 ops, 8 streams, 4 unique bases).
+  // Parse store address + expression body into a compact IR (up to 32 ops, 8 streams, 7 base groups plus the byte count).
+  var addrPc: Array<U64, 8> = [0u64; 8]
+  var afterAddr: Array<U64, 8> = [0u64; 8]
+  var underflow: Array<U64, 8> = [0u64; 8]
+  var overflow: Array<U64, 8> = [0u64; 8]
   var stBase: Array<U64, 8> = [XAVX_NO_REG; 8]
   var stAddC: Array<U64, 8> = [0u64; 8]
   var stMemOff: Array<U64, 8> = [0u64; 8]
   var stGroup: Array<U64, 8> = [0u64; 8]
   var nStreams = 0u64
 
-  var grpBase: Array<U64, 4> = [XAVX_NO_REG; 4]
-  var grpRefAddC: Array<U64, 4> = [0u64; 4]
-  var grpRefOff: Array<U64, 4> = [0u64; 4]
+  var grpBase: Array<U64, 8> = [XAVX_NO_REG; 8]
+  var grpRefAddC: Array<U64, 8> = [0u64; 8]
+  var grpRefOff: Array<U64, 8> = [0u64; 8]
   var nGroups = 0u64
 
   var teeLocs: Array<U64, 4> = [JNOLOCAL; 4]
   var teeBases: Array<U64, 4> = [XAVX_NO_REG; 4]
   var teeConsts: Array<U64, 4> = [0u64; 4]
+  var teeClobbered: Array<U8, 4> = [0u8; 4]
   var nTees = 0u64
 
-  var p = start +% 1u64
-  if (!reduce) {
-    val (next, b, ac, tl, tc) = xAvxAddr(vm, st, start, stop, idx, scale, pointers, teeLocs, teeBases, teeConsts, nTees)
-    if (next == start) { return false }
-    if (tl != JNOLOCAL) {
-      if (tl == bound || (!literal && xLocalHome(st, tl) == rb)) { return false }
-      teeLocs[0u64] = tl; teeBases[0u64] = b; teeConsts[0u64] = tc; nTees = 1u64
+  // Strip the store, optional result tee and outer add. Only the
+  // independent expression enters the vector IR. A carried local is
+  // authoritative on the first iteration, even if memory differs.
+  var accBase: Array<U64, 2> = [XAVX_NO_REG; 2]
+  var accOff: Array<U64, 2> = [0u64; 2]
+  var accTee: Array<U64, 2> = [JNOLOCAL; 2]
+  var carried: Array<Bool, 2> = [false; 2]
+  var accVec: Array<U64, 2> = [0u64; 2]
+  var nAcc = 0u64
+  var mapSlot = 2u64
+  if (!localReduce && (store == 0x38u64 || store == 0x39u64)) {
+    // Classify both statements before stripping the accumulator's outer add.
+    // Keep source order so a dot product sees exactly the specified stream value.
+    for (j in 0u64 until 2u64) {
+      if (j != 0u64 && nStmt == unroll) { break }
+      val (probe, _, _, _, _) = xAvxAddr(vm, st, stmtStart[j], stmtEnd[j], idx, scale, pointers, teeLocs, teeBases, teeConsts, nTees)
+      if (probe != stmtStart[j]) {
+        if (mapSlot != 2u64) { return false }
+        mapSlot = j
+      }
     }
-    stBase[0u64] = b
-    stAddC[0u64] = ac
-    stMemOff[0u64] = target & 0xFFFF_FFFFu64
-    stGroup[0u64] = 0u64
-    grpBase[0u64] = b
-    grpRefAddC[0u64] = ac
-    grpRefOff[0u64] = target & 0xFFFF_FFFFu64
-    nStreams = 1u64
-    nGroups = 1u64
-    p = next
+    if (mapSlot == 2u64 || nStmt > unroll) {
+      if (mapSlot == 2u64 && nStmt > unroll && unroll != 1u64) { return false }
+      nAcc = if (mapSlot == 2u64 && nStmt > unroll) { 2u64 } else { 1u64 }
+      for (u in 0u64 until 8u64) {
+        if (u >= nStmt) { break }
+        if (mapSlot != (u & 1u64)) {
+          val z = if (nAcc == 2u64) { u & 1u64 } else { 0u64 }
+          val at = stmtStart[u]
+          val to = stmtEnd[u]
+          if (at +% 4u64 > to || xAvxOp(vm, at) != 0x20u64) { return false }
+          val ptr = xInsnW1(vm, at)
+          val base = xAvxBase(st, ptr)
+          if (base == XAVX_NO_REG || base == ri || ((pointers >> (base & 63u64)) & 1u64) != 0u64) { return false }
+          val off = xInsnW1(vm, to) & 0xFFFF_FFFFu64
+          var hi = to -% 1u64
+          var lo = at +% 1u64
+          var tee = JNOLOCAL
+          if (xAvxOp(vm, hi) == 0x22u64) {
+            tee = xInsnW1(vm, hi)
+            if (tee >= st.nLocals || tee == idx || xLocalHome(st, tee) == LH_NONE.toU64()) { return false }
+            hi = hi -% 1u64
+          }
+          if (xAvxOp(vm, hi) != (if (wide) { 0xA0u64 } else { 0x92u64 })) { return false }
+          var fromLocal = false
+          if (xAvxAccLoad(vm, lo, ptr, load, off)) { lo = lo +% 2u64 }
+          else if (xAvxAccLoad(vm, hi -% 2u64, ptr, load, off)) { hi = hi -% 2u64 }
+          else if (tee != JNOLOCAL && xAvxOp(vm, lo) == 0x20u64 && xInsnW1(vm, lo) == tee) {
+            lo = lo +% 1u64; fromLocal = true
+          } else if (tee != JNOLOCAL && xAvxOp(vm, hi -% 1u64) == 0x20u64 && xInsnW1(vm, hi -% 1u64) == tee) {
+            hi = hi -% 1u64; fromLocal = true
+          } else { return false }
+          if (lo >= hi) { return false }
+          if (u < nAcc || (mapSlot == 0u64 && u == 1u64)) {
+            accBase[z] = base; accOff[z] = off; accTee[z] = tee; carried[z] = fromLocal
+          } else if (base != accBase[z] || off != accOff[z] || tee != accTee[z]) { return false }
+          stmtStart[u] = lo; stmtEnd[u] = hi
+        }
+      }
+      if (nAcc == 2u64 && accTee[0] != JNOLOCAL && accTee[0] == accTee[1]) { return false }
+      start = stmtStart[0]; stop = stmtEnd[0]
+    }
   }
+  if (nAcc == 0u64 && nStmt > unroll) { return false }
+  val reduce = localReduce || nAcc != 0u64
+  var p = if (localReduce) { start +% 1u64 } else { start }
+  val mixed = nAcc == 1u64 && nStmt > unroll
+  val hasStore = !reduce || mixed
+  val pair = mixed || nAcc == 2u64
+  if (!reduce) { mapSlot = 0u64 }
+  if (hasStore) { nStreams = 1u64; nGroups = 1u64 }
 
-  // Body IR: kind 0 = load(stream=a1, dst=d), kind 1 = vecOp(op=a1, dst=d, s1=a2, s2=a3)
+  // IR kinds 0/1 produce load/arithmetic nodes. Kinds 2/3 consume a
+  // value for an ordered reduction/store between paired expressions.
   var irKind: Array<U64, 32> = [0u64; 32]
   var irA1: Array<U64, 32> = [0u64; 32]
   var irDst: Array<U64, 32> = [0u64; 32]
@@ -428,42 +751,126 @@ fun xTryEmitAvx2Loop(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64
 
   // Invariant broadcast table (up to 4 unique invariants; allocated at top of freeYmm!).
   var invPc: Array<U64, 4> = [0u64; 4]
+  var invLoad: Array<Bool, 4> = [false; 4]
+  var invOff: Array<U64, 4> = [0u64; 4]
   var invReg: Array<U64, 4> = [0u64; 4]
   var nInv = 0u64
 
-  // Virtual expression stack holding YMM register indices.
+  // Stack values name immutable IR nodes, or broadcasts 32..35. A tee
+  // retains the node even after the original stack slot has been consumed.
+  var valLoc: Array<U64, 32> = [JNOLOCAL; 32]
+  var valNode: Array<U64, 8> = [0u64; 8]
+  var nVal = 0u64
+  var exprBegin = 0u64
   var stk: Array<U64, 8> = [0u64; 8]
   var depth = 0u64
-  var maxStk = 0u64
   var zero = false
 
-  for (k in 0u64 until 72u64) {
+  var expr = 0u64
+  for (k in 0u64 until 384u64) {
+    if (p == stop && expr == 0u64 && pair) {
+      if (depth != 1u64 || nIr >= 32u64) { return false }
+      irKind[nIr & 31u64] = if (mapSlot == 0u64) { 3u64 } else { 2u64 }
+      irS1[nIr & 31u64] = stk[0]
+      nIr = nIr +% 1u64
+      exprBegin = nIr
+      depth = 0u64; expr = 1u64
+      p = stmtStart[1]; stop = stmtEnd[1]
+    }
     if (p >= stop) { break }
+    if (expr == mapSlot && p == stmtStart[expr & 1u64]) {
+      val at = p
+      val (next, b, ac, tl, tc) = xAvxAddr(vm, st, at, stop, idx, scale, pointers, teeLocs, teeBases, teeConsts, nTees)
+      if (next == at) { return false }
+      if (tl != JNOLOCAL) {
+        if (!literal && xLocalHome(st, tl) == rb) { return false }
+        if (nTees >= 4u64) { return false }
+        for (t in 0u64 until 4u64) { if (t < nTees && teeLocs[t] == tl) { return false } }
+        teeLocs[nTees & 3u64] = tl; teeBases[nTees & 3u64] = b; teeConsts[nTees & 3u64] = tc
+        nTees = nTees +% 1u64
+      }
+      addrPc[0u64] = at
+      p = next
+      // Keep both the unadjusted and adjusted address for later statements.
+      if (tl != JNOLOCAL && p < stop && xAvxOp(vm, p) == 0x22u64) {
+        val tmp = xInsnW1(vm, p)
+        if (nTees != 1u64 || tmp == idx || tmp == tl || xAvxBase(st, tmp) == XAVX_NO_REG) { return false }
+        teeLocs[1] = tmp; teeBases[1] = b; teeConsts[1] = ac; nTees = 2u64
+        p = p +% 1u64
+      }
+      afterAddr[0u64] = p
+      stBase[0u64] = b
+      stAddC[0u64] = ac
+      stMemOff[0u64] = xInsnW1(vm, stop) & 0xFFFF_FFFFu64
+      stGroup[0u64] = 0u64
+      grpBase[0u64] = b
+      grpRefAddC[0u64] = ac
+      grpRefOff[0u64] = xInsnW1(vm, stop) & 0xFFFF_FFFFu64
+    }
+    if (p >= stop) { return false }
+    val token = p
     val op = xAvxOp(vm, p)
     val v = xInsnW1(vm, p)
-    if (xAvxIsVecOp(op, store)) {
+    if (op == 0x22u64 || op == 0x20u64) {
+      var slot = nVal
+      for (t in 0u64 until 8u64) {
+        if (t < nVal && valLoc[t] == v) { slot = t; break }
+      }
+      if (op == 0x22u64) {
+        if (depth == 0u64 || slot >= 8u64 || v >= st.nLocals) { return false }
+        valLoc[slot & 7u64] = v
+        valNode[slot & 7u64] = stk[(depth -% 1u64) & 7u64]
+        if (slot == nVal) { nVal = nVal +% 1u64 }
+        p = p +% 1u64
+      } else if (slot < nVal) {
+        if (depth >= 8u64) { return false }
+        stk[depth & 7u64] = valNode[slot & 7u64]
+        depth = depth +% 1u64
+        p = p +% 1u64
+      }
+    }
+    val select = store == 0x36u64 && op >= 0x48u64 && op <= 0x4Fu64
+    if (token != p) {
+      // Already consumed a value tee or reuse.
+    } else if (select || xAvxIsVecOp(op, store)) {
+      var inst = op
+      if (select) {
+        if (depth < 4u64 || p +% 1u64 >= stop || xAvxOp(vm, p +% 1u64) != 0x1Bu64) { return false }
+        val a = stk[(depth -% 4u64) & 7u64]
+        val b = stk[(depth -% 3u64) & 7u64]
+        val x = stk[(depth -% 2u64) & 7u64]
+        val y = stk[(depth -% 1u64) & 7u64]
+        val rev = x == b && y == a
+        if (!rev && (x != a || y != b)) { return false }
+        inst = xjitMinMaxD(op, rev)
+        depth = depth -% 2u64
+        p = p +% 1u64
+      }
       val unary = op == 0x91u64 || op == 0x9Fu64
-      if (nIr >= 24u64 || depth == 0u64 || (!unary && depth < 2u64)) { return false }
+      if (nIr >= 32u64 || depth == 0u64 || (!unary && depth < 2u64)) { return false }
       val right = stk[(depth -% 1u64) & 7u64]
       if (!unary) { depth = depth -% 1u64 }
       val left = stk[(depth -% 1u64) & 7u64]
-      val dstSlot = depth -% 1u64
-      if (dstSlot >= nFreeYmm) { return false }
-      val dReg = freeYmm[dstSlot & 15u64]
-      irKind[nIr & 31u64] = 1u64
-      irA1[nIr & 31u64] = op
-      irDst[nIr & 31u64] = dReg
-      irS1[nIr & 31u64] = left
-      irS2[nIr & 31u64] = right
-      nIr = nIr +% 1u64
-      stk[dstSlot & 7u64] = dReg
+      var node = nIr
+      for (j in exprBegin until 32u64) {
+        if (j >= nIr) { break }
+        if (irKind[j] == 1u64 && irA1[j] == inst && irS1[j] == left && irS2[j] == right) { node = j; break }
+      }
+      if (node == nIr) {
+        irKind[node & 31u64] = 1u64
+        irA1[node & 31u64] = inst
+        irS1[node & 31u64] = left
+        irS2[node & 31u64] = right
+        nIr = nIr +% 1u64
+      }
+      stk[(depth -% 1u64) & 7u64] = node
       p = p +% 1u64
     } else {
       val (next, b, ac, tl, tc) = xAvxAddr(vm, st, p, stop, idx, scale, pointers, teeLocs, teeBases, teeConsts, nTees)
       if (next > p && next < stop && xAvxOp(vm, next) == load) {
-        if (nStreams >= 8u64 || nIr >= 24u64 || depth >= 8u64) { return false }
+        if (nStreams >= 8u64 || nIr >= 32u64 || depth >= 8u64) { return false }
         if (tl != JNOLOCAL) {
-          if (tl == bound || (!literal && xLocalHome(st, tl) == rb)) { return false }
+          if (!literal && xLocalHome(st, tl) == rb) { return false }
           var slotT = 4u64
           for (t in 0u64 until 4u64) { if (t < nTees && teeLocs[t] == tl) { slotT = t; break } }
           if (slotT == 4u64) {
@@ -476,71 +883,291 @@ fun xTryEmitAvx2Loop(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64
         val mOff = xInsnW1(vm, next) & 0xFFFF_FFFFu64
         // Share a single GPR pointer across all streams with identical `base` and small relative disp!
         var g = nGroups
-        for (gg in 0u64 until 4u64) {
+        for (gg in 0u64 until 8u64) {
           if (gg >= nGroups) { break }
-          if (grpBase[gg] == b) {
+          if (grpBase[gg] == b && !(gg == 0u64 && mapSlot == 1u64 && expr == 0u64)) {
             val delta = ((ac -% grpRefAddC[gg]) +% (mOff -% grpRefOff[gg]))
             if (xjitDisp32Fits(delta)) { g = gg; break }
           }
         }
         if (g == nGroups) {
-          if (nGroups >= 4u64) { return false }
-          grpBase[g & 3u64] = b
-          grpRefAddC[g & 3u64] = ac
-          grpRefOff[g & 3u64] = mOff
+          if (nGroups >= 7u64) { return false }
+          grpBase[g & 7u64] = b
+          grpRefAddC[g & 7u64] = ac
+          grpRefOff[g & 7u64] = mOff
           nGroups = nGroups +% 1u64
         }
+        addrPc[nStreams & 7u64] = p
+        afterAddr[nStreams & 7u64] = next +% 1u64
         stBase[nStreams & 7u64] = b
         stAddC[nStreams & 7u64] = ac
         stMemOff[nStreams & 7u64] = mOff
         stGroup[nStreams & 7u64] = g
-        if (depth >= nFreeYmm) { return false }
-        val dReg = freeYmm[depth & 15u64]
-        irKind[nIr & 31u64] = 0u64
-        irA1[nIr & 31u64] = nStreams
-        irDst[nIr & 31u64] = dReg
-        nIr = nIr +% 1u64
+        // Identical loads in one expression are the same value. Retain all
+        // address occurrences for unroll replay and bounds checks.
+        var node = nIr
+        for (j in exprBegin until 32u64) {
+          if (j >= nIr) { break }
+          val s = irA1[j] & 7u64
+          if (irKind[j] == 0u64 && stBase[s] == b && stAddC[s] == ac && stMemOff[s] == mOff) {
+            node = j; break
+          }
+        }
+        if (node == nIr) {
+          irA1[node & 31u64] = nStreams
+          nIr = nIr +% 1u64
+        }
         nStreams = nStreams +% 1u64
-        stk[depth & 7u64] = dReg
+        stk[depth & 7u64] = node
         depth = depth +% 1u64
-        if (depth > maxStk) { maxStk = depth }
         p = next +% 1u64
       } else if ((op >= 0x41u64 && op <= 0x44u64) ||
-                 (op == 0x20u64 && v != idx && (!reduce || v != target) &&
-                  (xFpHome(xLocalHome(st, v)) ||
+                 (op == 0x20u64 && v != idx && (!localReduce || v != target) && v != accTee[0] && v != accTee[1] &&
+                  (xFpHome(xLocalHome(st, v)) || xLocalHome(st, v) == LH_MEM.toU64() ||
                    (xLocalHome(st, v) < 16u64 && ((pointers >> (xLocalHome(st, v) & 15u64)) & 1u64) == 0u64)))) {
         if (depth >= 8u64) { return false }
         // Check teeLocs: don't treat a loop-written tee local as invariant!
         for (t in 0u64 until 4u64) { if (t < nTees && op == 0x20u64 && teeLocs[t] == v) { return false } }
-        zero = nIr == 0u64 && p +% 1u64 == stop && op != 0x20u64 && v == 0u64
+        val scalarLoad = op == 0x20u64 && xAvxBase(st, v) != XAVX_NO_REG &&
+          (load == 0x28u64 || load == 0x2Au64 || load == 0x2Bu64) && p +% 1u64 < stop && xAvxOp(vm, p +% 1u64) == load
+        val off = if (scalarLoad) { xInsnW1(vm, p +% 1u64) & 0xFFFF_FFFFu64 } else { 0u64 }
+        zero = !reduce && nIr == 0u64 && p +% 1u64 == stop && op != 0x20u64 && v == 0u64
         var foundInv = 4u64
         for (iv in 0u64 until 4u64) {
           if (iv >= nInv) { break }
           val prevPc = invPc[iv]
-          if (xAvxOp(vm, prevPc) == op && xInsnW1(vm, prevPc) == v) { foundInv = iv; break }
+          if (xAvxOp(vm, prevPc) == op && xInsnW1(vm, prevPc) == v &&
+              invLoad[iv] == scalarLoad && invOff[iv] == off) { foundInv = iv; break }
         }
         if (foundInv == 4u64) {
           if (nInv >= 4u64) { return false }
           foundInv = nInv
           invPc[nInv & 3u64] = p
+          invLoad[nInv & 3u64] = scalarLoad
+          invOff[nInv & 3u64] = off
           nInv = nInv +% 1u64
         }
-        stk[depth & 7u64] = 16u64 +% foundInv // placeholder patched to high freeYmm below
+        stk[depth & 7u64] = 32u64 +% foundInv
         depth = depth +% 1u64
-        p = p +% 1u64
+        p = p +% (if (scalarLoad) { 2u64 } else { 1u64 })
       } else {
         return false
       }
     }
   }
   if (p != stop || depth != 1u64 || (reduce && nStreams == 0u64)) { return false }
+  if (unroll > 1u64) {
+    // Replay statement zero's token sequence. Replace each complete address
+    // expression by its normalized base and effective offset, including CSEs.
+    var firstBases: Array<U64, 4> = [0u64; 4]
+    var firstConsts: Array<U64, 4> = [0u64; 4]
+    for (t in 0u64 until 4u64) {
+      firstBases[t] = teeBases[t]
+      firstConsts[t] = teeConsts[t]
+    }
+    for (u in 1u64 until 4u64) {
+      if (u >= unroll) { break }
+      var a = start
+      val first = if (pair) { u *% 2u64 } else { u }
+      var q = stmtStart[first & 7u64]
+      var limit = stmtEnd[first & 7u64]
+      var refEnd = stmtEnd[0]
+      var secondExpr = false
+      var stream = if (hasStore) { 1u64 } else { 0u64 }
+      for (k in 0u64 until 384u64) {
+        if (a == refEnd && pair && !secondExpr) {
+          if (q != limit) { return false }
+          secondExpr = true
+          a = stmtStart[1]; refEnd = stmtEnd[1]
+          q = stmtStart[(first +% 1u64) & 7u64]; limit = stmtEnd[(first +% 1u64) & 7u64]
+        }
+        if (a >= refEnd) { break }
+        if (q >= limit) { return false }
+        val dstAddr = hasStore && a == addrPc[0]
+        val s = if (dstAddr) { 0u64 } else { stream & 7u64 }
+        if (dstAddr || (stream < nStreams && a == addrPc[s])) {
+          val (next, b, ac, tl, tc) = xAvxAddr(vm, st, q, limit, idx, scale, pointers,
+                                                teeLocs, teeBases, teeConsts, nTees)
+          if (next == q || b != stBase[s]) { return false }
+          val memPc = if (dstAddr) { limit } else { next }
+          if (memPc >= end || (!dstAddr && (memPc >= limit || xAvxOp(vm, memPc) != load))) { return false }
+          val mo = xInsnW1(vm, memPc) & 0xFFFF_FFFFu64
+          if (((ac +% mo -% stAddC[s] -% stMemOff[s]) & 0xFFFF_FFFFu64) != u *% width) { return false }
+          val shifted = stMemOff[s] +% u *% width
+          if (mo > shifted && mo -% shifted > underflow[s]) { underflow[s] = mo -% shifted }
+          if (mo < stMemOff[s] && stMemOff[s] -% mo > overflow[s]) { overflow[s] = stMemOff[s] -% mo }
+          if (tl != JNOLOCAL) {
+            var slot = nTees
+            for (t in 0u64 until 4u64) {
+              if (t < nTees && teeLocs[t] == tl) { slot = t; break }
+            }
+            if (slot == nTees) {
+              // A second-only tee may be untouched on the first odd exit.
+              if (mid || nTees >= 4u64) { return false }
+              nTees = nTees +% 1u64
+            }
+            teeLocs[slot & 3u64] = tl
+            teeBases[slot & 3u64] = b
+            teeConsts[slot & 3u64] = tc
+            teeClobbered[slot & 3u64] = 0u8
+          }
+          a = afterAddr[s]
+          q = if (dstAddr) { next } else { next +% 1u64 }
+          if (!dstAddr) { stream = stream +% 1u64 }
+        } else {
+          // A lane may rename its value tees. Require an injective mapping
+          // and the same reaching definition for every subsequent get.
+          val op = xAvxOp(vm, a)
+          if (op != xAvxOp(vm, q)) { return false }
+          val ref = xInsnW1(vm, a)
+          val actual = xInsnW1(vm, q)
+          var expected = ref
+          if (op == 0x22u64 || op == 0x20u64) {
+            for (t in 0u64 until 8u64) {
+              if (t >= nVal) { break }
+              val slot = (u *% 8u64 +% t) & 31u64
+              if (valLoc[t] == ref) {
+                if (op == 0x22u64 && valLoc[slot] == JNOLOCAL) { valLoc[slot] = actual }
+                expected = valLoc[slot]
+              } else if (op == 0x22u64 && valLoc[slot] == actual) { return false }
+            }
+            if (op == 0x22u64) {
+              for (t in 0u64 until 4u64) {
+                if (t < nTees && teeLocs[t] == actual) {
+                  teeClobbered[t] = 1u8
+                  teeBases[t] = XAVX_NO_REG
+                }
+              }
+            }
+          }
+          if (actual != expected) { return false }
+          a = a +% 1u64
+          q = q +% 1u64
+        }
+      }
+      if (a != stop || q != limit || stream != nStreams) { return false }
+    }
+    if (mid) {
+      for (t in 0u64 until 4u64) {
+        teeBases[t] = firstBases[t]
+        teeConsts[t] = firstConsts[t]
+      }
+    }
+  }
+
+  // Check against the complete write set, including tees encountered after a
+  // purported invariant or base read. No loop-carried address dependencies.
+  for (t in 0u64 until 4u64) {
+    if (t >= nTees) { break }
+    val h = xAvxBase(st, teeLocs[t])
+    if (h == rb || h == midReg || h == ri || h == accBase[0] || h == accBase[1]) { return false }
+    for (g in 0u64 until 8u64) {
+      if (g < nGroups && grpBase[g] == h) { return false }
+      if (g < nInv && xAvxOp(vm, invPc[g & 3u64]) == 0x20u64 && xInsnW1(vm, invPc[g & 3u64]) == teeLocs[t]) {
+        return false
+      }
+    }
+  }
+  if (pair && expr != 1u64) { return false }
+  // No value temporary may also serve as a pointer, invariant or control
+  // local. Include reads preceding its first definition and later lane tees.
+  for (t in 0u64 until 32u64) {
+    if (t >= unroll *% 8u64) { break }
+    val v = valLoc[t]
+    if (v != JNOLOCAL) {
+      if (v >= st.nLocals || v == idx || v == accTee[0] || v == accTee[1] ||
+          (localReduce && v == target) ||
+          (st.localLast[v & 1023u64].toU64() >= exit && !xAvxDeadAfter(vm, st, v, i, exit))) { return false }
+      val h = xAvxBase(st, v)
+      if (h != XAVX_NO_REG && (h == ri || h == rb || h == midReg || h == counter ||
+          h == accBase[0] || h == accBase[1] || (h < 16u64 && ((pointers >> (h & 15u64)) & 1u64) != 0u64))) { return false }
+      for (g in 0u64 until 8u64) {
+        if (g < nTees && teeLocs[g & 3u64] == v && teeClobbered[g & 3u64] == 0u8) { return false }
+        if (g < nGroups && h != XAVX_NO_REG && grpBase[g] == h) { return false }
+        if (g < nInv && xAvxOp(vm, invPc[g & 3u64]) == 0x20u64 && xInsnW1(vm, invPc[g & 3u64]) == v) { return false }
+      }
+    }
+  }
+  val finalReduce = reduce && mapSlot != 1u64
+  if (finalReduce && stk[0] >= 32u64) { return false }
   val copy = !reduce && nIr == 1u64 && irKind[0u64] == 0u64 && nStreams == 2u64 && nInv == 0u64
   if (width < 4u64 && !zero && !copy) { return false }
   val isFp = (store == 0x38u64 || store == 0x39u64) && !copy && !zero
 
-  // Check YMM register budget: expression stack (maxStk, min 1) + nInv + (2 scratch if reduce).
-  val stkNeed = if (maxStk > 1u64) { maxStk } else { 1u64 }
-  val redNeed = if (reduce) { 2u64 } else { 0u64 }
+  // These forms require a complete scalar tail, never a partial
+  // re-entry into an unrolled source iteration.
+  if ((unroll == 3u64 || counter < 16u64) && !isFp) { return false }
+  if (counter < 16u64) {
+    if (nAcc != 0u64) { return false }
+    for (k in 0u64 until 8u64) {
+      if (k < nGroups && grpBase[k] == counter) { return false }
+      if (k < nTees && xLocalHome(st, teeLocs[k & 3u64]) == counter) { return false }
+      if (k < nInv && xAvxOp(vm, invPc[k & 3u64]) == 0x20u64 &&
+          xLocalHome(st, xInsnW1(vm, invPc[k & 3u64])) == counter) { return false }
+    }
+  }
+
+  // Assign physical registers only after the last use of every node is
+  // known. Read both sources before recycling a dying register for the dst.
+  var last: Array<U64, 32> = [0u64; 32]
+  for (k in 0u64 until 32u64) {
+    if (k >= nIr) { break }
+    if (irKind[k] != 0u64 && irS1[k] < 32u64) { last[irS1[k] & 31u64] = k }
+    if (irKind[k] == 1u64 && irS2[k] < 32u64) { last[irS2[k] & 31u64] = k }
+  }
+  if (stk[0] < 32u64) { last[stk[0] & 31u64] = nIr }
+  // Extra scratch registers are saved on both paths. Never borrow a
+  // broadcast source or an accumulator home, even when it is saved.
+  val ordinary = nFreeYmm
+  for (r in 4u64 until 16u64) {
+    var pinned = (localReduce && r == acc) || (r < 10u64 && ((st.fpCallerEnd >> r) & 1u64) == 0u64)
+    for (z in 0u64 until 2u64) {
+      if (z < nAcc && accTee[z] != JNOLOCAL) {
+        val h = xLocalHome(st, accTee[z])
+        if (xFpHome(h) && (h & 15u64) == r) { pinned = true }
+      }
+    }
+    for (iv in 0u64 until 4u64) {
+      if (iv < nInv && xAvxOp(vm, invPc[iv]) == 0x20u64) {
+        val h = xLocalHome(st, xInsnW1(vm, invPc[iv]))
+        if (xFpHome(h) && (h & 15u64) == r) { pinned = true }
+      }
+    }
+    if (!pinned) {
+      freeYmm[nFreeYmm & 15u64] = r
+      nFreeYmm = nFreeYmm +% 1u64
+    }
+  }
+  var stkNeed = 1u64
+  var busy = 0u64
+  for (k in 0u64 until 32u64) {
+    if (k >= nIr) { break }
+    if (irKind[k] != 0u64) {
+      for (j in 0u64 until 2u64) {
+        if (j == 1u64 && irKind[k] != 1u64) { break }
+        val node = if (j == 0u64) { irS1[k] } else { irS2[k] }
+        if (node < 32u64 && last[node & 31u64] == k) {
+          busy = busy & (0xFFFFu64 ^ (1u64 << (irDst[node & 31u64] & 15u64)))
+        }
+      }
+    }
+    if (irKind[k] < 2u64) {
+      var slot = 16u64
+      for (j in 0u64 until 16u64) {
+        if (j >= nFreeYmm) { break }
+        val bit = 1u64 << (freeYmm[j] & 15u64)
+        if ((busy & bit) == 0u64) {
+          slot = j
+          if (last[k] > k) { busy = busy | bit }
+          break
+        }
+      }
+      if (slot >= nFreeYmm) { return false }
+      irDst[k] = freeYmm[slot & 15u64]
+      if (slot >= stkNeed) { stkNeed = slot +% 1u64 }
+    }
+  }
+  val redNeed = if (reduce) { 2u64 +% nAcc } else { 0u64 }
   if (stkNeed +% nInv +% redNeed > nFreeYmm) { return false }
   for (iv in 0u64 until 4u64) {
     if (iv >= nInv) { break }
@@ -548,15 +1175,22 @@ fun xTryEmitAvx2Loop(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64
   }
   val redTmp0 = if (reduce) { freeYmm[(stkNeed +% nInv) & 15u64] } else { 0u64 }
   val redTmp1 = if (reduce) { freeYmm[(stkNeed +% nInv +% 1u64) & 15u64] } else { 0u64 }
-  // Patch invariant placeholders in IR and stk[0].
-  for (k in 0u64 until 24u64) {
-    if (k >= nIr) { break }
-    if (irKind[k] == 1u64) {
-      if (irS1[k] >= 16u64) { irS1[k] = invReg[(irS1[k] -% 16u64) & 3u64] }
-      if (irS2[k] >= 16u64) { irS2[k] = invReg[(irS2[k] -% 16u64) & 3u64] }
-    }
+  for (z in 0u64 until 2u64) {
+    if (z >= nAcc) { break }
+    accVec[z] = freeYmm[(stkNeed +% nInv +% 2u64 +% z) & 15u64]
+    acc = accVec[z]
   }
-  val resYmm = if (stk[0u64] >= 16u64) { invReg[(stk[0u64] -% 16u64) & 3u64] } else { stk[0u64] }
+  for (k in 0u64 until 32u64) {
+    if (k >= nIr) { break }
+    val a = irS1[k]
+    val b = irS2[k]
+    irS1[k] = if (a >= 32u64) { invReg[a & 3u64] } else { irDst[a & 31u64] }
+    irS2[k] = if (b >= 32u64) { invReg[b & 3u64] } else { irDst[b & 31u64] }
+    if (irKind[k] >= 2u64) { irDst[k] = irS1[k] }
+  }
+  val resYmm = if (stk[0] >= 32u64) { invReg[stk[0] & 3u64] } else { irDst[stk[0] & 31u64] }
+  val used = stkNeed +% nInv +% redNeed
+  val spills = if (used > ordinary) { used -% ordinary } else { 0u64 }
 
   // Allocate GPRs for `rem` and `grpPtr[0..nGroups-1]` (prefer free GPRs, save/restore if needed).
   var localGprMask = 0u64
@@ -566,8 +1200,10 @@ fun xTryEmitAvx2Loop(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64
     if (h < 16u64) { localGprMask = localGprMask | (1u64 << h) }
   }
   var forbidden = (1u64 << (ri & 15u64)) | pointers
+  if (counter < 16u64) { forbidden = forbidden | (1u64 << (counter & 15u64)) }
+  if (midReg < 16u64) { forbidden = forbidden | (1u64 << (midReg & 15u64)) }
   if (!literal && rb < 16u64) { forbidden = forbidden | (1u64 << (rb & 15u64)) }
-  for (g in 0u64 until 4u64) {
+  for (g in 0u64 until 8u64) {
     if (g >= nGroups) { break }
     if (grpBase[g] < 16u64) { forbidden = forbidden | (1u64 << (grpBase[g] & 15u64)) }
   }
@@ -581,6 +1217,14 @@ fun xTryEmitAvx2Loop(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64
     if (xAvxOp(vm, invPc[iv]) == 0x20u64) {
       val ih = xLocalHome(st, xInsnW1(vm, invPc[iv]))
       if (ih < 16u64) { forbidden = forbidden | (1u64 << (ih & 15u64)) }
+    }
+  }
+  for (z in 0u64 until 2u64) {
+    if (z >= nAcc) { break }
+    if (accBase[z] < 16u64) { forbidden = forbidden | (1u64 << (accBase[z] & 15u64)) }
+    if (accTee[z] != JNOLOCAL) {
+      val h = xLocalHome(st, accTee[z])
+      if (h < 16u64) { forbidden = forbidden | (1u64 << h) }
     }
   }
   val needGprs = 1u64 +% nGroups
@@ -608,10 +1252,21 @@ fun xTryEmitAvx2Loop(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64
       nSaved = nSaved +% 1u64
     }
   }
+  // Borrow unused callee-saved registers for loops with many bases.
+  for (j in 0u64 until 4u64) {
+    if (nAlloc >= needGprs) { break }
+    val r = xjitSavedReg(j)
+    if ((forbidden & (1u64 << (r & 15u64))) == 0u64) {
+      allocGpr[nAlloc & 7u64] = r
+      savedGpr[nSaved & 7u64] = r
+      nAlloc = nAlloc +% 1u64
+      nSaved = nSaved +% 1u64
+    }
+  }
   if (nAlloc < needGprs) { return false }
   val rRem = allocGpr[0u64]
-  var grpPtr: Array<U64, 4> = [0u64; 4]
-  for (g in 0u64 until 4u64) {
+  var grpPtr: Array<U64, 8> = [0u64; 8]
+  for (g in 0u64 until 8u64) {
     if (g >= nGroups) { break }
     grpPtr[g] = allocGpr[(1u64 +% g) & 7u64]
   }
@@ -621,46 +1276,81 @@ fun xTryEmitAvx2Loop(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64
     if (k >= nSaved) { break }
     xPush(code, st, savedGpr[k])
   }
-  var slow: Array<U64, 64> = [0u64; 64]
+  val savedCount = nSaved
+  if (spills != 0u64) {
+    xAluRI(code, st, true, 5u64, XR_RSP, spills *% 16u64)
+    for (j in 0u64 until 16u64) {
+      if (j >= spills) { break }
+      xVmovdquDisp(code, st, false, false, freeYmm[(ordinary +% j) & 15u64], XR_RSP, j *% 16u64)
+    }
+    nSaved = nSaved +% spills *% 2u64
+  }
+  var slow: Array<U64, 128> = [0u64; 128]
   var ns = 0u64
 
-  // 1. Compute remaining bytes in `rRem` (64-bit zero-extended) and require >= 32 bytes.
-  if (countdown) {
+  // At most 4 trip guards, 5 per stream, 3 per invariant and
+  // 2 * (1 bound + 8 streams + 5 scalar aliases) for reductions.
+  // A stream store adds at most 14 alias branches and two split guards.
+  if (mid) {
+    if (midReg == XAVX_NO_REG) {
+      xMovImm(code, st, rRem, midValue & 0xFFFF_FFFFu64)
+    } else {
+      val src = xAvxReadBase(code, st, midReg, nSaved, rRem)
+      xMov32(code, st, rRem, src)
+    }
+    // Prove that no earlier latch (or header test) can terminate the loop.
+    // For a nonzero latch the increasing progression cannot wrap before mid.
+    if (!countToZero && !midOnly) {
+      if (literal) { xAluRI(code, st, false, 7u64, rRem, bound) }
+      else {
+        val limit = xAvxReadBase(code, st, rb, nSaved, XR_S0)
+        xAluRR(code, st, false, 0x39u64, rRem, limit)
+      }
+      slow[ns & 127u64] = xJccRel(code, st, XC_AE); ns = ns +% 1u64
+    }
+    xAluRR(code, st, false, 0x29u64, rRem, ri)
+    slow[ns & 127u64] = xJccRel(code, st, XC_B); ns = ns +% 1u64
+    xTestRI(code, st, false, rRem, step -% 1u64)
+    slow[ns & 127u64] = xJccRel(code, st, XC_NE); ns = ns +% 1u64
+    xAluRI(code, st, true, 0u64, rRem, width)
+  } else if (countdown) {
     xMov32(code, st, rRem, ri)
     xShiftImm(code, st, true, 4u64, rRem, shift)
-  } else if (countToZero) {
-    xMovImm(code, st, rRem, 0u64)
-    xAluRR(code, st, false, 0x29u64, rRem, ri) // rRem = (0 - ri) & 0xFFFF_FFFF
-    if (width > 1u64) {
-      xTestRI(code, st, false, rRem, width -% 1u64)
-      slow[ns & 63u64] = xJccRel(code, st, XC_NE); ns = ns +% 1u64
-    }
   } else {
     if (literal) {
       xMovImm(code, st, rRem, bound & 0xFFFF_FFFFu64)
     } else {
-      xMov32(code, st, rRem, rb)
+      val src = xAvxReadBase(code, st, rb, nSaved, rRem)
+      xMov32(code, st, rRem, src)
     }
-    xAluRR(code, st, false, 0x29u64, rRem, ri) // sub rRem32, ri32 -> CF=1 if bound < ri, ZF=1 if bound == ri
-    slow[ns & 63u64] = xJccRel(code, st, XC_BE); ns = ns +% 1u64
-    if (step > 1u64) {
-      xTestRI(code, st, false, rRem, width -% 1u64)
-      slow[ns & 63u64] = xJccRel(code, st, XC_NE); ns = ns +% 1u64
+    val origin = if (counter < 16u64) { counter } else { ri }
+    xAluRR(code, st, false, 0x29u64, rRem, origin)
+    if (!countToZero) {
+      slow[ns & 127u64] = xJccRel(code, st, XC_BE); ns = ns +% 1u64
     }
-    if (scale != 0u64) { xShiftImm(code, st, true, 4u64, rRem, scale) }
+    val alignment = if (counter < 16u64) { 4u64 } else if (unroll == 3u64) { width } else { step }
+    if (alignment > 1u64) {
+      xTestRI(code, st, false, rRem, alignment -% 1u64)
+      slow[ns & 127u64] = xJccRel(code, st, XC_NE); ns = ns +% 1u64
+    }
+    if (unroll == 3u64) {
+      // Multiplication by the modular inverse of 3 maps exactly the
+      // multiples of 3 into [0, floor(UINT32_MAX / 3)].
+      xImulRRI(code, st, false, XR_S0, rRem, 0xAAAA_AAABu64)
+      xAluRI(code, st, false, 7u64, XR_S0, 0x5555_5555u64)
+      slow[ns & 127u64] = xJccRel(code, st, XC_A); ns = ns +% 1u64
+    }
+    val byteShift = if (counter < 16u64) { shift } else { scale }
+    if (byteShift != 0u64) { xShiftImm(code, st, true, 4u64, rRem, byteShift) }
   }
-  if (isFp) {
-    xTestRR(code, st, true, rRem, rRem)
-    slow[ns & 63u64] = xJccRel(code, st, XC_E); ns = ns +% 1u64
-  } else {
-    xAluRI(code, st, true, 7u64, rRem, 32u64)
-    slow[ns & 63u64] = xJccRel(code, st, XC_B); ns = ns +% 1u64
-  }
+  // Skip stream setup entirely when even one vector cannot run.
+  xAluRI(code, st, true, 7u64, rRem, 32u64)
+  slow[ns & 127u64] = xJccRel(code, st, XC_B); ns = ns +% 1u64
 
   // 2. Initialize every group's reference host pointer first.
-  for (g in 0u64 until 4u64) {
+  for (g in 0u64 until 8u64) {
     if (g >= nGroups) { break }
-    val b = grpBase[g]
+    val b = xAvxReadBase(code, st, grpBase[g], nSaved, XR_S0)
     val ac = grpRefAddC[g]
     val mo = grpRefOff[g]
     if (countdown) {
@@ -685,9 +1375,12 @@ fun xTryEmitAvx2Loop(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64
   for (s in 0u64 until 8u64) {
     if (s >= nStreams) { break }
     val b = stBase[s]
+    val g = stGroup[s] & 7u64
     val ac = stAddC[s]
     val mo = stMemOff[s]
-    if (countdown) {
+    if (b >= 64u64) {
+      xAvxGroupOffset(code, st, grpPtr[g], ac -% grpRefAddC[g] -% grpRefOff[g])
+    } else if (countdown) {
       xMov32(code, st, XR_S0, b)
     } else if (b == XAVX_NO_REG) {
       xMov32(code, st, XR_S0, ri)
@@ -696,15 +1389,30 @@ fun xTryEmitAvx2Loop(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64
     } else {
       xLeaSib(code, st, false, XR_S0, b, ri, scale, ac)
     }
+    // For every unrolled lane the raw address is first + u*width + mo - laneOff,
+    // modulo 2^32. Check that moving bytes between add and memarg cannot
+    // underflow at the first pair or overflow at the last pair.
+    if (underflow[s] != 0u64) {
+      xAluRI(code, st, false, 7u64, XR_S0, underflow[s])
+      slow[ns & 127u64] = xJccRel(code, st, XC_B); ns = ns +% 1u64
+    }
     // Check 32-bit address expression does not wrap across [0, rem): (u32_addr + rem - 1) >> 32 == 0.
     xAluRR(code, st, true, 0x01u64, XR_S0, rRem)
     xLeaDisp(code, st, true, XR_S0, XR_S0, 0xFFFF_FFFF_FFFF_FFFFu64)
+    if (overflow[s] != 0u64) {
+      xPush(code, st, XR_S1)
+      xMovImm(code, st, XR_S1, overflow[s])
+      xAluRR(code, st, true, 0x01u64, XR_S0, XR_S1)
+      xPop(code, st, XR_S1)
+    }
     xShiftImm(code, st, true, 5u64, XR_S0, 32u64)
     xTestRR(code, st, true, XR_S0, XR_S0)
-    slow[ns & 63u64] = xJccRel(code, st, XC_NE); ns = ns +% 1u64
+    slow[ns & 127u64] = xJccRel(code, st, XC_NE); ns = ns +% 1u64
 
     // Recompute exact 64-bit starting offset `u32_addr + memOff` in XR_S0 and check `+ rem <= memSize`.
-    if (countdown) {
+    if (b >= 64u64) {
+      xAvxGroupOffset(code, st, grpPtr[g], ac -% grpRefAddC[g] -% grpRefOff[g])
+    } else if (countdown) {
       xMov32(code, st, XR_S0, b)
     } else if (b == XAVX_NO_REG) {
       xMov32(code, st, XR_S0, ri)
@@ -714,10 +1422,11 @@ fun xTryEmitAvx2Loop(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64
       xLeaSib(code, st, false, XR_S0, b, ri, scale, ac)
     }
     if (mo != 0u64) {
-      val ea = xEA(code, st, XR_S0, mo)
-      if (ea != XR_S0) { xMov64(code, st, XR_S0, ea) }
+      // xEA needs S1 for unsigned offsets beyond signed disp32.
+      if (mo > 0x7FFF_FFFFu64) { xPush(code, st, XR_S1) }
+      val _ = xEA(code, st, XR_S0, mo)
+      if (mo > 0x7FFF_FFFFu64) { xPop(code, st, XR_S1) }
     }
-    val g = stGroup[s] & 3u64
     if (ac != grpRefAddC[g]) {
       // Guard that 32-bit wrapping did not diverge between this stream and its group's reference pointer.
       val delta = (ac -% grpRefAddC[g]) +% (mo -% grpRefOff[g])
@@ -726,23 +1435,62 @@ fun xTryEmitAvx2Loop(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64
       xAluRR(code, st, true, 0x29u64, XR_S1, grpPtr[g])
       xAluRI(code, st, true, 7u64, XR_S1, delta)
       xPop(code, st, XR_S1)
-      slow[ns & 63u64] = xJccRel(code, st, XC_NE); ns = ns +% 1u64
+      slow[ns & 127u64] = xJccRel(code, st, XC_NE); ns = ns +% 1u64
     }
     xAluRR(code, st, true, 0x01u64, XR_S0, rRem)
     xAluRR(code, st, true, 0x39u64, XR_S0, XR_S1)
-    slow[ns & 63u64] = xJccRel(code, st, XC_A); ns = ns +% 1u64
+    slow[ns & 127u64] = xJccRel(code, st, XC_A); ns = ns +% 1u64
   }
 
-  // 4. Aliasing check: for each input stream `s >= 1` when `!reduce`, verify either exact
-  //    in-place match (`base == base0 && addC == addC0 && memOff == memOff0`) or `|ptr_s - ptr_0| >= rem`.
-  //    For FP loops, aliased arrays branch straight to the in-place scalar AVX tail loop (bounds already checked!).
+  var scalarCount = 0u64
+  var scalarId = 0u64
+  for (iv in 0u64 until 4u64) {
+    if (iv < nInv && invLoad[iv]) { scalarId = iv; scalarCount = scalarCount +% 1u64 }
+  }
+  val split = !reduce && scalarCount == 1u64
+  val scalarTail = isFp || (store == 0x36u64 && !copy && !zero)
+  // Validate all ranges before changing rem or reading linear memory.
+  // Keep these failures separate from the stream-to-stream alias redirect.
+  for (iv in 0u64 until 4u64) {
+    if (iv >= nInv) { break }
+    if (invLoad[iv]) {
+      val h = xAvxReadBase(code, st, xAvxBase(st, xInsnW1(vm, invPc[iv])), nSaved, XR_S0)
+      xMov32(code, st, XR_S0, h)
+      val _ = xEA(code, st, XR_S0, invOff[iv])
+      xAluRI(code, st, true, 0u64, XR_S0, width)
+      xLdCtx(code, st, XR_S1, JCTX_MEMLIM)
+      xAluRI(code, st, true, 0u64, XR_S1, 8u64)
+      xAluRR(code, st, true, 0x39u64, XR_S0, XR_S1)
+      slow[ns & 127u64] = xJccRel(code, st, XC_A); ns = ns +% 1u64
+      if (hasStore && !split) {
+        // Disjoint iff scalarEnd <= dst or dst + rem <= scalarStart.
+        xAluRR(code, st, true, 0x01u64, XR_S0, XR_MEMBASE)
+        xAluRR(code, st, true, 0x39u64, XR_S0, grpPtr[0u64])
+        val before = xJccRel(code, st, XC_BE)
+        xAluRI(code, st, true, 5u64, XR_S0, width)
+        xLeaSib(code, st, true, XR_S1, grpPtr[0u64], rRem, 0u64, 0u64)
+        xAluRR(code, st, true, 0x39u64, XR_S0, XR_S1)
+        slow[ns & 127u64] = xJccRel(code, st, XC_B); ns = ns +% 1u64
+        xPatchRel32(code, st, before, st.pos)
+      }
+    }
+  }
+
+  if (nAcc != 0u64) {
+    ns = xAvxGuardAccumulators(code, st, vm, nAcc, accBase, accOff, accTee, carried, accVec,
+      nSaved, width, rRem, nStreams, stGroup, stAddC, stMemOff, grpRefAddC, grpRefOff, grpPtr,
+      nInv, invLoad, invPc, invOff, slow, ns)
+  }
+
+  // Only exact same-lane reads and disjoint streams can cross a store.
+  // Mixed loops must fall back before any writes on partial overlap.
   val aliasStart = ns
-  if (!reduce) {
+  if (hasStore) {
     for (s in 1u64 until 8u64) {
       if (s >= nStreams) { break }
       val same = stBase[s] == stBase[0u64] && stAddC[s] == stAddC[0u64] && stMemOff[s] == stMemOff[0u64]
       if (!same) {
-        val g = stGroup[s] & 3u64
+        val g = stGroup[s] & 7u64
         val delta = (stAddC[s] -% grpRefAddC[g]) +% (stMemOff[s] -% grpRefOff[g])
         if (delta == 0u64) {
           xMov64(code, st, XR_S0, grpPtr[g])
@@ -752,23 +1500,47 @@ fun xTryEmitAvx2Loop(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64
         // Check (ptr_s - ptr_0) <u rem
         xMov64(code, st, XR_S1, XR_S0)
         xAluRR(code, st, true, 0x29u64, XR_S1, grpPtr[0u64])
+        val exact = xJccRel(code, st, XC_E)
         xAluRR(code, st, true, 0x39u64, XR_S1, rRem)
-        slow[ns & 63u64] = xJccRel(code, st, XC_B); ns = ns +% 1u64
+        slow[ns & 127u64] = xJccRel(code, st, XC_B); ns = ns +% 1u64
         // Check (ptr_0 - ptr_s) <u rem
         xMov64(code, st, XR_S1, grpPtr[0u64])
         xAluRR(code, st, true, 0x29u64, XR_S1, XR_S0)
         xAluRR(code, st, true, 0x39u64, XR_S1, rRem)
-        slow[ns & 63u64] = xJccRel(code, st, XC_B); ns = ns +% 1u64
+        slow[ns & 127u64] = xJccRel(code, st, XC_B); ns = ns +% 1u64
+        xPatchRel32(code, st, exact, st.pos)
       }
     }
   }
 
-  // ---- All bounds guards passed! Broadcast loop-invariant scalars into YMM/XMM registers. ----
-  // For FP loops, materialize invariants BEFORE the aliasing redirect so scalar tail sees them in XMM too.
-  val invStart = st.pos
-  val _ = invStart
+  // Stack continuation is zero for a full pass, otherwise width + suffix.
+  // Test both ends first so a partial overlap from below also falls back.
+  if (split) {
+    val iv = scalarId & 3u64
+    xAvxScalarPtr(code, st, xAvxBase(st, xInsnW1(vm, invPc[iv])), invOff[iv], nSaved)
+    xMovImm(code, st, XR_S1, 0u64)
+    xAluRR(code, st, true, 0x29u64, XR_S0, grpPtr[0])
+    xAluRI(code, st, true, 7u64, XR_S0, 0u64 -% width)
+    // Unsigned deltas in (-width, 0) straddle the start of the store.
+    slow[ns & 127u64] = xJccRel(code, st, XC_A); ns = ns +% 1u64
+    xAluRR(code, st, true, 0x39u64, XR_S0, rRem)
+    val outside = xJccRel(code, st, XC_AE)
+    xTestRI(code, st, true, XR_S0, width -% 1u64)
+    slow[ns & 127u64] = xJccRel(code, st, XC_NE); ns = ns +% 1u64
+    xMov64(code, st, XR_S1, rRem)
+    xAluRR(code, st, true, 0x29u64, XR_S1, XR_S0)
+    xMov64(code, st, rRem, XR_S0)
+    xPatchRel32(code, st, outside, st.pos)
+    xPush(code, st, XR_S1)
+  }
+  val broadcast = st.pos
+  val broadcastSaved = if (split) { nSaved +% 1u64 } else { nSaved }
+
+  // The optional host capability word selects the tier at compile time.
+  // Only the guarded path may read and broadcast invariant memory.
+  val use512 = jwRead(work, JW_WORDS +% 512u64) == 1u64
   if (zero) {
-    xAvxZero256(code, st, resYmm)
+    xVectorZero(code, st, use512, resYmm)
   } else {
     for (iv in 0u64 until 4u64) {
       if (iv >= nInv) { break }
@@ -777,94 +1549,133 @@ fun xTryEmitAvx2Loop(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64
       val v = xInsnW1(vm, at)
       val dst = invReg[iv]
       if (op == 0x20u64) {
-        val h = xLocalHome(st, v)
-        if (xFpHome(h)) {
-          xAvxBroadcast(code, st, wide, dst, h & 15u64)
+        val home = xLocalHome(st, v)
+        val h = if (home == LH_MEM.toU64()) { xAvxReadBase(code, st, 64u64 +% v, broadcastSaved, XR_S0) } else { home }
+        if (invLoad[iv]) {
+          xMov32(code, st, XR_S0, h)
+          val _ = xEA(code, st, XR_S0, invOff[iv])
+          xAluRR(code, st, true, 0x01u64, XR_S0, XR_MEMBASE)
+          xAvxLoadScalar(code, st, wide, dst, XR_S0, 0u64)
+          xVectorBroadcast(code, st, use512, wide, dst, dst)
+        } else if (xFpHome(h)) {
+          xVectorBroadcast(code, st, use512, wide, dst, h & 15u64)
         } else {
           xVmovGpr(code, st, wide, true, dst, h)
-          xAvxBroadcast(code, st, wide, dst, dst)
+          xVectorBroadcast(code, st, use512, wide, dst, dst)
         }
       } else {
         val b = if (wide) { v } else { v & 0xFFFF_FFFFu64 }
         if (b == 0u64) {
-          xAvxZero256(code, st, dst)
+          xVectorZero(code, st, use512, dst)
         } else {
           xMovImm(code, st, XR_S1, b)
           xVmovGpr(code, st, wide, true, dst, XR_S1)
-          xAvxBroadcast(code, st, wide, dst, dst)
+          xVectorBroadcast(code, st, use512, wide, dst, dst)
         }
       }
     }
   }
 
-  // Fast 64-byte unrolled AVX2 loop for pure copy / zero.
-  if (copy || zero) {
-    val top64 = st.pos
-    xAluRI(code, st, true, 7u64, rRem, 64u64)
-    val done64 = xJccRel(code, st, XC_B)
-    if (zero) {
-      xVmovdquDisp(code, st, true, false, resYmm, grpPtr[0u64], 0u64)
-      xVmovdquDisp(code, st, true, false, resYmm, grpPtr[0u64], 32u64)
-      xAluRI(code, st, true, 0u64, grpPtr[0u64], 64u64)
-    } else {
-      val y0 = freeYmm[0u64]
-      val y1 = freeYmm[1u64]
-      val gSrc = stGroup[1u64] & 3u64
-      val dSrc = (stAddC[1u64] -% grpRefAddC[gSrc]) +% (stMemOff[1u64] -% grpRefOff[gSrc])
-      xVmovdquDisp(code, st, true, true, y0, grpPtr[gSrc], dSrc)
-      xVmovdquDisp(code, st, true, true, y1, grpPtr[gSrc], dSrc +% 32u64)
-      xVmovdquDisp(code, st, true, false, y0, grpPtr[0u64], 0u64)
-      xVmovdquDisp(code, st, true, false, y1, grpPtr[0u64], 32u64)
-      xAluRI(code, st, true, 0u64, grpPtr[0u64], 64u64)
-      if (gSrc != 0u64) { xAluRI(code, st, true, 0u64, grpPtr[gSrc], 64u64) }
-    }
-    xAvxAdvanceIdx(code, st, ri, pointers, scale, 64u64)
-    xAluRI(code, st, true, 5u64, rRem, 64u64)
-    val back64 = xJmpRel(code, st)
-    xPatchRel32(code, st, back64, top64)
-    xPatchRel32(code, st, done64, st.pos)
-  }
-
-  // Main 32-byte (4x f64 / 8x f32 / 8x i32) AVX2 vector loop.
-  val top32 = st.pos
-  xAluRI(code, st, true, 7u64, rRem, 32u64)
-  val done32 = xJccRel(code, st, XC_B)
-  for (k in 0u64 until 24u64) {
-    if (k >= nIr) { break }
-    if (irKind[k] == 0u64) {
-      val s = irA1[k]
-      val g = stGroup[s & 7u64] & 3u64
-      val disp = (stAddC[s & 7u64] -% grpRefAddC[g]) +% (stMemOff[s & 7u64] -% grpRefOff[g])
-      xAvxLoad256(code, st, wide, isFp, irDst[k], grpPtr[g], disp)
-    } else {
-      xAvxEmitVecOp(code, st, irA1[k], irDst[k], irS1[k], irS2[k])
+  // Copy and zero two cache lines at a time. A second source displacement
+  // outside signed disp32 skips this tier and uses the single-vector loop.
+  if (use512 && (copy || zero)) {
+    val g = stGroup[1u64] & 7u64
+    val disp = (stAddC[1u64] -% grpRefAddC[g]) +% (stMemOff[1u64] -% grpRefOff[g])
+    if (zero || xjitDisp32Fits(disp +% 64u64)) {
+      val top128 = st.pos
+      xAluRI(code, st, true, 7u64, rRem, 128u64)
+      val done128 = xJccRel(code, st, XC_B)
+      val z1 = if (zero) { resYmm } else { freeYmm[1u64] }
+      if (copy) {
+        xEvexLoad512(code, st, false, false, resYmm, grpPtr[g], disp)
+        xEvexLoad512(code, st, false, false, z1, grpPtr[g], disp +% 64u64)
+      }
+      xEvexStore512(code, st, false, false, resYmm, grpPtr[0u64], 0u64)
+      xEvexStore512(code, st, false, false, z1, grpPtr[0u64], 64u64)
+      xAluRI(code, st, true, 0u64, grpPtr[0u64], 128u64)
+      if (copy && g != 0u64) { xAluRI(code, st, true, 0u64, grpPtr[g], 128u64) }
+      xAvxAdvanceIdx(code, st, ri, pointers, scale, 128u64)
+      xAluRI(code, st, true, 5u64, rRem, 128u64)
+      val back128 = xJmpRel(code, st)
+      xPatchRel32(code, st, back128, top128)
+      xPatchRel32(code, st, done128, st.pos)
     }
   }
-  if (reduce) {
-    xAvxReduceInOrder(code, st, wide, acc, resYmm, redTmp0, redTmp1)
-  } else {
-    xAvxStore256(code, st, wide, isFp, resYmm, grpPtr[0u64], 0u64)
-  }
-  for (g in 0u64 until 4u64) {
-    if (g >= nGroups) { break }
-    xAluRI(code, st, true, 0u64, grpPtr[g], 32u64)
-  }
-  xAvxAdvanceIdx(code, st, ri, pointers, scale, 32u64)
-  xAluRI(code, st, true, 5u64, rRem, 32u64)
-  val back32 = xJmpRel(code, st)
-  xPatchRel32(code, st, back32, top32)
-  xPatchRel32(code, st, done32, st.pos)
 
-  // Clean upper YMM state IMMEDIATELY upon leaving 256-bit AVX2 loop (zero SSE/AVX stalls!).
-  // Low 128 bits of all invReg XMM registers remain intact for the scalar AVX tail loop!
+  // Emit the same IR at 64 and then 32 bytes. Broadcasts survive both tiers.
+  val firstTier = if (use512) { 0u64 } else { 1u64 }
+  for (tier in firstTier until 2u64) {
+    val zmm = tier == 0u64
+    val bytes = if (zmm) { 64u64 } else { 32u64 }
+    val top = st.pos
+    xAluRI(code, st, true, 7u64, rRem, bytes)
+    val done = xJccRel(code, st, XC_B)
+    for (k in 0u64 until 32u64) {
+      if (k >= nIr) { break }
+      if (irKind[k] == 0u64) {
+        val s = irA1[k]
+        val g = stGroup[s & 7u64] & 7u64
+        val disp = (stAddC[s & 7u64] -% grpRefAddC[g]) +% (stMemOff[s & 7u64] -% grpRefOff[g])
+        if (zmm) {
+          xEvexLoad512(code, st, wide, isFp, irDst[k], grpPtr[g], disp)
+        } else {
+          xAvxLoad256(code, st, wide, isFp, irDst[k], grpPtr[g], disp)
+        }
+      } else if (irKind[k] == 3u64) {
+        if (zmm) { xEvexStore512(code, st, wide, true, irDst[k], grpPtr[0], 0u64) }
+        else { xAvxStore256(code, st, wide, true, irDst[k], grpPtr[0], 0u64) }
+      } else if (irKind[k] == 2u64) {
+        if (zmm) { xEvexReduceInOrder(code, st, wide, accVec[0], irDst[k], redTmp0, redTmp1) }
+        else { xAvxReduceInOrder(code, st, wide, accVec[0], irDst[k], redTmp0, redTmp1) }
+      } else {
+        if (zmm) {
+          xEvexEmitVecOp(code, st, irA1[k], irDst[k], irS1[k], irS2[k])
+        } else {
+          xAvxEmitVecOp(code, st, irA1[k], irDst[k], irS1[k], irS2[k])
+        }
+      }
+    }
+    if (finalReduce) {
+      if (zmm) {
+        xEvexReduceInOrder(code, st, wide, acc, resYmm, redTmp0, redTmp1)
+      } else {
+        xAvxReduceInOrder(code, st, wide, acc, resYmm, redTmp0, redTmp1)
+      }
+    } else {
+      if (zmm) {
+        xEvexStore512(code, st, wide, isFp, resYmm, grpPtr[0u64], 0u64)
+      } else {
+        xAvxStore256(code, st, wide, isFp, resYmm, grpPtr[0u64], 0u64)
+      }
+    }
+    for (g in 0u64 until 8u64) {
+      if (g >= nGroups) { break }
+      xAluRI(code, st, true, 0u64, grpPtr[g], bytes)
+    }
+    xAvxAdvanceIdx(code, st, ri, pointers, scale, bytes)
+    xAluRI(code, st, true, 5u64, rRem, bytes)
+    val backEdge = xJmpRel(code, st)
+    xPatchRel32(code, st, backEdge, top)
+    xPatchRel32(code, st, done, st.pos)
+  }
+
+  // Preserve low XMM lanes for the scalar tail.
   xVzeroupper(code, st)
 
-  if (isFp) {
-    // In-place bounds-checked scalar AVX tail loop (handles remaining 1..3 f64 / 1..7 f32 AND aliased arrays!).
-    // Note: aliased arrays skipped YMM broadcasts, so load scalar invariants in XMM if aliased, or simpler:
-    // keep aliasStart -> slow for now if nInv > 0, or redirect only when nInv == 0 (or load scalar invariants).
-    if (nInv == 0u64) {
-      for (k in 0u64 until 64u64) {
+  var hasTail = 0u64
+  if (scalarTail) {
+    if (split) {
+      // Append exactly the pivot element to the prefix's scalar residue.
+      xPop(code, st, XR_S1)
+      xPush(code, st, XR_S1)
+      xTestRR(code, st, true, XR_S1, XR_S1)
+      val full = xJccRel(code, st, XC_E)
+      xAluRI(code, st, true, 0u64, rRem, width)
+      xPatchRel32(code, st, full, st.pos)
+    }
+    // Only paths without broadcasts can bypass vector setup on stream alias.
+    if (nInv == 0u64 && !reduce) {
+      for (k in 0u64 until 128u64) {
         if (k >= ns) { break }
         if (k >= aliasStart) { xPatchRel32(code, st, slow[k], st.pos) }
       }
@@ -873,23 +1684,27 @@ fun xTryEmitAvx2Loop(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64
     xTestRR(code, st, true, rRem, rRem)
     val doneTail = xJccRel(code, st, XC_E)
     val topTail = st.pos
-    for (k in 0u64 until 24u64) {
+    for (k in 0u64 until 32u64) {
       if (k >= nIr) { break }
       if (irKind[k] == 0u64) {
         val s = irA1[k]
-        val g = stGroup[s & 7u64] & 3u64
+        val g = stGroup[s & 7u64] & 7u64
         val disp = (stAddC[s & 7u64] -% grpRefAddC[g]) +% (stMemOff[s & 7u64] -% grpRefOff[g])
         xAvxLoadScalar(code, st, wide, irDst[k], grpPtr[g], disp)
+      } else if (irKind[k] == 3u64) {
+        xAvxStoreScalar(code, st, wide, irDst[k], grpPtr[0], 0u64)
+      } else if (irKind[k] == 2u64) {
+        xVexRR(code, st, false, 1u64, if (wide) { 3u64 } else { 2u64 }, 0x58u64, accVec[0], accVec[0], irDst[k])
       } else {
         xAvxEmitScalarOp(code, st, irA1[k], irDst[k], irS1[k], irS2[k])
       }
     }
-    if (reduce) {
+    if (finalReduce) {
       xVexRR(code, st, false, 1u64, if (wide) { 3u64 } else { 2u64 }, 0x58u64, acc, acc, resYmm)
     } else {
       xAvxStoreScalar(code, st, wide, resYmm, grpPtr[0u64], 0u64)
     }
-    for (g in 0u64 until 4u64) {
+    for (g in 0u64 until 8u64) {
       if (g >= nGroups) { break }
       xAluRI(code, st, true, 0u64, grpPtr[g], width)
     }
@@ -898,55 +1713,77 @@ fun xTryEmitAvx2Loop(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64
     val backTail = xJccRel(code, st, XC_NE)
     xPatchRel32(code, st, backTail, topTail)
     xPatchRel32(code, st, doneTail, st.pos)
-    for (t in 0u64 until 4u64) {
-      if (t >= nTees) { break }
-      val th = xLocalHome(st, teeLocs[t])
-      val tb = teeBases[t]
-      val lastDisp = teeConsts[t] -% width
+    if (split) {
+      xPop(code, st, rRem)
+      xTestRR(code, st, true, rRem, rRem)
+      val full = xJccRel(code, st, XC_E)
+      xAluRI(code, st, true, 5u64, rRem, width)
+      val empty = xJccRel(code, st, XC_E)
+      // All pointers already point past the pivot. Rebuild every broadcast
+      // after vzeroupper and observe the newly stored scalar exactly once.
+      xMovImm(code, st, XR_S1, 0u64)
+      xPush(code, st, XR_S1)
+      val again = xJmpRel(code, st)
+      xPatchRel32(code, st, again, broadcast)
+      xPatchRel32(code, st, full, st.pos)
+      xPatchRel32(code, st, empty, st.pos)
+    }
+  } else {
+    // 32 bytes is a multiple of every supported integer stride. Re-enter
+    // the original loop at an iteration boundary when any scalar work remains.
+    xTestRR(code, st, true, rRem, rRem)
+    hasTail = xJccRel(code, st, XC_NE)
+  }
+
+  for (z in 0u64 until 2u64) {
+    if (z >= nAcc) { break }
+    xAvxScalarPtr(code, st, accBase[z], accOff[z], nSaved)
+    xAvxStoreScalar(code, st, wide, accVec[z], XR_S0, 0u64)
+    if (accTee[z] != JNOLOCAL) {
+      val h = xLocalHome(st, accTee[z])
+      if (xFpHome(h)) { xFpCopy(code, st, wide, h & 15u64, accVec[z]) }
+      else if (h < 16u64) { xVmovGpr(code, st, wide, false, accVec[z], h) }
+      else { xFpSpStore(code, st, accVec[z], nSaved +% xLocalSlot(st, accTee[z])) }
+    }
+  }
+
+  if (counter < 16u64) {
+    if (literal) { xMovImm(code, st, counter, bound & 0xFFFF_FFFFu64) }
+    else {
+      val src = xAvxReadBase(code, st, rb, nSaved, counter)
+      xMov32(code, st, counter, src)
+    }
+  }
+  // The odd exit executes statement zero but skips the index increment.
+  // Every saved tee is relative to the last original iteration's entry.
+  if (mid) { xAluRI(code, st, false, 5u64, ri, width) }
+  val lastStep = if (mid) { 0u64 } else { step }
+  for (t in 0u64 until 4u64) {
+    if (t >= nTees) { break }
+    if (teeClobbered[t] == 0u8) {
+      val home = xLocalHome(st, teeLocs[t])
+      val th = if (home < 16u64) { home } else { XR_S1 }
+      val tb = xAvxReadBase(code, st, teeBases[t], nSaved, XR_S0)
+      val lastDisp = teeConsts[t] -% lastStep
       if (tb == XAVX_NO_REG) {
         xLeaDisp(code, st, false, th, ri, lastDisp)
       } else {
         xLeaSib(code, st, false, th, tb, ri, 0u64, lastDisp)
       }
-    }
-    xAvxPopSaved(code, st, savedGpr, nSaved)
-    jwWrite(work, JW_INFO +% exit, jwRead(work, JW_INFO +% exit) | JI_JOIN)
-    xEmitJmpPatch(code, work, st, JP_LABEL, exit)
-    // Slow fallthrough (only taken on wrap/OOB/empty/aliased-with-inv): restore saved GPRs.
-    for (k in 0u64 until 64u64) {
-      if (k >= ns) { break }
-      xPatchRel32(code, st, slow[k], st.pos)
-    }
-    xAvxPopSaved(code, st, savedGpr, nSaved)
-    st.fpPairs = st.fpPairs | (0xFFFFu64 ^ st.fpCallerEnd)
-    return true
-  }
-
-  // Non-FP (copy/zero/i32): if rem == 0, materialize tee locals and jump directly to `exit`!
-  xTestRR(code, st, true, rRem, rRem)
-  val hasTail = xJccRel(code, st, XC_NE)
-  for (t in 0u64 until 4u64) {
-    if (t >= nTees) { break }
-    val th = xLocalHome(st, teeLocs[t])
-    val tb = teeBases[t]
-    val lastDisp = teeConsts[t] -% width
-    if (tb == XAVX_NO_REG) {
-      xLeaDisp(code, st, false, th, ri, lastDisp)
-    } else {
-      xLeaSib(code, st, false, th, tb, ri, 0u64, lastDisp)
+      if (home >= 16u64) { xStLocalSp(code, st, th, teeLocs[t], nSaved) }
     }
   }
-  xAvxPopSaved(code, st, savedGpr, nSaved)
+  xAvxRestore(code, st, savedGpr, savedCount, freeYmm, ordinary, spills)
   jwWrite(work, JW_INFO +% exit, jwRead(work, JW_INFO +% exit) | JI_JOIN)
   xEmitJmpPatch(code, work, st, JP_LABEL, exit)
 
   // Slow / tail fallthrough: restore any saved GPRs and execute remaining iterations in scalar code.
-  xPatchRel32(code, st, hasTail, st.pos)
-  for (k in 0u64 until 64u64) {
+  if (!scalarTail) { xPatchRel32(code, st, hasTail, st.pos) }
+  for (k in 0u64 until 128u64) {
     if (k >= ns) { break }
     xPatchRel32(code, st, slow[k], st.pos)
   }
-  xAvxPopSaved(code, st, savedGpr, nSaved)
-  st.fpPairs = st.fpPairs | (0xFFFFu64 ^ st.fpCallerEnd)
+  xAvxRestore(code, st, savedGpr, savedCount, freeYmm, ordinary, spills)
+  st.fpPairs = st.fpPairs | (0x3FFu64 ^ (st.fpCallerEnd & 0x3FFu64))
   true
 }

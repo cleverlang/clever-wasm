@@ -25,7 +25,7 @@ extern "C" {
 #define CW_JIT_MAX_FUNCS 32768u
 #define CW_JIT_META_WORDS (8u + 2u * CW_JIT_MAX_FUNCS)
 #define CW_JIT_TYPE_BASE 1114112u
-#define CW_JIT_WORK_WORDS (CW_JIT_TYPE_BASE + 512u + CW_JIT_MAX_FUNCS * 10u + 4096u)
+#define CW_JIT_WORK_WORDS (CW_JIT_TYPE_BASE + 1536u + CW_JIT_MAX_FUNCS * 10u + 4096u)
 #define CW_JIT_DEFAULT_VM_WORDS 1048576u
 #define CW_JIT_DEFAULT_MEM_BYTES (4u * 1024u * 1024u)
 #define CW_JIT_DEFAULT_CODE_WORDS (1u << 22) /* 16 MiB default (scales to 128 MiB for >=1 MiB modules) */
@@ -87,7 +87,7 @@ typedef struct CwJitImage {
     uint32_t *code;       /* MAP_JIT mapping (R-X except while compiling) */
     size_t code_bytes;
     uint32_t meta[CW_JIT_META_WORDS];
-    uint8_t fp_results[CW_JIT_MAX_FUNCS], f32_params[CW_JIT_MAX_FUNCS];
+    uint8_t fp_results[CW_JIT_MAX_FUNCS], fp_params[CW_JIT_MAX_FUNCS], f32_params[CW_JIT_MAX_FUNCS];
     uint32_t status;      /* WASM_OK or the compile error */
     uint64_t hash;
     size_t wasm_len;
@@ -134,7 +134,7 @@ int cw_jit_native(const CwJit *j, uint32_t func);
  * handle unchanged and use it only with the same instance until reset,
  * reload, recompilation or free. Wide signatures use the interpreter. */
 typedef struct {
-    uint32_t func, nparams, nresults, i32_mask, native, fp_results;
+    uint32_t func, nparams, nresults, i32_mask, native, fp_results, fp_params;
     void *entry; /* NULL when there is no callable JIT entry */
 } CwJitFn;
 

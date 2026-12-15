@@ -24,7 +24,9 @@ extern "C" {
 #define CW_JIT_CTX_WORDS 64u
 #define CW_JIT_MAX_FUNCS 32768u
 #define CW_JIT_META_WORDS (8u + 2u * CW_JIT_MAX_FUNCS)
-#define CW_JIT_WORK_WORDS 1114112u
+#define CW_JIT_TYPE_BASE 1114112u
+#define CW_JIT_AVX512 (CW_JIT_TYPE_BASE + 512u)
+#define CW_JIT_WORK_WORDS (CW_JIT_AVX512 + 1u)
 #define CW_JIT_DEFAULT_VM_WORDS 1048576u
 #define CW_JIT_DEFAULT_MEM_BYTES (4u * 1024u * 1024u)
 #define CW_JIT_DEFAULT_CODE_BYTES (16u * 1024u * 1024u) /* 16 MiB of x86_64 code */
@@ -37,6 +39,7 @@ extern "C" {
 #define CW_META_TRAMPOLINE 4u
 #define CW_META_FUNCTAB 5u
 #define CW_META_TRAP_EXIT 6u
+#define CW_META_FAST_TRAMPOLINE 7u
 #define CW_META_ENTRY(f) (8u + (f))
 #define CW_META_FLAGS(f) (8u + CW_JIT_MAX_FUNCS + (f))
 #define CW_FLAG_NATIVE 1u
@@ -122,6 +125,20 @@ void cw_jit_reset(CwJit *j);
 uint32_t cw_jit_call(CwJit *j, uint32_t func, const uint64_t *args, uint32_t nargs,
                      uint64_t fuel, uint64_t *results, uint32_t *nresults);
 int cw_jit_native(const CwJit *j, uint32_t func);
+
+/* Prepared unmetered call. Preparation returns zero on success. Keep the
+ * handle unchanged and use it only with the same instance until reset,
+ * reload, recompilation or free. Wide signatures use the interpreter. */
+typedef struct {
+    uint32_t func, nparams, nresults, i32_mask, native, fp_results;
+    void *entry; /* NULL when there is no callable JIT entry */
+    void *tramp;
+    uint32_t need_csr;
+} CwJitFn;
+
+int cw_jit_prepare(const CwJit *j, uint32_t func, CwJitFn *out);
+uint32_t cw_jit_call_fn(CwJit *j, const CwJitFn *fn, const uint64_t *args, uint32_t nargs,
+                        uint64_t *results, uint32_t *nresults);
 
 const CwJitImage *cw_jit_cache_get(const uint8_t *wasm, size_t len, const uint64_t *vm, uint64_t vm_words);
 void cw_jit_cache_release(const CwJitImage *img);

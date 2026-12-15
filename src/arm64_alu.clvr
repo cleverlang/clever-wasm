@@ -225,6 +225,13 @@ private fun jEmitArm(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice
   st.fuseLimit = prevLimit
 }
 
+// A producer leaves NZCV live and reports the distance to the IF.
+// Dispatch emits its validated arms once, outside the arithmetic emitter.
+fun jPlanArms(st: &mut JitState, plan: U64, cond: U64) {
+  st.ifPlan = plan
+  st.ifCond = cond
+}
+
 // The if-conversion itself, at OP_IF_JZ `f`: the condition is popped and NZCV already holds it
 // (`cond` = the condition under which the then-arm runs). Returns the instructions consumed after `f`.
 fun jEmitIfConv(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState,
@@ -233,9 +240,10 @@ fun jEmitIfConv(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>
   val t = plan & 0xFFFF_FFFFu64
   val e = plan >> 32u64
   val p = st.depth
+  val thenEnd = if (t == 0u64) { e -% 1u64 } else { t -% 2u64 }
+  jEmitArm(code, work, vmBuf, st, f +% 1u64, thenEnd, false)
   if (t == 0u64) {
     // One-arm `if (c) { A; local.set x }` -> compute A, then `csel hx, rA, hx, cond`.
-    jEmitArm(code, work, vmBuf, st, f +% 1u64, e -% 1u64, false)
     val x = jInsnW1(vmBuf, st.codeStart +% e -% 1u64)
     val hx = jLocalHome(st, x)
     jFlushLocal(code, st, x, p)
@@ -244,7 +252,6 @@ fun jEmitIfConv(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>
     st.depth = p
     return e -% 1u64 -% f
   }
-  jEmitArm(code, work, vmBuf, st, f +% 1u64, t -% 2u64, false)
   // Keep the then-value in-place at p (and evaluate else at p+1) when operand headroom allows,
   // avoiding a `mov x15, x0` copy; otherwise save it into x15 unless it is a register local.
   var ra = JR_S2
@@ -337,11 +344,13 @@ private fun jCmpChain(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slic
     }
   }
   for (k in 0u64 until 8u64) {
-    if (jPeekNext(work, vmBuf, st, end) != 0x20u64) { break }
+    val lhs = jPeekNext(work, vmBuf, st, end)
+    if (lhs != 0x20u64 && lhs != 0x41u64 && lhs != 0x42u64) { break }
     val rhs = jPeekNext(work, vmBuf, st, end +% 1u64)
     val cmp = jPeekNext(work, vmBuf, st, end +% 2u64)
     val w = cmp >= 0x51u64
     if (cmp < 0x46u64 || cmp == 0x50u64 || cmp > 0x5Au64 ||
+        (lhs != 0x20u64 && lhs != (if (w) { 0x42u64 } else { 0x41u64 })) ||
         (rhs != 0x20u64 && rhs != (if (w) { 0x42u64 } else { 0x41u64 }))) { break }
     val join = jPeekNext(work, vmBuf, st, end +% 3u64)
     if (join != 0x71u64 && join != 0x72u64) { break }
@@ -349,9 +358,10 @@ private fun jCmpChain(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slic
     val v = jInsnW1(vmBuf, st.codeStart +% end +% 2u64)
     var r = jLocalHome(st, x)
     val y = jLocalHome(st, v)
-    if (r == LH_NONE.toU64() || (rhs == 0x20u64 && y == LH_NONE.toU64())) { break }
+    if ((lhs == 0x20u64 && r == LH_NONE.toU64()) || (rhs == 0x20u64 && y == LH_NONE.toU64())) { break }
     if (end == i) { cc = jEmitCmp(code, st, pa, pa +% 1u64, wide, cc) }
-    if (r >= 31u64) { r = JR_S0; jLdrSp(code, st, r, jLocalSlot(st, x)) }
+    if (lhs != 0x20u64) { r = JR_S0; jMovImm(code, st, r, x) }
+    else if (r >= 31u64) { r = JR_S0; jLdrSp(code, st, r, jLocalSlot(st, x)) }
     val isOr = join == 0x72u64
     val cond = if (isOr) { jitInvertCond(cc) } else { cc }
     cc = jitCondFor(cmp)
@@ -399,6 +409,16 @@ private fun jCmpChain(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slic
     }
   }
   if (end == i) { return 0u64 }
+  jConsumeFlags(code, work, vmBuf, st, i, end, pa, cc)
+}
+
+// Consume NZCV while it still describes the top boolean. Canonical moves
+// preserve NZCV, including on edges with nonempty label signatures.
+private fun jConsumeFlags(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>,
+                          st: &mut JitState, i: U64, last: U64, pa: U64, cond: U64): U64 {
+  val invert = jPeekNext(work, vmBuf, st, last) == 0x45u64
+  val end = if (invert) { last +% 1u64 } else { last }
+  val cc = if (invert) { jitInvertCond(cond) } else { cond }
   val next = jPeekNext(work, vmBuf, st, end)
   if (next == 0x1Bu64 && pa >= 2u64) {
     val p = pa -% 2u64
@@ -418,7 +438,8 @@ private fun jCmpChain(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slic
     val plan = jIfConvPlan(work, vmBuf, st, end +% 1u64)
     if (plan != 0u64) {
       st.depth = pa
-      return end -% i +% 1u64 +% jEmitIfConv(code, work, vmBuf, st, end +% 1u64, plan, cc)
+      jPlanArms(st, plan, cc)
+      return end -% i +% 1u64
     }
   }
   if (next == 0xF1u64 || next == 0x0Du64) {
@@ -488,6 +509,27 @@ fun jEmitCompare(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64
   val nIn = if (isEqz) { 1u64 } else { 2u64 }
   val pa = st.depth -% nIn
   val nop = jPeekNext(work, vmBuf, st, i)
+  if (op == 0x45u64 && jFlags(st, pa) < 16u64 && jBoolConsumer(nop)) {
+    val c = jitInvertCond(jFlags(st, pa))
+    return jConsumeFlags(code, work, vmBuf, st, i, i, pa, c)
+  }
+  if (!isEqz && nop == 0x45u64) {
+    val c = jEmitCmp(code, st, pa, pa +% 1u64, is64, cond0)
+    return jConsumeFlags(code, work, vmBuf, st, i, i, pa, c)
+  }
+  if (!isEqz && pa > 0u64 && (nop == 0x71u64 || nop == 0x72u64) &&
+      jBoolConsumer(jPeekNext(work, vmBuf, st, i +% 1u64))) {
+    val p = pa -% 1u64
+    val x = jSrc(code, st, p, JR_S0)
+    val isOr = nop == 0x72u64
+    // Consume x before loading either comparison input into the scratches.
+    if (isOr) { jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, x, 0u64, false)) }
+    else { jEmit(code, st, 0x7200_0000u64 | jLogicalMask(1u64, 32u64) | (x << 5u64) | JR_ZR) }
+    val a = jSrc(code, st, pa, JR_S0)
+    val b = jSrc(code, st, pa +% 1u64, JR_S1)
+    jEmit(code, st, jitEncCcmpImm(JO_CCMP_R, is64, a, b, jShortFlags(cond0, isOr), if (isOr) { JC_EQ } else { JC_NE }))
+    return jConsumeFlags(code, work, vmBuf, st, i, i +% 1u64, p, cond0)
+  }
   if (nop == 0xF1u64 && jTrapIf(work, vmBuf, st, i +% 1u64)) {
     if (isEqz) {
       val r = jSrc(code, st, pa, JR_S0)
@@ -505,7 +547,8 @@ fun jEmitCompare(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64
       st.depth = pa
       var c = JC_EQ
       if (isEqz) { val ok = jCmpImm(code, st, pa, 0u64, is64) } else { c = jEmitCmp(code, st, pa, pa +% 1u64, is64, cond0) }
-      return jEmitIfConv(code, work, vmBuf, st, i +% 1u64, plan, c) +% 1u64
+      jPlanArms(st, plan, c)
+      return 1u64
     }
   }
   if ((cond0 == JC_LT || cond0 == JC_GE) && st.vk[(pa +% 1u64) & 255u64] == K_CONST &&
@@ -910,6 +953,42 @@ private fun jConstDiv(code: &mut Slice<U32>, st: &mut JitState, d: U64, n: U64,
   }
 }
 
+private inline fun jBoolConsumer(op: U64): Bool = op == 0x0Du64 || op == 0xF1u64 || op == 0x1Bu64
+
+private fun jTestAnd(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>,
+                     st: &mut JitState, i: U64, size: U64): U64 {
+  val wide = size == 64u64
+  val eqz = if (wide) { 0x50u64 } else { 0x45u64 }
+  val next = jPeekNext(work, vmBuf, st, i)
+  var end = i
+  var cc = JC_NE
+  if (next == eqz) {
+    cc = JC_EQ
+    end = i +% 1u64
+  } else if (next == (if (wide) { 0x42u64 } else { 0x41u64 }) &&
+             jInsnW1(vmBuf, st.codeStart +% i +% 1u64) == 0u64) {
+    val cmp = jPeekNext(work, vmBuf, st, i +% 1u64)
+    if (cmp != eqz +% 1u64 && cmp != eqz +% 2u64) { return 0u64 }
+    if (cmp == eqz +% 1u64) { cc = JC_EQ }
+    end = i +% 2u64
+  } else if (wide || !jBoolConsumer(next)) { return 0u64 }
+  val p = st.depth -% 2u64
+  val q = p +% 1u64
+  val lit = if (st.vk[q & 255u64] == K_CONST) { q } else { p }
+  val fields = if (st.vk[lit & 255u64] == K_CONST) {
+    jLogicalMask(st.vv[lit & 255u64], size)
+  } else { JIT_NO_MASK }
+  if (fields != JIT_NO_MASK) {
+    val r = jSrc(code, st, if (lit == q) { p } else { q }, JR_S0)
+    jEmit(code, st, 0x7200_0000u64 | jitSf(wide) | fields | (r << 5u64) | JR_ZR)
+  } else {
+    val a = jSrc(code, st, p, JR_S0)
+    val b = jSrc(code, st, q, JR_S1)
+    jEmit(code, st, jitEncRRR(JO_ANDS_R, wide, JR_ZR, a, b, 0u64, 0u64))
+  }
+  jConsumeFlags(code, work, vmBuf, st, i, end, p, cc)
+}
+
 fun jEmitBinop(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState,
                        start: U64, op: U64): U64 {
   var i = start
@@ -932,6 +1011,10 @@ fun jEmitBinop(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>,
   }
   if (k == 7u64 || k == 12u64 || k == 10u64) {
     val used = jBitFieldOp(code, work, vmBuf, st, i, k, size)
+    if (used != 0u64) { return used }
+  }
+  if (k == 7u64) {
+    val used = jTestAnd(code, work, vmBuf, st, i, size)
     if (used != 0u64) { return used }
   }
   if (k == 10u64 || k == 12u64) {
@@ -1152,7 +1235,8 @@ fun jEmitUnary(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>,
   // i64.extend_i32_u is the identity: every i32 value is kept zero-extended.
   if (op == 0xADu64) { return 0u64 }
   val p = st.depth -% 1u64
-  val (fuse, tee) = jFuseTarget(work, vmBuf, st, i)
+  val wrap = if (op >= 0x79u64 && op <= 0x7Bu64 && jPeekNext(work, vmBuf, st, i) == 0xA7u64) { 1u64 } else { 0u64 }
+  val (fuse, tee) = jFuseTarget(work, vmBuf, st, i +% wrap)
   if (fuse != JNOLOCAL) { jFlushLocal(code, st, fuse, p) }
   val v = if (op == 0x69u64 || op == 0x7Bu64) { jFpScratch(code, st, p, 32u64) } else { 0u64 }
   val ra = jSrc(code, st, p, JR_S0)
@@ -1181,7 +1265,7 @@ fun jEmitUnary(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>,
     jEmit(code, st, jitEncBitfield(JO_SBFM, true, d, ra, 0u64, 15u64))
   }
   jFinish(code, st, p, d, fuse, tee)
-  if (fuse != JNOLOCAL) { 1u64 } else { 0u64 }
+  wrap +% (if (fuse != JNOLOCAL) { 1u64 } else { 0u64 })
 }
 
 fun jEmitSelect(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState, i: U64): U64 {

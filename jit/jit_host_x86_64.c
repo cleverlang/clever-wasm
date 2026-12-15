@@ -60,7 +60,10 @@ static void guard_fault(int sig, siginfo_t *info, void *context) {
     const CwJit *j = atomic_load_explicit(&running, memory_order_acquire);
     ucontext_t *uc = context;
     greg_t *regs = uc->uc_mcontext.gregs;
-    if (j && info->si_code == SEGV_ACCERR &&
+    /* Translated Linux x86 execution may report a PROT_NONE guard fault
+     * as MAPERR. Require both a JIT PC and an address in the inactive
+     * portion of this instance's reserved linear memory in either case. */
+    if (j && (info->si_code == SEGV_ACCERR || info->si_code == SEGV_MAPERR) &&
         (uintptr_t)regs[REG_RIP] - (uintptr_t)j->image->code < j->image->meta[CW_META_BYTES] &&
         (uintptr_t)info->si_addr - (uintptr_t)j->mem < GUARD_BYTES &&
         (uintptr_t)info->si_addr - (uintptr_t)j->mem >= j->ctx->reserved[0]) {
@@ -133,7 +136,22 @@ static uint64_t h_grow(uint32_t delta, CwJitCtx *ctx) {
     uint64_t old_bytes = old_pages * WASM_PAGE;
     uint64_t new_bytes = pages * WASM_PAGE;
     if (resize_mapping(ctx, new_bytes)) return UINT32_MAX;
+#ifdef MADV_HUGEPAGE
+    /* Dynamically growing heaps (>= 2 MiB) benefit from 2 MiB THP on our 2 MiB-aligned region. */
+    if (delta > 0 && new_bytes >= (2ull << 20)) {
+        uintptr_t p_lo = ((uintptr_t)(ctx->mem + old_bytes)) & ~((uintptr_t)(2ull << 20) - 1u);
+        if (p_lo < (uintptr_t)ctx->mem) p_lo = (uintptr_t)ctx->mem;
+        uintptr_t p_hi = ((uintptr_t)(ctx->mem + new_bytes) + (2ull << 20) - 1u) & ~((uintptr_t)(2ull << 20) - 1u);
+        if (p_hi > (uintptr_t)ctx->mem + ctx->mem_len) p_hi = (uintptr_t)ctx->mem + ctx->mem_len;
+        if (p_hi > p_lo) (void)madvise((void *)p_lo, p_hi - p_lo, MADV_HUGEPAGE);
+    }
+#endif
     if (old_bytes >= ctx->padding[0]) {
+#ifdef MADV_POPULATE_WRITE
+        if (delta > 0u && delta <= 512u) {
+            (void)madvise(ctx->mem + old_bytes, new_bytes - old_bytes, MADV_POPULATE_WRITE);
+        }
+#endif
         vm[HDR_MEM_PAGES] = pages;
         ctx->padding[0] = new_bytes;
         return old_pages;
@@ -144,14 +162,68 @@ static uint64_t h_grow(uint32_t delta, CwJitCtx *ctx) {
 }
 
 static uint32_t h_copy(uint32_t d, uint32_t s, uint32_t n, CwJitCtx *ctx) {
-    return clever_wasm_jit_x86_64_mem_copy(ctx_vm(ctx), ctx->vm_words, ctx->mem, ctx->mem_len, d, s, n);
+    uint64_t lim = ctx_vm(ctx)[HDR_MEM_PAGES] * WASM_PAGE;
+    if (lim > ctx->mem_len) lim = ctx->mem_len;
+    if ((uint64_t)d + n > lim || (uint64_t)s + n > lim) return 4u;
+    if (n) memmove(ctx->mem + d, ctx->mem + s, n);
+    return 0u;
 }
 
 static uint32_t h_fill(uint32_t d, uint32_t v, uint32_t n, CwJitCtx *ctx) {
-    return clever_wasm_jit_x86_64_mem_fill(ctx_vm(ctx), ctx->vm_words, ctx->mem, ctx->mem_len, d, v, n);
+    uint64_t lim = ctx_vm(ctx)[HDR_MEM_PAGES] * WASM_PAGE;
+    if (lim > ctx->mem_len) lim = ctx->mem_len;
+    if ((uint64_t)d + n > lim) return 4u;
+    if (n) memset(ctx->mem + d, (uint8_t)v, n);
+    return 0u;
 }
 
 /* ---- image ---- */
+
+static int read_uleb(const uint8_t **p, const uint8_t *end, uint32_t *out) {
+    uint32_t n = 0;
+    for (unsigned shift = 0; shift <= 28 && *p < end; shift += 7) {
+        unsigned b = *(*p)++;
+        if (shift == 28 && b > 15) return 0;
+        n |= (b & 127u) << shift;
+        if (!(b & 128u)) {
+            *out = n;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void fp_types(const uint8_t *wasm, size_t len, uint32_t *types) {
+    if (len < 8) return;
+    const uint8_t *p = wasm + 8, *end = wasm + len;
+    while (p < end) {
+        unsigned id = *p++;
+        uint32_t size, count;
+        if (!read_uleb(&p, end, &size) || size > (size_t)(end - p)) return;
+        if (id == 0) { p += size; continue; }
+        if (id != 1) return;
+        end = p + size;
+        if (!read_uleb(&p, end, &count) || count > 512) return;
+        for (unsigned i = 0; i < count; ++i) {
+            if (p == end || *p++ != 0x60) return;
+            uint32_t mask = 0;
+            int small = 1;
+            for (unsigned part = 0; part < 2; ++part) {
+                uint32_t n;
+                if (!read_uleb(&p, end, &n) || n > (size_t)(end - p)) return;
+                if (n > 8) small = 0;
+                for (unsigned k = 0; k < n && k < 8; ++k) {
+                    unsigned bit = k + 8 * part;
+                    if (p[k] == 0x7d || p[k] == 0x7c) mask |= 1u << bit;
+                    if (p[k] == 0x7c) mask |= 1u << (bit + 16);
+                }
+                p += n;
+            }
+            types[i] = small ? mask : 0;
+        }
+        return;
+    }
+}
 
 int cw_jit_image_build(CwJitImage *img, const uint8_t *wasm, size_t len, const uint64_t *vm, uint64_t vm_words) {
     size_t bytes = CW_JIT_DEFAULT_CODE_BYTES;
@@ -169,6 +241,8 @@ int cw_jit_image_build(CwJitImage *img, const uint8_t *wasm, size_t len, const u
         return -1;
     }
     nohugepage(work, work_bytes);
+    fp_types(wasm, len, work + CW_JIT_TYPE_BASE);
+    work[CW_JIT_AVX512] = !!__builtin_cpu_supports("avx512f");
     uint32_t rc = clever_wasm_jit_x86_64_compile(wasm, len, vm, vm_words, (uint8_t *)map, bytes, img->meta,
                                                  CW_JIT_META_WORDS, work, CW_JIT_WORK_WORDS);
     if (!rc) memcpy(img->narrow_args, work, img->meta[CW_META_NFUNCS] * sizeof *work);
@@ -208,11 +282,21 @@ int cw_jit_init(CwJit *j, uint64_t vm_words, uint64_t mem_len) {
     void *block = mmap(NULL, block_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (block == MAP_FAILED) return -1;
     nohugepage(block, block_bytes);
-    uint8_t *mem = mmap(NULL, GUARD_BYTES, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (mem == MAP_FAILED) {
+    /* Reserve 2 MiB-aligned 8 GiB guard region so dynamic heaps (>= 2 MiB) align
+     * cleanly to 2 MiB transparent huge pages without random ASLR boundary straddling. */
+    const size_t hp = 2ull << 20;
+    uint8_t *raw = mmap(NULL, GUARD_BYTES + hp, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) {
         munmap(block, block_bytes);
         return -1;
     }
+    uintptr_t aligned = ((uintptr_t)raw + hp - 1u) & ~(uintptr_t)(hp - 1u);
+    size_t lead = (size_t)(aligned - (uintptr_t)raw);
+    if (lead) munmap(raw, lead);
+    if (hp - lead) munmap((uint8_t *)aligned + GUARD_BYTES, hp - lead);
+    uint8_t *mem = (uint8_t *)aligned;
+    /* Keep non-THP by default for minimal Peak RSS (~5 MiB); h_grow enables 2 MiB THP
+     * on the 2 MiB-aligned region only for heaps that dynamically grow past 2 MiB. */
     nohugepage(mem, GUARD_BYTES);
     j->block = block;
     j->block_bytes = block_bytes;
@@ -230,20 +314,6 @@ int cw_jit_init(CwJit *j, uint64_t vm_words, uint64_t mem_len) {
     j->ctx->h_grow = (void *)h_grow;
     j->ctx->h_copy = (void *)h_copy;
     j->ctx->h_fill = (void *)h_fill;
-    return 0;
-}
-
-static int read_uleb(const uint8_t **p, const uint8_t *end, uint32_t *out) {
-    uint32_t n = 0;
-    for (unsigned shift = 0; shift <= 28 && *p < end; shift += 7) {
-        unsigned b = *(*p)++;
-        if (shift == 28 && b > 15) return 0;
-        n |= (b & 127u) << shift;
-        if (!(b & 128u)) {
-            *out = n;
-            return 1;
-        }
-    }
     return 0;
 }
 
@@ -489,41 +559,8 @@ int cw_jit_native(const CwJit *j, uint32_t func) {
     return (img->meta[CW_META_FLAGS(func)] & CW_FLAG_NATIVE) != 0;
 }
 
-typedef uint32_t (*cw_trampoline_fn)(CwJitCtx *ctx, uint64_t func);
-
-uint32_t cw_jit_call(CwJit *j, uint32_t func, const uint64_t *args, uint32_t nargs,
-                     uint64_t fuel, uint64_t *results, uint32_t *nresults) {
-    const CwJitImage *img = j->image;
-    if (img && !(j->mem_len % WASM_PAGE) && fuel == 0 && func < img->meta[CW_META_NFUNCS]) {
-        uint32_t flags = img->meta[CW_META_FLAGS(func)];
-        uint32_t np = (flags >> 8) & 0xFFu, nr = (flags >> 16) & 0xFFu, mask = img->narrow_args[func];
-        uint64_t sig = j->vm[OFF_FUNCS + 2u * func + 1u];
-        int ok = np == nargs && np <= 32 && nr <= 8 &&
-                 np == ((sig >> 16) & 0xffffu) && nr == (sig >> 48);
-        for (uint32_t k = 0; ok && k < np; k++)
-            if (((mask >> k) & 1u) && (args[k] >> 32) != 0) ok = 0;
-        if (ok) {
-            CwJitCtx *ctx = j->ctx;
-            memset(ctx->args, 0, sizeof ctx->args);
-            if (np) memcpy(ctx->args, args, (np > 8 ? 8 : np) * sizeof(uint64_t));
-            if (np > 8) memcpy(&ctx->reserved[1], args + 8, (np - 8) * sizeof(uint64_t));
-            if (restore_guard(ctx, 0)) return 22u;
-            cw_trampoline_fn tramp = (cw_trampoline_fn)(void *)img->code;
-            unsigned saved = _mm_getcsr();
-            _mm_setcsr(0x1f80);
-            const CwJit *outer = atomic_load_explicit(&running, memory_order_relaxed);
-            atomic_store_explicit(&running, j, memory_order_release);
-            uint32_t rc = tramp(ctx, func);
-            atomic_store_explicit(&running, outer, memory_order_release);
-            _mm_setcsr(saved);
-            if (rc == 0) {
-                if (nr) memcpy(results, ctx->results, nr * sizeof(uint64_t));
-                if (nresults) *nresults = nr;
-                j->vm[HDR_LAST_NRES] = nr;
-            }
-            return rc;
-        }
-    }
+static uint32_t call_slow(CwJit *j, uint32_t func, const uint64_t *args, uint32_t nargs,
+                          uint64_t fuel, uint64_t *results, uint32_t *nresults) {
     uint64_t none = 0;
     uint64_t out_small[8] = {0};
     if (resize_mapping(j->ctx, j->mem_len)) return 22u;
@@ -556,4 +593,100 @@ uint32_t cw_jit_call(CwJit *j, uint32_t func, const uint64_t *args, uint32_t nar
         if (nresults) *nresults = nr;
     }
     return rc;
+}
+
+int cw_jit_prepare(const CwJit *j, uint32_t func, CwJitFn *out) {
+    if (!out || j->vm_words <= HDR_NUM_FUNCS || func >= j->vm[HDR_NUM_FUNCS] ||
+        OFF_FUNCS + 2ull * func + 1 >= j->vm_words) return -1;
+    uint64_t sig = j->vm[OFF_FUNCS + 2u * func + 1u];
+    uint32_t np = (sig >> 16) & 0xffffu, nr = sig >> 48;
+    *out = (CwJitFn){.func = func, .nparams = np, .nresults = nr};
+    const CwJitImage *img = j->image;
+    if (img && func < img->meta[CW_META_NFUNCS]) {
+        uint32_t flags = img->meta[CW_META_FLAGS(func)];
+        out->native = flags & CW_FLAG_NATIVE;
+        out->tramp = img->code + img->meta[CW_META_FAST_TRAMPOLINE];
+        out->need_csr = (flags & 8u) != 0u;
+        out->fp_results = (np > 1u || nr > 1u || (flags & 6u)) ? 1u : 0u;
+        out->i32_mask = img->narrow_args[func];
+        if (np <= 32 && nr <= 8 && np == ((flags >> 8) & 255) && nr == ((flags >> 16) & 255))
+            out->entry = img->code + img->meta[CW_META_ENTRY(func)];
+    }
+    return 0;
+}
+
+typedef uint32_t (*cw_fast_trampoline_fn)(CwJitCtx *, void *, uint64_t, uint32_t);
+
+static __attribute__((noinline)) uint32_t
+call_fn_wide(CwJit *j, const CwJitFn *fn, const uint64_t *args, uint32_t nargs,
+             uint64_t *results, uint32_t *nresults) {
+    uint32_t np = fn->nparams, nr = fn->nresults;
+    for (uint32_t k = 0, mask = fn->i32_mask; mask && k < np; ++k, mask >>= 1)
+        if ((mask & 1u) && (args[k] >> 32))
+            return call_slow(j, fn->func, args, nargs, 0, results, nresults);
+    CwJitCtx *ctx = j->ctx;
+    uint32_t n0 = np > 8u ? 8u : np;
+    for (uint32_t k = 0; k < n0; k++) ctx->args[k] = args[k];
+    if (__builtin_expect(np > 8u, 0))
+        memcpy(&ctx->reserved[1], args + 8, (np - 8u) * sizeof(uint64_t));
+    if (__builtin_expect(ctx->reserved[0] != j->vm[HDR_MEM_PAGES] * WASM_PAGE &&
+                         restore_guard(ctx, 0), 0))
+        return 22u;
+    cw_fast_trampoline_fn tramp = (cw_fast_trampoline_fn)fn->tramp;
+    unsigned saved = fn->need_csr ? _mm_getcsr() : 0x1f80u;
+    int restore_csr = __builtin_expect((saved & 0xFFC0u) != 0x1f80u, 0);
+    if (restore_csr) _mm_setcsr(0x1f80u);
+    const CwJit *outer = atomic_load_explicit(&running, memory_order_relaxed);
+    atomic_store_explicit(&running, j, memory_order_release);
+    uint32_t rc = tramp(ctx, fn->entry, 0, 1u);
+    atomic_store_explicit(&running, outer, memory_order_release);
+    if (restore_csr) _mm_setcsr(saved);
+    if (rc == 0) {
+        if (results) for (uint32_t k = 0; k < nr; k++) results[k] = ctx->results[k];
+        if (nresults) *nresults = nr;
+        j->vm[HDR_LAST_NRES] = nr;
+    }
+    return rc;
+}
+
+uint32_t cw_jit_call_fn(CwJit *j, const CwJitFn *fn, const uint64_t *args, uint32_t nargs,
+                        uint64_t *results, uint32_t *nresults) {
+    uint32_t np = fn->nparams, nr = fn->nresults;
+    if (__builtin_expect(!fn->entry || nargs != np || (j->mem_len & (WASM_PAGE - 1u)), 0))
+        return call_slow(j, fn->func, args, nargs, 0, results, nresults);
+    if (__builtin_expect(fn->fp_results != 0u, 0))
+        return call_fn_wide(j, fn, args, nargs, results, nresults);
+    uint64_t a0 = 0;
+    if (np) {
+        a0 = args[0];
+        if (__builtin_expect((fn->i32_mask & 1u) && (a0 >> 32), 0))
+            return call_slow(j, fn->func, args, nargs, 0, results, nresults);
+    }
+    CwJitCtx *ctx = j->ctx;
+    if (__builtin_expect(ctx->reserved[0] != j->vm[HDR_MEM_PAGES] * WASM_PAGE &&
+                         restore_guard(ctx, 0), 0))
+        return 22u;
+    cw_fast_trampoline_fn tramp = (cw_fast_trampoline_fn)fn->tramp;
+    unsigned saved = fn->need_csr ? _mm_getcsr() : 0x1f80u;
+    int restore_csr = __builtin_expect((saved & 0xFFC0u) != 0x1f80u, 0);
+    if (restore_csr) _mm_setcsr(0x1f80u);
+    const CwJit *outer = atomic_load_explicit(&running, memory_order_relaxed);
+    atomic_store_explicit(&running, j, memory_order_release);
+    uint32_t rc = tramp(ctx, fn->entry, a0, 0u);
+    atomic_store_explicit(&running, outer, memory_order_release);
+    if (restore_csr) _mm_setcsr(saved);
+    if (__builtin_expect(rc == 0, 1)) {
+        if (nr && results) results[0] = ctx->results[0];
+        if (nresults) *nresults = nr;
+        j->vm[HDR_LAST_NRES] = nr;
+    }
+    return rc;
+}
+
+uint32_t cw_jit_call(CwJit *j, uint32_t func, const uint64_t *args, uint32_t nargs,
+                     uint64_t fuel, uint64_t *results, uint32_t *nresults) {
+    CwJitFn fn;
+    if (!fuel && j->image && cw_jit_prepare(j, func, &fn) == 0)
+        return cw_jit_call_fn(j, &fn, args, nargs, results, nresults);
+    return call_slow(j, func, args, nargs, fuel, results, nresults);
 }

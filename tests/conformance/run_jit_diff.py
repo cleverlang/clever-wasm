@@ -182,6 +182,9 @@ def adv_memory():
     for d, s, n in ((8, 0, 4), (0, 4, 8), (65530, 0, 6), (65530, 0, 7), (0, 65530, 7), (0, 0, 0), (65536, 0, 0),
                     (65537, 0, 0), (0xFFFFFFFF, 0, 1), (1, 1, 0xFFFFFFFF)):
         calls.append(("copy", [d, s, n], None))
+    # No following load to obscure the zero-length fill's own status.
+    fs.append('(func (export "empty_fill") (param i32) local.get 0 i32.const 255 i32.const 0 memory.fill)')
+    calls.extend([("empty_fill", [65536], 0), ("empty_fill", [65537], 4), ("copy", [0, 65537, 0], 4)])
     for d, v, n in ((0, 0xAB, 8), (100, 0x1FF, 3), (65535, 1, 1), (65535, 1, 2), (65536, 1, 0), (0xFFFFFFF0, 1, 0x20)):
         calls.append(("fill", [d, v, n], None))
     for n in (4, 100, 65536, 65537):
@@ -761,6 +764,248 @@ def adv_fastpaths():
              (br_if $out (i32.ge_u (local.get 0) (local.get 1))) {access}
              (local.set 0 (i32.add (local.get 0) (i32.const 1))) (br $l))) (local.get 0)""",
              [([0, 2], 4), ([5, 1], "ok")])
+    # Keep indices and bounds live across redundant checks and stores. A
+    # write to either operand must invalidate the corresponding inequality.
+    case("ranges", "i32 i32", "i32", """
+         local.get 0 i32.const 0 i32.lt_s local.get 0 i32.const 10 i32.ge_s i32.or if unreachable end
+         i32.const 0 local.get 0 i32.gt_s local.get 0 i32.const 11 i32.ge_s i32.or if unreachable end
+         local.get 0 local.get 1 i32.ge_u if unreachable end
+         i32.const 0 local.get 0 i32.store
+         local.get 0 local.get 1 i32.ge_u if unreachable end
+         local.get 1 i32.const 1 i32.sub local.set 1
+         local.get 0 local.get 1 i32.ge_u if unreachable end
+         local.get 0 i32.const 1 i32.add local.set 0
+         local.get 0 i32.const 10 i32.ge_u if unreachable end local.get 0""",
+         [([0, 2], 0), ([8, 10], 0), ([9, 50], 1), ([5, 6], 1), ([M32, M32], 1)])
+    case("negative_length", "i32 i32", "i32", """
+         local.get 0 i32.const 0 i32.lt_s local.get 0 local.get 1 i32.ge_s i32.or
+         if unreachable end local.get 0""", [([0, M32], 1), ([0, 1], 0)])
+    case("signed_pair", "i32 i32 i32", "i32", """
+         local.get 0 local.get 1 i32.ge_u if unreachable end
+         local.get 0 i32.const 0 i32.lt_s local.get 0 local.get 1 i32.ge_s i32.or if unreachable end
+         i32.const 0 local.get 0 i32.gt_s local.get 0 local.get 1 i32.ge_s i32.or if unreachable end
+         local.get 2 local.set 1
+         local.get 0 i32.const 0 i32.lt_s local.get 0 local.get 1 i32.ge_s i32.or if unreachable end
+         local.get 0""", [([0, M32, 1], 1), ([0, 2, M32], 1), ([1, 2, 2], 0), ([1, 2, 1], 1)])
+    # Odd exit skips the last re-tee and the latch. Return both live values.
+    for factor in (2, 4):
+        stmt = "local.get 0 local.get 1 i32.add local.tee 2 "
+        update = "local.get 2 f64.load f64.const 1.25 f64.add f64.store "
+        body = stmt + update
+        if factor == 2:
+            body += "local.get 1 i32.const 192 i32.eq br_if 1 "
+        body += ("local.get 2 i32.const 8 i32.add local.tee 2 " + update) * (factor - 1)
+        limit = 200 if factor == 2 else 192
+        case(f"retee{factor}", "i32 i32", "i32 i32", f"""(local i32)
+             block loop {body} local.get 1 i32.const {factor * 8} i32.add local.tee 1
+             i32.const {limit} i32.ne br_if 0 end end local.get 1 local.get 2""",
+             [([128, 0], 0), ([3, 160], 0), ([65500, 0], 4), ([M32 - 31, 32], 0)])
+    case("mid_only", "i32 i32", "i32 i32", """(local i32)
+         block loop
+           local.get 0 local.get 1 i32.add local.tee 2 local.get 2 f64.load f64.const 1 f64.add f64.store
+           local.get 1 i32.const 192 i32.eq br_if 1
+           local.get 2 i32.const 8 i32.add local.tee 2 local.get 2 f64.load f64.const 1 f64.add f64.store
+           local.get 1 i32.const 16 i32.add local.set 1 br 0
+         end end local.get 1 local.get 2""", [([0, 0], 0), ([1, 192], 0), ([65500, 0], 4)])
+    quad = " ".join(f"local.get 0 local.get 0 f64.load offset={k*8} f64.const 1 f64.add f64.store offset={k*8}"
+                    for k in range(4))
+    case("separate_counter", "i32 i32 i32", "i32 i32", f"""loop {quad}
+         local.get 0 i32.const 32 i32.add local.set 0
+         local.get 2 local.get 1 i32.const 4 i32.add local.tee 1 i32.ne br_if 0
+         end local.get 0 local.get 1""", [([3, 0, 12], 0), ([65504, 4, 8], 0), ([65504, 0, 8], 4)])
+    for ty, w in (("f32", 4), ("f64", 8)):
+        # Cancellation distinguishes a sequential sum from independent lane sums.
+        init = " ".join(f"i32.const {i*w} {ty}.const {v} {ty}.store"
+                        for i, v in enumerate(["1e20", "1", "-1e20", "3"] * 8))
+        case("two_" + ty, "i32 i32 i32", ty, f"""(local i32) (local {ty}) {init}
+             loop
+               local.get 0 local.get 3 {ty}.load {ty}.const 2 {ty}.mul
+               local.get 0 {ty}.load offset=3 {ty}.add local.tee 4 {ty}.store offset=3
+               local.get 1 local.get 1 {ty}.load local.get 3 {ty}.load {ty}.add {ty}.store
+               local.get 3 i32.const {w} i32.add local.tee 3 local.get 2 i32.ne br_if 0
+             end local.get 4""",
+             [([509, 520, w*n], 0) for n in (1, 8, 17, 29)] +
+             [([509, 513, 96], 0), ([0, 520, 96], 0), ([509, 95, 96], 0),
+              ([509, 65535, 96], 4), ([M32, 520, 96], 4)])
+        triple = " ".join(f"local.get 0 local.get 1 {ty}.load offset={k*w} "
+                          f"local.get 0 {ty}.load {ty}.add {ty}.store" for k in range(3))
+        case("triple_" + ty, "i32", ty, f"""(local i32) {init}
+             loop {triple} local.get 1 i32.const {3*w} i32.add local.tee 1 i32.const {27*w} i32.ne br_if 0
+             end local.get 0 {ty}.load""", [([512], 0), ([13], 0), ([65535], 4)])
+        steps = " ".join(f"local.get 0 local.get 2 local.get 1 {ty}.load offset={k*w} "
+                         f"{ty}.add local.tee 2 {ty}.store" for k in range(4))
+        case("carried_" + ty, "i32", ty, f"""(local i32) (local {ty}) {init}
+             {ty}.const 9 local.set 2 loop {steps}
+             local.get 1 i32.const {4*w} i32.add local.tee 1 i32.const {28*w} i32.ne br_if 0
+             end local.get 2""", [([512], 0), ([13], 0), ([65535], 4)])
+    # A negative pivot changes during the store. Every subsequent lane must
+    # observe the new value, including when the pivot is the first element.
+    for cmp in ("lt_s", "le_s", "gt_s", "ge_s", "lt_u", "le_u", "gt_u", "ge_u"):
+        for reverse in (False, True):
+            x, y = (4, 3) if reverse else (3, 4)
+            lanes = " ".join(f"""local.get 2 local.get 2 i32.load offset={off} local.tee 3
+                local.get 0 i32.load local.get 2 i32.load offset={512+off} i32.add local.tee 4
+                local.get {x} local.get {y} i32.{cmp} select i32.store offset={off}"""
+                for off in (0, 4))
+            case(f"pivot_{cmp}_{int(reverse)}", "i32 i32", "i32", f"""(local i32 i32 i32)
+                 i32.const 252 i32.const 0 i32.const 256 memory.fill
+                 i32.const 768 i32.const 255 i32.const 256 memory.fill
+                 i32.const 256 i32.const -2147483648 i32.store
+                 i32.const 260 i32.const 2147483647 i32.store
+                 i32.const 256 local.set 2
+                 block loop local.get 2 local.get 1 i32.ge_u br_if 1
+                   {lanes} local.get 2 i32.const 8 i32.add local.set 2 br 0
+                 end end i32.const 452 i32.load""",
+                 [([ptr, 456], 0) for ptr in (252, 255, 256, 260, 288, 316, 320, 324,
+                                              325, 384, 452, 455, 456)] +
+                 [([65535, 256], 0), ([65535, 456], 4)])
+    # The second comparison intentionally reads lane zero's value. A match
+    # based only on the positions of local.get would miscompile this loop.
+    case("select_stale_lane", "i32", "i32", """(local i32 i32)
+         i32.const 0 i32.const 0 i32.const 96 memory.fill
+         i32.const 92 i32.const 17 i32.store
+         loop
+           local.get 0 local.get 0 i32.load local.tee 1 i32.const 5
+           local.get 1 i32.const 5 i32.lt_s select i32.store
+           local.get 0 local.get 0 i32.load offset=4 local.tee 2 i32.const 5
+           local.get 1 i32.const 5 i32.lt_s select i32.store offset=4
+           local.get 0 i32.const 8 i32.add local.tee 0 i32.const 96 i32.ne br_if 0
+         end i32.const 92 i32.load""", [([0], 0)])
+    # A repeated expression is eligible. A different comparison operand
+    # or a tee read after the loop must retain scalar semantics.
+    for name, rhs, result in (("direct", "local.get 0 i32.load offset=512", "i32.const 92 i32.load"),
+                              ("mismatch", "i32.const 3", "i32.const 92 i32.load"),
+                              ("live", "local.get 0 i32.load offset=512", "local.get 1")):
+        case("select_" + name, "i32", "i32", f"""(local i32)
+             i32.const 0 i32.const 7 i32.const 96 memory.fill
+             i32.const 512 i32.const 9 i32.const 96 memory.fill
+             loop local.get 0 local.get 0 i32.load {'local.tee 1' if name == 'live' else ''}
+               local.get 0 i32.load offset=512 local.get 0 i32.load {rhs} i32.lt_s select i32.store
+               local.get 0 i32.const 4 i32.add local.tee 0 i32.const 96 i32.ne br_if 0
+             end {result}""", [([0], 0)])
+
+    for ty, w in (("f32", 4), ("f64", 8)):
+        init = " ".join(f"i32.const {k*w} {ty}.const {v} {ty}.store "
+                        f"i32.const {512+k*w} {ty}.const 1 {ty}.store"
+                        for k, v in enumerate(["1e20", "1", "-1e20", "3"] * 7))
+        for unroll in (1, 2, 4):
+            for reverse in (False, True):
+                lanes = []
+                for j in range(unroll):
+                    off = j * w
+                    a = f"local.get 3 {ty}.load offset={off}"
+                    update = (f"local.get 0 local.get 3 i32.add local.get 0 local.get 3 i32.add "
+                              f"{ty}.load offset={off} local.get 2 {ty}.load {a} {ty}.mul "
+                              f"{ty}.add {ty}.store offset={off}")
+                    dot = (f"local.get 1 local.get 1 {ty}.load {a} local.get 3 "
+                           f"{ty}.load offset={512+off} {ty}.mul {ty}.add {ty}.store")
+                    lanes.extend((dot, update) if reverse else (update, dot))
+                case(f"mixed_{ty}_{unroll}_{int(reverse)}", "i32 i32 i32", ty, f"""(local i32)
+                     {init} i32.const 1024 i32.const 0 i32.const 512 memory.fill
+                     i32.const 1536 {ty}.const 2 {ty}.store
+                     loop {' '.join(lanes)}
+                       local.get 3 i32.const {w*unroll} i32.add local.tee 3 i32.const {28*w} i32.ne br_if 0
+                     end local.get 1 {ty}.load""",
+                     [([dst, acc, inv], 0) for dst, acc, inv in (
+                         (1024, 1408, 1536), (0, 1408, 1536), (w, 1408, 1536),
+                         (1024, 1025, 1536), (1024, 1, 1536), (1024, 513, 1536),
+                         (1024, 1537, 1536), (1024, 1408, 1032))] +
+                     [([65520, 1408, 1536], 4), ([1024, 65535, 1536], 4),
+                      ([1024, 1408, 65535], 4)])
+
+        # Change the pivot, then consume the refreshed scalar in both tiers
+        # and in a final partial vector. A partial overlap must stay scalar.
+        case("split_" + ty, "i32 i32", ty, f"""
+             i32.const 0 i32.const 0 i32.const 512 memory.fill
+             loop local.get 1 local.get 0 {ty}.load {ty}.const 1 {ty}.add {ty}.store
+               local.get 1 i32.const {w} i32.add local.tee 1 i32.const {64+43*w} i32.ne br_if 0
+             end i32.const {64+42*w} {ty}.load""",
+             [([ptr, 64], 0) for ptr in (64-w, 63, 64, 64+w, 128, 129, 64+42*w, 64+43*w)])
+
+    # Seven streams from one base, a retained center and live FP homes.
+    for unroll in (2, 4):
+        lanes = []
+        for j in range(unroll):
+            center = 3 if unroll == 2 else 12 + j
+
+            def point(off):
+                return f"local.get 0 local.get 2 i32.add f64.load offset={off + 8*j}"
+            lanes.append(f"""local.get 1 local.get 2 i32.add
+                {point(912)} local.tee {center} {point(112)} {point(1712)} f64.add
+                local.get {center} local.get {center} f64.add f64.sub f64.const 0.125 f64.mul f64.add
+                {point(992)} {point(832)} f64.add local.get {center} local.get {center} f64.add f64.sub
+                f64.const 0.125 f64.mul f64.add
+                {point(904)} {point(920)} f64.add local.get {center} local.get {center} f64.add f64.sub
+                f64.const 0.125 f64.mul f64.add f64.store offset={8*j}""")
+        case(f"stencil_{unroll}", "i32 i32", "f64", f"""(local i32) (local {'f64 ' * 13})
+             i32.const 0 i32.const 0 i32.const 2048 memory.fill
+             i32.const 912 f64.const 8 f64.store i32.const 112 f64.const 4 f64.store
+             {' '.join(f'i32.const 912 f64.load local.set {k}' for k in range(4, 12))}
+             loop {' '.join(lanes)}
+               local.get 2 i32.const {8*unroll} i32.add local.tee 2 i32.const 224 i32.ne br_if 0
+             end local.get 1 f64.load {' '.join(f'local.get {k} f64.add' for k in range(4, 12))}""",
+             [([0, 4096], 0), ([0, 920], 0), ([0, 65520], 4), ([63800, 4096], 4)])
+    case("signed_tail", "i32 i32", "f64", """(local f64)
+         loop local.get 2 f64.const 1.25 f64.add local.set 2
+         local.get 0 i32.const 1 i32.add local.tee 0 local.get 1 i32.lt_s br_if 0 end local.get 2""",
+         [([M32 - 9, 5], 0), ([5, 6], 0), ([0x7fffffee, 0x7fffffff], 0)])
+    case("stride_wrap", "i32 i32", "i32", """(local i32)
+         loop local.get 2 local.get 0 i32.xor local.set 2
+         local.get 0 i32.const 3 i32.add local.tee 0 local.get 1 i32.ne br_if 0 end local.get 2""",
+         [([0, 30], 0), ([M32 - 5, 24], 0)])
+    for ty in ("i32", "i64"):
+        # Overlap all live intervals and leave an old local.get pending across
+        # each update. Include bit 31 in initial values and oversized rotates.
+        body = [f"(local {' '.join([ty] * 24)})"]
+        body += [f"{ty}.const -2147483648 local.set {i}" for i in range(1, 25)]
+        body.append("local.get 0")
+        for i in range(1, 25):
+            body += [f"local.get {i} local.get {i} local.get 0 {ty}.add local.set {i}",
+                     f"local.get {i} {ty}.const {i + 61} {ty}.rotr local.set {i}",
+                     f"local.get {i} {ty}.const {i} {ty}.xor local.set {i}",
+                     f"local.get {i} {ty}.xor {ty}.add"]
+        case("rmw_" + ty, ty, ty, " ".join(body), [([0], 0), ([M32], 0), ([0x76543210], 0)])
+    # Keep four unrelated parameters live to force stack-resident stream
+    # bases, invariant load and bound. Exercise tails, aliasing and OOB.
+    pressure = "".join(f"local.get {i} drop " * 14 for i in range(4))
+    case("spilled_streams", " ".join(["i32"] * 14), "i32", f"""(local i32)
+         {pressure}
+         i32.const 512 f64.const 2.5 f64.store
+         i32.const 0 i32.const 55 i32.const 256 memory.fill
+         loop
+           local.get 10 local.get 14 i32.add
+           local.get 11 local.get 14 i32.add f64.load
+           local.get 12 f64.load f64.mul f64.const 1 f64.add f64.store
+           local.get 14 i32.const 8 i32.add local.tee 14 local.get 13 i32.lt_u br_if 0
+         end {pressure} local.get 14""",
+         [(list(range(10)) + [dst, src, scalar, limit], status)
+          for dst, src, scalar, limit, status in (
+              (1024, 0, 512, 96, 0), (1024, 0, 512, 88, 0), (1024, 0, 512, 95, 0),
+              (8, 0, 512, 64, 0), (512, 0, 512, 64, 0), (65512, 0, 512, 64, 4),
+              (1024, 65512, 512, 64, 4), (1024, 0, 65532, 64, 4))])
+    # Keep eight integer locals live across a real call with a deep prefix.
+    # Exercise CL, implicit RDX, and register/stack moves at widths 3 through 6.
+    fs.append('(func $slow (param i32) (result i32) ' + 'nop ' * 100 + 'local.get 0)')
+    for width in range(3, 7):
+        init = " ".join(f"(local.set {k} (i32.add (local.get 0) (i32.const {k})))"
+                        for k in range(width, 8))
+        prefix = " ".join(f"(i32.rotl (local.get {k}) (local.get 1))" for k in range(8))
+        suffix = " ".join(f"local.get {k} i32.xor" for k in range(8))
+        body = (f"(local {' '.join(['i32'] * (8 - width))}) {init} {prefix} "
+                "(call $slow (i32.div_u (local.get 7) (local.get 2))) " + "i32.add " * 8 + suffix)
+        case(f"pressure{width}", " ".join(["i32"] * width), "i32", body,
+             [([v, 13, 3, 47, 17, 23][:width], "ok") for v in (0, 91, M32)])
+    # A nested panic may return or trap first. Its store must happen in both cases.
+    fs.append("""(func $panic (param i32) (result i32)
+        (i32.store (i32.const 0) (local.get 0))
+        (i32.div_u (i32.const 1) (local.get 0)))
+      (func $checked (param i32) (result i32)
+        (if (i32.lt_u (local.get 0) (i32.const 2))
+          (then local.get 0 call $panic drop unreachable))
+        local.get 0)
+      (func $twice (param i32) (result i32)
+        local.get 0 call $checked local.get 0 call $checked i32.add)""")
+    case("panic_chain", "i32", "i32", "local.get 0 call $twice", [([0], 2), ([1], 1), ([2], 0)])
     # More pending values than spare saved registers, followed by another call.
     pending = " ".join(f"(i32.add (local.get 0) (i32.const {i}))" for i in range(10))
     case("spills", "i32", "i32", pending + " (call $inc (local.get 0)) (call $inc) " + "i32.add " * 10,
@@ -774,12 +1019,71 @@ def adv_fastpaths():
             + "\n".join(fs) + ")"), calls
 
 
+def adv_arm64_abi():
+    # Direct, indirect and interpreter fallback paths all use the same
+    # interleaved signature. Expose every argument in a distinct memory slot.
+    types = ["f32", "i64", "f64", "i32"] * 8
+    params = " ".join(types)
+    args = " ".join(f"({ty}.const {i + 1})" for i, ty in enumerate(types))
+    stores = "\n".join(f"({ty}.store (i32.const {8*i}) (local.get {i}))" for i, ty in enumerate(types))
+    deep = "i32.const 0 " * 260 + "drop " * 260
+    fs = [f"""(type $mixed (func (param {params}) (result f64 i32 f32 i64)))
+      (memory 1 3) (table 1 funcref) (elem (i32.const 0) $native)
+      (func $native (type $mixed) {stores} local.get 30 local.get 7 local.get 16 local.get 1)
+      (func $slow (type $mixed) {deep} {stores} local.get 30 local.get 7 local.get 16 local.get 1)
+      (func (export "direct") (result f64 i32 f32 i64) (call $native {args}))
+      (func (export "indirect") (result f64 i32 f32 i64)
+        (call_indirect (type $mixed) {args} (i32.const 0)))
+      (func (export "fallback") (result f64 i32 f32 i64) (call $slow {args}))
+      (func (export "host") (param f64 i32 f32 i64) (result i64 f32 i32 f64)
+        local.get 3 local.get 2 local.get 1 local.get 0)
+      (func $inner (param f64 i32) (result f64)
+        (f64.add (local.get 0) (f64.convert_i32_u (local.get 1))))
+      (func $outer (param f64 i32) (result f64)
+        (f64.add (local.get 0) (call $inner (local.get 0) (local.get 1))))
+      (func (export "nested") (param f64 i32) (result f64)
+        (f64.sub (local.get 0) (call $outer (local.get 0) (local.get 1))))
+      (func $grow (param i32) (result i32)
+        (i32.add (memory.grow (local.get 0)) (memory.size)))
+      (func (export "growth") (param i32) (result i32)
+        (i32.add (local.get 0) (call $grow (local.get 0))))
+      (func $loop (param i32) (result i32) (local i32)
+        (loop $again
+          (local.set 1 (i32.add (local.get 1) (local.get 0)))
+          (br_if $again (local.tee 0 (i32.sub (local.get 0) (i32.const 1)))))
+        local.get 1)
+      (func (export "loop") (param i32) (result i32)
+        (i32.add (local.get 0) (call $loop (local.get 0))))
+      (func (export "flags") (param i32 i32) (result i32 i32 i32 i32)
+        (select (i32.const 1) (i32.const 2) (i32.and (local.get 0) (i32.lt_u (local.get 1) (i32.const 3))))
+        (select (i32.const 3) (i32.const 4) (i32.or (local.get 0) (i32.gt_s (local.get 1) (i32.const 0))))
+        (i32.eqz (i32.and (local.get 0) (local.get 1)))
+        (i32.eqz (i32.and (local.get 0) (i32.const 255))))"""]
+    calls = [(name, [], 0) for name in ("direct", "indirect", "fallback")]
+    calls += [("host", [0x8000000000000000, 9, 0x7fc00123, M64], 0),
+              ("nested", [0x4008000000000000, 7], 0)]
+    calls += [("growth", [n], 0) for n in (0, 1, 2, 3, M32)]
+    calls += [("loop", [n], 0) for n in (1, 2, 29)]
+    calls += [("flags", [x, y], 0) for x in (0, 1, 2, 256, M32) for y in (0, 2, 3, M32)]
+    # Sixteen frames of 1023 slots leave exactly 16 for the last leaf.
+    for extra in (0, 1):
+        fs.append(f'(func $end{extra} (result i32) (local {"i32 " * (15 + extra)}) i32.const 9)')
+        target = f"$end{extra}"
+        for j in range(16):
+            name = f"$frame{extra}_{j}"
+            export = f'(export "stack{extra}")' if j == 15 else ""
+            fs.append(f'(func {name} {export} (result i32) (local {"i32 " * 1023}) call {target})')
+            target = name
+        calls.append((f"stack{extra}", [], 7 if extra else 0))
+    return "(module\n" + "\n".join(fs) + ")", calls
+
+
 def suite_adversarial(td, jit_test, tally):
     for name, fn, native in (("memory", adv_memory, True), ("bigmem", adv_bigmem, True), ("div", adv_div, True),
                              ("control", adv_control, True), ("calls", adv_calls, False),
                              ("upper_bits", adv_upper_bits, False), ("leafregs", adv_leafregs, True),
                              ("ifconv", adv_ifconv, True), ("notfuse", adv_notfuse, True),
-                             ("fastpaths", adv_fastpaths, True)):
+                             ("fastpaths", adv_fastpaths, True), ("arm64_abi", adv_arm64_abi, True)):
         wat, calls = fn()
         p = wat2wasm(wat, td, f"adv_{name}")
         tally.add("adversarial", run_batch(jit_test, p, calls, require_native=native), group=name)
