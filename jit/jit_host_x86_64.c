@@ -5,6 +5,7 @@
 #include "cw_jit_x86_64.h" /* clever header src/jit_x86_64_api.clvr (verified x86_64 JIT)  */
 
 #include <stdlib.h>
+#include <unistd.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <signal.h>
@@ -129,8 +130,9 @@ int cw_jit_image_build(CwJitImage *img, const uint8_t *wasm, size_t len, const u
         img->status = 22u;
         return -1;
     }
-    uint32_t *work = calloc(CW_JIT_WORK_WORDS, sizeof(uint32_t));
-    if (!work) {
+    const size_t work_bytes = CW_JIT_WORK_WORDS * sizeof(uint32_t);
+    uint32_t *work = mmap(NULL, work_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (work == MAP_FAILED) {
         munmap(map, bytes);
         img->status = 22u;
         return -1;
@@ -138,7 +140,7 @@ int cw_jit_image_build(CwJitImage *img, const uint8_t *wasm, size_t len, const u
     uint32_t rc = clever_wasm_jit_x86_64_compile(wasm, len, vm, vm_words, (uint8_t *)map, bytes, img->meta,
                                                  CW_JIT_META_WORDS, work, CW_JIT_WORK_WORDS);
     if (!rc) memcpy(img->narrow_args, work, img->meta[CW_META_NFUNCS] * sizeof *work);
-    free(work);
+    munmap(work, work_bytes);
     img->status = rc;
     if (rc != 0) {
         munmap(map, bytes);
@@ -165,12 +167,12 @@ int cw_jit_init(CwJit *j, uint64_t vm_words, uint64_t mem_len) {
     memset(j, 0, sizeof *j);
     if (vm_words < HDR_LAST_NRES + 1u || vm_words > SIZE_MAX / sizeof(uint64_t) - CW_JIT_CTX_WORDS ||
         mem_len > (1ull << 32) || pthread_once(&once, install_guard) || install_error) return -1;
-    void *block = NULL;
-    if (posix_memalign(&block, 64, (CW_JIT_CTX_WORDS + vm_words) * sizeof(uint64_t))) return -1;
-    memset(block, 0, (CW_JIT_CTX_WORDS + vm_words) * sizeof(uint64_t));
+    size_t block_bytes = (CW_JIT_CTX_WORDS + vm_words) * sizeof(uint64_t);
+    void *block = mmap(NULL, block_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (block == MAP_FAILED) return -1;
     uint8_t *mem = mmap(NULL, GUARD_BYTES, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mem == MAP_FAILED) {
-        free(block);
+        munmap(block, block_bytes);
         return -1;
     }
     j->block = block;
@@ -239,7 +241,7 @@ uint32_t cw_jit_compile(CwJit *j, const uint8_t *wasm, size_t len) {
 
 void cw_jit_free(CwJit *j) {
     if (j->image) cw_jit_cache_release(j->image);
-    free(j->block);
+    if (j->block) munmap(j->block, (CW_JIT_CTX_WORDS + j->vm_words) * sizeof(uint64_t));
     if (j->mem) munmap(j->mem, GUARD_BYTES);
     memset(j, 0, sizeof *j);
 }
@@ -252,7 +254,23 @@ void cw_jit_reset(CwJit *j) {
             memset(j->mem, 0, j->ctx->reserved[0]);
         resize_mapping(j->ctx, 0);
     }
-    memset(j->vm, 0, j->vm_words * sizeof(uint64_t));
+    /* Keep the context page. Discard the remainder without faulting in unused pages. */
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    size_t bytes = (CW_JIT_CTX_WORDS + j->vm_words) * sizeof(uint64_t);
+    size_t prefix = bytes < page ? bytes : page;
+    memset(j->vm, 0, prefix - CW_JIT_CTX_WORDS * sizeof(uint64_t));
+    if (bytes > page) {
+        void *tail = (char *)j->block + page;
+#ifdef __APPLE__
+        /* FREE_REUSABLE alone permits stale reads until reclamation. Remap for zero-fill. */
+        madvise(tail, bytes - page, MADV_FREE_REUSABLE);
+        if (mmap(tail, bytes - page, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == MAP_FAILED)
+#else
+        if (madvise(tail, bytes - page, MADV_DONTNEED))
+#endif
+            memset(tail, 0, bytes - page);
+    }
     CwJitCtx *ctx = j->ctx;
     memset(ctx->args, 0, sizeof ctx->args);
     memset(ctx->results, 0, sizeof ctx->results);
