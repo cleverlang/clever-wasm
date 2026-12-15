@@ -55,7 +55,14 @@ private fun irInputType(op: U64): U64 {
 
 // The host mask distinguishes f32/f64. Only the VM's parameter mask
 // distinguishes i32/i64 for the first 8 parameters. Leave other widths open for inference.
-private fun irParamType(w: &Slice<U32>, canon: U64, mask: U64, k: U64): U64 {
+private fun irParamType(w: &Slice<U32>, st: &JitState, canon: U64, mask: U64, k: U64): U64 {
+  if (st.nCanon != JIT_NCANON) {
+    val sig = jwRead(w, JW_WORDS +% (canon & 511u64))
+    if (k < 8u64 && jFpBit(sig, k)) {
+      return if (jFpBit(sig, k +% 16u64)) { IR_TY_F64 } else { IR_TY_F32 }
+    }
+    return if (k < 8u64 && jFpBit(mask, k)) { IR_TY_I32 } else { IR_TY_VOID }
+  }
   val fp = jwRead(w, JW_WORDS +% (canon & 511u64))
   if (k < 32u64 && jFpBit(fp, k)) {
     val f64 = jwRead(w, JW_WORDS +% 512u64 +% (canon & 511u64))
@@ -64,7 +71,14 @@ private fun irParamType(w: &Slice<U32>, canon: U64, mask: U64, k: U64): U64 {
   if (k < 8u64 && jFpBit(mask, k)) { IR_TY_I32 } else { IR_TY_VOID }
 }
 
-private fun irResType(w: &Slice<U32>, canon: U64, k: U64): U64 {
+private fun irResType(w: &Slice<U32>, st: &JitState, canon: U64, k: U64): U64 {
+  if (st.nCanon != JIT_NCANON) {
+    val sig = jwRead(w, JW_WORDS +% (canon & 511u64))
+    if (k < 8u64 && jFpBit(sig, k +% 8u64)) {
+      return if (jFpBit(sig, k +% 24u64)) { IR_TY_F64 } else { IR_TY_F32 }
+    }
+    return IR_TY_VOID
+  }
   val res = jwRead(w, JW_WORDS +% 1024u64 +% (canon & 511u64))
   if (k < 8u64 && jFpBit(res, k)) {
     return if (jFpBit(res, k +% 8u64)) { IR_TY_F64 } else { IR_TY_F32 }
@@ -102,7 +116,7 @@ private fun irDiscover(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &
     var ty = IR_TY_VOID
     if (k < st.nLocals) { ty = IR_TY_I32 }
     if (k < st.nParams) {
-      val pt = irParamType(w, canon, mask, k)
+      val pt = irParamType(w, st, canon, mask, k)
       if (pt != IR_TY_VOID) { ty = pt }
       else if (k < 8u64) { ty = IR_TY_I64 }
     }
@@ -190,7 +204,7 @@ private fun irCheckInline(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir
     if (k >= base) { break }
     var ty = IR_TY_I32
     if (k < cp) {
-      val pt = irParamType(w, canon, mask, k)
+      val pt = irParamType(w, st, canon, mask, k)
       if (pt != IR_TY_VOID) { ty = pt }
       else if (k < 8u64) { ty = IR_TY_I64 }
     }
@@ -567,7 +581,7 @@ private fun irLower(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut
           val summary = jSummary(x)
           for (k in 0u64 until 4u64) {
             var bits = 0xFFFF_FFFF_FFFF_FFFFu64
-            if (!indirect && jwRead(w, summary) != 0u64) {
+            if (!indirect && st.nCanon == JIT_NCANON && jwRead(w, summary) != 0u64) {
               val off = summary +% 1u64 +% k *% 2u64
               bits = jwRead(w, off) | (jwRead(w, off +% 1u64) << (32u64 & 63u64))
             }
@@ -581,7 +595,7 @@ private fun irLower(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut
           }
           val canon = if (indirect) { x & 511u64 } else { irCanon(vm, x) }
           val info = x | (cr << (16u64 & 63u64)) | ((curH -% st.nLocals) << (20u64 & 63u64)) | (level << (30u64 & 63u64))
-          val ty = if (cr == 0u64) { IR_TY_VOID } else { irResType(w, canon, 0u64) }
+          val ty = if (cr == 0u64) { IR_TY_VOID } else { irResType(w, st, canon, 0u64) }
           val call = irEmit(w, ir, b, if (indirect) { IR_CALL_IND } else { IR_CALL }, ty, IR_CALL_FLAG | IR_TRAP,
                             if (indirect) { top } else { IR_NONE }, IR_NONE, cp, at | (info << (32u64 & 63u64)))
           ir.hasCalls = 1u64
@@ -589,7 +603,7 @@ private fun irLower(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut
             if (k >= cr) { break }
             var res = call
             if (k != 0u64) {
-              res = irEmit(w, ir, b, IR_CALL_RES, irResType(w, canon, k), 0u64, call, IR_NONE, k, 0u64)
+              res = irEmit(w, ir, b, IR_CALL_RES, irResType(w, st, canon, k), 0u64, call, IR_NONE, k, 0u64)
             }
             stack[d & 511u64] = res
             d = d +% 1u64
@@ -1049,7 +1063,7 @@ private fun irInfer(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut
       for (k in 0u64 until JIT_MAX_ARGS) {
         if (k >= st.nResults) { break }
         val value = irArg(w, irSucc0(w, b) +% k)
-        irConstrain(w, value, irResType(w, fnCanon, k))
+        irConstrain(w, value, irResType(w, st, fnCanon, k))
         irResultConstraint(w, fnCanon, k, value)
       }
     }
@@ -1095,7 +1109,7 @@ private fun irInfer(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut
       val mask = vmGet(vm, OFF_TYPES +% canon) >> (24u64 & 63u64)
       for (k in 0u64 until JIT_MAX_PARAMS) {
         if (k >= c) { break }
-        irConstrain(w, irArg(w, irImmLo(w, i) +% k), irParamType(w, canon, mask, k))
+        irConstrain(w, irArg(w, irImmLo(w, i) +% k), irParamType(w, st, canon, mask, k))
       }
     }
   }
