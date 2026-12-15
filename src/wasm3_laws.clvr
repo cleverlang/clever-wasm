@@ -290,3 +290,73 @@ law w3_mul_wide_s_hi_correction(a: U64, b: U64):
       simp only [Nat.add_zero, Nat.add_mul, Nat.mul_add, UInt64.toNat_zero] at *
       generalize a.toNat * b.toNat = X at *
       omega
+
+// ============================================================================
+// 7. simd128: v128 lane packing over (lo, hi) and the lane helpers of src/simd.clvr
+// ============================================================================
+
+inline fun w3V(lo: U64, hi: U64): U128 = lo.toU128() | (hi.toU128() << 64u128)
+
+// Lane width and lane count of the selector `sel`: 8/16, 16/8, 32/4 or 64/2.
+inline fun w3W(sel: U64): U64 = 8u64 << (sel & 3u64)
+inline fun w3N(sel: U64): U64 = 16u64 >> (sel & 3u64)
+
+// vGet reads lane i of the 128-bit value: bits [i*w, i*w + w) of lo ++ hi.
+law w3_simd_get_spec(lo: U64, hi: U64, sel: U64, i: U64):
+  i >= w3N(sel) ||
+    vGet(lo, hi, w3W(sel), i).toU128() == ((w3V(lo, hi) >> (i *% w3W(sel)).toU128()) & vMask(w3W(sel)).toU128())
+  proof by bv
+
+// vPut writes exactly lane i (the low w bits of x) and leaves every other bit of the v128 unchanged.
+law w3_simd_put_spec(lo: U64, hi: U64, sel: U64, i: U64, x: U64):
+  i >= w3N(sel) || {
+    val w = w3W(sel)
+    val m = vMask(w).toU128() << (i *% w).toU128()
+    w3V(vPutHalf(lo, false, w, i, x), vPutHalf(hi, true, w, i, x)) ==
+      ((w3V(lo, hi) & ~m) | ((x & vMask(w)).toU128() << (i *% w).toU128()))
+  }
+  proof by bv
+
+// Round trip: replace_lane then extract_lane of the same lane gives the (truncated) scalar back.
+law w3_simd_put_get(lo: U64, hi: U64, sel: U64, i: U64, x: U64):
+  i >= w3N(sel) ||
+    vGet(vPutHalf(lo, false, w3W(sel), i, x), vPutHalf(hi, true, w3W(sel), i, x), w3W(sel), i) == (x & vMask(w3W(sel)))
+  proof by bv
+
+// Lane independence: writing lane i leaves lane j != i unchanged.
+law w3_simd_put_other(lo: U64, hi: U64, sel: U64, i: U64, j: U64, x: U64):
+  i >= w3N(sel) || j >= w3N(sel) || i == j ||
+    vGet(vPutHalf(lo, false, w3W(sel), i, x), vPutHalf(hi, true, w3W(sel), i, x), w3W(sel), j) == vGet(lo, hi, w3W(sel), j)
+  proof by bv
+
+// vSext is two's-complement sign extension of the low w bits: it keeps them and fills the bits
+// above with bit w-1.
+law w3_simd_sext(x: U64, sel: U64):
+  (vSext(x, w3W(sel)) & vMask(w3W(sel))) == (x & vMask(w3W(sel))) &&
+    (vSext(x, w3W(sel)) & ~vMask(w3W(sel))) ==
+      (if (((x >> (w3W(sel) -% 1u64)) & 1u64) != 0u64) { ~vMask(w3W(sel)) } else { 0u64 })
+  proof by bv
+
+// Saturation lands in the target range and is the identity inside it (signed for every width,
+// unsigned for the 8- to 32-bit lanes it is used with).
+law w3_simd_sat_range(s: U64, sel: U64, signed: Bool):
+  (!signed && (sel & 3u64) == 3u64) || {
+    val w = w3W(sel)
+    val r = vSat(s, w, signed)
+    val mx = if (signed) { vMask(w) >> 1u64 } else { vMask(w) }
+    val mn = if (signed) { ~(vMask(w) >> 1u64) } else { 0u64 }
+    !sLt(r, mn) && !sLt(mx, r) && (sLt(s, mn) || sLt(mx, s) || r == s)
+  }
+  proof by bv
+
+// sar64 is the arithmetic right shift: sign-fill above, logical shift below.
+law w3_simd_sar(x: U64, n: U64):
+  n >= 64u64 ||
+    sar64(x, n) == ((x >> n) | (if ((x >> 63u64) != 0u64) { ~(0xFFFF_FFFF_FFFF_FFFFu64 >> n) } else { 0u64 }))
+  proof by bv
+
+// The 16-byte memory helpers access only [ea, ea + n) inside the current memory when the shared
+// bounds check passes (simdRead / simdWrite and the AOT cw_oob test).
+law w3_simd_mem_in_bounds(base: U32, off: U32, n: U64, lim: U64, k: U64):
+  n > 16u64 || k >= n || !checkMemBounds(base, off, n, lim) || effectiveAddr(base, off) +% k < lim
+  proof by bv

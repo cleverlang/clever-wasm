@@ -177,7 +177,7 @@ def run_aot(td, wasm, name, sigs, calls, mem_bytes=1 << 22):
     return res
 
 
-def check_module(tally, suite, td, name, wat, sigs, calls, oracle, args, *, native=True, aot=True):
+def check_module(tally, suite, td, name, wat, sigs, calls, oracle, args, *, native=True, aot=True, interp_only=False):
     """wat: module text, or the binary itself (bytes). calls: [(export, [args])];
     oracle(export, args) -> (trap_bool, [results]) or None (no oracle)."""
     if isinstance(wat, bytes):
@@ -200,6 +200,9 @@ def check_module(tally, suite, td, name, wat, sigs, calls, oracle, args, *, nati
         if native and not nat:
             ok = False
             detail += " [expected native code]"
+        if interp_only and nat:
+            ok = False
+            detail += " [expected interpreter fallback]"
         want = oracle(exp, cargs) if oracle else None
         if want is not None:
             wtrap, wres = want
@@ -950,8 +953,555 @@ def suite_hints(td, args, tally, rng):
 
 
 # ---------------------------------------------------------------------------------------------
+# 4. simd128 (0xFD)
+# ---------------------------------------------------------------------------------------------
 
-SUITES = {"wide": suite_wide, "pages": suite_pages, "hints": suite_hints}
+sys.path.insert(0, HERE)
+from simd_table import T as SIMD_T  # noqa: E402
+
+SCALAR_LOCAL = {"i32": 3, "i64": 4, "f32": 5, "f64": 6}
+
+
+def simd_instr(sub, lane=0, align=None, bad_type=False):
+    """Folded WAT for one use of SIMD instruction `sub` inside a function with locals
+    (v128 v128 v128 i32 i64 f32 f64); its result (if any) is dropped."""
+    e = SIMD_T[sub]
+    n, k = e["name"], e["kind"]
+    al = f" align={1 << align}" if align is not None else ""
+    v = "(local.get 3)" if bad_type else "(local.get 0)"
+    if k == "load":
+        return f"(drop ({n}{al} (i32.const 0)))"
+    if k == "store":
+        return f"({n}{al} (i32.const 0) {v})"
+    if k == "loadlane":
+        return f"(drop ({n}{al} {lane} (i32.const 0) {v}))"
+    if k == "storelane":
+        return f"({n}{al} {lane} (i32.const 0) {v})"
+    if k == "const":
+        return "(drop (v128.const i32x4 1 2 3 4))"
+    if k == "shuffle":
+        idx = " ".join(str((i * 3 + lane) % 32 if lane < 32 else lane) for i in range(16))
+        return f"(drop ({n} {idx} {v} (local.get 1)))"
+    if k == "splat":
+        src = "(local.get 0)" if bad_type else f"(local.get {SCALAR_LOCAL[e['src']]})"
+        return f"(drop ({n} {src}))"
+    if k == "extract":
+        return f"(drop ({n} {lane} {v}))"
+    if k == "replace":
+        return f"(drop ({n} {lane} {v} (local.get {SCALAR_LOCAL[e['ty']]})))"
+    if k in ("un", "test"):
+        return f"(drop ({n} {v}))"
+    if k == "bin":
+        return f"(drop ({n} {v} (local.get 1)))"
+    if k == "tern":
+        return f"(drop ({n} {v} (local.get 1) (local.get 2)))"
+    return f"(drop ({n} {v} (local.get 3)))"  # shift
+
+
+def simd_module(body):
+    return ("(module (memory 1)\n  (func (param v128 v128 v128 i32 i64 f32 f64)\n    "
+            + body + "))")
+
+
+def simd_validation_cases():
+    cases = []
+    for sub, e in sorted(SIMD_T.items()):
+        k = e["kind"]
+        cases.append((f"ok_{sub}", simd_module(simd_instr(sub))))
+        if k not in ("const", "splat") or k == "splat":
+            if k != "const":
+                cases.append((f"badtype_{sub}", simd_module(simd_instr(sub, bad_type=True))))
+        if k in ("extract", "replace", "loadlane", "storelane"):
+            lanes = e.get("lanes")
+            cases.append((f"lane_max_{sub}", simd_module(simd_instr(sub, lane=lanes - 1))))
+            cases.append((f"lane_oob_{sub}", simd_module(simd_instr(sub, lane=lanes))))
+        if k in ("load", "store", "loadlane", "storelane"):
+            cases.append((f"align_max_{sub}", simd_module(simd_instr(sub, align=e["align"]))))
+            cases.append((f"align_oob_{sub}", simd_module(simd_instr(sub, align=e["align"] + 1))))
+    cases.append(("shuffle_31", simd_module(simd_instr(13, lane=31))))
+    cases.append(("shuffle_32", simd_module(simd_instr(13, lane=32))))
+    return cases
+
+
+def raw_simd_module(code):
+    """A module with one function `() -> ()` (local v128) whose body is `code` (bytes)."""
+    body = b"\x01\x01\x7b" + code + b"\x0b"
+    return binary_module([(1, b"\x01\x60\x00\x00"), (3, b"\x01\x00"), (5, b"\x01\x00\x01"),
+                          (10, b"\x01" + leb(len(body)) + body)])
+
+
+def suite_simd_validate(td, tally):
+    emit = build_aot_emit(td)
+    items = []
+    for name, wat in simd_validation_cases():
+        src = os.path.join(td, f"sv_{name}.wat")
+        path = os.path.join(td, f"sv_{name}.wasm")
+        with open(src, "w") as f:
+            f.write(wat)
+        r = subprocess.run(["wat2wasm", "--enable-all", "--no-check", src, "-o", path], capture_output=True, text=True)
+        if r.returncode != 0:
+            tally.add("simd", False, f"simd validate {name}: wat2wasm --no-check failed: {r.stderr.strip()[:200]}")
+            continue
+        items.append((name, path))
+    # Hand-encoded: reserved sub-opcodes, an over-long LEB, relaxed-SIMD (not supported) and truncation.
+    raw = {
+        "sub_154": b"\x20\x00\xfd\x9a\x01\x1a",
+        "sub_162": b"\x20\x00\xfd\xa2\x01\x1a",
+        "sub_256_relaxed": b"\x20\x00\xfd\x80\x02\x1a",
+        "sub_overlong_not": b"\x20\x00\xfd\xcd\x80\x80\x80\x00\x1a",
+        "const_truncated": b"\xfd\x0c\x00\x00\x00",
+        "lane_truncated": b"\x20\x00\xfd\x15",
+    }
+    for name, code in raw.items():
+        path = os.path.join(td, f"sv_{name}.wasm")
+        with open(path, "wb") as f:
+            f.write(raw_simd_module(code))
+        items.append((name, path))
+    for name, path in items:
+        ref = subprocess.run(["wasm-validate", path], capture_output=True).returncode == 0
+        r = subprocess.run([emit, "--validate", path], capture_output=True, text=True)
+        ours = r.stdout.strip() == "status=0"
+        tally.add("simd", ref == ours, f"simd validate {name}: wabt={ref} clever_wasm={ours} ({r.stdout.strip()})")
+
+
+# simd128 execution: one export per opcode (per lane / memarg for lane and memory ops), operands
+# built from i64 params, results read back with i64x2.extract_lane. Float results are made
+# deterministic in-module: NaN lanes are replaced by the canonical NaN (bitselect on x == x).
+
+F32_EDGES = [0, 0x8000_0000, 0x3F80_0000, 0xBFC0_0000, 0x4020_0000, 0x3F00_0000, 0x3EFF_FFFF, 0x7F80_0000,
+             0xFF80_0000, 0x7FC0_0000, 0x7F80_0001, 0xFFC0_0000, 0x7F7F_FFFF, 0x0000_0001, 0x4F32_D05E,
+             0xCF32_D05E, 0x4F00_0000, 0xCF00_0000, 0x4F80_0000, 0x4E80_0000, 0x3FC0_0000, 0x4060_0000]
+F64_EDGES = [0, 1 << 63, 0x3FF0_0000_0000_0000, 0xBFF8_0000_0000_0000, 0x4004_0000_0000_0000,
+             0x3FE0_0000_0000_0000, 0x7FF0_0000_0000_0000, 0xFFF0_0000_0000_0000, 0x7FF8_0000_0000_0000,
+             0x7FF0_0000_0000_0001, 0xFFF8_0000_0000_0000, 0x7FEF_FFFF_FFFF_FFFF, 1, 0x41E0_0000_0000_0000,
+             0xC1E0_0000_0000_0000, 0x41EF_FFFF_FFE0_0000, 0x41F0_0000_0000_0000, 0x47EF_FFFF_E000_0000,
+             0x3690_0000_0000_0000, 0x4012_0000_0000_0000]
+SIMD_ADDRS = [0, 1, 5, 17, 100, 250, 65520, 65521, 65528, 65532, 65534, 65535, 65536, 0xFFFF_FFFF, 0xFFFF_FFF0]
+SIMD_SHIFTS = [0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 255, 0x8000_0001, 0xFFFF_FFFF]
+
+
+def simd_lanes_value(rng):
+    """A random 128-bit value (lo, hi), mostly assembled from per-shape edge cases."""
+    mode = rng.randrange(8)
+    if mode == 0:
+        return rng.getrandbits(64), rng.getrandbits(64)
+    w = [8, 16, 32, 64, 32, 64, 8][mode - 1]
+    flt = mode in (5, 6)
+    v = 0
+    for i in range(128 // w):
+        if flt:
+            x = rng.choice(F32_EDGES if w == 32 else F64_EDGES + [rng.getrandbits(64)])
+        else:
+            m = (1 << w) - 1
+            x = rng.choice([0, 1, 2, m, m >> 1, (m >> 1) + 1, (m >> 1) - 1, 0x55 & m, rng.getrandbits(w)])
+        v |= (x & ((1 << w) - 1)) << (i * w)
+    return v & M64, v >> 64
+
+
+V_A = "(i64x2.replace_lane 1 (i64x2.splat (local.get 0)) (local.get 1))"
+V_B = "(i64x2.replace_lane 1 (i64x2.splat (local.get 2)) (local.get 3))"
+V_C = "(i64x2.replace_lane 1 (i64x2.splat (local.get 4)) (local.get 5))"
+SCALAR_OF = {"i32": "(local.get 6)", "i64": "(local.get 0)", "f32": "(f32.reinterpret_i32 (local.get 6))",
+             "f64": "(f64.reinterpret_i64 (local.get 4))"}
+WIDEN = {"i32": "(i64.extend_i32_u {})", "i64": "{}", "f32": "(i64.extend_i32_u (i32.reinterpret_f32 {}))",
+         "f64": "(i64.reinterpret_f64 {})"}
+CANON = {32: "(v128.bitselect (local.get 7) (v128.const i32x4 0x7fc00000 0x7fc00000 0x7fc00000 0x7fc00000) (f32x4.eq (local.get 7) (local.get 7)))",
+         64: "(v128.bitselect (local.get 7) (v128.const i64x2 0x7ff8000000000000 0x7ff8000000000000) (f64x2.eq (local.get 7) (local.get 7)))"}
+NAN_FREE_FLOAT_OPS = {"abs", "neg", "pmin", "pmax", "convert_i32x4_s", "convert_i32x4_u", "convert_low_i32x4_s",
+                      "convert_low_i32x4_u", "eq", "ne", "lt", "gt", "le", "ge"}
+LOAD_W = {"v128.load8_lane": "i64.load8_u", "v128.load16_lane": "i64.load16_u",
+          "v128.load32_lane": "i64.load32_u", "v128.load64_lane": "i64.load"}
+
+
+def simd_float_out(e):
+    """Lane width of a float result that may hold a (non-deterministic) NaN, else None."""
+    name = e["name"]
+    shape, op = name.split(".")
+    if name == "f32x4.demote_f64x2_zero":
+        return 32
+    if name == "f64x2.promote_low_f32x4":
+        return 64
+    if shape in ("f32x4", "f64x2") and e["kind"] in ("un", "bin") and op not in NAN_FREE_FLOAT_OPS:
+        return 32 if shape == "f32x4" else 64
+    return None
+
+
+def simd_exec_func(fname, sub, lane=0, offset=0, shuffle=None, canon=True):
+    """WAT for export `fname`: (i64 alo ahi blo bhi clo chi, i32 s) -> (i64 i64)."""
+    e = SIMD_T[sub]
+    n, k = e["name"], e["kind"]
+    off = f" offset={offset}" if offset else ""
+    r0 = r1 = None
+    pre = ""
+    if k == "load":
+        res = f"({n}{off} (local.get 6))"
+    elif k == "loadlane":
+        res = f"({n}{off} {lane} (local.get 6) {V_A})"
+    elif k == "store":
+        pre = f"({n}{off} (local.get 6) {V_A})"
+        r0 = f"(i64.load{off} (local.get 6))"
+        r1 = f"(i64.load offset={offset + 8} (local.get 6))"
+    elif k == "storelane":
+        st = n.replace("store", "load")
+        pre = f"({n}{off} {lane} (local.get 6) {V_A})"
+        r0 = f"({LOAD_W[st]}{off} (local.get 6))"
+        r1 = "(i64.const 0)"
+    elif k == "const":
+        res = "(v128.const i32x4 0x01234567 0x89abcdef 0xdeadbeef 0x7fc00001)"
+    elif k == "shuffle":
+        res = f"({n} {' '.join(map(str, shuffle))} {V_A} {V_B})"
+    elif k == "splat":
+        res = f"({n} {SCALAR_OF[e['src']]})"
+    elif k == "extract":
+        r0 = WIDEN[e["ty"]].format(f"({n} {lane} {V_A})")
+        r1 = "(i64.const 0)"
+    elif k == "replace":
+        res = f"({n} {lane} {V_A} {SCALAR_OF[e['ty']]})"
+    elif k == "un":
+        res = f"({n} {V_A})"
+    elif k == "bin":
+        res = f"({n} {V_A} {V_B})"
+    elif k == "tern":
+        res = f"({n} {V_A} {V_B} {V_C})"
+    elif k == "test":
+        r0 = f"(i64.extend_i32_u ({n} {V_A}))"
+        r1 = "(i64.const 0)"
+    else:  # shift
+        res = f"({n} {V_A} (local.get 6))"
+    if r0 is None:
+        fw = simd_float_out(e) if canon else None
+        out = CANON[fw] if fw else "(local.get 7)"
+        pre += f"(local.set 7 {res}) (local.set 7 {out})"
+        r0 = "(i64x2.extract_lane 0 (local.get 7))"
+        r1 = "(i64x2.extract_lane 1 (local.get 7))"
+    return (f'  (func (export "{fname}") (param i64 i64 i64 i64 i64 i64 i32) (result i64 i64) (local v128)\n'
+            f"    {pre} {r0} {r1})\n")
+
+
+def simd_exec_module(rng, canon=True):
+    """(wat, [export names])"""
+    funcs, names = [], []
+    for sub, e in sorted(SIMD_T.items()):
+        k = e["kind"]
+        variants = [dict()]
+        if k in ("extract", "replace", "loadlane", "storelane"):
+            variants = [dict(lane=l) for l in range(e["lanes"])]
+        if k in ("load", "store", "loadlane", "storelane"):
+            variants += [dict(v, offset=7) for v in variants[:2]] + [dict(lane=0, offset=65530)]
+        if k == "shuffle":
+            variants = [dict(shuffle=list(range(16))), dict(shuffle=list(range(31, 15, -1))),
+                        dict(shuffle=[0] * 16)] + [dict(shuffle=[rng.randrange(32) for _ in range(16)]) for _ in range(4)]
+        for j, v in enumerate(variants):
+            fname = f"s{sub}_{j}"
+            funcs.append(simd_exec_func(fname, sub, canon=canon, **v))
+            names.append(fname)
+    data = bytes(rng.getrandbits(8) for _ in range(512))
+    tail = bytes(rng.getrandbits(8) for _ in range(32))
+    esc = lambda b: "".join(f"\\{x:02x}" for x in b)
+    wat = ("(module (memory 1)\n"
+           f'  (data (i32.const 0) "{esc(data)}")\n  (data (i32.const 65504) "{esc(tail)}")\n'
+           + "".join(funcs) + ")")
+    return wat, names
+
+
+def simd_exec_args(rng, sub):
+    e = SIMD_T[sub]
+    a, b, c = simd_lanes_value(rng), simd_lanes_value(rng), simd_lanes_value(rng)
+    k = e["kind"]
+    if k in ("load", "store", "loadlane", "storelane"):
+        s = rng.choice(SIMD_ADDRS + [rng.randrange(400)] * 6)
+    elif k == "shift":
+        s = rng.choice(SIMD_SHIFTS + [rng.getrandbits(32)])
+    elif k in ("splat", "replace") and e.get("src", e.get("ty")) == "f32":
+        s = rng.choice(F32_EDGES + [rng.getrandbits(32)])
+    else:
+        s = rng.choice([0, 1, 0x7F, 0x80, 0xFF, 0x7FFF, 0x8000, 0xFFFF, M32, 0x8000_0000, rng.getrandbits(32)])
+    if k in ("splat", "replace") and e.get("src", e.get("ty")) == "f64":
+        c = (rng.choice(F64_EDGES + [rng.getrandbits(64)]), c[1])
+    return [a[0], a[1], b[0], b[1], c[0], c[1], s]
+
+
+def suite_simd_exec(td, args, tally, rng, canon=True):
+    """canon=False: raw NaN payloads, no oracle (wabt's NaN bits are not specified); the
+    interpreter, JIT fallback and AOT-C must still agree bit for bit."""
+    wat, names = simd_exec_module(rng, canon)
+    per = max(4, args.fuzz // 8)
+    calls = []
+    for fname in names:
+        sub = int(fname[1:].split("_")[0])
+        for _ in range(per):
+            calls.append((fname, simd_exec_args(rng, sub)))
+    tag = "simd_exec" if canon else "simd_exec_raw"
+    wasm = wat2wasm(wat, td, tag)
+    types = {nm: (["i64"] * 6 + ["i32"], ["i64", "i64"]) for nm in names}
+    sigs = {nm: (7, 2) for nm in names}
+    with open(wasm, "rb") as f:
+        binary = f.read()
+    oracle = wasm_interp_oracle(wasm, types) if canon else None
+    check_module(tally, "simd", td, tag, binary, sigs, calls, oracle, args,
+                 native=False, aot=not getattr(args, "simd_no_aot", False), interp_only=True)
+
+
+# v128 values through locals, params, results, blocks, branches, calls, select, drop and tee:
+# slot-pair bookkeeping in the bytecode compiler (all functions: (i64 x4, i32) -> (i64 i64)).
+SIMD_FLOW = """(module
+  (type $vv (func (param v128 v128) (result v128)))
+  (table 3 funcref)
+  (elem (i32.const 0) $mix $swap2 $ivf)
+  (global $g (mut i64) (i64.const 7))
+  (func $mk (param i64 i64) (result v128)
+    (i64x2.replace_lane 1 (i64x2.splat (local.get 0)) (local.get 1)))
+  (func $mix (type $vv) (i32x4.add (local.get 0) (i8x16.shuffle 4 5 6 7 0 1 2 3 12 13 14 15 8 9 10 11 (local.get 1) (local.get 1))))
+  (func $swap2 (param v128 v128) (result v128) (i64x2.sub (local.get 1) (local.get 0)))
+  (func $pair (param i32 v128 i64 v128) (result v128 i32 v128)
+    (local.get 3) (i32.add (local.get 0) (i32.wrap_i64 (local.get 2))) (local.get 1))
+  (func $lo (param v128) (result i64) (i64x2.extract_lane 0 (local.get 0)))
+  (func $vs (param v128 i32) (result v128) (i32x4.add (local.get 0) (i32x4.splat (local.get 1))))
+  (func $ivf (param i64 v128 f32) (result f32 v128 i64)
+    (f32.add (local.get 2) (f32.const 1.5)) (i64x2.add (local.get 1) (i64x2.splat (local.get 0))) (local.get 0))
+  (type $ivf_t (func (param i64 v128 f32) (result f32 v128 i64)))
+  (func $out (param v128) (result i64 i64)
+    (i64x2.extract_lane 0 (local.get 0)) (i64x2.extract_lane 1 (local.get 0)))
+  (func (export "locals") (param i64 i64 i64 i64 i32) (result i64 i64)
+    (local $x v128) (local i32) (local $y v128) (local f64) (local $z v128)
+    (local.set $x (call $mk (local.get 0) (local.get 1)))
+    (local.set 6 (i32.const 5))
+    (local.set $y (call $mk (local.get 2) (local.get 3)))
+    (local.set $z (i16x8.mul (local.get $x) (local.tee $y (i8x16.add (local.get $y) (local.get $x)))))
+    (call $out (v128.xor (local.get $z) (i32x4.splat (i32.add (local.get 4) (local.get 6))))))
+  (func (export "blocks") (param i64 i64 i64 i64 i32) (result i64 i64)
+    (local $v v128)
+    (local.set $v (call $mk (local.get 0) (local.get 1)))
+    (call $out
+      (block (result v128)
+        (block (result v128)
+          (br_if 0 (local.get $v) (i32.eqz (local.get 4)))
+          (br_if 1 (i32x4.add (local.get $v) (local.get $v)) (i32.eq (local.get 4) (i32.const 1)))
+          (br_table 0 1 0 (call $mk (local.get 2) (local.get 3)) (i32.and (local.get 4) (i32.const 3))))
+        (i64x2.splat (i64.const 1)) (i64x2.add))))
+  (func (export "ifs") (param i64 i64 i64 i64 i32) (result i64 i64)
+    (call $out
+      (if (result v128) (i32.and (local.get 4) (i32.const 1))
+        (then (call $mk (local.get 0) (local.get 1)))
+        (else (if (result v128) (i32.and (local.get 4) (i32.const 2))
+          (then (call $mk (local.get 2) (local.get 3)))
+          (else (v128.const i32x4 1 2 3 4)))))))
+  (func (export "params_block") (param i64 i64 i64 i64 i32) (result i64 i64)
+    (call $out
+      (call $mk (local.get 0) (local.get 1))
+      (call $mk (local.get 2) (local.get 3))
+      (block (param v128 v128) (result v128) (i16x8.sub))))
+  (func (export "loop") (param i64 i64 i64 i64 i32) (result i64 i64)
+    (local $acc v128) (local $i i32)
+    (local.set $acc (call $mk (local.get 0) (local.get 1)))
+    (loop $l
+      (local.set $acc (i32x4.add (i8x16.swizzle (local.get $acc) (call $mk (local.get 2) (local.get 3))) (local.get $acc)))
+      (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.and (local.get 4) (i32.const 15)))))
+    (call $out (local.get $acc)))
+  (func (export "loop_param") (param i64 i64 i64 i64 i32) (result i64 i64)
+    (call $out
+      (call $mk (local.get 0) (local.get 1))
+      (loop $l (param v128) (result v128)
+        (i64x2.add (call $mk (local.get 2) (local.get 3)))
+        (local.set 4 (i32.sub (local.get 4) (i32.const 1)))
+        (br_if $l (i32.gt_s (i32.and (local.get 4) (i32.const 7)) (i32.const 0))))))
+  (func (export "select") (param i64 i64 i64 i64 i32) (result i64 i64)
+    (call $out (select (result v128) (call $mk (local.get 0) (local.get 1)) (call $mk (local.get 2) (local.get 3)) (local.get 4))))
+  (func (export "select_untyped") (param i64 i64 i64 i64 i32) (result i64 i64)
+    (call $out (select (call $mk (local.get 0) (local.get 1)) (call $mk (local.get 2) (local.get 3)) (local.get 4))))
+  (func (export "drop") (param i64 i64 i64 i64 i32) (result i64 i64)
+    (local.get 0)
+    (drop (call $mk (local.get 2) (local.get 3)))
+    (local.get 1)
+    (drop (i32.const 9))
+    (drop (call $mk (local.get 1) (local.get 0))))
+  (func (export "calls") (param i64 i64 i64 i64 i32) (result i64 i64)
+    (local $a v128) (local $b v128) (local $k i32)
+    (local.set $a (call $mk (local.get 0) (local.get 1)))
+    (local.set $b (call $mk (local.get 2) (local.get 3)))
+    (call $pair (local.get 4) (local.get $a) (local.get 0) (local.get $b))
+    (local.set $a) (local.set $k) (local.set $b)
+    (call $out (call_indirect (type $vv) (local.get $a) (local.get $b) (i32.and (local.get $k) (i32.const 1)))))
+  (func (export "mixed_stack") (param i64 i64 i64 i64 i32) (result i64 i64)
+    ;; scalars below and above v128 values; v128 values used out of order
+    (i64.extend_i32_u (local.get 4))
+    (call $mk (local.get 0) (local.get 1))
+    (local.get 2)
+    (call $mk (local.get 3) (local.get 0))
+    (call $lo)
+    (i64.add)
+    (global.set $g)
+    (call $lo)
+    (i64.mul (global.get $g)))
+  (func (export "scalar_after_v128") (param i64 i64 i64 i64 i32) (result i64 i64)
+    (local $f f32) (local $v v128) (local $k i64)
+    (local.set $v (call $vs (call $mk (local.get 0) (local.get 1)) (local.get 4)))
+    (call_indirect (type $ivf_t) (local.get 2) (local.get $v) (f32.reinterpret_i32 (local.get 4)) (i32.const 2))
+    (local.set $k) (local.set $v) (local.set $f)
+    (call $ivf (local.get $k) (local.get $v) (local.get $f))
+    (local.set $k) (local.set $v) (local.set $f)
+    (i64.xor (i64.extend_i32_u (i32.reinterpret_f32 (call $c32s (local.get $f)))) (i64x2.extract_lane 0 (local.get $v)))
+    (i64.add (local.get $k) (i64x2.extract_lane 1 (local.get $v))))
+  (func $c32s (param f32) (result f32)
+    (select (f32.const nan) (local.get 0) (f32.ne (local.get 0) (local.get 0))))
+  (func (export "dead_marks") (param i64 i64 i64 i64 i32) (result i64 i64)
+    ;; a scalar right below each block; dead code inside pushes v128 values (const, local,
+    ;; call results) and must not change the widths seen by drop / untyped select after it
+    (local $v v128)
+    (local.set $v (call $mk (local.get 2) (local.get 3)))
+    (local.get 0)
+    (block (br 0) (v128.const i64x2 1 2) (local.get $v) (call $mk (local.get 0) (local.get 1)) (unreachable))
+    (local.get 1)
+    (block (result i64) (i64.const 5) (br 0) (drop (local.get $v)) (local.get $v) (call $vs (local.get $v) (i32.const 1)) (drop) (drop))
+    (drop)
+    (call $mk (local.get 2) (local.get 0))
+    (block (unreachable) (v128.const i64x2 3 4) (v128.const i64x2 5 6) (drop) (drop))
+    (call $mk (local.get 1) (local.get 3))
+    (if (i32.and (local.get 4) (i32.const 1)) (then (return (call $out (local.get $v)))) (else (nop)))
+    (select (local.get 4))
+    (local.set $v)
+    (i64x2.extract_lane 1 (local.get $v))
+    (if (result v128) (i32.eqz (local.get 4)) (then (br 0 (local.get $v)) (local.get $v)) (else (local.get $v)))
+    (drop)
+    (i64.add))
+  (func (export "v128_export") (param v128 i32) (result v128 i32)
+    (i8x16.add (local.get 0) (i8x16.splat (local.get 1))) (i32.add (local.get 1) (i32.const 1)))
+  (func (export "mem") (param i64 i64 i64 i64 i32) (result i64 i64)
+    (v128.store offset=3 (i32.and (local.get 4) (i32.const 255)) (call $mk (local.get 0) (local.get 1)))
+    (v128.store8_lane 7 (i32.const 300) (call $mk (local.get 2) (local.get 3)))
+    (call $out (i64x2.add (v128.load offset=1 (i32.and (local.get 4) (i32.const 255)))
+                          (v128.load64_zero (i32.const 296)))))
+  (memory 1))"""
+
+
+def suite_simd_flow(td, args, tally, rng):
+    names = ["locals", "blocks", "ifs", "params_block", "loop", "loop_param", "select", "select_untyped",
+             "drop", "calls", "mixed_stack", "mem", "scalar_after_v128", "dead_marks"]
+    calls = []
+    for nm in names:
+        for k in range(max(8, args.fuzz // 4)):
+            a = simd_lanes_value(rng) + simd_lanes_value(rng)
+            calls.append((nm, list(a) + [k if k < 6 else rng.getrandbits(32)]))
+    wasm = wat2wasm(SIMD_FLOW, td, "simd_flow")
+    types = {nm: (["i64"] * 4 + ["i32"], ["i64", "i64"]) for nm in names}
+    sigs = {nm: (5, 2) for nm in names}
+    with open(wasm, "rb") as f:
+        binary = f.read()
+    check_module(tally, "simd", td, "simd_flow", binary, sigs, calls, wasm_interp_oracle(wasm, types), args,
+                 native=False, aot=not getattr(args, "simd_no_aot", False), interp_only=True)
+    # A v128 export takes and returns (lo, hi) slot pairs on the host side (no oracle: the
+    # harness passes scalars only to wasm-interp).
+    calls = [("v128_export", [rng.getrandbits(64), rng.getrandbits(64), rng.getrandbits(32)]) for _ in range(8)]
+    check_module(tally, "simd", td, "simd_flow_export", binary, {"v128_export": (3, 3)}, calls, None, args,
+                 native=False, aot=not getattr(args, "simd_no_aot", False), interp_only=True)
+
+
+SIMD_FUZZ_HELPERS = """  (func $mk (param i64 i64) (result v128) (i64x2.replace_lane 1 (i64x2.splat (local.get 0)) (local.get 1)))
+  (func $c32 (param v128) (result v128)
+    (v128.bitselect (local.get 0) (v128.const i32x4 0x7fc00000 0x7fc00000 0x7fc00000 0x7fc00000) (f32x4.eq (local.get 0) (local.get 0))))
+  (func $c64 (param v128) (result v128)
+    (v128.bitselect (local.get 0) (v128.const i64x2 0x7ff8000000000000 0x7ff8000000000000) (f64x2.eq (local.get 0) (local.get 0))))
+"""
+
+
+def gen_simd_fuzz(rng, fid):
+    """A random v128 expression program (params i64 x4, i32; locals v128 x3, i32) -> (i64 i64)."""
+    lanewise = [s for s, e in SIMD_T.items() if e["kind"] in ("un", "bin", "tern", "shift")]
+    shapes = {"i8x16": (16, "i32"), "i16x8": (8, "i32"), "i32x4": (4, "i32"), "i64x2": (2, "i64"),
+              "f32x4": (4, "f32"), "f64x2": (2, "f64")}
+
+    def scalar(ty, depth):
+        if ty == "i32":
+            return rng.choice(["(local.get 4)", f"(i32.const {rng.getrandbits(32)})",
+                               f"(i32x4.extract_lane {rng.randrange(4)} {v128(depth + 1)})",
+                               f"(i8x16.extract_lane_s {rng.randrange(16)} {v128(depth + 1)})",
+                               f"(i8x16.bitmask {v128(depth + 1)})", f"(i16x8.all_true {v128(depth + 1)})"])
+        if ty == "i64":
+            return rng.choice(["(local.get 0)", "(local.get 3)", f"(i64x2.extract_lane 1 {v128(depth + 1)})"])
+        if ty == "f32":
+            return f"(f32.reinterpret_i32 {scalar('i32', depth)})"
+        return f"(f64.reinterpret_i64 {scalar('i64', depth)})"
+
+    def wrap(sub, expr):
+        fw = simd_float_out(SIMD_T[sub])
+        return f"(call $c{fw} {expr})" if fw else expr
+
+    def v128(depth):
+        if depth >= 4 or rng.random() < 0.15:
+            return rng.choice(["(call $mk (local.get 0) (local.get 1))", "(call $mk (local.get 2) (local.get 3))",
+                               "(local.get 5)", "(local.get 6)", "(local.get 7)",
+                               f"(v128.const i64x2 {rng.getrandbits(64)} {rng.getrandbits(64)})"])
+        r = rng.random()
+        if r < 0.55:
+            sub = rng.choice(lanewise)
+            e = SIMD_T[sub]
+            k = e["kind"]
+            n = e["name"]
+            if k == "un":
+                return wrap(sub, f"({n} {v128(depth + 1)})")
+            if k == "bin":
+                return wrap(sub, f"({n} {v128(depth + 1)} {v128(depth + 1)})")
+            if k == "tern":
+                return f"({n} {v128(depth + 1)} {v128(depth + 1)} {v128(depth + 1)})"
+            return f"({n} {v128(depth + 1)} {scalar('i32', depth + 1)})"
+        if r < 0.62:
+            sh = rng.choice(list(shapes))
+            lanes, ty = shapes[sh]
+            return f"({sh}.replace_lane {rng.randrange(lanes)} {v128(depth + 1)} {scalar(ty, depth + 1)})"
+        if r < 0.68:
+            sh = rng.choice(list(shapes))
+            return f"({sh}.splat {scalar(shapes[sh][1], depth + 1)})"
+        if r < 0.73:
+            idx = " ".join(str(rng.randrange(32)) for _ in range(16))
+            return f"(i8x16.shuffle {idx} {v128(depth + 1)} {v128(depth + 1)})"
+        if r < 0.80:
+            return f"(local.tee {rng.choice([5, 6, 7])} {v128(depth + 1)})"
+        if r < 0.86:
+            return (f"(if (result v128) {scalar('i32', depth + 1)} (then {v128(depth + 1)}) "
+                    f"(else {v128(depth + 1)}))")
+        if r < 0.91:
+            return f"(block (result v128) {v128(depth + 1)} (br_if 0 (local.get 4)) (drop) {v128(depth + 1)})"
+        if r < 0.96:
+            return f"(select {v128(depth + 1)} {v128(depth + 1)} {scalar('i32', depth + 1)})"
+        return f"(v128.load offset={rng.randrange(64)} (i32.and (local.get 4) (i32.const 255)))"
+
+    body = (f"(local.set 5 {v128(1)}) (local.set 6 {v128(1)}) (local.set 7 {v128(0)})"
+            f" (i64x2.extract_lane 0 (local.get 7)) (i64x2.extract_lane 1 (local.get 7))")
+    return (f'  (func (export "f{fid}") (param i64 i64 i64 i64 i32) (result i64 i64)'
+            f" (local v128 v128 v128)\n    {body})\n")
+
+
+def suite_simd_fuzz(td, args, tally, rng):
+    nf = max(1, args.fuzz)
+    data = bytes(rng.getrandbits(8) for _ in range(320))
+    wat = ("(module (memory 1)\n  (data (i32.const 0) \"" + "".join(f"\\{x:02x}" for x in data) + "\")\n"
+           + SIMD_FUZZ_HELPERS + "".join(gen_simd_fuzz(rng, k) for k in range(nf)) + ")")
+    calls = []
+    for k in range(nf):
+        for _ in range(3):
+            a = simd_lanes_value(rng) + simd_lanes_value(rng)
+            calls.append((f"f{k}", list(a) + [rng.choice([0, 1, 2, 7, 0x80, M32, rng.getrandbits(32)])]))
+    wasm = wat2wasm(wat, td, "simd_fuzz")
+    names = [f"f{k}" for k in range(nf)]
+    types = {nm: (["i64"] * 4 + ["i32"], ["i64", "i64"]) for nm in names}
+    sigs = {nm: (5, 2) for nm in names}
+    with open(wasm, "rb") as f:
+        binary = f.read()
+    check_module(tally, "simd", td, "simd_fuzz", binary, sigs, calls, wasm_interp_oracle(wasm, types), args,
+                 native=False, aot=not getattr(args, "simd_no_aot", False), interp_only=True)
+
+
+def suite_simd(td, args, tally, rng):
+    suite_simd_validate(td, tally)
+    suite_simd_exec(td, args, tally, rng)
+    suite_simd_exec(td, args, tally, rng, canon=False)
+    suite_simd_flow(td, args, tally, rng)
+    suite_simd_fuzz(td, args, tally, rng)
+
+
+# ---------------------------------------------------------------------------------------------
+
+SUITES = {"wide": suite_wide, "pages": suite_pages, "hints": suite_hints, "simd": suite_simd}
 
 
 def main():
