@@ -10,6 +10,8 @@ with edge operands:
   rmw      read-modify-write integer ALU on linear memory (add/sub/and/or/xor, register and
            immediate operands, i32 and i64, every width) including out-of-bounds traps
   fpmem    scalar FP arithmetic with a linear-memory operand (add/sub/mul/div, f32 and f64)
+  looppromo  loops reading many frame-homed i32 locals (bottom/top-tested, nested with an outer
+           rewrite, br_table exits, div/rem and shifts, memory addressing, a loop with a call)
 
 Exit status 0 only when there are 0 disagreements.
 """
@@ -173,6 +175,115 @@ def suite_fpmem(td, jit_test, tally):
 # compares bit-exactly against the canonicalizing interpreter. ARM64 runs with FPCR.DN and matches.
 # The shared vector suite seeds its data with NaN payloads (sNaN 0x7fa12345 and 0xfff0123412341234),
 # so this driver substitutes the finite 5.0 for those seeds only; every other operand is unchanged.
+# Loop-scoped promotion of read-only frame locals (xPlanLoopPromotions): 18 i32 locals keep most of
+# them in frame slots; loops read many of them without writing them. Shapes: bottom-tested,
+# top-tested (block/br_if exit), nested with an outer loop rewriting a local between inner runs,
+# br_table exits, div/rem and variable shifts, memory addressing through promoted pointers, and a
+# loop with a call (not promoted). Every function returns a hash of all locals and memory.
+# Firing check: the lp_* loops of jit_test_x86_64 read promoted locals from rdx/rcx/r8 instead of
+# [rsp+slot] (see the disassembly of a code dump).
+def _looppromo_module():
+    n = 18
+    decl = "(local " + " ".join(["i32"] * n) + ")"
+    init = "".join(f"local.get 0 i32.const {0x9E3779B1 * (k + 1) & 0xFFFFFFFF} i32.mul local.get 1 i32.xor "
+                   f"i32.const {k * 7 + 3} i32.rotl local.set {k + 3} " for k in range(n))
+
+    def L(k):
+        return k + 3  # local index of the k-th body local
+
+    def mix(ks):
+        return "".join(f"local.get {L(k)} i32.xor i32.const {k % 31 + 1} i32.rotl " for k in ks)
+
+    # A depth-7 expression before and after the loop keeps the whole-function locals out of the
+    # canonical operand registers, which the shallow loops leave idle for promotion.
+    deep = ("".join(f"local.get {L(k)} " for k in range(7)) + "i32.add " * 6 + "local.get 2 i32.xor local.set 2 ")
+    init = init + deep
+    h = deep + "local.get 2 " + "".join(f"local.get {L(k)} i32.add i32.const 5 i32.rotl " for k in range(n))
+    hash_all = h + "i32.const 0 i32.load i32.xor i32.const 64 i32.load i32.xor"
+    bodies = {
+        "bottom": f"""
+    loop
+      local.get 2 {mix(range(0, 14))} local.set 2
+      local.get {L(0)} i32.const 1 i32.add local.set {L(0)}
+      local.get {L(0)} local.get {L(15)} i32.const 15 i32.and local.get {L(16)} i32.const 3 i32.and i32.add
+      local.get 0 i32.const 7 i32.and i32.add i32.lt_u br_if 0
+    end""",
+        "top": f"""
+    block
+      loop
+        local.get {L(1)} local.get {L(17)} i32.const 31 i32.and i32.ge_u br_if 1
+        local.get 2 {mix([2, 3, 4, 5, 6, 7, 8, 9, 10, 11])} local.get {L(12)} i32.const 31 i32.and i32.shl
+        local.get {L(13)} i32.const 31 i32.and i32.shr_u local.set 2
+        local.get {L(1)} i32.const 1 i32.add local.set {L(1)}
+        br 0
+      end
+    end""",
+        "nested": f"""
+    loop
+      i32.const 0 local.set {L(1)}
+      loop
+        local.get 2 {mix([3, 4, 5, 6, 7, 8, 9])} local.get {L(10)} i32.const 1 i32.or i32.div_u
+        local.get {L(11)} i32.const 3 i32.or i32.rem_u local.get 2 i32.add local.set 2
+        local.get {L(1)} i32.const 1 i32.add local.tee {L(1)}
+        local.get {L(12)} i32.const 7 i32.and i32.const 2 i32.add i32.lt_u br_if 0
+      end
+      local.get {L(5)} local.get 2 i32.add local.set {L(5)}
+      local.get {L(0)} i32.const 1 i32.add local.tee {L(0)}
+      local.get 0 i32.const 3 i32.and i32.const 2 i32.add i32.lt_u br_if 0
+    end""",
+        "brtable": f"""
+    block block block
+      loop
+        local.get 2 {mix([4, 5, 6, 7, 8, 9, 10, 11])} local.set 2
+        local.get {L(0)} i32.const 1 i32.add local.tee {L(0)}
+        local.get {L(14)} i32.const 7 i32.and i32.const 9 i32.add i32.rem_u
+        br_table 0 0 0 0 0 0 1 2 0 3
+      end
+    end local.get 2 i32.const 1 i32.add local.set 2
+    end local.get 2 i32.const 2 i32.add local.set 2
+    end""",
+        "mem": f"""
+    local.get {L(6)} i32.const 0xFFF0 i32.and local.set {L(6)}
+    local.get {L(7)} i32.const 0xFFF0 i32.and local.set {L(7)}
+    loop
+      local.get {L(6)} local.get {L(1)} i32.const 15 i32.and i32.add
+      local.get {L(6)} i32.load8_u local.get {L(7)} i32.load16_u offset=2 i32.add {mix([2, 3, 4, 5])} i32.store8 offset=1
+      local.get {L(7)} local.get {L(7)} i32.load offset=4 local.get {L(8)} i32.add local.get {L(9)} i32.xor i32.store offset=4
+      local.get 2 local.get {L(6)} i32.load offset=1 i32.add local.set 2
+      local.get {L(1)} i32.const 1 i32.add local.tee {L(1)}
+      local.get 0 i32.const 15 i32.and i32.const 1 i32.add i32.lt_u br_if 0
+    end""",
+        "call": f"""
+    loop
+      local.get 2 {mix([2, 3, 4, 5, 6])} call $helper local.set 2
+      local.get {L(1)} i32.const 1 i32.add local.tee {L(1)}
+      local.get 0 i32.const 7 i32.and i32.const 1 i32.add i32.lt_u br_if 0
+    end""",
+    }
+    funcs = ["\n  (func $helper (param i32) (result i32) local.get 0 i32.const 0x01000193 i32.mul i32.const 13 i32.rotl)"]
+    for name, body in bodies.items():
+        funcs.append(f"""
+  (func (export "lp_{name}") (param i32 i32 i32) (result i32)
+    {decl}
+    {init}
+    i32.const 0 local.set {L(0)} i32.const 0 local.set {L(1)}
+    {body}
+    {hash_all})""")
+    calls = []
+    for name in bodies:
+        for a in I32_EDGES:
+            for b in I32_EDGES[::4]:
+                calls.append((f"lp_{name}", [a, b, a ^ b], "ok"))
+    return "(module (memory 1)" + "".join(funcs) + ")", calls
+
+
+def suite_looppromo(td, jit_test, tally):
+    wat, calls = _looppromo_module()
+    p = base.wat2wasm(wat, td, "x86_looppromo")
+    for k in range(0, len(calls), 400):
+        tally.add("x86_looppromo", base.run_batch(jit_test, p, calls[k:k + 400], require_native=True))
+
+
 def _wat_bytes(b):
     return "".join(f"\\{x:02x}" for x in b)
 
@@ -229,7 +340,8 @@ def main():
                   ("fuzz", lambda: base.suite_fuzz(td, args.jit_test, tally, args.fuzz, args.seed)),
                   ("x86_minmax", lambda: suite_minmax(td, args.jit_test, tally)),
                   ("x86_rmw", lambda: suite_rmw(td, args.jit_test, tally)),
-                  ("x86_fpmem", lambda: suite_fpmem(td, args.jit_test, tally))]
+                  ("x86_fpmem", lambda: suite_fpmem(td, args.jit_test, tally)),
+                  ("x86_looppromo", lambda: suite_looppromo(td, args.jit_test, tally))]
         for name, run in suites:
             if args.only and name not in args.only.split(","):
                 continue
