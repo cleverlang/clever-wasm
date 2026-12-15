@@ -11,6 +11,10 @@ package clever_wasm
 //   4. ARX lane equivalence: VPROLD/VPROLQ/VPRORD, VPSLLD/VPSRLD/VPSRAD (SDM count semantics,
 //      counts >= width saturate) on the emitted imm8 equal Wasm rotl/rotr/shl/shr_u/shr_s for
 //      every count; a packed two-lane add/xor/rotate never leaks across lanes.
+//   5. 64-bit alias and bounds guards of the AVX2/AVX-512 stream loops (xTryEmitAvx2Loop), as
+//      the emitted instruction sequences compute them on host addresses below 2^62: the
+//      accumulator/scalar overlap test is exact, the stream-to-stream and invariant-to-store
+//      tests reject every overlapping range, and the 32-bit-ea bounds test cannot wrap.
 
 // ==== Hardware decode model (Intel SDM Vol. 2 2.7, AMD APM Vol. 4) ===========================
 
@@ -187,5 +191,55 @@ law xav_arx_lanes_separable(a: U64, b: U64, c: U64):
     val rhi = xavProld((x >> 32u64).truncU32(), k)
     val ref = c.truncU32()
     rlo == i32Rotl((alo +% blo) ^ blo, ref) && rhi == i32Rotl((ahi +% bhi) ^ bhi, ref)
+  }
+  proof by bv
+
+// ==== 5. 64-bit alias and bounds guards =========================================================
+
+inline fun xavHost(x: U64): U64 = x & 0x3FFF_FFFF_FFFF_FFFFu64
+
+// S0 = acc + w (slot end); push; S0 = other; pop S1; sub S0, S1; add S0, span; cmp S0, span; jb.
+law xav_acc_scalar_overlap_exact(other0: U64, acc0: U64, w0: U64):
+  {
+    val w = 1u64 +% (w0 & 63u64)
+    val o = xavHost(other0)
+    val a = xavHost(acc0)
+    (((o -% (a +% w)) +% xavOverlapSpan(w)) < xavOverlapSpan(w)) == (o < a +% w && a < o +% w)
+  }
+  proof by bv
+
+// mov S1, ps; sub S1, p0; je ok; cmp S1, rem; jb slow; mov S1, p0; sub S1, ps; cmp S1, rem; jb slow.
+law xav_stream_alias_guard_sound(ps0: U64, p00: U64, rem0: U64):
+  {
+    val ps = xavHost(ps0)
+    val p0 = xavHost(p00)
+    val rem = xavHost(rem0)
+    val slow = ps != p0 && ((ps -% p0) < rem || (p0 -% ps) < rem)
+    slow || ps == p0 || ps +% rem <= p0 || p0 +% rem <= ps
+  }
+  proof by bv
+
+// S0 = scalar end; cmp S0, dst; jbe ok; sub S0, w; lea S1, [dst + rem]; cmp S0, S1; jb slow.
+law xav_invariant_store_disjoint_exact(sc0: U64, dst0: U64, rem0: U64, w0: U64):
+  {
+    val w = 1u64 +% (w0 & 63u64)
+    val sc = xavHost(sc0)
+    val dst = xavHost(dst0)
+    val rem = xavHost(rem0)
+    val slow = !((sc +% w) <= dst) && sc < dst +% rem
+    slow == (sc < dst +% rem && dst < sc +% w)
+  }
+  proof by bv
+
+// S0 = zext(ea32) + off32 + w; S1 = memlim + 8 (memory size); cmp S0, S1; ja slow. A pass
+// puts every accessed byte below the memory size: the 64-bit sum of 32-bit parts cannot wrap.
+law xav_bounds_guard_no_wrap(ea0: U64, off0: U64, w0: U64, size0: U64, k0: U64):
+  {
+    val ea = ea0 & 0xFFFF_FFFFu64
+    val off = off0 & 0xFFFF_FFFFu64
+    val w = 1u64 +% (w0 & 63u64)
+    val size = size0 & 0xFF_FFFF_FFFFu64
+    val k = k0 & 63u64
+    (ea +% off +% w) > size || k >= w || ea +% off +% k < size
   }
   proof by bv
