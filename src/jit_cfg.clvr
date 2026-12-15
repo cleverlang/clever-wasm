@@ -28,6 +28,9 @@ private inline fun jcIsBinary(op: U64): Bool =
 // Forward targets become labels; backward targets (loop headers) must already be reached at
 // exactly the same height, and mark the loop range [ti, i] for the local-use weights.
 // Per-instruction analysis word: height in bits 0..15, REACHED bit 16, JOIN bit 17. REACHED plus MULTI_PRED encode 0, 1 or 2+ incoming edges.
+// Hint for ARM64 layout, recorded before reusing the latch workspace.
+const JI_ALIGN_LOOP: U64 = 0x20_0000u64
+
 inline fun jitInfoPack(join: Bool, h: U64): U64 = (if (join) { JI_JOIN } else { 0u64 }) | JI_REACHED | h
 inline fun jitInfoHeight(inf: U64): U64 = inf & JI_HMASK
 
@@ -262,12 +265,13 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
     st.globalW[g] = 0u32
   }
   for (k in 0u64 until 4u64) { st.globalWritten[k] = 0u64 }
+  var anyRealCall = 0u64
   var calls = 0u64
   var loopEnd = 0u64
   var forward = 0u64
   var loopStart = 0u64
   st.inlineDepth = 0u64
-  var inlineBudget = 360u64
+  var inlineBudget = 480u64
   st.hasTailCall = if (st.nCanon == JIT_NCANON && st.hasCalls != 0u64) { jScanSelfTailCall(work, vmBuf, st) } else { 0u64 }
   // A prefix maximum gives the outermost latch covering each instruction.
   // Reuse each consumed header word for the join prefix.
@@ -313,8 +317,23 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
         }
       }
       if (real) {
-        calls = calls +% 1u64
-        st.callW = st.callW +% weight
+        anyRealCall = anyRealCall +% 1u64
+        // Only ARM64 consumes this flag. A returning helper inside an
+        // inline expansion is a real call, but never a diverging site.
+        var cold = false
+        if (st.nCanon == JIT_NCANON && (op == 0x10u64 || op == 0x11u64) &&
+            (jwRead(work, JW_INFO +% i) & JI_INLINE) == 0u64) {
+          for (k in i +% 1u64 until len) {
+            if ((jwRead(work, JW_INFO +% k) & JI_JOIN) != 0u64) { break }
+            val next = jInsnW0(vmBuf, cs +% k) & 255u64
+            if (next != 0x1Au64) { cold = next == 0u64; break }
+          }
+        }
+        if (cold) { jwWrite(work, JW_INFO +% i, inf | JI_COLD_CALL) }
+        else {
+          calls = calls +% 1u64
+          st.callW = st.callW +% (if (op == 0x40u64) { 1u64 } else { weight })
+        }
         for (k in 0u64 until 4u64) { st.globalWritten[k] = 0xFFFF_FFFF_FFFF_FFFFu64 }
       } else if (op == 0x23u64 && w1 < 256u64) {
         val g = w1 & 255u64
@@ -368,6 +387,9 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
         }
       }
     }
+    if (st.nCanon == JIT_NCANON && latch >= i +% 12u64 && latch < i +% 160u64) {
+      jwWrite(work, JW_INFO +% i, jwRead(work, JW_INFO +% i) | JI_ALIGN_LOOP)
+    }
     jwWrite(work, JW_PATCH +% i, joins)
     jwWrite(work, JW_PATCH +% JIT_MAX_FN_INSNS +% i, st.callW)
     jwWrite(work, JW_LABEL +% i, calls)
@@ -396,7 +418,9 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
       val el = st.localLast[xi].toU64()
       val before = if (ef == 0u64) { 0u64 } else { jwRead(work, JW_LABEL +% ef -% 1u64) }
       val span = jwRead(work, JW_LABEL +% el) -% before
-      st.localCalls[xi] = span.truncU32()
+      val prefix = JW_PATCH +% JIT_MAX_FN_INSNS
+      val beforeW = if (ef == 0u64) { 0u64 } else { jwRead(work, prefix +% ef -% 1u64) }
+      st.localCalls[xi] = (jwRead(work, prefix +% el) -% beforeW).truncU32()
       st.localCallSafe[xi] = if (span == 0u64) { 1u8 } else { 0u8 }
     }
   }
@@ -415,7 +439,7 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
   }
   st.maxH = maxH
   st.maxDepth = maxH -% nLocals
-  st.leaf = if (calls == 0u64) { 1u64 } else { 0u64 }
+  st.leaf = if (anyRealCall == 0u64) { 1u64 } else { 0u64 }
   true
 }
 

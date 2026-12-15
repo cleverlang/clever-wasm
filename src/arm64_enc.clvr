@@ -16,7 +16,7 @@ package clever_wasm
 //   x4..x14  caller-saved local homes, invariant values and inline temporaries
 //   x15,x16,x17  scratch (x29/x30 keep their AAPCS64 frame-record roles)
 //   x18      never touched (Apple platform register)
-//   x19..x26 and (in leaves) x29 callee-saved local homes and spill registers
+//   x19..x26 and x29 callee-saved homes (x26 reserved when global zero is pinned)
 //   x27 MEMBASE linear memory base
 //   x28 CTX    host context (`CwJitCtx`)
 //   v0..v7     FP operands and temporaries, canonicalized at control-flow joins
@@ -29,6 +29,7 @@ package clever_wasm
 
 const JR_CTX: U64 = 28u64
 const JR_MEMBASE: U64 = 27u64
+const JR_GLOB0: U64 = 26u64
 const JR_MEMLIM: U64 = 26u64
 const JR_VFP: U64 = 25u64
 const JR_DEPTH: U64 = 24u64
@@ -88,6 +89,7 @@ const JW_WORDS: U64 = 1114112u64        // minimum work.len
 
 const JI_HMASK: U64 = 0xFFFFu64
 const JI_REACHED: U64 = 0x1_0000u64
+const JI_COLD_CALL: U64 = 0x10_0000u64
 const JI_INLINE: U64 = 0x8_0000u64
 const JI_MULTI_PRED: U64 = 0x4_0000u64
 const JI_JOIN: U64 = 0x2_0000u64
@@ -102,7 +104,8 @@ const JP_DONE: U64 = 4u64
 
 // Virtual operand-stack entry kinds
 // Deferred arithmetic captures only register-resident local homes. The low
-// five bits name Rn, the next six Rm or a rotation, bit 11 is the width.
+// five bits name Rn, the next six Rm or a shift amount, bit 11 is the width,
+// and bits 12..13 encode LSL, LSR, ASR or ROR.
 const K_GLOBAL: U8 = 7u8  // invariant global register vv[p]
 const K_MUL: U8 = 5u8
 const K_ROT: U8 = 6u8
@@ -135,6 +138,10 @@ const JC_LE: U64 = 13u64
 // ---------------------------------------------------------------------------------------------
 
 const JO_ADD_R: U64 = 0x0B00_0000u64
+const JO_ADC: U64 = 0x1A00_0000u64
+const JO_ADCS: U64 = 0x3A00_0000u64
+const JO_SBC: U64 = 0x5A00_0000u64
+const JO_SBCS: U64 = 0x7A00_0000u64
 const JO_ADDS_R: U64 = 0x2B00_0000u64
 const JO_SUB_R: U64 = 0x4B00_0000u64
 const JO_SUBS_R: U64 = 0x6B00_0000u64
@@ -285,6 +292,9 @@ inline fun jitEncBitfield(base: U64, is64: Bool, d: U64, n: U64, immr: U64, imms
 inline fun jitEncExtr(is64: Bool, d: U64, n: U64, m: U64, lsb: U64): U64 =
   JO_EXTR | jitSf(is64) | (if (is64) { 0x40_0000u64 } else { 0u64 }) |
     ((m & 31u64) << 16u64) | ((lsb & 63u64) << 10u64) | ((n & 31u64) << 5u64) | (d & 31u64)
+
+inline fun jitEncAdc(base: U64, is64: Bool, d: U64, n: U64, m: U64): U64 =
+  base | jitSf(is64) | ((m & 31u64) << 16u64) | ((n & 31u64) << 5u64) | (d & 31u64)
 
 // CSEL/CSINC
 inline fun jitEncCsel(base: U64, is64: Bool, d: U64, n: U64, m: U64, cond: U64): U64 =
@@ -448,3 +458,27 @@ inline fun jitSlowAddImm(width: U64): U64 = (8u64 -% width) & 7u64
 
 // `cmp sel, N; csel idx, sel, N, lo`: the jump-table index is always <= N (the default entry).
 inline fun jitBrTableIndex(sel: U32, n: U32): U32 = if (sel < n) { sel } else { n }
+
+// Structure loads/stores use consecutive registers and post-increment
+// by two full vectors. Lane loads use x16 as a byte stride.
+inline fun jitStruct2(load: Bool, wide: Bool, t: U64, n: U64): U64 =
+  jitEncVec2((if (load) { 0x4CDF_8800u64 } else { 0x4C9F_8800u64 }) |
+             (if (wide) { 1024u64 } else { 0u64 }), t, n)
+
+inline fun jitLd2Lane(wide: Bool, t: U64, n: U64, lane: U64): U64 =
+  jitEncVec2(0x0DF0_8000u64 | (if (wide) { 1024u64 | ((lane & 1u64) << 30u64) }
+             else { ((lane & 2u64) << 29u64) | ((lane & 1u64) << 12u64) }), t, n)
+
+inline fun jitVecSign(neg: Bool, wide: Bool): U64 =
+  (if (neg) { 0x6EA0_F800u64 } else { 0x4EA0_F800u64 }) | (if (wide) { 0x0040_0000u64 } else { 0u64 })
+
+inline fun jitVecShift(op: U64, amount: U64): U64 {
+  val sh = amount & 31u64
+  if (op == 0x74u64 || sh == 0u64) { 0x4F20_5400u64 | (sh << 16u64) }
+  else { (if (op == 0x75u64) { 0x4F00_0400u64 } else { 0x6F00_0400u64 }) | ((64u64 -% sh) << 16u64) }
+}
+
+// INS Vd.S[lane], Vn.S[0] or the double precision form.
+inline fun jitInsertScalar(wide: Bool, d: U64, n: U64, lane: U64): U64 =
+  if (wide) { jitEncVec2(0x6E08_0400u64 | ((lane & 1u64) << 20u64), d, n) }
+  else { jitEncVecLane(0x6E04_0400u64, d, n, lane) }
