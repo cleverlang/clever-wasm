@@ -1,0 +1,191 @@
+package clever_wasm
+
+// Machine-checked laws (`proof by bv`) for the AVX-512 four-lane DAG SLP vectorizer in
+// src/x86_64_avx2.clvr. Every law is stated over the shipped pure helpers (xdsEvexP0/P1/P2,
+// xdsPermImm, xdsShiftOpc/Ext, xdsShiftImm, xdsBinOpcode) and the interpreter's Wasm operators
+// (src/ops.clvr), against an independent model of what the CPU does with the bytes:
+//   1. EVEX.512 32-register encoding: every field of P0/P1/P2 decodes back (registers 0..31,
+//      so zmm16..31 never alias the xmm4..15 FP local homes), fixed bits, and 512-bit length.
+//   2. vpshufd / vpermq immediates select exactly the requested source lane.
+//   3. Immediate shift/rotate encodings are pairwise distinct with the SDM /digit extensions.
+//   4. ARX lane equivalence: VPROLD/VPROLQ/VPRORD, VPSLLD/VPSRLD/VPSRAD (SDM count semantics,
+//      counts >= width saturate) on the emitted imm8 equal Wasm rotl/rotr/shl/shr_u/shr_s for
+//      every count; a packed two-lane add/xor/rotate never leaks across lanes.
+
+// ==== Hardware decode model (Intel SDM Vol. 2 2.7, AMD APM Vol. 4) ===========================
+
+// Register numbers as the CPU recovers them from EVEX (inverted R, R', X, B, V', vvvv) and ModRM.
+inline fun xavReg(p0: U64, modrm: U64): U64 =
+  ((((p0 >> 4u64) ^ 1u64) & 1u64) << 4u64) | ((((p0 >> 7u64) ^ 1u64) & 1u64) << 3u64) |
+    ((modrm >> 3u64) & 7u64)
+
+// Register-direct r/m: EVEX.X supplies bit 4 and EVEX.B bit 3.
+inline fun xavRm(p0: U64, modrm: U64): U64 =
+  ((((p0 >> 6u64) ^ 1u64) & 1u64) << 4u64) | ((((p0 >> 5u64) ^ 1u64) & 1u64) << 3u64) | (modrm & 7u64)
+
+inline fun xavVvvv(p1: U64, p2: U64): U64 =
+  ((((p2 >> 3u64) ^ 1u64) & 1u64) << 4u64) | (((p1 >> 3u64) ^ 15u64) & 15u64)
+
+// VPROLD imm8: count = imm8 MOD 32 (SDM: LEFT_ROTATE_DWORDS).
+inline fun xavProld(x: U32, imm8: U64): U32 {
+  val c = (imm8 & 31u64).truncU32()
+  if (c == 0u32) { x } else { (x << c) | (x >> (32u32 -% c)) }
+}
+
+inline fun xavPrord(x: U32, imm8: U64): U32 {
+  val c = (imm8 & 31u64).truncU32()
+  if (c == 0u32) { x } else { (x >> c) | (x << (32u32 -% c)) }
+}
+
+inline fun xavProlq(x: U64, imm8: U64): U64 {
+  val c = imm8 & 63u64
+  if (c == 0u64) { x } else { (x << c) | (x >> (64u64 -% c)) }
+}
+
+// VPSLLD/VPSRLD/VPSRAD imm8: counts above 31 give 0 (logical) or the sign fill (arithmetic).
+inline fun xavPslld(x: U32, imm8: U64): U32 =
+  if ((imm8 & 255u64) > 31u64) { 0u32 } else { x << (imm8 & 31u64).truncU32() }
+
+inline fun xavPsrld(x: U32, imm8: U64): U32 =
+  if ((imm8 & 255u64) > 31u64) { 0u32 } else { x >> (imm8 & 31u64).truncU32() }
+
+inline fun xavPsrad(x: U32, imm8: U64): U32 {
+  val neg = (x >> 31u32) != 0u32
+  val c = if ((imm8 & 255u64) > 31u64) { 31u32 } else { (imm8 & 31u64).truncU32() }
+  val logical = x >> c
+  if (neg && c != 0u32) { logical | (0xFFFF_FFFFu32 << ((32u32 -% c) & 31u32)) } else { logical }
+}
+
+// ==== 1. EVEX.512 encoding ====================================================================
+
+law xav_evex_p0_roundtrip(r: U64, b: U64, mmm: U64):
+  r >= 32u64 || b >= 32u64 || {
+    val p0 = xdsEvexP0(r, b, mmm)
+    val mr = xjitModRM(3u64, r, b)
+    p0 < 256u64 && xavReg(p0, mr) == r && xavRm(p0, mr) == b &&
+      (p0 & 8u64) == 0u64 && (p0 & 7u64) == (mmm & 7u64) && (mr >> 6u64) == 3u64
+  }
+  proof by bv
+
+law xav_evex_vvvv_roundtrip(w: Bool, v: U64, pp: U64):
+  v >= 32u64 || {
+    val p1 = xdsEvexP1(w, v, pp)
+    val p2 = xdsEvexP2(v)
+    p1 < 256u64 && xavVvvv(p1, p2) == v && (p1 & 4u64) == 4u64 &&
+      ((p1 >> 7u64) == 1u64) == w && (p1 & 3u64) == (pp & 3u64)
+  }
+  proof by bv
+
+// P2 = z L'L b V' aaa: no zeroing, 512-bit vector length (L'L = 10), no broadcast or
+// rounding, no opmask: the op is unpredicated on all lanes.
+law xav_evex_p2_unmasked_512(v: U64):
+  {
+    val p2 = xdsEvexP2(v)
+    (p2 >> 7u64) == 0u64 && ((p2 >> 5u64) & 3u64) == 2u64 && (p2 & 16u64) == 0u64 &&
+      (p2 & 7u64) == 0u64 && p2 < 256u64
+  }
+  proof by bv
+
+// Vector values live in zmm16..31: their encodings carry R' = V' = X = 0 (inverted bit 4 set
+// in the register), so none of them decodes to the xmm0..15 bank holding FP locals and scratch.
+law xav_evex_high_bank_disjoint(r0: U64, b0: U64, v0: U64):
+  {
+    val r = 16u64 +% (r0 & 15u64)
+    val b = 16u64 +% (b0 & 15u64)
+    val v = 16u64 +% (v0 & 15u64)
+    val p0 = xdsEvexP0(r, b, 1u64)
+    val mr = xjitModRM(3u64, r, b)
+    xavReg(p0, mr) == r && xavRm(p0, mr) == b &&
+      xavVvvv(xdsEvexP1(false, v, 1u64), xdsEvexP2(v)) == v &&
+      (p0 & 16u64) == 0u64 && (p0 & 64u64) == 0u64 && (xdsEvexP2(v) & 8u64) == 0u64
+  }
+  proof by bv
+
+// ==== 2. Lane permutation immediates ===========================================================
+
+// vpshufd (dwords within each 128-bit lane) and vpermq (qwords within each 256-bit lane) put
+// source element imm[2l+1:2l] into destination element l.
+law xav_perm_imm_selects(q0: U64, q1: U64, q2: U64, q3: U64, l0: U64):
+  {
+    val p0 = q0 & 3u64
+    val p1 = q1 & 3u64
+    val p2 = q2 & 3u64
+    val p3 = q3 & 3u64
+    val l = l0 & 3u64
+    val imm = xdsPermImm(q0, q1, q2, q3)
+    val want = if (l == 0u64) { p0 } else if (l == 1u64) { p1 } else if (l == 2u64) { p2 } else { p3 }
+    imm < 256u64 && ((imm >> (l *% 2u64)) & 3u64) == want &&
+      ((imm == 0xE4u64) == (p0 == 0u64 && p1 == 1u64 && p2 == 2u64 && p3 == 3u64))
+  }
+  proof by bv
+
+// ==== 3. Opcode tables =========================================================================
+
+// The five immediate shift/rotate operations map to distinct (opcode, /digit) pairs per width,
+// the /digits are the SDM ones (ROL /1, ROR /0, SRA /4, SLL /6, SRL /2) and disjoint from the
+// lane-wise binary opcodes.
+law xav_shift_enc_distinct(o1: U64, o2: U64, wide: Bool):
+  o1 < XDS_SHL || o1 > XDS_ROTR || o2 < XDS_SHL || o2 > XDS_ROTR || {
+    val a1 = xdsShiftOpc(o1, wide)
+    val e1 = xdsShiftExt(o1)
+    val a2 = xdsShiftOpc(o2, wide)
+    val e2 = xdsShiftExt(o2)
+    ((a1 == a2 && e1 == e2) == (o1 == o2)) && e1 < 8u64 && (a1 == 0x72u64 || a1 == 0x73u64) &&
+      (o1 != XDS_ROTL || e1 == 1u64) && (o1 != XDS_ROTR || e1 == 0u64) &&
+      (o1 != XDS_SHRS || (e1 == 4u64 && a1 == 0x72u64)) && (o1 != XDS_SHL || e1 == 6u64) &&
+      (o1 != XDS_SHRU || e1 == 2u64) &&
+      ((a1 == 0x73u64) == (wide && (o1 == XDS_SHL || o1 == XDS_SHRU)))
+  }
+  proof by bv
+
+law xav_binop_distinct(o1: U64, o2: U64, wide: Bool):
+  {
+    val ok1 = o1 == XDS_ADD || o1 == XDS_SUB || o1 == XDS_AND || o1 == XDS_OR || o1 == XDS_XOR
+    val ok2 = o2 == XDS_ADD || o2 == XDS_SUB || o2 == XDS_AND || o2 == XDS_OR || o2 == XDS_XOR
+    !(ok1 && ok2) ||
+      (((xdsBinOpcode(o1, wide) == xdsBinOpcode(o2, wide)) == (o1 == o2)) &&
+        xdsBinOpcode(o1, wide) != 0x72u64 && xdsBinOpcode(o1, wide) != 0x73u64 &&
+        xdsBinOpcode(o1, wide) != 0x70u64 && xdsBinOpcode(o1, wide) != 0x6Fu64)
+  }
+  proof by bv
+
+// ==== 4. ARX lane equivalence ==================================================================
+
+// The emitted imm8 makes every vector rotate/shift equal the Wasm operator for ANY count,
+// including counts >= the lane width that the hardware would otherwise saturate.
+law xav_vprold_is_wasm_rotl(x: U32, c: U64):
+  xavProld(x, xdsShiftImm(c, false)) == i32Rotl(x, c.truncU32()) &&
+    xavPrord(x, xdsShiftImm(c, false)) == i32Rotr(x, c.truncU32())
+  proof by bv
+
+law xav_vprolq_is_wasm_rotl(x: U64, c: U64):
+  xavProlq(x, xdsShiftImm(c, true)) == i64Rotl(x, c)
+  proof by bv
+
+law xav_vpshift_d_is_wasm_shift(x: U32, c: U64):
+  xavPslld(x, xdsShiftImm(c, false)) == i32Shl(x, c.truncU32()) &&
+    xavPsrld(x, xdsShiftImm(c, false)) == i32ShrU(x, c.truncU32()) &&
+    xavPsrad(x, xdsShiftImm(c, false)) == i32ShrS(x, c.truncU32())
+  proof by bv
+
+// Two dword lanes packed in a qword: lane-wise add/xor/rotate on the packed value (as the CPU
+// does per element) equals the scalar Wasm operator on each lane, with no carry or bit leaking
+// across the lane boundary. A ChaCha/ARX quarter round over lanes is therefore lane-separable.
+law xav_arx_lanes_separable(a: U64, b: U64, c: U64):
+  {
+    val alo = (a & 0xFFFF_FFFFu64).truncU32()
+    val ahi = (a >> 32u64).truncU32()
+    val blo = (b & 0xFFFF_FFFFu64).truncU32()
+    val bhi = (b >> 32u64).truncU32()
+    val k = xdsShiftImm(c, false)
+    // Per-element hardware result, then repacked.
+    val s = (a & 0xFFFF_FFFF_0000_0000u64) +% (b & 0xFFFF_FFFF_0000_0000u64)
+    val add = (s & 0xFFFF_FFFF_0000_0000u64) |
+      ((a & 0xFFFF_FFFFu64) +% (b & 0xFFFF_FFFFu64) & 0xFFFF_FFFFu64)
+    val x = add ^ b
+    val rlo = xavProld((x & 0xFFFF_FFFFu64).truncU32(), k)
+    val rhi = xavProld((x >> 32u64).truncU32(), k)
+    val ref = c.truncU32()
+    rlo == i32Rotl((alo +% blo) ^ blo, ref) && rhi == i32Rotl((ahi +% bhi) ^ bhi, ref)
+  }
+  proof by bv
