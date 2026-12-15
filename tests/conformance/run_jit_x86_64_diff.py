@@ -91,9 +91,12 @@ def gen_slp(rng, idx, chacha=False):
         phases = [(quarter, [0, 0, 0, 0]), (quarter, [0, 1, 2, 3])]
     else:
         phases = []
+        # One in three bodies is wide and shallow (many independent statements): the
+        # throughput-bound shape the cost model vectorizes in release builds.
+        shallow = rng.random() < 0.34
         for p in range(rng.choice([1, 2, 3])):
-            stmts = [(rng.randrange(rows), rand_expr(rng, rows, wide, rng.choice([1, 2, 3]), consts))
-                     for _ in range(rng.randint(2, 6))]
+            stmts = [(rng.randrange(rows), rand_expr(rng, rows, wide, 1 if shallow else rng.choice([1, 2, 3]), consts))
+                     for _ in range(rng.randint(8, 14) if shallow else rng.randint(2, 6))]
             if rng.random() < 0.2:
                 stmts.append((rng.randrange(rows), ("row", rng.randrange(rows))))  # plain copy
             shift = [0] + [rng.randrange(4) for _ in range(rows - 1)] if p else [0] * rows
