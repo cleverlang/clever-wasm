@@ -410,58 +410,16 @@ fun xTryInlineLeafCall(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slic
       nRegLoc = nRegLoc +% 1u64
     }
   }
-  // Check if all memory accesses in the straight-line callee resolve to constant addresses
-  // (e.g. from constant-propagated pointer args) -> coalesce into ONE hoisted bounds guard!
-  var nMem = 0u64
-  var nConstMem = 0u64
-  var maxConstEA = 0u64
-  var prevKind: Array<U8, 8> = [0u8; 8]
-  var prevVal: Array<U64, 8> = [0u64; 8]
-  var sd = 0u64
-  for (j in 0u64 until 72u64) {
-    if (j >= cLen -% 1u64) { break }
-    val w0 = xInsnW0(vmBuf, cStart +% j)
-    val w1 = xInsnW1(vmBuf, cStart +% j)
-    val op = w0 & 255u64
-    if (op == 0x20u64 && w1 < 12u64 && isConst[w1] != 0u8) {
-      prevKind[sd & 7u64] = 1u8; prevVal[sd & 7u64] = constVal[w1]; sd = sd +% 1u64
-    } else if (op == 0x41u64 || op == 0x42u64) {
-      prevKind[sd & 7u64] = 1u8; prevVal[sd & 7u64] = w1; sd = sd +% 1u64
-    } else if (op >= 0x28u64 && op <= 0x3Eu64) {
-      val isStore = op >= 0x36u64
-      val baseIdx = if (isStore) { sd -% 2u64 } else { sd -% 1u64 }
-      nMem = nMem +% 1u64
-      if (prevKind[baseIdx & 7u64] == 1u8) {
-        val ea = (prevVal[baseIdx & 7u64] & 0xFFFF_FFFFu64) +% (w1 & 0xFFFF_FFFFu64)
-        if (ea <= 0x7FFF_FFFFu64) {
-          nConstMem = nConstMem +% 1u64
-          if (ea > maxConstEA) { maxConstEA = ea }
-        }
-      }
-      if (isStore) { sd = sd -% 2u64 } else { prevKind[(sd -% 1u64) & 7u64] = 0u8 }
-    } else {
-      val (popN, pushN) = xInlineOpDelta(op)
-      sd = sd -% popN
-      if (pushN != 0u64) { prevKind[sd & 7u64] = 0u8; sd = sd +% pushN }
-    }
-  }
-  val hoistConstMem = nMem > 0u64 && nConstMem == nMem
   val cMaxH = cLocals +% cMaxD
   if (cMaxH +% p0 >= JIT_VSTACK_CAP) { return false }
   val vLim = JIT_VSTACK_CAP -% cMaxH -% p0
-  // Exact DEPTH/VFP headroom guard (+ 1 hoisted bounds check if all callee accesses are const-EA!)
+  // Exact DEPTH/VFP headroom guard
   xClearLastSt(st)
   xSpillBelow(code, st, p0)
   xAluMI(code, st, true, 7u64, XR_CTX, XCTX_DEPTH, JIT_CSTACK_CAP -% 1u64)
   val slow0 = xJccRel(code, st, XC_A)
   xAluMI(code, st, true, 7u64, XR_CTX, XCTX_VFP, vLim)
   val slow1 = xJccRel(code, st, XC_A)
-  var slow2 = 0u64
-  if (hoistConstMem) {
-    xMovImm(code, st, XR_S0, maxConstEA)
-    xCmpRM(code, st, true, XR_S0, XR_CTX, JCTX_MEMLIM)
-    slow2 = xJccRel(code, st, XC_G)
-  }
   // Save caller operand entries [p0 .. p0 + cp - 1] so `slowCall` can emit cleanly if needed!
   var savedArgK: Array<U8, 4> = [0u8; 4]
   var savedArgV: Array<U64, 4> = [0u64; 4]
@@ -500,7 +458,7 @@ fun xTryInlineLeafCall(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slic
   st.codeLen = cLen
   st.nLocals = cLocals
   st.fuseLimit = 0xFFFF_FFFFu64 // straight-line inline mode (skip caller JW_INFO lookup!)
-  st.guardedKind = if (hoistConstMem) { 3u64 } else { 0u64 }
+  st.guardedKind = 0u64
   st.depth = 0u64
   xClearLastSt(st)
   var j = 0u64
@@ -531,10 +489,9 @@ fun xTryInlineLeafCall(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slic
     else { xStSp(code, st, XR_RAX, xOpSlot(st, p0)) }
   }
   val doneInline = xJmpRel(code, st)
-  // Slow path: exact normal call when DEPTH == 1024, VFP near 16384, or const-EA OOB
+  // Slow path: exact normal call when DEPTH == 1024, VFP near 16384
   xPatchRel32(code, st, slow0, st.pos)
   xPatchRel32(code, st, slow1, st.pos)
-  if (slow2 != 0u64) { xPatchRel32(code, st, slow2, st.pos) }
   st.depth = p0 +% cp
   for (k in 0u64 until 4u64) {
     if (k >= cp) { break }
@@ -542,9 +499,11 @@ fun xTryInlineLeafCall(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slic
     st.vv[(p0 +% k) & 255u64] = savedArgV[k]
   }
   xLoadCallArgs(code, st, p0, cp)
+  xFpSave(code, st, false)
   xAdjustOperands(code, st, p0, true)
   val site = xCallRel(code, st)
   xCallPatch(work, st, site, callee)
+  xFpSave(code, st, true)
   xAdjustOperands(code, st, p0, false)
   xTakeResults(code, st, p0, cr)
   xPatchRel32(code, st, doneInline, st.pos)

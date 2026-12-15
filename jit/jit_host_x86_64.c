@@ -1,5 +1,5 @@
 /* clever-wasm x86_64 JIT host runtime: strict W^X mmap image, entry, and exact runtime thunks. */
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include "x86_64_jit.h"
 #include "cw_interp.h"     /* clever header src/api.clvr            (verified interpreter) */
 #include "cw_jit_x86_64.h" /* clever header src/jit_x86_64_api.clvr (verified x86_64 JIT)  */
@@ -7,6 +7,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <signal.h>
+#include <ucontext.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <xmmintrin.h>
 
 #if !defined(__x86_64__)
 #error "The clever-wasm x86_64 JIT host requires x86_64"
@@ -19,18 +24,68 @@
 #define WASM_PAGE 65536u
 #define HDR_NUM_FUNCS 2u
 #define HDR_MEM_PAGES 5u
+#define HDR_MEM_MAX_PAGES 6u
+#define HDR_START_FUNC 9u
 #define HDR_LAST_NRES 13u
+#define CW_JIT_XARGS 1
 #include "jit_host_imports.h"
 
 static uint64_t *ctx_vm(CwJitCtx *ctx) { return (uint64_t *)(void *)ctx + CW_JIT_CTX_WORDS; }
 
-static void refresh_memlim(CwJitCtx *ctx) {
-    uint64_t bytes = ctx_vm(ctx)[HDR_MEM_PAGES] * WASM_PAGE;
-    if (bytes > ctx->mem_len) bytes = ctx->mem_len;
-    ctx->memlim = (int64_t)bytes - 8;
+#define GUARD_BYTES ((8ull << 30) + WASM_PAGE)
+
+static pthread_once_t once = PTHREAD_ONCE_INIT;
+static struct sigaction previous;
+static int install_error;
+static _Thread_local _Atomic(const CwJit *) running;
+
+static void guard_fault(int sig, siginfo_t *info, void *context) {
+    const CwJit *j = atomic_load_explicit(&running, memory_order_acquire);
+    ucontext_t *uc = context;
+    greg_t *regs = uc->uc_mcontext.gregs;
+    if (j && info->si_code == SEGV_ACCERR &&
+        (uintptr_t)regs[REG_RIP] - (uintptr_t)j->image->code < j->image->meta[CW_META_BYTES] &&
+        (uintptr_t)info->si_addr - (uintptr_t)j->mem < GUARD_BYTES &&
+        (uintptr_t)info->si_addr - (uintptr_t)j->mem >= j->ctx->reserved[0]) {
+        regs[REG_RAX] = 4;
+        regs[REG_RIP] = (greg_t)(j->image->code + j->image->meta[CW_META_TRAP_EXIT]);
+        return;
+    }
+    if (previous.sa_handler == SIG_DFL || previous.sa_handler == SIG_IGN) {
+        signal(sig, SIG_DFL);
+        raise(sig);
+    } else if (previous.sa_flags & SA_SIGINFO) {
+        previous.sa_sigaction(sig, info, context);
+    } else {
+        previous.sa_handler(sig);
+    }
 }
 
-/* ---- thunks called from JIT code (System V AMD64; rbx/rbp/r12..r15 preserved) ---- */
+static void install_guard(void) {
+    struct sigaction sa = {0};
+    sigemptyset(&sa.sa_mask);
+    sa.sa_sigaction = guard_fault;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    install_error = sigaction(SIGSEGV, &sa, &previous);
+}
+
+/* Only the checked interpreter may temporarily access the full reservation.
+ * A failed protection change must never return to unchecked native loads. */
+static int resize_mapping(CwJitCtx *ctx, uint64_t bytes) {
+    uint64_t old = ctx->reserved[0];
+    if (old == bytes) return 0;
+    if (bytes > old) {
+        if (mprotect(ctx->mem + old, bytes - old, PROT_READ | PROT_WRITE)) return -1;
+    } else if (mprotect(ctx->mem + bytes, old - bytes, PROT_NONE)) return -1;
+    ctx->reserved[0] = bytes;
+    ctx->memlim = (int64_t)bytes - 8;
+    return 0;
+}
+
+static uint32_t restore_guard(CwJitCtx *ctx, uint32_t rc) {
+    uint64_t bytes = ctx_vm(ctx)[HDR_MEM_PAGES] * WASM_PAGE;
+    return resize_mapping(ctx, bytes < ctx->mem_len ? bytes : ctx->mem_len) ? 22u : rc;
+}
 
 static uint32_t h_call(uint32_t f, uint64_t fp, uint64_t depth, CwJitCtx *ctx) {
     uint64_t *vm = ctx_vm(ctx);
@@ -38,20 +93,23 @@ static uint32_t h_call(uint32_t f, uint64_t fp, uint64_t depth, CwJitCtx *ctx) {
     uint32_t np = (uint32_t)((sig >> 16) & 0xFFFFu);
     if (f < vm[HDR_NUM_IMPORTED_FUNCS])
         return call_import(ctx, f, fp, depth, np, (uint32_t)(sig >> 48));
-    uint64_t args[8], res[8] = {0};
-    memcpy(args, ctx->args, sizeof args);
-    uint32_t rc = clever_wasm_jit_x86_64_interp_call(vm, ctx->vm_words, ctx->mem, ctx->mem_len, f, args, 8,
-                                                     np > 8 ? 8 : np, (uint32_t)fp, (uint32_t)depth, res, 8);
+    if (np > 32 || resize_mapping(ctx, ctx->mem_len)) return 22u;
+    uint64_t args[32], res[8] = {0};
+    memcpy(args, ctx->args, sizeof ctx->args);
+    if (np > 8) memcpy(args + 8, &ctx->reserved[1], (np - 8) * sizeof *args);
+    uint32_t rc = clever_wasm_jit_x86_64_interp_call(vm, ctx->vm_words, ctx->mem, ctx->mem_len, f, args, 32,
+                                                     np, (uint32_t)fp, (uint32_t)depth, res, 8);
     rc = finish_imports(ctx, vm, rc, res);
     memcpy(ctx->results, res, sizeof res);
-    refresh_memlim(ctx);
-    return rc;
+    return restore_guard(ctx, rc);
 }
 
 static uint64_t h_grow(uint32_t delta, CwJitCtx *ctx) {
-    uint64_t r = clever_wasm_jit_x86_64_mem_grow(ctx_vm(ctx), ctx->vm_words, ctx->mem, ctx->mem_len, delta);
-    refresh_memlim(ctx);
-    return r;
+    uint64_t *vm = ctx_vm(ctx);
+    uint64_t pages = vm[HDR_MEM_PAGES] + delta;
+    if (pages > vm[HDR_MEM_MAX_PAGES] || pages > ctx->mem_len / WASM_PAGE ||
+        resize_mapping(ctx, pages * WASM_PAGE)) return UINT32_MAX;
+    return clever_wasm_jit_x86_64_mem_grow(vm, ctx->vm_words, ctx->mem, ctx->mem_len, delta);
 }
 
 static uint32_t h_copy(uint32_t d, uint32_t s, uint32_t n, CwJitCtx *ctx) {
@@ -79,6 +137,7 @@ int cw_jit_image_build(CwJitImage *img, const uint8_t *wasm, size_t len, const u
     }
     uint32_t rc = clever_wasm_jit_x86_64_compile(wasm, len, vm, vm_words, (uint8_t *)map, bytes, img->meta,
                                                  CW_JIT_META_WORDS, work, CW_JIT_WORK_WORDS);
+    if (!rc) memcpy(img->narrow_args, work, img->meta[CW_META_NFUNCS] * sizeof *work);
     free(work);
     img->status = rc;
     if (rc != 0) {
@@ -104,11 +163,13 @@ void cw_jit_image_free(CwJitImage *img) {
 
 int cw_jit_init(CwJit *j, uint64_t vm_words, uint64_t mem_len) {
     memset(j, 0, sizeof *j);
+    if (vm_words < HDR_LAST_NRES + 1u || vm_words > SIZE_MAX / sizeof(uint64_t) - CW_JIT_CTX_WORDS ||
+        mem_len > (1ull << 32) || pthread_once(&once, install_guard) || install_error) return -1;
     void *block = NULL;
     if (posix_memalign(&block, 64, (CW_JIT_CTX_WORDS + vm_words) * sizeof(uint64_t))) return -1;
     memset(block, 0, (CW_JIT_CTX_WORDS + vm_words) * sizeof(uint64_t));
-    uint8_t *mem = calloc(mem_len ? mem_len : 1, 1);
-    if (!mem) {
+    uint8_t *mem = mmap(NULL, GUARD_BYTES, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED) {
         free(block);
         return -1;
     }
@@ -118,6 +179,7 @@ int cw_jit_init(CwJit *j, uint64_t vm_words, uint64_t mem_len) {
     j->vm_words = vm_words;
     j->mem = mem;
     j->mem_len = mem_len;
+    j->ctx->memlim = -8;
     j->ctx->mem = mem;
     j->ctx->mem_len = mem_len;
     j->ctx->vm_words = vm_words;
@@ -129,8 +191,34 @@ int cw_jit_init(CwJit *j, uint64_t vm_words, uint64_t mem_len) {
 }
 
 uint32_t cw_jit_load(CwJit *j, const uint8_t *wasm, size_t len) {
+    if (resize_mapping(j->ctx, j->mem_len)) return 22u;
     uint32_t rc = clever_wasm_load(wasm, len, j->vm, j->vm_words, j->mem, j->mem_len);
-    return finish_imports(j->ctx, j->vm, rc, j->ctx->results);
+    return restore_guard(j->ctx, finish_imports(j->ctx, j->vm, rc, j->ctx->results));
+}
+
+uint32_t cw_jit_load_with_start_fuel(CwJit *j, const uint8_t *wasm, size_t len, uint64_t fuel) {
+    uint64_t info[3];
+    uint32_t rc = clever_wasm_jit_x86_64_start_section(wasm, len, info, 3);
+    if (rc) return rc;
+    if (!info[0]) return cw_jit_load(j, wasm, len);
+
+    /* In a private copy of the validated module replace start with an
+     * equal-length custom section whose name is empty. This lets the shared
+     * loader instantiate normally without running any start effects twice. */
+    uint8_t *copy = malloc(len);
+    if (!copy) return 22u;
+    memcpy(copy, wasm, len);
+    copy[info[0]] = 0;
+    copy[info[1]] = 0;
+    rc = cw_jit_load(j, copy, len);
+    free(copy);
+    if (rc) return rc;
+    j->vm[HDR_START_FUNC] = info[2];
+    if (resize_mapping(j->ctx, j->mem_len)) return 22u;
+    uint64_t none = 0;
+    rc = clever_wasm_call(j->vm, j->vm_words, j->mem, j->mem_len, (uint32_t)info[2],
+                          &none, 0, 0, fuel, j->ctx->results, 8);
+    return restore_guard(j->ctx, finish_imports(j->ctx, j->vm, rc, j->ctx->results));
 }
 
 uint32_t cw_jit_compile(CwJit *j, const uint8_t *wasm, size_t len) {
@@ -152,21 +240,23 @@ uint32_t cw_jit_compile(CwJit *j, const uint8_t *wasm, size_t len) {
 void cw_jit_free(CwJit *j) {
     if (j->image) cw_jit_cache_release(j->image);
     free(j->block);
-    free(j->mem);
+    if (j->mem) munmap(j->mem, GUARD_BYTES);
     memset(j, 0, sizeof *j);
 }
 
 void cw_jit_reset(CwJit *j) {
     if (j->image) cw_jit_cache_release(j->image);
     j->image = NULL;
-    uint64_t bytes = j->vm[HDR_MEM_PAGES] * WASM_PAGE;
-    if (bytes > j->mem_len || j->vm[HDR_MEM_PAGES] > 65536u) bytes = j->mem_len;
-    memset(j->mem, 0, bytes);
+    if (j->ctx->reserved[0]) {
+        if (madvise(j->mem, j->ctx->reserved[0], MADV_DONTNEED))
+            memset(j->mem, 0, j->ctx->reserved[0]);
+        resize_mapping(j->ctx, 0);
+    }
     memset(j->vm, 0, j->vm_words * sizeof(uint64_t));
     CwJitCtx *ctx = j->ctx;
     memset(ctx->args, 0, sizeof ctx->args);
     memset(ctx->results, 0, sizeof ctx->results);
-    ctx->memlim = 0;
+    ctx->memlim = (int64_t)ctx->reserved[0] - 8;
     ctx->entry_sp = 0;
     ctx->depth = 0;
     ctx->vfp = 0;
@@ -183,21 +273,28 @@ typedef uint32_t (*cw_trampoline_fn)(CwJitCtx *ctx, uint64_t func);
 uint32_t cw_jit_call(CwJit *j, uint32_t func, const uint64_t *args, uint32_t nargs,
                      uint64_t fuel, uint64_t *results, uint32_t *nresults) {
     const CwJitImage *img = j->image;
-    if (img && fuel == 0 && func < img->meta[CW_META_NFUNCS]) {
+    if (img && !(j->mem_len % WASM_PAGE) && fuel == 0 && func < img->meta[CW_META_NFUNCS]) {
         uint32_t flags = img->meta[CW_META_FLAGS(func)];
-        uint32_t np = (flags >> 8) & 0xFFu, nr = (flags >> 16) & 0xFFu, mask = flags >> 24;
+        uint32_t np = (flags >> 8) & 0xFFu, nr = (flags >> 16) & 0xFFu, mask = img->narrow_args[func];
         uint64_t sig = j->vm[OFF_FUNCS + 2u * func + 1u];
-        int ok = np == nargs && np <= 8 && nr <= 8 &&
+        int ok = np == nargs && np <= 32 && nr <= 8 &&
                  np == ((sig >> 16) & 0xffffu) && nr == (sig >> 48);
         for (uint32_t k = 0; ok && k < np; k++)
-            if (((mask >> k) & 1u) && (args[k] >> 32) != 0) ok = 0; /* not canonical i32 */
+            if (((mask >> k) & 1u) && (args[k] >> 32) != 0) ok = 0;
         if (ok) {
             CwJitCtx *ctx = j->ctx;
             memset(ctx->args, 0, sizeof ctx->args);
-            if (np) memcpy(ctx->args, args, np * sizeof(uint64_t));
-            refresh_memlim(ctx);
+            if (np) memcpy(ctx->args, args, (np > 8 ? 8 : np) * sizeof(uint64_t));
+            if (np > 8) memcpy(&ctx->reserved[1], args + 8, (np - 8) * sizeof(uint64_t));
+            if (restore_guard(ctx, 0)) return 22u;
             cw_trampoline_fn tramp = (cw_trampoline_fn)(void *)img->code;
+            unsigned saved = _mm_getcsr();
+            _mm_setcsr(0x1f80);
+            const CwJit *outer = atomic_load_explicit(&running, memory_order_relaxed);
+            atomic_store_explicit(&running, j, memory_order_release);
             uint32_t rc = tramp(ctx, func);
+            atomic_store_explicit(&running, outer, memory_order_release);
+            _mm_setcsr(saved);
             if (rc == 0) {
                 if (nr) memcpy(results, ctx->results, nr * sizeof(uint64_t));
                 if (nresults) *nresults = nr;
@@ -208,9 +305,10 @@ uint32_t cw_jit_call(CwJit *j, uint32_t func, const uint64_t *args, uint32_t nar
     }
     uint64_t none = 0;
     uint64_t out[8] = {0};
+    if (resize_mapping(j->ctx, j->mem_len)) return 22u;
     uint32_t rc = clever_wasm_call(j->vm, j->vm_words, j->mem, j->mem_len, func, nargs ? args : &none, nargs,
                                    nargs, fuel ? fuel : UINT64_MAX, out, 8);
-    rc = finish_imports(j->ctx, j->vm, rc, out);
+    rc = restore_guard(j->ctx, finish_imports(j->ctx, j->vm, rc, out));
     uint32_t nr = (uint32_t)j->vm[HDR_LAST_NRES];
     if (rc == 0) {
         if (nr > 8) nr = 8;
