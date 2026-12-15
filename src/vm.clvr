@@ -91,6 +91,27 @@ private fun readLe32Buf(buf: &Slice<U8>, p: U64): U64 {
 private fun readLe64Buf(buf: &Slice<U8>, p: U64): U64 =
   readLe32Buf(buf, p) | (readLe32Buf(buf, p +% 4u64) << 32u64)
 
+// Metadata grows down from the end of the workspace, bytecode grows up.
+// Each segment descriptor holds a payload word offset and a live length.
+const HDR_TABLE_META: U64 = 24u64
+const HDR_ELEMS: U64 = 25u64
+const HDR_DATA: U64 = 26u64
+const OP_CALL_TABLE: U8 = 0xE0u8
+const OP_BULK: U8 = 0xE1u8
+const OP_REF_LOCALS: U8 = 0xE2u8
+
+@noabort(strict)
+private fun tableMeta(vmBuf: &Slice<U64>, idx: U64): U64 =
+  vmGet(vmBuf, HDR_TABLE_META) +% idx *% 3u64
+
+@noabort(strict)
+private fun tableBase(vmBuf: &Slice<U64>, idx: U64): U64 =
+  if (idx == 0u64) { OFF_TABLE } else { vmGet(vmBuf, tableMeta(vmBuf, idx)) }
+
+@noabort(strict)
+private fun tableLength(vmBuf: &Slice<U64>, idx: U64): U64 =
+  vmGet(vmBuf, if (idx == 0u64) { HDR_TABLE_LEN } else { tableMeta(vmBuf, idx) +% 1u64 })
+
 // Pack/unpack instruction word 0: op (8b) | aux1 (16b) | aux2 (16b) | aux3 (24b)
 @noabort(strict)
 fun packInsn0(op: U8, aux1: U32, aux2: U32, aux3: U32): U64 =
@@ -253,43 +274,74 @@ fun resolveFixups(cs: &mut CompileState, vmBuf: &mut Slice<U64>, frameIdx: U32, 
   }
 }
 
-// Evaluate a validated constant expression (i32.const / i64.const / ref.null / ref.func / global.get).
+@noabort(strict)
+private fun reserveWords(cs: &mut CompileState, words: U64): U64 {
+  val pairs = (words +% 1u64) / 2u64
+  if (cs.codeLen.toU64() +% pairs > cs.codeCap.toU64()) { return 0u64 }
+  cs.codeCap = cs.codeCap -% pairs.truncU32()
+  OFF_CODE +% cs.codeCap.toU64() *% 2u64
+}
+
+// Evaluate a validated constant expression.
 @noabort(strict)
 fun evalConstExpr(buf: &Slice<U8>, pos: U64, end: U64, vmBuf: &Slice<U64>): (U64, U64, U32) {
-  if (pos >= end || pos >= buf.len) { return (0u64, pos, ERR_TRUNCATED) }
-  val op = buf[pos]
-  var p = pos +% 1u64
-  var v = 0u64
-  if (op == 0x41u8) {
-    val (bits, p1, ok) = decodeI32Bits(buf, p, end)
-    if (!ok) { return (0u64, pos, ERR_BAD_LEB128) }
-    v = bits.toU64(); p = p1
-  } else if (op == 0x42u8) {
-    val (bits, p1, ok) = decodeI64Bits(buf, p, end)
-    if (!ok) { return (0u64, pos, ERR_BAD_LEB128) }
-    v = bits; p = p1
-  } else if (op == 0x43u8) {
-    if (p +% 4u64 > end) { return (0u64, pos, ERR_TRUNCATED) }
-    v = readLe32Buf(buf, p); p = p +% 4u64
-  } else if (op == 0x44u8) {
-    if (p +% 8u64 > end) { return (0u64, pos, ERR_TRUNCATED) }
-    v = readLe64Buf(buf, p); p = p +% 8u64
-  } else if (op == 0xD0u8) {
-    if (p >= end) { return (0u64, pos, ERR_TRUNCATED) }
-    v = VM_NULL_REF; p = p +% 1u64
-  } else if (op == 0xD2u8) {
-    val (fIdx, p1, ok) = decodeU32(buf, p, end)
-    if (!ok) { return (0u64, pos, ERR_BAD_LEB128) }
-    v = fIdx.toU64(); p = p1
-  } else if (op == 0x23u8) {
-    val (gIdx, p1, ok) = decodeU32(buf, p, end)
-    if (!ok) { return (0u64, pos, ERR_BAD_LEB128) }
-    v = vmGet(vmBuf, OFF_GLOBALS +% gIdx.toU64()); p = p1
-  } else {
-    return (0u64, pos, ERR_UNSUPPORTED_RUNTIME)
+  var values: Array<U64, 1024> = [0u64; 1024]
+  var depth = 0u64
+  var p = pos
+  while (p < end && p < buf.len) decreases (end - p) {
+    val prev = p
+    val op = buf[p]
+    p = p +% 1u64
+    if (op == 0x0Bu8) {
+      if (depth != 1u64) { return (0u64, pos, ERR_BAD_CONST_EXPR) }
+      return (values[0], p, WASM_OK)
+    }
+    val narrow = op >= 0x6Au8 && op <= 0x6Cu8
+    if (narrow || (op >= 0x7Cu8 && op <= 0x7Eu8)) {
+      if (depth < 2u64) { return (0u64, pos, ERR_BAD_CONST_EXPR) }
+      depth = depth -% 1u64
+      val a = values[(depth -% 1u64) & 1023u64]
+      val b = values[depth & 1023u64]
+      val result = if (op == 0x6Au8 || op == 0x7Cu8) { a +% b }
+                   else if (op == 0x6Bu8 || op == 0x7Du8) { a -% b } else { a *% b }
+      values[(depth -% 1u64) & 1023u64] = if (narrow) { result & 0xFFFF_FFFFu64 } else { result }
+    } else {
+      var v = 0u64
+      if (op == 0x41u8) {
+        val (bits, p1, ok) = decodeI32Bits(buf, p, end)
+        if (!ok) { return (0u64, pos, ERR_BAD_LEB128) }
+        v = bits.toU64(); p = p1
+      } else if (op == 0x42u8) {
+        val (bits, p1, ok) = decodeI64Bits(buf, p, end)
+        if (!ok) { return (0u64, pos, ERR_BAD_LEB128) }
+        v = bits; p = p1
+      } else if (op == 0x43u8) {
+        if (p +% 4u64 > end) { return (0u64, pos, ERR_TRUNCATED) }
+        v = readLe32Buf(buf, p); p = p +% 4u64
+      } else if (op == 0x44u8) {
+        if (p +% 8u64 > end) { return (0u64, pos, ERR_TRUNCATED) }
+        v = readLe64Buf(buf, p); p = p +% 8u64
+      } else if (op == 0xD0u8) {
+        if (p >= end) { return (0u64, pos, ERR_TRUNCATED) }
+        v = VM_NULL_REF; p = p +% 1u64
+      } else if (op == 0xD2u8) {
+        val (fIdx, p1, ok) = decodeU32(buf, p, end)
+        if (!ok) { return (0u64, pos, ERR_BAD_LEB128) }
+        v = fIdx.toU64(); p = p1
+      } else if (op == 0x23u8) {
+        val (gIdx, p1, ok) = decodeU32(buf, p, end)
+        if (!ok) { return (0u64, pos, ERR_BAD_LEB128) }
+        v = vmGet(vmBuf, OFF_GLOBALS +% gIdx.toU64()); p = p1
+      } else {
+        return (0u64, pos, ERR_BAD_CONST_EXPR)
+      }
+      if (depth >= 1024u64) { return (0u64, pos, ERR_CAPACITY_EXCEEDED) }
+      values[depth & 1023u64] = v
+      depth = depth +% 1u64
+    }
+    if (p <= prev) { return (0u64, pos, ERR_BAD_CONST_EXPR) }
   }
-  if (p >= end || p >= buf.len || buf[p] != 0x0Bu8) { return (0u64, pos, ERR_BAD_CONST_EXPR) }
-  (v, p +% 1u64, WASM_OK)
+  (0u64, pos, ERR_TRUNCATED)
 }
 
 @noabort(strict)
@@ -329,6 +381,7 @@ fun compileFunctionBody(
     val at = cs.typeParamOff[ti].toU64() +% x
     if (at < 2048u64) { localTypes[x] = cs.sigPool[at] }
   }
+  val codeStart = cs.codeLen
   // Count locals
   val (nDeclGroups, p0, okG) = decodeU32(buf, bodyStart, bodyEnd)
   if (!okG) { return ERR_BAD_LEB128 }
@@ -345,12 +398,15 @@ fun compileFunctionBody(
         localTypes[x] = buf[p1]
       }
     }
+    if (p1 < buf.len && isRefType(buf[p1]) && cnt != 0u32) {
+      val (_, err) = emitInsn(cs, vmBuf, packInsn0(OP_REF_LOCALS, cnt, 0u32, 0u32), totalLocals.toU64())
+      if (err != WASM_OK) { return err }
+    }
     totalLocals = totalLocals +% cnt
     p = p1 +% 1u64
     g = g +% 1u32
   }
 
-  val codeStart = cs.codeLen
   cs.cSp = 1u32
   cs.numFixups = 0u32
   cs.cKind[0] = CTRL_FUNC
@@ -516,7 +572,7 @@ fun compileFunctionBody(
       if (e != WASM_OK) { return e }
       val top = (cs.cSp -% 1u32).toU64()
       if (top < 1024u64) { cs.cUnreach[top & 1023u64] = 1u8 }
-    } else if (op == 0x10u8) {
+    } else if (op == 0x10u8 || op == 0x12u8) {
       // call
       val (callee, p1, okC) = decodeU32(buf, p, bodyEnd)
       if (!okC || callee >= cs.numFuncs) { return ERR_FUNC_INDEX_OOB }
@@ -526,9 +582,10 @@ fun compileFunctionBody(
       val cp = if (cti < 512u64) { cs.typeParamLen[cti & 511u64].toU32() } else { 0u32 }
       val cr = if (cti < 512u64) { cs.typeResLen[cti & 511u64].toU32() } else { 0u32 }
       adjStack(cs, cp, cr)
-      val (_, e) = emitInsn(cs, vmBuf, packInsn0(0x10u8, cp, cr, 0u32), callee.toU64())
+      val (_, e) = emitInsn(cs, vmBuf, packInsn0(op, cp, cr, 0u32), callee.toU64())
       if (e != WASM_OK) { return e }
-    } else if (op == 0x11u8) {
+      if (op >= 0x12u8) { cs.cUnreach[(cs.cSp -% 1u32).toU64() & 1023u64] = 1u8 }
+    } else if (op == 0x11u8 || op == 0x13u8) {
       // call_indirect
       val (ctIdx, p1, okT) = decodeU32(buf, p, bodyEnd)
       if (!okT) { return ERR_BAD_LEB128 }
@@ -539,9 +596,12 @@ fun compileFunctionBody(
       val cp = if (cti < 512u64) { cs.typeParamLen[cti & 511u64].toU32() } else { 0u32 }
       val cr = if (cti < 512u64) { cs.typeResLen[cti & 511u64].toU32() } else { 0u32 }
       val canon = if (cti < 512u64) { cs.typeCanon[cti & 511u64].toU32() } else { 0u32 }
+      // Native call_indirect assumes table zero.
+      val callOp = if (tblIdx != 0u32 && op == 0x11u8) { OP_CALL_TABLE } else { op }
       adjStack(cs, cp +% 1u32, cr)
-      val (_, e) = emitInsn(cs, vmBuf, packInsn0(0x11u8, cp, cr, tblIdx), canon.toU64())
+      val (_, e) = emitInsn(cs, vmBuf, packInsn0(callOp, cp, cr, tblIdx), canon.toU64())
       if (e != WASM_OK) { return e }
+      if (op >= 0x12u8) { cs.cUnreach[(cs.cSp -% 1u32).toU64() & 1023u64] = 1u8 }
     } else if (op == 0x1Au8) {
       adjStack(cs, 1u32, 0u32)
       val (_, e) = emitInsn(cs, vmBuf, packInsn0(0x1Au8, 0u32, 0u32, 0u32), 0u64)
@@ -639,6 +699,27 @@ fun compileFunctionBody(
       adjStack(cs, 2u32, 1u32)
       val (_, e) = emitInsn(cs, vmBuf, packInsn0(op, 0u32, 0u32, 0u32), 0u64)
       if (e != WASM_OK) { return e }
+    } else if (op == 0xD0u8 || op == 0xD2u8) {
+      var value = VM_NULL_REF
+      if (op == 0xD0u8) { p = p +% 1u64 }
+      else {
+        val (idx, next, _) = decodeU32(buf, p, bodyEnd)
+        value = idx.toU64()
+        p = next
+      }
+      adjStack(cs, 0u32, 1u32)
+      val (_, e) = emitInsn(cs, vmBuf, packInsn0(op, 0u32, 0u32, 0u32), value)
+      if (e != WASM_OK) { return e }
+    } else if (op == 0xD1u8 || op == 0x25u8 || op == 0x26u8) {
+      var table = 0u32
+      if (op != 0xD1u8) {
+        val (idx, next, _) = decodeU32(buf, p, bodyEnd)
+        table = idx
+        p = next
+      }
+      if (op == 0x26u8) { adjStack(cs, 2u32, 0u32) } else { adjStack(cs, 1u32, 1u32) }
+      val (_, e) = emitInsn(cs, vmBuf, packInsn0(op, 0u32, 0u32, 0u32), table.toU64())
+      if (e != WASM_OK) { return e }
     } else if (op == 0xFCu8) {
       val (sub, p1, okS) = decodeU32(buf, p, bodyEnd)
       if (!okS) { return ERR_BAD_LEB128 }
@@ -658,6 +739,20 @@ fun compileFunctionBody(
         p = p +% 1u64
         adjStack(cs, 3u32, 0u32)
         val (_, e) = emitInsn(cs, vmBuf, packInsn0(OP_MEM_FILL, 0u32, 0u32, 0u32), 0u64)
+        if (e != WASM_OK) { return e }
+      } else if (sub <= 17u32) {
+        val (first, next, _) = decodeU32(buf, p, bodyEnd)
+        p = next
+        var second = 0u32
+        if (sub == 8u32 || sub == 12u32 || sub == 14u32) {
+          val (idx, after, _) = decodeU32(buf, p, bodyEnd)
+          p = after
+          second = idx
+        }
+        if (sub == 15u32) { adjStack(cs, 2u32, 1u32) }
+        else if (sub == 16u32) { adjStack(cs, 0u32, 1u32) }
+        else if (sub != 9u32 && sub != 13u32) { adjStack(cs, 3u32, 0u32) }
+        val (_, e) = emitInsn(cs, vmBuf, packInsn0(OP_BULK, sub, second, 0u32), first.toU64())
         if (e != WASM_OK) { return e }
       } else {
         return ERR_UNSUPPORTED_RUNTIME
@@ -796,10 +891,27 @@ fun vmLoad(buf: &Slice<U8>, vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>): U32 {
       vmSet(vmBuf, HDR_NUM_FUNCS, cs.numFuncs.toU64())
     } else if (secId == SEC_TABLE) {
       val (cnt, p0, _) = decodeU32(buf, secStart, secEnd)
-      if (cnt > 0u32 && p0 < secEnd) {
-        val (_, minT, _, _, _) = readLimits(buf, p0 +% 1u64, secEnd, false)
-        val tLen = if (minT > VM_TABLE_CAP) { VM_TABLE_CAP } else { minT }
-        vmSet(vmBuf, HDR_TABLE_LEN, tLen.toU64())
+      val meta = reserveWords(cs, cnt.toU64() *% 3u64)
+      if (meta == 0u64) { return ERR_WORKSPACE_TOO_SMALL }
+      vmSet(vmBuf, HDR_TABLE_META, meta)
+      var p = p0
+      var i = 0u64
+      while (i < cnt.toU64()) decreases (cnt.toU64() - i) {
+        val (limited, minT, maxT, next, _) = readLimits(buf, p +% 1u64, secEnd, false)
+        if (minT > VM_TABLE_CAP) { return ERR_CAPACITY_EXCEEDED }
+        val cap = if (limited && maxT < VM_TABLE_CAP) { maxT } else { VM_TABLE_CAP }
+        val base = if (i == 0u64) { OFF_TABLE } else { reserveWords(cs, cap.toU64()) }
+        if (base == 0u64) { return ERR_WORKSPACE_TOO_SMALL }
+        val m = tableMeta(vmBuf, i)
+        vmSet(vmBuf, m, base)
+        vmSet(vmBuf, m +% 1u64, minT.toU64())
+        vmSet(vmBuf, m +% 2u64, cap.toU64())
+        if (i == 0u64) { vmSet(vmBuf, HDR_TABLE_LEN, minT.toU64()) }
+        else {
+          for (j in 0u64 until minT.toU64()) { vmSet(vmBuf, base +% j, VM_NULL_REF) }
+        }
+        p = next
+        i = i +% 1u64
       }
     } else if (secId == SEC_MEMORY) {
       val (cnt, p0, _) = decodeU32(buf, secStart, secEnd)
@@ -849,29 +961,56 @@ fun vmLoad(buf: &Slice<U8>, vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>): U32 {
     } else if (secId == SEC_ELEMENT) {
       val (cnt, p0, _) = decodeU32(buf, secStart, secEnd)
       var p = p0
-      val tLen = vmGet(vmBuf, HDR_TABLE_LEN)
+      val elems = reserveWords(cs, cnt.toU64() *% 2u64)
+      if (elems == 0u64) { return ERR_WORKSPACE_TOO_SMALL }
+      vmSet(vmBuf, HDR_ELEMS, elems)
       var i = 0u32
       while (i < cnt) decreases (cnt - i) {
         val (flags, p1, _) = decodeU32(buf, p, secEnd)
         p = p1
-        if (flags == 0u32) {
-          // Active table 0 func indices
-          val (offVal, p2, errO) = evalConstExpr(buf, p, secEnd, vmBuf)
-          if (errO != WASM_OK) { return errO }
-          val (vecLen, p3, _) = decodeU32(buf, p2, secEnd)
-          p = p3
-          val off32 = (offVal & 0xFFFF_FFFFu64)
-          if (!checkRangeBounds(off32, vecLen.toU64(), tLen)) { return TRAP_TABLE_OOB }
-          var k = 0u32
-          while (k < vecLen) decreases (vecLen - k) {
-            val (fIdx, pf, _) = decodeU32(buf, p, secEnd)
-            val slot = off32 +% k.toU64()
-            if (slot < VM_TABLE_CAP.toU64()) { vmSet(vmBuf, OFF_TABLE +% slot, fIdx.toU64()) }
-            p = pf; k = k +% 1u32
+        val active = (flags & 1u32) == 0u32
+        val passive = (flags & 3u32) == 1u32
+        var table = 0u64
+        var offset = 0u64
+        if (flags == 2u32 || flags == 6u32) {
+          val (idx, pt, _) = decodeU32(buf, p, secEnd)
+          table = idx.toU64()
+          p = pt
+        }
+        if (active) {
+          val (v, po, err) = evalConstExpr(buf, p, secEnd, vmBuf)
+          if (err != WASM_OK) { return err }
+          offset = v & 0xFFFF_FFFFu64
+          p = po
+        }
+        if (flags != 0u32 && flags != 4u32) { p = p +% 1u64 } // elemkind or reftype
+        val (count, pv, _) = decodeU32(buf, p, secEnd)
+        p = pv
+        val n = count.toU64()
+        val desc = elems +% i.toU64() *% 2u64
+        var base = 0u64
+        if (active) {
+          if (!checkRangeBounds(offset, n, tableLength(vmBuf, table))) { return TRAP_TABLE_OOB }
+          base = tableBase(vmBuf, table) +% offset
+        } else if (passive) {
+          base = reserveWords(cs, n)
+          if (base == 0u64) { return ERR_WORKSPACE_TOO_SMALL }
+        }
+        vmSet(vmBuf, desc, base)
+        vmSet(vmBuf, desc +% 1u64, if (passive) { n } else { 0u64 })
+        for (k in 0u64 until n) {
+          var value = 0u64
+          if (flags >= 4u32) {
+            val (v, pe, err) = evalConstExpr(buf, p, secEnd, vmBuf)
+            if (err != WASM_OK) { return err }
+            value = v
+            p = pe
+          } else {
+            val (idx, pf, _) = decodeU32(buf, p, secEnd)
+            value = idx.toU64()
+            p = pf
           }
-        } else {
-          // Passive / declarative / complex elem segments skipped at load time
-          break
+          if (active || passive) { vmSet(vmBuf, base +% k, value) }
         }
         i = i +% 1u32
       }
@@ -889,11 +1028,17 @@ fun vmLoad(buf: &Slice<U8>, vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>): U32 {
     } else if (secId == SEC_DATA) {
       val (cnt, p0, _) = decodeU32(buf, secStart, secEnd)
       var p = p0
+      val segments = reserveWords(cs, cnt.toU64() *% 2u64)
+      if (segments == 0u64) { return ERR_WORKSPACE_TOO_SMALL }
+      vmSet(vmBuf, HDR_DATA, segments)
       val curBytes = vmGet(vmBuf, HDR_MEM_PAGES) *% WASM_PAGE_SIZE
       var i = 0u32
       while (i < cnt) decreases (cnt - i) {
         val (flags, p1, _) = decodeU32(buf, p, secEnd)
         p = p1
+        val desc = segments +% i.toU64() *% 2u64
+        vmSet(vmBuf, desc, 0u64)
+        vmSet(vmBuf, desc +% 1u64, 0u64)
         if (flags == 0u32 || flags == 2u32) {
           if (flags == 2u32) {
             val (_, pm, _) = decodeU32(buf, p, secEnd)
@@ -918,6 +1063,14 @@ fun vmLoad(buf: &Slice<U8>, vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>): U32 {
         } else {
           // passive data segment
           val (bLen, pb, _) = decodeU32(buf, p, secEnd)
+          val words = (bLen.toU64() +% 7u64) / 8u64
+          val base = reserveWords(cs, words)
+          if (base == 0u64) { return ERR_WORKSPACE_TOO_SMALL }
+          vmSet(vmBuf, desc, base)
+          vmSet(vmBuf, desc +% 1u64, bLen.toU64())
+          for (k in 0u64 until words) {
+            vmSet(vmBuf, base +% k, readLe64Buf(buf, pb +% k *% 8u64))
+          }
           p = pb +% bLen.toU64()
         }
         i = i +% 1u32
@@ -1050,6 +1203,78 @@ fun vmSuspendHost(vmBuf: &mut Slice<U64>, callee: U64, base: U32, pc: U32, end: 
   ERR_UNSUPPORTED_RUNTIME
 }
 
+// The decoder supplies the two immediates in wire order. All ranges are
+// checked before writing, including zero-length accesses after a drop.
+@noabort(strict)
+private fun vmBulk(vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>, memBytes: U64,
+                   sub: U32, first: U64, second: U64, sp: U32): (U32, U32) {
+  if (sub == 9u32 || sub == 13u32) {
+    val header = if (sub == 9u32) { HDR_DATA } else { HDR_ELEMS }
+    vmSet(vmBuf, vmGet(vmBuf, header) +% first *% 2u64 +% 1u64, 0u64)
+    return (sp, WASM_OK)
+  }
+  if (sub == 16u32) {
+    if (sp >= VM_VSTACK_CAP) { return (sp, TRAP_VALUE_STACK_OVERFLOW) }
+    vmSet(vmBuf, OFF_VSTACK +% sp.toU64(), tableLength(vmBuf, first))
+    return (sp +% 1u32, WASM_OK)
+  }
+  val top = OFF_VSTACK +% sp.toU64()
+  val n = vmGet(vmBuf, top -% 1u64) & 0xFFFF_FFFFu64
+  val value = vmGet(vmBuf, top -% 2u64)
+  if (sub == 15u32) {
+    if (sp < 2u32) { return (sp, TRAP_VALUE_STACK_OVERFLOW) }
+    val old = tableLength(vmBuf, first)
+    val meta = tableMeta(vmBuf, first)
+    var result = 0xFFFF_FFFFu64
+    if (old +% n <= vmGet(vmBuf, meta +% 2u64) && old +% n <= VM_TABLE_CAP.toU64()) {
+      val base = tableBase(vmBuf, first) +% old
+      for (k in 0u64 until n) { vmSet(vmBuf, base +% k, value) }
+      vmSet(vmBuf, meta +% 1u64, old +% n)
+      if (first == 0u64) { vmSet(vmBuf, HDR_TABLE_LEN, old +% n) }
+      result = old
+    }
+    vmSet(vmBuf, top -% 2u64, result)
+    return (sp -% 1u32, WASM_OK)
+  }
+  if (sp < 3u32) { return (sp, TRAP_VALUE_STACK_OVERFLOW) }
+  val dst = vmGet(vmBuf, top -% 3u64) & 0xFFFF_FFFFu64
+  val src = value & 0xFFFF_FFFFu64
+  if (sub == 8u32) {
+    val desc = vmGet(vmBuf, HDR_DATA) +% first *% 2u64
+    if (!checkRangeBounds(src, n, vmGet(vmBuf, desc +% 1u64)) ||
+        !checkRangeBounds(dst, n, memBytes) || !checkRangeBounds(dst, n, mem.len)) { return (sp, TRAP_MEM_OOB) }
+    val base = vmGet(vmBuf, desc)
+    for (k in 0u64 until n) {
+      val at = src +% k
+      val word = vmGet(vmBuf, base +% (at >> 3u64))
+      val out = dst +% k
+      if (out < mem.len) { mem[out] = (word >> ((at & 7u64) *% 8u64)).truncU8() }
+    }
+  } else {
+    val table = if (sub == 12u32) { second } else { first }
+    if (!checkRangeBounds(dst, n, tableLength(vmBuf, table))) { return (sp, TRAP_TABLE_OOB) }
+    val target = tableBase(vmBuf, table) +% dst
+    if (sub == 17u32) {
+      for (k in 0u64 until n) { vmSet(vmBuf, target +% k, value) }
+    } else {
+      var source = 0u64
+      if (sub == 12u32) {
+        val desc = vmGet(vmBuf, HDR_ELEMS) +% first *% 2u64
+        if (!checkRangeBounds(src, n, vmGet(vmBuf, desc +% 1u64))) { return (sp, TRAP_TABLE_OOB) }
+        source = vmGet(vmBuf, desc) +% src
+      } else {
+        if (!checkRangeBounds(src, n, tableLength(vmBuf, second))) { return (sp, TRAP_TABLE_OOB) }
+        source = tableBase(vmBuf, second) +% src
+      }
+      for (k in 0u64 until n) {
+        val j = if (target > source) { n -% 1u64 -% k } else { k }
+        vmSet(vmBuf, target +% j, vmGet(vmBuf, source +% j))
+      }
+    }
+  }
+  (sp -% 3u32, WASM_OK)
+}
+
 @noabort(strict)
 fun vmRunFrames(vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>, pc0: U32, end0: U32,
                 fp0: U32, sp0: U32, depth: U32, csp0: U32, nr0: U32, initialFuel: U64,
@@ -1066,7 +1291,6 @@ fun vmRunFrames(vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>, pc0: U32, end0: U32
   var curMemPages = vmGet(vmBuf, HDR_MEM_PAGES)
   val maxMemPages = vmGet(vmBuf, HDR_MEM_MAX_PAGES)
   var curMemBytes = curMemPages *% WASM_PAGE_SIZE
-  val tableLen = vmGet(vmBuf, HDR_TABLE_LEN)
 
   // Deterministic fuel-bounded execution loop!
   // `decreases (fuel)` proves termination statically in CleverLang!
@@ -1131,8 +1355,8 @@ fun vmRunFrames(vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>, pc0: U32, end0: U32
       if (sp == 0u32) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return TRAP_VALUE_STACK_OVERFLOW }
       val v = vmGet(vmBuf, OFF_VSTACK +% (sp -% 1u32).toU64())
       vmSet(vmBuf, OFF_VSTACK +% fp.toU64() +% w1, v)
-    } else if (op == 0x41u8 || op == 0x42u8 || op == 0x43u8 || op == 0x44u8) {
-      // i32/i64/f32/f64 const
+    } else if (op == 0x41u8 || op == 0x42u8 || op == 0x43u8 || op == 0x44u8 || op == 0xD0u8 || op == 0xD2u8) {
+      // Numeric and reference constants
       if (sp >= VM_VSTACK_CAP) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return TRAP_VALUE_STACK_OVERFLOW }
       vmSet(vmBuf, OFF_VSTACK +% sp.toU64(), w1)
       sp = sp +% 1u32
@@ -1240,64 +1464,49 @@ fun vmRunFrames(vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>, pc0: U32, end0: U32
       codeEnd = (cw0 >> 32u64).truncU32()
       fp = (cw1 & 0xFFFF_FFFFu64).truncU32()
       curNumRes = (cw1 >> 32u64).truncU32()
-    } else if (op == 0x10u8) {
-      // call
-      if (csp >= VM_CSTACK_CAP) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return TRAP_CALL_STACK_OVERFLOW }
-      val callee = w1
+    } else if ((op >= 0x10u8 && op <= 0x13u8) || op == OP_CALL_TABLE) {
+      val tail = op == 0x12u8 || op == 0x13u8
+      val indirect = op == 0x11u8 || op == 0x13u8 || op == OP_CALL_TABLE
+      var callee = w1
+      if (indirect) {
+        if (sp == 0u32) { return TRAP_VALUE_STACK_OVERFLOW }
+        sp = sp -% 1u32
+        val elemIdx = vmGet(vmBuf, OFF_VSTACK +% sp.toU64()).truncU32().toU64()
+        val table = insnAux3(w0).toU64()
+        if (elemIdx >= tableLength(vmBuf, table)) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return TRAP_INDIRECT_CALL_OOB }
+        callee = vmGet(vmBuf, tableBase(vmBuf, table) +% elemIdx)
+        if (callee == VM_NULL_REF) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return TRAP_INDIRECT_CALL_NULL }
+        if (callee >= nFuncs) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return TRAP_INDIRECT_CALL_OOB }
+      }
       val cfBase = OFF_FUNCS +% (callee *% 2u64)
       val cfw0 = vmGet(vmBuf, cfBase)
       val cfw1 = vmGet(vmBuf, cfBase +% 1u64)
+      if (indirect && (cfw1 & 0xFFFFu64) != w1) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return TRAP_INDIRECT_CALL_TYPE }
+      if (!tail && csp >= VM_CSTACK_CAP) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return TRAP_CALL_STACK_OVERFLOW }
       val cParams = ((cfw1 >> 16u64) & 0xFFFFu64).truncU32()
       val cLocals = ((cfw1 >> 32u64) & 0xFFFFu64).truncU32()
       val cRes = ((cfw1 >> 48u64) & 0xFFFFu64).truncU32()
-      val newFp = if (sp >= cParams) { sp -% cParams } else { 0u32 }
-      if (callee < nImports) {
-        return vmSuspendHost(vmBuf, callee, newFp, pc, codeEnd, fp, csp, csp0, curNumRes, fuel)
-      }
+      if (sp < cParams) { return TRAP_VALUE_STACK_OVERFLOW }
+      val argsBase = sp -% cParams
+      val newFp = if (tail) { fp } else { argsBase }
       if (newFp +% cLocals > VM_VSTACK_CAP) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return TRAP_VALUE_STACK_OVERFLOW }
-      // Push caller frame
-      val csBase = OFF_CSTACK +% (csp.toU64() *% 2u64)
-      vmSet(vmBuf, csBase, pc.toU64() | (codeEnd.toU64() << 32u64))
-      vmSet(vmBuf, csBase +% 1u64, fp.toU64() | (curNumRes.toU64() << 32u64))
-      csp = csp +% 1u32
+      if (tail) {
+        // Arguments move down, so forward copying also handles overlapping ranges.
+        for (j in 0u64 until cParams.toU64()) {
+          vmSet(vmBuf, OFF_VSTACK +% fp.toU64() +% j, vmGet(vmBuf, OFF_VSTACK +% argsBase.toU64() +% j))
+        }
+      }
+      if (callee < nImports) {
+        val resume = if (tail) { codeEnd } else { pc }
+        return vmSuspendHost(vmBuf, callee, newFp, resume, codeEnd, fp, csp, csp0, curNumRes, fuel)
+      }
+      if (!tail) {
+        val csBase = OFF_CSTACK +% (csp.toU64() *% 2u64)
+        vmSet(vmBuf, csBase, pc.toU64() | (codeEnd.toU64() << 32u64))
+        vmSet(vmBuf, csBase +% 1u64, fp.toU64() | (curNumRes.toU64() << 32u64))
+        csp = csp +% 1u32
+      }
       // Zero extra locals
-      var li = cParams
-      while (li < cLocals) decreases (cLocals - li) {
-        vmSet(vmBuf, OFF_VSTACK +% (newFp +% li).toU64(), 0u64)
-        li = li +% 1u32
-      }
-      fp = newFp
-      sp = newFp +% cLocals
-      pc = (cfw0 & 0xFFFF_FFFFu64).truncU32()
-      codeEnd = (cfw0 >> 32u64).truncU32()
-      curNumRes = cRes
-    } else if (op == 0x11u8) {
-      // call_indirect
-      if (sp == 0u32) { return TRAP_VALUE_STACK_OVERFLOW }
-      sp = sp -% 1u32
-      val elemIdx = vmGet(vmBuf, OFF_VSTACK +% sp.toU64()).truncU32().toU64()
-      if (elemIdx >= tableLen || elemIdx >= VM_TABLE_CAP.toU64()) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return TRAP_INDIRECT_CALL_OOB }
-      val callee = vmGet(vmBuf, OFF_TABLE +% elemIdx)
-      if (callee == VM_NULL_REF) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return TRAP_INDIRECT_CALL_NULL }
-      if (callee >= nFuncs) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return TRAP_INDIRECT_CALL_OOB }
-      val cfBase = OFF_FUNCS +% (callee *% 2u64)
-      val cfw0 = vmGet(vmBuf, cfBase)
-      val cfw1 = vmGet(vmBuf, cfBase +% 1u64)
-      val calleeCanon = cfw1 & 0xFFFFu64
-      if (calleeCanon != w1) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return TRAP_INDIRECT_CALL_TYPE }
-      if (csp >= VM_CSTACK_CAP) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return TRAP_CALL_STACK_OVERFLOW }
-      val cParams = ((cfw1 >> 16u64) & 0xFFFFu64).truncU32()
-      val cLocals = ((cfw1 >> 32u64) & 0xFFFFu64).truncU32()
-      val cRes = ((cfw1 >> 48u64) & 0xFFFFu64).truncU32()
-      val newFp = if (sp >= cParams) { sp -% cParams } else { 0u32 }
-      if (callee < nImports) {
-        return vmSuspendHost(vmBuf, callee, newFp, pc, codeEnd, fp, csp, csp0, curNumRes, fuel)
-      }
-      if (newFp +% cLocals > VM_VSTACK_CAP) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return TRAP_VALUE_STACK_OVERFLOW }
-      val csBase = OFF_CSTACK +% (csp.toU64() *% 2u64)
-      vmSet(vmBuf, csBase, pc.toU64() | (codeEnd.toU64() << 32u64))
-      vmSet(vmBuf, csBase +% 1u64, fp.toU64() | (curNumRes.toU64() << 32u64))
-      csp = csp +% 1u32
       var li = cParams
       while (li < cLocals) decreases (cLocals - li) {
         vmSet(vmBuf, OFF_VSTACK +% (newFp +% li).toU64(), 0u64)
@@ -1457,6 +1666,30 @@ fun vmRunFrames(vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>, pc0: U32, end0: U32
         vmSet(vmBuf, HDR_MEM_PAGES, curMemPages)
         vmSet(vmBuf, OFF_VSTACK +% (sp -% 1u32).toU64(), oldPages)
       }
+    } else if (op == OP_REF_LOCALS) {
+      for (j in 0u64 until insnAux1(w0).toU64()) {
+        vmSet(vmBuf, OFF_VSTACK +% fp.toU64() +% w1 +% j, VM_NULL_REF)
+      }
+    } else if (op == 0xD1u8) {
+      if (sp == 0u32) { return TRAP_VALUE_STACK_OVERFLOW }
+      val slot = OFF_VSTACK +% sp.toU64() -% 1u64
+      vmSet(vmBuf, slot, if (vmGet(vmBuf, slot) == VM_NULL_REF) { 1u64 } else { 0u64 })
+    } else if (op == 0x25u8 || op == 0x26u8) {
+      val count = if (op == 0x25u8) { 1u32 } else { 2u32 }
+      if (sp < count) { return TRAP_VALUE_STACK_OVERFLOW }
+      val slot = OFF_VSTACK +% (sp -% count).toU64()
+      val idx = vmGet(vmBuf, slot) & 0xFFFF_FFFFu64
+      if (idx >= tableLength(vmBuf, w1)) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return TRAP_TABLE_OOB }
+      val entry = tableBase(vmBuf, w1) +% idx
+      if (op == 0x25u8) { vmSet(vmBuf, slot, vmGet(vmBuf, entry)) }
+      else {
+        vmSet(vmBuf, entry, vmGet(vmBuf, slot +% 1u64))
+        sp = sp -% 2u32
+      }
+    } else if (op == OP_BULK) {
+      val (nextSp, err) = vmBulk(vmBuf, mem, curMemBytes, insnAux1(w0), w1, insnAux2(w0).toU64(), sp)
+      if (err != WASM_OK) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return err }
+      sp = nextSp
     } else if (op == OP_MEM_COPY) {
       if (sp < 3u32) { return TRAP_VALUE_STACK_OVERFLOW }
       val n = vmGet(vmBuf, OFF_VSTACK +% (sp -% 1u32).toU64()).truncU32().toU64()
