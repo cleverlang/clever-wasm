@@ -1193,7 +1193,7 @@ fun xTryEmitAvx2Loop(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64
   val spills = if (used > ordinary) { used -% ordinary } else { 0u64 }
 
   // Allocate GPRs for `rem` and `grpPtr[0..nGroups-1]` (prefer free GPRs, save/restore if needed).
-  var localGprMask = 0u64
+  var localGprMask = st.callerRegMask
   for (x in 0u64 until JIT_MAX_LOCALS) {
     if (x >= st.nLocals) { break }
     val h = xLocalHome(st, x)
@@ -1252,7 +1252,7 @@ fun xTryEmitAvx2Loop(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64
       nSaved = nSaved +% 1u64
     }
   }
-  // Borrow unused callee-saved registers for loops with many bases.
+  // Borrow callee-saved registers not used in this loop (saved/restored on stack).
   for (j in 0u64 until 4u64) {
     if (nAlloc >= needGprs) { break }
     val r = xjitSavedReg(j)
@@ -1264,6 +1264,13 @@ fun xTryEmitAvx2Loop(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64
     }
   }
   if (nAlloc < needGprs) { return false }
+  // Include temporary r9 use in the published leaf clobber summary.
+  if (st.leaf != 0u64) {
+    for (k in 0u64 until 8u64) {
+      if (k >= nAlloc) { break }
+      if (allocGpr[k] == XR_R9) { st.callerRegMask = st.callerRegMask | (1u64 << XR_R9) }
+    }
+  }
   val rRem = allocGpr[0u64]
   var grpPtr: Array<U64, 8> = [0u64; 8]
   for (g in 0u64 until 8u64) {
@@ -1786,4 +1793,170 @@ fun xTryEmitAvx2Loop(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64
   xAvxRestore(code, st, savedGpr, savedCount, freeYmm, ordinary, spills)
   st.fpPairs = st.fpPairs | (0x3FFu64 ^ (st.fpCallerEnd & 0x3FFu64))
   true
+}
+
+// Four independent lanes, each with eight alternating in-place updates:
+// x += y, z = rotate(z ^ w, k), ... . Match both lane-major and
+// operation-major order. Register numbers and rotate counts come from Wasm.
+private fun xMatchArx(work: &Slice<U32>, vm: &Slice<U64>, st: &JitState, i: U64, wide: Bool,
+                      grouped: Bool, locals: &mut Array<U64, 16>, rhs: &mut Array<U64, 8>,
+                      rot: &mut Array<U64, 8>): U64 {
+  val add = if (wide) { 0x7Cu64 } else { 0x6Au64 }
+  val con = if (wide) { 0x42u64 } else { 0x41u64 }
+  val mask = if (wide) { 63u64 } else { 31u64 }
+  var homes = 0u64
+  var cursor = i
+  for (lane in 0u64 until 4u64) {
+    // Each pending operand names the current version of a local. Reject
+    // writes that would leave an old version on the symbolic stack.
+    var stack: Array<U64, 16> = [0u64; 16]
+    var depth = 0u64
+    var sources: Array<U64, 8> = [0u64; 8]
+    for (step in 0u64 until 8u64) {
+      val mix = (step & 1u64) != 0u64
+      if (grouped) {
+        val offset = (step >> 1u64) *% 10u64 +% (if (mix) { 4u64 } else { 0u64 })
+        cursor = i +% offset *% 4u64 +% lane *% (if (mix) { 6u64 } else { 4u64 })
+      }
+      // The caller has already bound the first get. Every other opcode
+      // must be reached by fallthrough, with no intervening join.
+      for (k in 0u64 until 16u64) {
+        if (cursor != i && xPeekNext(work, vm, st, cursor -% 1u64) != 0x20u64) { break }
+        if (depth >= 16u64) { return 0u64 }
+        stack[depth & 15u64] = xInsnW1(vm, st.codeStart +% cursor)
+        depth = depth +% 1u64
+        cursor = cursor +% 1u64
+      }
+      if (depth < 2u64 || (grouped && depth != 2u64) ||
+          xPeekNext(work, vm, st, cursor -% 1u64) != (if (mix) { add +% 9u64 } else { add })) { return 0u64 }
+      depth = depth -% 2u64
+      val a = stack[depth & 15u64]
+      val b = stack[(depth +% 1u64) & 15u64]
+      if (mix) {
+        if (xPeekNext(work, vm, st, cursor) != con) { return 0u64 }
+        val op = xPeekNext(work, vm, st, cursor +% 1u64)
+        if (op != add +% 13u64 && op != add +% 14u64) { return 0u64 }
+        val count = (xInsnW1(vm, st.codeStart +% cursor +% 1u64) & mask) |
+                    (if (op == add +% 13u64) { 64u64 } else { 0u64 })
+        if (lane != 0u64 && rot[step] != count) { return 0u64 }
+        rot[step] = count
+        cursor = cursor +% 2u64
+      }
+      val write = xPeekNext(work, vm, st, cursor)
+      if (write != 0x21u64 && (grouped || write != 0x22u64)) { return 0u64 }
+      val x = xInsnW1(vm, st.codeStart +% cursor +% 1u64)
+      if (x >= st.nLocals || (x != a && x != b)) { return 0u64 }
+      for (k in 0u64 until 16u64) {
+        if (k >= depth) { break }
+        if (stack[k] == x) { return 0u64 }
+      }
+      if (write == 0x22u64) {
+        stack[depth & 15u64] = x
+        depth = depth +% 1u64
+      }
+      cursor = cursor +% 2u64
+      sources[step] = if (a == x) { b } else { a }
+      val slot = ((step & 3u64) *% 4u64 +% lane) & 15u64
+      if (step < 4u64) {
+        val h = xLocalHome(st, x)
+        if (h < 16u64) {
+          val bit = 1u64 << (h & 15u64)
+          if ((homes & bit) != 0u64) { return 0u64 }
+          homes = homes | bit
+        } else if (h != LH_MEM.toU64()) { return 0u64 }
+        for (k in 0u64 until 16u64) {
+          val y = locals[k]
+          if (y != JNOLOCAL && (y == x || (h == LH_MEM.toU64() && xLocalHome(st, y) == h &&
+              xLocalSlot(st, y) == xLocalSlot(st, x)))) { return 0u64 }
+        }
+        locals[slot] = x
+      } else if (locals[slot] != x) { return 0u64 }
+    }
+    if (depth != 0u64) { return 0u64 }
+    // Every dependency must be lane-local and identical across lanes.
+    for (step in 0u64 until 8u64) {
+      var src = 4u64
+      for (k in 0u64 until 4u64) {
+        if (locals[(k *% 4u64 +% lane) & 15u64] == sources[step]) { src = k }
+      }
+      if (src == 4u64 || (lane != 0u64 && rhs[step] != src)) { return 0u64 }
+      rhs[step] = src
+    }
+  }
+  cursor -% i
+}
+
+// One XMM per column, with xmm4 staging the upper pair of a YMM.
+private fun xArxTransfer(code: &mut Slice<U8>, st: &mut JitState, locals: &Array<U64, 16>,
+                         wide: Bool, pack: Bool) {
+  for (col in 0u64 until 4u64) {
+    for (lane in 0u64 until 4u64) {
+      val x = locals[(col *% 4u64 +% lane) & 15u64]
+      val h = xLocalHome(st, x)
+      val g = if (h < 16u64) { h } else { XR_S0 }
+      val v = if (wide && lane >= 2u64) { 4u64 } else { col }
+      val idx = if (wide) { lane & 1u64 } else { lane }
+      if (pack) {
+        if (h >= 16u64) { xLdLocalSp(code, st, g, x, 0u64) }
+        if (idx == 0u64) { xVmovGpr(code, st, wide, true, v, g) }
+        else {
+          xVexRR(code, st, wide, 3u64, 1u64, 0x22u64, v, v, g) // vpinsrd/q
+          xB(code, st, idx)
+        }
+        if (wide && lane == 3u64) {
+          xAvxRR(code, st, true, 3u64, 1u64, 0x38u64, col, col, v) // vinserti128
+          xB(code, st, 1u64)
+        }
+      } else {
+        if (wide && lane == 2u64) {
+          xAvxRR(code, st, true, 3u64, 1u64, 0x39u64, col, 0u64, v) // vextracti128
+          xB(code, st, 1u64)
+        }
+        if (idx == 0u64) { xVmovGpr(code, st, wide, false, v, g) }
+        else {
+          xVexRR(code, st, wide, 3u64, 1u64, 0x16u64, v, 0u64, g) // vpextrd/q
+          xB(code, st, idx)
+        }
+        if (h >= 16u64) { xStLocalSp(code, st, g, x, 0u64) }
+        xForgetGuard(st, x)
+      }
+    }
+  }
+}
+
+fun xTryArxSlp(code: &mut Slice<U8>, work: &Slice<U32>, vm: &Slice<U64>, st: &mut JitState, i: U64): U64 {
+  if (st.depth != 0u64 || st.nLocals < 16u64 || i +% 132u64 > st.codeLen ||
+      st.inInline != 0u64 || st.fuseLimit != 0u64 || st.guardedKind != 0u64 ||
+      jwRead(work, JW_WORDS +% 512u64) != 1u64) { return 0u64 }
+  // Eight updates need at least nine gets per lane even with seven tees.
+  var op = xPeekNext(work, vm, st, i +% 1u64)
+  for (k in 2u64 until 16u64) {
+    if (op != 0x20u64) { break }
+    op = xPeekNext(work, vm, st, i +% k)
+  }
+  val wide = op == 0x7Cu64
+  if ((!wide && op != 0x6Au64) || (wide && (st.fpCallerEnd & 16u64) != 0u64)) { return 0u64 }
+  var locals: Array<U64, 16> = [JNOLOCAL; 16]
+  var rhs: Array<U64, 8> = [0u64; 8]
+  var rot: Array<U64, 8> = [0u64; 8]
+  val grouped = xPeekNext(work, vm, st, i +% 5u64) == op
+  val count = xMatchArx(work, vm, st, i, wide, grouped, locals, rhs, rot)
+  if (count == 0u64) { return 0u64 }
+  xClearAll(st)
+  st.fpPairs = st.fpPairs | (if (wide) { 31u64 } else { 15u64 })
+  xArxTransfer(code, st, locals, wide, true)
+  for (step in 0u64 until 8u64) {
+    val d = step & 3u64
+    if ((step & 1u64) == 0u64) {
+      xAvxRR(code, st, wide, 1u64, 1u64, if (wide) { 0xD4u64 } else { 0xFEu64 }, d, d, rhs[step])
+    } else {
+      xAvxRR(code, st, wide, 1u64, 1u64, 0xEFu64, d, d, rhs[step])
+      // The host advertises AVX512F only. Use the full-width form with
+      // zero upper lanes so this also runs on machines without AVX512VL.
+      xEvexVrot512(code, st, wide, (rot[step] & 64u64) != 0u64, d, rot[step])
+    }
+  }
+  xArxTransfer(code, st, locals, wide, false)
+  xVzeroupper(code, st)
+  count -% 1u64
 }

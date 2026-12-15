@@ -173,12 +173,47 @@ fun xVex3(code: &mut Slice<U8>, st: &mut JitState, w: Bool, r: U64, x: U64, b: U
   xB(code, st, xjitVexB2(w, vvvv, l, pp))
 }
 
+fun xEvex128(code: &mut Slice<U8>, st: &mut JitState, w: Bool, r: U64, x: U64, b: U64,
+             vvvv: U64, mmm: U64, pp: U64) {
+  xB(code, st, 0x62u64)
+  xB(code, st, xjitEvexP0(r, x, b, mmm))
+  xB(code, st, xjitEvexP1(w, vvvv, pp))
+  xB(code, st, xjitEvexP2(0u64))
+}
+
+fun xEvex256(code: &mut Slice<U8>, st: &mut JitState, w: Bool, r: U64, x: U64, b: U64,
+             vvvv: U64, mmm: U64, pp: U64) {
+  xB(code, st, 0x62u64)
+  xB(code, st, xjitEvexP0(r, x, b, mmm))
+  xB(code, st, xjitEvexP1(w, vvvv, pp))
+  xB(code, st, xjitEvexP2(1u64))
+}
+
 fun xEvex512(code: &mut Slice<U8>, st: &mut JitState, w: Bool, r: U64, x: U64, b: U64,
              vvvv: U64, mmm: U64, pp: U64) {
   xB(code, st, 0x62u64)
   xB(code, st, xjitEvexP0(r, x, b, mmm))
   xB(code, st, xjitEvexP1(w, vvvv, pp))
   xB(code, st, xjitEvexP2(2u64))
+}
+
+private fun xVrotTail(code: &mut Slice<U8>, st: &mut JitState, is64: Bool, left: Bool, src: U64, imm: U64) {
+  xB(code, st, 0x72u64)
+  xB(code, st, xjitModRM(3u64, if (left) { 1u64 } else { 0u64 }, src))
+  xB(code, st, imm & (if (is64) { 63u64 } else { 31u64 }))
+}
+
+// Immediate packed rotates encode the destination in vvvv, not ModRM.reg.
+fun xEvexVrot(code: &mut Slice<U8>, st: &mut JitState, is256: Bool, is64: Bool,
+              left: Bool, dst: U64, src: U64, imm: U64) {
+  if (is256) { xEvex256(code, st, is64, 0u64, 0u64, src, dst, 1u64, 1u64) }
+  else { xEvex128(code, st, is64, 0u64, 0u64, src, dst, 1u64, 1u64) }
+  xVrotTail(code, st, is64, left, src, imm)
+}
+
+fun xEvexVrot512(code: &mut Slice<U8>, st: &mut JitState, is64: Bool, left: Bool, r: U64, imm: U64) {
+  xEvex512(code, st, is64, 0u64, 0u64, r, r, 1u64, 1u64)
+  xVrotTail(code, st, is64, left, r, imm)
 }
 
 // Full-vector tuple. Only mod=1 scales the displacement by 64.
@@ -281,24 +316,27 @@ fun xCallPatch(work: &mut Slice<U32>, st: &mut JitState, site: U64, callee: U64)
 }
 
 // x86 uses the shared state's four otherwise unused address-cache slots
-// as (index local, bound, kind). Kind 0 is empty, 1 constant, 2 signed local, 3 unsigned local.
+// as (index local, bound, kind). Kind 0 is empty, 1 constant, 2 signed exclusive local,
+// 3 unsigned exclusive local, 4 signed inclusive local.
 fun xForgetGuard(st: &mut JitState, x: U64) {
   for (k in 0u64 until 4u64) {
     if (st.baseLocal[k] == x || (st.baseAge[k] >= 2u64 && st.baseHi[k] == x)) { st.baseAge[k] = 0u64 }
   }
 }
 
-// The shared state provides four words. Each x86 entry holds a local
+// After constant allocation only slots 0..3 remain live. Each entry holds a local
 // in the low 32 bits and its GPR in the high half.
 inline fun xSpillEntry(st: &JitState, k: U64): U64 =
-  if (k < 2u64) { st.spillKey[k & 1u64] } else { st.spillVal[k & 1u64] }
+  if (k < 2u64) { st.spillKey[k & 1u64] } else if (k < 4u64) { st.spillVal[k & 1u64] }
+  else { st.constVal[4u64 +% (k & 1u64)] }
 
 fun xSetSpillEntry(st: &mut JitState, k: U64, entry: U64) {
-  if (k < 2u64) { st.spillKey[k & 1u64] = entry } else { st.spillVal[k & 1u64] = entry }
+  if (k < 2u64) { st.spillKey[k & 1u64] = entry } else if (k < 4u64) { st.spillVal[k & 1u64] = entry }
+  else { st.constVal[4u64 +% (k & 1u64)] = entry }
 }
 
 fun xForgetSpill(st: &mut JitState, x: U64) {
-  for (k in 0u64 until 4u64) {
+  for (k in 0u64 until 6u64) {
     if ((xSpillEntry(st, k) & 0xFFFF_FFFFu64) == x) { xSetSpillEntry(st, k, JNOLOCAL) }
   }
 }
@@ -317,7 +355,8 @@ private fun xClearValues(st: &mut JitState) {
   xClearMemSt(st)
   st.lastGlobIdx = JNOLOCAL
   st.guardedSubPos = JNOLOCAL
-  for (k in 0u64 until 2u64) { st.spillKey[k] = JNOLOCAL; st.spillVal[k] = JNOLOCAL }
+  for (k in 0u64 until 6u64) { xSetSpillEntry(st, k, JNOLOCAL) }
+  st.spillNext = 0u64
   for (k in 0u64 until 8u64) { st.cacheKey[k] = 0u64 }
 }
 
