@@ -98,6 +98,9 @@ typedef struct CwJitImage {
 
 typedef struct CwJit {
     uint64_t *block;      /* CwJitCtx followed by the interpreter vmBuf */
+    size_t block_bytes;
+    uint64_t init_begin, init_end; /* linear-memory snapshot range immediately after load */
+    int fresh;
     CwJitCtx *ctx;
     uint64_t *vm;
     uint64_t vm_words;
