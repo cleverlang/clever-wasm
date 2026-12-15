@@ -59,18 +59,21 @@ const K_FPSLOT: U8 = 10u8
 
 inline fun jFpHome(h: U64): Bool = h >= 32u64 && h < 64u64
 
-fun jFpCandidate(st: &mut JitState, bits: U64, wide: Bool, depth: U64) {
+fun jFpCandidate(st: &mut JitState, bits: U64, wide: Bool, depth: U64, i: U64, end: U64) {
   val w = 1u64 << (if (depth > 6u64) { 12u64 } else { (depth *% 2u64) & 63u64 })
   val tag = if (wide) { LF_F64 } else { LF_F32 }
   var m = 0u64
   for (k in 0u64 until 8u64) {
-    if (st.fpConstBits[k] == bits && st.fpConstWide[k] == tag) {
+    if (st.fpConstW[k] != 0u64 && st.fpConstBits[k] == bits && st.fpConstWide[k] == tag) {
+      st.fpLast[k] = end.truncU32()
       st.fpConstW[k] = st.fpConstW[k] +% w
       return
     }
     if (st.fpConstW[k] < st.fpConstW[m & 7u64]) { m = k }
   }
   if (w > st.fpConstW[m & 7u64]) {
+    st.fpFirst[m & 7u64] = i.truncU32()
+    st.fpLast[m & 7u64] = end.truncU32()
     st.fpConstW[m & 7u64] = w
     st.fpConstBits[m & 7u64] = bits
     st.fpConstWide[m & 7u64] = tag
@@ -81,30 +84,44 @@ fun jAssignFp(st: &mut JitState) {
   var caller = 16u64
   var saved = 8u64
   st.fpCallCount = 0u64
-  for (step in 0u64 until 24u64) {
+  var owners: Array<U16, 256> = [0u16; 256]
+  var counts: Array<U8, 32> = [0u8; 32]
+  var tried: Array<U8, 1024> = [0u8; 1024]
+  for (step in 0u64 until 192u64) {
     var best = JNOLOCAL
     var weight = 0u64
     for (x in 0u64 until JIT_MAX_LOCALS) {
       if (x >= st.nLocals) { break }
       val w = st.localW[x].toU64()
-      if (st.localFp[x] != 0u8 && st.localHome[x] == LH_MEM && w > weight) {
+      if (tried[x] == 0u8 && st.localFp[x] != 0u8 && st.localHome[x] == LH_MEM && w > weight) {
         best = x
         weight = w
       }
     }
     if (best == JNOLOCAL) { break }
     val b = best & 1023u64
-    if (saved < 16u64 && (st.leaf == 0u64 || caller >= 32u64)) {
-      st.localHome[b] = (32u64 +% saved).truncU8()
-      saved = saved +% 1u64
-    } else if (caller < 32u64 && weight > 4u64 *% st.callW) {
-      st.localHome[b] = (32u64 +% caller).truncU8()
-      if (st.leaf == 0u64) {
-        st.fpCallLocal[st.fpCallCount & 15u64] = b.truncU16()
-        st.fpCallCount = st.fpCallCount +% 1u64
+    tried[b] = 1u8
+    val safe = st.localCallSafe[b] != 0u8
+    for (j in 0u64 until 24u64) {
+      val r = if (!safe) { 8u64 +% j } else if (j < 16u64) { 16u64 +% j } else { j -% 8u64 }
+      if (!safe && r >= 16u64 && (weight <= 4u64 *% st.localCalls[b].toU64() || st.fpCallCount >= 16u64)) { break }
+      if (!jRegConflicts(st, owners, counts, r, b)) {
+        val n = counts[r & 31u64].toU64()
+        owners[(r *% 8u64 +% n) & 255u64] = b.truncU16()
+        counts[r & 31u64] = (n +% 1u64).truncU8()
+        st.localHome[b] = (32u64 +% r).truncU8()
+        if (r < 16u64) {
+          if (r >= saved) { saved = r +% 1u64 }
+        } else {
+          if (r >= caller) { caller = r +% 1u64 }
+          if (!safe) {
+            st.fpCallLocal[st.fpCallCount & 15u64] = b.truncU16()
+            st.fpCallCount = st.fpCallCount +% 1u64
+          }
+        }
+        break
       }
-      caller = caller +% 1u64
-    } else { break }
+    }
   }
   for (k in 0u64 until 8u64) { st.fpConstReg[k] = LH_NONE }
   for (step in 0u64 until 8u64) {
@@ -120,14 +137,17 @@ fun jAssignFp(st: &mut JitState) {
     if (best >= 8u64) { break }
     // In call-heavy functions prefer an unused preserved register to
     // repeatedly rematerializing a constant after every call.
-    if (saved < 16u64 && (caller >= 32u64 || w <= st.callW *% 4u64)) {
-      st.fpConstReg[best & 7u64] = saved.truncU8()
+    val k = best & 7u64
+    if (saved < 16u64 && w >= 8u64 && (st.leaf == 0u64 || caller >= 32u64)) {
+      st.fpConstReg[k] = saved.truncU8()
       saved = saved +% 1u64
-    } else {
-      st.fpConstReg[best & 7u64] = caller.truncU8()
+    } else if (caller < 32u64 && (st.leaf != 0u64 ||
+               (w > 4u64 *% st.fpCalls[k].toU64() && !jFpImmediate(st.fpConstWide[k] == LF_F64, st.fpConstBits[k])))) {
+      st.fpConstReg[k] = caller.truncU8()
       caller = caller +% 1u64
-    }
+    } else { st.fpConstW[k] = 0u64 }
   }
+  st.fpCallerEnd = caller
   st.fpPairs = (saved -% 7u64) >> 1u64
 }
 
@@ -147,18 +167,65 @@ private fun jFpSp(code: &mut Slice<U32>, st: &mut JitState, load: Bool, wide: Bo
 }
 
 // Inverse VFPExpandImm: unbiased exponent -3..4 and four explicit fraction bits.
-private fun jFpLiteral(code: &mut Slice<U32>, st: &mut JitState, wide: Bool, r: U64, bits: U64) {
+private fun jFpImmediate(wide: Bool, bits: U64): Bool {
   val sh = if (wide) { 48u64 } else { 19u64 }
   val top = bits >> (sh & 63u64)
   val exp = (top >> 4u64) & (if (wide) { 2047u64 } else { 255u64 })
   val mid = if (wide) { 1024u64 } else { 128u64 }
+  bits == 0u64 || (exp +% 4u64 >= mid && exp < mid +% 4u64 && (top << (sh & 63u64)) == bits)
+}
+
+// Deduplicate exact literal bits in a bounded pool after RET. Until
+// resolution the imm19 field holds a pool index. Oversize functions
+// and excess literals use the regular wide-move sequence.
+private fun jFpPoolLoad(code: &mut Slice<U32>, st: &mut JitState, wide: Bool, r: U64, bits: U64): Bool {
+  if (st.literalUses >= 256u64 || st.codeLen > 4096u64) { return false }
+  var idx = st.literalCount
+  for (k in 0u64 until 64u64) {
+    if (k >= st.literalCount) { break }
+    if (st.literalBits[k] == bits) { idx = k; break }
+  }
+  if (idx >= 64u64) { return false }
+  if (idx == st.literalCount) {
+    st.literalBits[idx & 63u64] = bits
+    st.literalCount = idx +% 1u64
+  }
+  st.literalSites[st.literalUses & 255u64] = st.pos.truncU32()
+  st.literalUses = st.literalUses +% 1u64
+  jEmit(code, st, (if (wide) { 0x5C00_0000u64 } else { 0x1C00_0000u64 }) | (idx << 5u64) | r)
+  true
+}
+
+fun jFpPool(code: &mut Slice<U32>, st: &mut JitState) {
+  if (st.literalUses == 0u64) { return }
+  if ((st.pos & 1u64) != 0u64) { jEmit(code, st, 0u64) }
+  val base = st.pos
+  for (k in 0u64 until 64u64) {
+    if (k >= st.literalCount) { break }
+    jEmit(code, st, st.literalBits[k] & 0xFFFF_FFFFu64)
+    jEmit(code, st, st.literalBits[k] >> 32u64)
+  }
+  for (k in 0u64 until 256u64) {
+    if (k >= st.literalUses) { break }
+    val at = st.literalSites[k].toU64()
+    if (at >= code.len) { st.fnFailed = 1u64; return }
+    val word = code[at].toU64()
+    val delta = base +% (((word >> 5u64) & 63u64) *% 2u64) -% at
+    if (!jitDispFits(delta, 19u64)) { st.fnFailed = 1u64; return }
+    code[at] = ((word & 0xFF00_001Fu64) | (delta << 5u64)).truncU32()
+  }
+}
+
+private fun jFpLiteral(code: &mut Slice<U32>, st: &mut JitState, wide: Bool, r: U64, bits: U64) {
+  val sh = if (wide) { 48u64 } else { 19u64 }
+  val top = bits >> (sh & 63u64)
   if (bits == 0u64) {
     jEmit(code, st, jitEncFmovToFp(wide, r, JR_ZR))
-  } else if (exp +% 4u64 >= mid && exp < mid +% 4u64 && (top << (sh & 63u64)) == bits) {
+  } else if (jFpImmediate(wide, bits)) {
     val sign = if (wide) { bits >> 63u64 } else { bits >> 31u64 }
     val imm = (sign << 7u64) | (top & 127u64)
     jEmit(code, st, (if (wide) { 0x1E60_1000u64 } else { 0x1E20_1000u64 }) | (imm << 13u64) | r)
-  } else {
+  } else if (!jFpPoolLoad(code, st, wide, r, bits)) {
     jMovImm(code, st, JR_S1, bits)
     jEmit(code, st, jitEncFmovToFp(wide, r, JR_S1))
   }
@@ -167,21 +234,14 @@ private fun jFpLiteral(code: &mut Slice<U32>, st: &mut JitState, wide: Bool, r: 
 fun jFpConstants(code: &mut Slice<U32>, st: &mut JitState, restore: Bool) {
   for (k in 0u64 until 8u64) {
     val r = st.fpConstReg[k].toU64()
-    if (r < 32u64 && (!restore || r >= 16u64)) { jFpLiteral(code, st, st.fpConstWide[k] == LF_F64, r, st.fpConstBits[k]) }
+    if (r < 32u64 && (!restore || (r >= 16u64 && st.callIndex < st.fpLast[k].toU64()))) { jFpLiteral(code, st, st.fpConstWide[k] == LF_F64, r, st.fpConstBits[k]) }
   }
 }
 
-fun jFpCall(code: &mut Slice<U32>, st: &mut JitState, i: U64, restore: Bool, argc: U64) {
-  if (!restore) {
-    // Includes lazy reads whose local's last bytecode access precedes this call.
-    for (p in 0u64 until JIT_MAX_DEPTH) {
-      if (p >= st.depth -% argc) { break }
-      val k = st.vk[p]
-      if (k == K_FREG32 || k == K_FREG64 || (k == K_LOCAL && st.localFp[st.vv[p] & 1023u64] != 0u8)) {
-        jMaterialize(code, st, p)
-      }
-    }
-  }
+fun jFpCall(code: &mut Slice<U32>, st: &mut JitState, i: U64, restore: Bool) {
+  st.callIndex = i
+  // jCanonPrefix materializes lazy operands (including reads past
+  // localLast) before placing arguments. Save only persistent FP homes.
   for (k in 0u64 until 16u64) {
     if (k >= st.fpCallCount) { break }
     val x = st.fpCallLocal[k].toU64() & 1023u64
@@ -286,6 +346,11 @@ fun jFpFinish(code: &mut Slice<U32>, st: &mut JitState, p: U64, wide: Bool, r: U
     val h = jLocalHome(st, fuse)
     if (h == LH_MEM.toU64()) { jFpSp(code, st, false, wide, r, jLocalSlot(st, fuse)) }
     else if (h < 31u64) { jEmit(code, st, jitEncFmovFromFp(wide, h, r)) }
+    if (tee && h == LH_MEM.toU64() && r < 8u64) {
+      st.vk[pi] = if (wide) { K_FREG64 } else { K_FREG32 }
+      st.vv[pi] = r
+      return 1u64
+    }
     st.vk[pi] = K_LOCAL
     st.vv[pi] = fuse
     if (!tee) { st.depth = p }
@@ -300,7 +365,7 @@ fun jFpConst(code: &mut Slice<U32>, st: &mut JitState, wide: Bool, bits: U64) {
   val tag = if (wide) { LF_F64 } else { LF_F32 }
   for (k in 0u64 until 8u64) {
     val r = st.fpConstReg[k].toU64()
-    if (r < 32u64 && st.fpConstBits[k] == bits && st.fpConstWide[k] == tag) {
+    if ((r < 16u64 || (r < 32u64 && st.inInline == 0u64 && st.callIndex <= st.fpLast[k].toU64())) && st.fpConstBits[k] == bits && st.fpConstWide[k] == tag) {
       val _ = jFpFinish(code, st, st.depth, wide, r, JNOLOCAL, false)
       return
     }
@@ -358,8 +423,8 @@ fun jEmitFpCompare(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U
     val npc = st.codeStart +% i +% 1u64
     val nw0 = jInsnW0(vmBuf, npc)
     val nw1 = jInsnW1(vmBuf, npc)
-    jCanon(code, st, pa)
     jEmitFcmpNative(code, st, pa, pb, is64)
+    jCanon(code, st, pa)
     st.depth = pa
     val word = jitEncBcond(if (nop == 0xF1u64) { jitInvertCond(c) } else { c })
     if (nop == 0x0Du64) {
@@ -371,15 +436,18 @@ fun jEmitFpCompare(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U
   }
   if (nop == 0x1Bu64 && pa >= 2u64) {
     val p1 = pa -% 2u64
+    val (target, keep) = jFuseTarget(work, vmBuf, st, i +% 1u64)
+    if (target != JNOLOCAL) { jFlushLocal(code, st, target, p1) }
+    val used = if (target == JNOLOCAL) { 1u64 } else { 2u64 }
     jEmitFcmpNative(code, st, pa, pb, is64)
     st.depth = pa
-    if (jFpSelect(code, st, p1, c, JNOLOCAL, false)) { return 1u64 }
+    if (jFpSelect(code, st, p1, c, target, keep)) { return used }
     val r1 = jSrc(code, st, p1, JR_S0)
     val r2 = jSrc(code, st, p1 +% 1u64, JR_S1)
-    val d = jDst(st, p1, JNOLOCAL)
+    val d = jDst(st, p1, target)
     jEmit(code, st, jitEncCsel(JO_CSEL, true, d, r1, r2, c))
-    jFinish(code, st, p1, d, JNOLOCAL, false)
-    return 1u64
+    jFinish(code, st, p1, d, target, keep)
+    return used
   }
   val (fuse, tee) = jFuseTarget(work, vmBuf, st, i)
   if (fuse != JNOLOCAL) { jFlushLocal(code, st, fuse, pa) }
@@ -387,7 +455,70 @@ fun jEmitFpCompare(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U
   val d = jDst(st, pa, fuse)
   jEmit(code, st, jitEncCsel(JO_CSINC, false, d, JR_ZR, JR_ZR, jitInvertCond(c)))
   jFinish(code, st, pa, d, fuse, tee)
+  st.flagsReg = d
+  st.flagsLocal = fuse
+  st.flagsCond = c
   if (fuse != JNOLOCAL) { 1u64 } else { 0u64 }
+}
+
+// Track the number of operands above a computed value until its first
+// consumer. Only look through straight-line, single-result expressions.
+fun jFpNaNBlind(work: &Slice<U32>, vmBuf: &Slice<U64>, st: &JitState, i: U64): Bool {
+  var above = 0u64
+  for (k in 0u64 until 16u64) {
+    val op = jPeekNext(work, vmBuf, st, i +% k)
+    if (op == 0x20u64 || op == 0x23u64 || (op >= 0x41u64 && op <= 0x44u64)) {
+      above = above +% 1u64
+    } else if ((op >= 0x92u64 && op <= 0x98u64) || (op >= 0xA0u64 && op <= 0xA6u64) ||
+               (op >= 0x5Bu64 && op <= 0x66u64)) {
+      if (above <= 1u64) { return op != 0x98u64 && op != 0xA6u64 }
+      above = above -% 1u64
+    } else if (above == 0u64) {
+      return (op >= 0x8Du64 && op <= 0x91u64) || (op >= 0x9Bu64 && op <= 0x9Fu64) ||
+             op == 0x1Au64 || op == 0xB6u64 || op == 0xBBu64 || (op >= 0xA8u64 && op <= 0xABu64) ||
+             (op >= 0xAEu64 && op <= 0xB1u64) || (op >= 0xF5u64 && op <= 0xFCu64)
+    } else if (!((op >= 0x28u64 && op <= 0x35u64) || (op >= 0x8Bu64 && op <= 0x91u64) ||
+                 (op >= 0x99u64 && op <= 0x9Fu64) || (op >= 0xA7u64 && op <= 0xC4u64))) { return false }
+  }
+  false
+}
+
+// Arithmetic quiets signaling NaNs. FMAXNM(canonical qNaN, result)
+// then returns the numeric input (including -0) or the first quiet NaN.
+// Do this only at the end of arithmetic chains. Bitwise ops, reinterprets
+// and selects retain their original payloads. Never change the host FPCR.
+private fun jFpCanonical(code: &mut Slice<U32>, work: &Slice<U32>, vmBuf: &Slice<U64>,
+                         st: &mut JitState, i: U64, wide: Bool, r: U64) {
+  if (jFpNaNBlind(work, vmBuf, st, i)) { return }
+  val (x, tee) = jFuseTarget(work, vmBuf, st, i)
+  if (st.inInline == 0u64 && x != JNOLOCAL && st.fpRawRead[x & 1023u64] == 0u8 &&
+      (!tee || jFpNaNBlind(work, vmBuf, st, i +% 1u64))) { return }
+  // Avoid adding a dependent FP operation to a recurrence when NZCV
+  // is free. Larger functions and live predicates use the branchless form.
+  if (st.flagsLocal == JNOLOCAL && st.flagsReg == JR_ZR && st.nanCount < 256u64 && st.codeLen <= 4096u64) {
+    jEmit(code, st, jitEncFcmp(wide, r, r))
+    st.nanSites[st.nanCount & 255u64] = st.pos.truncU32()
+    st.nanCount = st.nanCount +% 1u64
+    jEmit(code, st, jitEncBcond(JC_VS))
+    return
+  }
+  val bit = if (wide) { 2u64 } else { 1u64 }
+  val nan = if (wide) { 31u64 } else { 30u64 }
+  if (nan < st.fpCallerEnd) {
+    // All high registers are occupied. Skip the two-instruction
+    // canonical literal on ordered results without taking a scratch FP home.
+    jEmit(code, st, jitEncFcmp(wide, r, r))
+    jEmit(code, st, jitEncBcond(jitInvertCond(JC_VS)) | (3u64 << 5u64))
+    jEmit(code, st, jitEncMovWide(JO_MOVZ, wide, JR_S1, if (wide) { 0x7FF8u64 } else { 0x7FC0u64 },
+                                  if (wide) { 3u64 } else { 1u64 }))
+    jEmit(code, st, jitEncFmovToFp(wide, r, JR_S1))
+    return
+  }
+  if ((st.nanReady & bit) == 0u64) {
+    jFpLiteral(code, st, wide, nan, if (wide) { F64_CANON_NAN } else { F32_CANON_NAN.toU64() })
+    st.nanReady = st.nanReady | bit
+  }
+  jEmit(code, st, jitEncFpBin(0x1E20_6800u64, wide, r, nan, r))
 }
 
 // ---- FP Unary ops (abs, neg, ceil, floor, trunc, nearest, sqrt) ----
@@ -410,6 +541,7 @@ fun jEmitFpUnary(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64
       else if (k == 5u64) { 0x1E24_4000u64 } // frintn (nearest)
       else { 0x1E21_C000u64 }                // fsqrt
   jEmit(code, st, jitEncFpUn(base, is64, d, ra))
+  if (k >= 2u64) { jFpCanonical(code, work, vmBuf, st, i, is64, d) }
   jFpFinish(code, st, p, is64, d, fuse, tee)
 }
 
@@ -446,6 +578,7 @@ fun jEmitFpBinop(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64
       else if (k == 4u64) { 0x1E20_5800u64 } // fmin
       else { 0x1E20_4800u64 }                // fmax
   jEmit(code, st, jitEncFpBin(base, is64, d, ra, rb))
+  jFpCanonical(code, work, vmBuf, st, i, is64, d)
   jFpFinish(code, st, pa, is64, d, fuse, tee)
 }
 
@@ -462,6 +595,7 @@ fun jEmitFpConv(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>
       val a = jFpSrc(code, st, p, !wide, 32u64)
       val d = jFpDst(code, st, p, fuse, a)
       jEmit(code, st, jitEncVec2(if (wide) { 0x1E22_C000u64 } else { 0x1E62_4000u64 }, d, a))
+      jFpCanonical(code, work, vmBuf, st, i, wide, d)
       return jFpFinish(code, st, p, wide, d, fuse, tee)
     }
     val d = jFpDst(code, st, p, fuse, 32u64)
