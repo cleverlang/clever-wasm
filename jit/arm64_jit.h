@@ -36,6 +36,7 @@ extern "C" {
 #define CW_META_TRAMPOLINE 4u
 #define CW_META_FUNCTAB 5u
 #define CW_META_TRAP_EXIT 6u
+#define CW_META_FAST_TRAMPOLINE 7u
 #define CW_META_ENTRY(f) (8u + (f))
 #define CW_META_FLAGS(f) (2056u + (f))
 #define CW_FLAG_NATIVE 1u
@@ -58,7 +59,8 @@ typedef struct CwJitCtx {
     uint64_t args[8];     /*  64  */
     uint64_t results[8];  /* 128  */
     uint64_t vm_words;    /* 192  interpreter vmBuf length (words)                  */
-    uint64_t reserved[37];
+    uint64_t reserved[36];
+    uint8_t *interp_mem;  /* 488  lazy writable alias for interpreter growth */
     CwHostFn h_host_call;
     void *host_ud;
 } CwJitCtx;
@@ -119,6 +121,18 @@ void cw_jit_reset(CwJit *j);
 uint32_t cw_jit_call(CwJit *j, uint32_t func, const uint64_t *args, uint32_t nargs,
                      uint64_t fuel, uint64_t *results, uint32_t *nresults);
 int cw_jit_native(const CwJit *j, uint32_t func);
+
+/* Prepared unmetered call. Preparation returns zero on success. Keep the
+ * handle unchanged and use it only with the same instance until reset,
+ * reload, recompilation or free. Wide signatures use the interpreter. */
+typedef struct {
+    uint32_t func, nparams, nresults, i32_mask, native;
+    void *entry; /* NULL when there is no callable JIT entry */
+} CwJitFn;
+
+int cw_jit_prepare(const CwJit *j, uint32_t func, CwJitFn *out);
+uint32_t cw_jit_call_fn(CwJit *j, const CwJitFn *fn, const uint64_t *args, uint32_t nargs,
+                        uint64_t *results, uint32_t *nresults);
 
 /* Image cache (jit_cache.c) and raw image build (jit_host.c). */
 const CwJitImage *cw_jit_cache_get(const uint8_t *wasm, size_t len, const uint64_t *vm, uint64_t vm_words);

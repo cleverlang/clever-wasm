@@ -4385,63 +4385,88 @@ private fun jHardPatch(code: &mut Slice<U32>, st: &mut JitState, at: U64, target
   code[at] = (jitPatchField(old, target -% at) & 0xFFFF_FFFFu64).truncU32()
 }
 
-// uint32_t trampoline(CwJitCtx *ctx /* x0 */, uint64_t funcIdx /* x1 */): saves the AAPCS64
-// callee-saved registers, pins CTX/MEMBASE/MEMLIM, starts at interpreter depth 0 / fp 0, calls
-// function `funcIdx` with ctx->args, stores x0..x7 into ctx->results and returns WASM_OK.
-// A trap anywhere below unwinds to the saved stack pointer and returns the trap code.
-private fun jEmitPreamble(code: &mut Slice<U32>, st: &mut JitState) {
+// Move the active register prefix, including an unpaired final argument or result.
+private fun jCtxRegs(code: &mut Slice<U32>, st: &mut JitState, load: Bool, off: U64, count: U64) {
+  for (k in 0u64 until 4u64) {
+    val r = k *% 2u64
+    if (r >= count) { break }
+    if (r +% 1u64 < count) {
+      jEmit(code, st, jitEncPair(if (load) { JO_LDP_X } else { JO_STP_X }, r, r +% 1u64, JR_CTX, (off >> 3u64) +% r))
+    } else if (load) {
+      jLdrCtx(code, st, r, off +% r *% 8u64)
+    } else {
+      jStrCtx(code, st, r, off +% r *% 8u64)
+    }
+  }
+}
+
+const JCTX_H_HOST_CALL: U64 = 496u64
+
+private fun jEmitImportStub(code: &mut Slice<U32>, st: &mut JitState, f: U64, np: U64, nr: U64) {
+  val need = if (np > nr) { np } else { nr }
+  jEmit(code, st, jitEncPair(JO_LDP_X, JR_S0, JR_S1, JR_CTX, JCTX_DEPTH >> 3u64))
+  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_S0, JIT_CSTACK_CAP, false))
+  val depthAt = st.pos
+  jEmit(code, st, jitEncBcond(JC_HI))
+  if (need != 0u64) { jAddImm(code, st, false, true, JR_S1, JR_S1, need) }
+  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_S1, JIT_VSTACK_CAP >> 12u64, true))
+  val stackAt = st.pos
+  jEmit(code, st, jitEncBcond(JC_HI))
+  jCtxRegs(code, st, false, JCTX_ARGS, np)
+  // Adjacent callback and user data fields supply the branch target and x0.
+  jEmit(code, st, jitEncPair(JO_LDP_X, JR_S0, 0u64, JR_CTX, JCTX_H_HOST_CALL >> 3u64))
+  val missingAt = st.pos
+  jEmit(code, st, jitEncCbz(false, true, JR_S0))
+  jEmit(code, st, jitEncMovWide(JO_MOVZ, false, 1u64, f, 0u64))
+  jAddImm(code, st, false, true, 2u64, JR_CTX, JCTX_ARGS)
+  jEmit(code, st, jitEncMovWide(JO_MOVZ, false, 3u64, np, 0u64))
+  jAddImm(code, st, false, true, 4u64, JR_CTX, JCTX_RESULTS)
+  jEmit(code, st, jitEncMovWide(JO_MOVZ, false, 5u64, nr, 0u64))
+  jEmit(code, st, jitEncPair(0xA980_0000u64, 29u64, 30u64, JR_SP, 126u64))
+  jEmit(code, st, jitEncBlr(JR_S0))
+  jEmit(code, st, jitEncPair(0xA8C0_0000u64, 29u64, 30u64, JR_SP, 2u64))
+  jEmit(code, st, jitEncCbz(true, false, 0u64))
+  jHardPatch(code, st, st.pos -% 1u64, st.trapExit)
+  jCtxRegs(code, st, true, JCTX_RESULTS, nr)
+  jEmit(code, st, JO_RET)
+  // The three two-word error returns are shared by the import prefix.
+  jHardPatch(code, st, depthAt, st.trapExit +% 3u64)
+  jHardPatch(code, st, stackAt, st.trapExit +% 5u64)
+  jHardPatch(code, st, missingAt, st.trapExit +% 7u64)
+}
+
+// Keep the checked (ctx, index) ABI at word zero. Both paths enter the same
+// trampoline with x1 pointing to a callable entry.
+private fun jEmitPreamble(code: &mut Slice<U32>, st: &mut JitState): U64 {
   val pre = 0xA980_0000u64
   val post = 0xA8C0_0000u64
-  jEmit(code, st, jitEncPair(pre, 29u64, 30u64, JR_SP, 0x7Eu64))
-  jEmit(code, st, jitEncPair(pre, 27u64, 28u64, JR_SP, 0x7Eu64))
-  jEmit(code, st, jitEncPair(pre, 25u64, 26u64, JR_SP, 0x7Eu64))
-  jEmit(code, st, jitEncPair(pre, 23u64, 24u64, JR_SP, 0x7Eu64))
-  jEmit(code, st, jitEncPair(pre, 21u64, 22u64, JR_SP, 0x7Eu64))
-  jEmit(code, st, jitEncPair(pre, 19u64, 20u64, JR_SP, 0x7Eu64))
-  // A trap unwinds all native frames directly to this saved SP.
-  jFpPairs(code, st, 4u64, false)
-  jMov(code, st, JR_CTX, 0u64)
-  jAddImm(code, st, false, true, JR_S0, JR_SP, 0u64)
-  jEmit(code, st, jitEncLdStImm(JO_STR_X, JR_S0, JR_CTX, JCTX_ENTRY_SP >> 3u64))
-  jLdrCtx(code, st, JR_MEMBASE, JCTX_MEM)
-  jEmit(code, st, jitEncPair(JO_STP_X, JR_ZR, JR_ZR, JR_CTX, JCTX_DEPTH >> 3u64))
   jMovImm(code, st, JR_S1, st.nFuncs)
   jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, 1u64, JR_S1, 0u64, 0u64))
   val badAt = st.pos
   jEmit(code, st, jitEncBcond(JC_HS))
   val adrAt = st.pos
   jEmit(code, st, jitEncAdr(JR_S1, 0u64))
-  jEmit(code, st, jitEncRRR(JO_ADD_R, true, JR_S1, JR_S1, 1u64, 0u64, 2u64))
-  for (k in 0u64 until 4u64) {
-    jEmit(code, st, jitEncPair(JO_LDP_X, 2u64 *% k, 2u64 *% k +% 1u64, JR_CTX, (JCTX_ARGS >> 3u64) +% 2u64 *% k))
-  }
-  jEmit(code, st, jitEncBlr(JR_S1))
-  for (k in 0u64 until 4u64) {
-    jEmit(code, st, jitEncPair(JO_STP_X, 2u64 *% k, 2u64 *% k +% 1u64, JR_CTX, (JCTX_RESULTS >> 3u64) +% 2u64 *% k))
-  }
-  jEmit(code, st, jitEncMovWide(JO_MOVZ, false, 0u64, 0u64, 0u64))
-  val exitAt = st.pos
-  jFpPairs(code, st, 4u64, true)
-  jEmit(code, st, jitEncPair(post, 19u64, 20u64, JR_SP, 2u64))
-  jEmit(code, st, jitEncPair(post, 21u64, 22u64, JR_SP, 2u64))
-  jEmit(code, st, jitEncPair(post, 23u64, 24u64, JR_SP, 2u64))
-  jEmit(code, st, jitEncPair(post, 25u64, 26u64, JR_SP, 2u64))
-  jEmit(code, st, jitEncPair(post, 27u64, 28u64, JR_SP, 2u64))
-  jEmit(code, st, jitEncPair(post, 29u64, 30u64, JR_SP, 2u64))
-  jEmit(code, st, JO_RET)
+  jEmit(code, st, jitEncRRR(JO_ADD_R, true, 1u64, JR_S1, 1u64, 0u64, 2u64))
+  val enterAt = st.pos
+  jEmit(code, st, JO_B)
   // funcIdx out of range
   jHardPatch(code, st, badAt, st.pos)
   jEmit(code, st, jitEncMovWide(JO_MOVZ, false, 0u64, ERR_BAD_FUNC_INDEX.toU64(), 0u64))
-  jEmit(code, st, JO_B)
-  jHardPatch(code, st, st.pos -% 1u64, exitAt)
+  jEmit(code, st, JO_RET)
   // Trap exit: w0 = trap code; drop every JIT frame and return through the trampoline epilogue.
   st.trapExit = st.pos
   jLdrCtx(code, st, JR_S0, JCTX_ENTRY_SP)
   jAddImm(code, st, false, true, JR_SP, JR_S0, 0u64)
   jEmit(code, st, JO_B)
-  jHardPatch(code, st, st.pos -% 1u64, exitAt)
-  // Common interpreter fallback: w17 = function index, x0..x7 = arguments,
-  // x24/x25 = the callee's interpreter call depth / value-stack base.
+  // Imports precede all function bodies, so even the last import can
+  // reach these short conditional branch targets in a maximal module.
+  for (k in 0u64 until 3u64) {
+    val tc = if (k == 2u64) { ERR_UNSUPPORTED_RUNTIME.toU64() } else { 6u64 +% k }
+    jEmit(code, st, jitEncMovWide(JO_MOVZ, false, 0u64, tc, 0u64))
+    jEmit(code, st, JO_B)
+    jHardPatch(code, st, st.pos -% 1u64, st.trapExit)
+  }
+  // Common interpreter fallback: w17 = function index, x0..x7 = arguments.
   st.commonFb = st.pos
   jEmit(code, st, jitEncPair(pre, 29u64, 30u64, JR_SP, 0x7Eu64))
   for (k in 0u64 until 4u64) {
@@ -4472,10 +4497,49 @@ private fun jEmitPreamble(code: &mut Slice<U32>, st: &mut JitState) {
     if (f >= st.nFuncs) { break }
     jEmit(code, st, JO_B)
   }
+  enterAt
+}
+
+// Save every preserved FP register that a trap could bypass on unwind.
+private fun jEmitTrampoline(code: &mut Slice<U32>, st: &mut JitState, saved: U64, pairs: U64, np: U64, nr: U64) {
+  val pre = 0xA980_0000u64
+  val post = 0xA8C0_0000u64
+  jEmit(code, st, jitEncPair(pre, 29u64, 30u64, JR_SP, 0x7Eu64))
+  jEmit(code, st, jitEncPair(pre, 27u64, 28u64, JR_SP, 0x7Eu64))
+  for (k in 0u64 until 4u64) {
+    val r = 25u64 -% (2u64 *% k)
+    if (((saved >> (r & 63u64)) & 3u64) != 0u64) {
+      jEmit(code, st, jitEncPair(pre, r, r +% 1u64, JR_SP, 0x7Eu64))
+    }
+  }
+  // A trap unwinds all native frames directly to this saved SP.
+  jFpPairs(code, st, pairs, false)
+  jMov(code, st, JR_CTX, 0u64)
+  jAddImm(code, st, false, true, JR_S0, JR_SP, 0u64)
+  jEmit(code, st, jitEncLdStImm(JO_STR_X, JR_S0, JR_CTX, JCTX_ENTRY_SP >> 3u64))
+  jLdrCtx(code, st, JR_MEMBASE, JCTX_MEM)
+  jEmit(code, st, jitEncPair(JO_STP_X, JR_ZR, JR_ZR, JR_CTX, JCTX_DEPTH >> 3u64))
+  jMov(code, st, JR_S1, 1u64)
+  jCtxRegs(code, st, true, JCTX_ARGS, np)
+  jEmit(code, st, jitEncBlr(JR_S1))
+  jCtxRegs(code, st, false, JCTX_RESULTS, nr)
+  jEmit(code, st, jitEncMovWide(JO_MOVZ, false, 0u64, 0u64, 0u64))
+  jHardPatch(code, st, st.trapExit +% 2u64, st.pos)
+  jFpPairs(code, st, pairs, true)
+  for (k in 0u64 until 4u64) {
+    val r = 19u64 +% (2u64 *% k)
+    if (((saved >> (r & 63u64)) & 3u64) != 0u64) {
+      jEmit(code, st, jitEncPair(post, r, r +% 1u64, JR_SP, 2u64))
+    }
+  }
+  jEmit(code, st, jitEncPair(post, 27u64, 28u64, JR_SP, 2u64))
+  jEmit(code, st, jitEncPair(post, 29u64, 30u64, JR_SP, 2u64))
+  jEmit(code, st, JO_RET)
 }
 
 // Compile every function of the loaded module. Returns WASM_OK or an ERR_* code; meta layout:
 //   [0] status  [1] code words  [2] nFuncs  [3] native functions  [4] trampoline  [5] function table
+//   [6] trap exit  [7] direct-entry trampoline
 //   [8 + f] entry word offset of f      [2056 + f] flags: native | nParams << 8 | nResults << 16
 fun jitCompileModule(vmBuf: &Slice<U64>, code: &mut Slice<U32>, meta: &mut Slice<U32>, work: &mut Slice<U32>): U32 {
   if (work.len < JW_WORDS || meta.len < 4104u64 || code.len < 4096u64) { return ERR_WORKSPACE_TOO_SMALL }
@@ -4487,11 +4551,41 @@ fun jitCompileModule(vmBuf: &Slice<U64>, code: &mut Slice<U32>, meta: &mut Slice
   st.nGlobals = vmGet(vmBuf, HDR_NUM_GLOBALS)
   val tl = vmGet(vmBuf, HDR_TABLE_LEN)
   st.tableLim = if (tl < VM_TABLE_CAP.toU64()) { tl } else { VM_TABLE_CAP.toU64() }
-  jEmitPreamble(code, st)
+  val enterAt = jEmitPreamble(code, st)
+  val imports = vmGet(vmBuf, HDR_NUM_IMPORTED_FUNCS)
+  var saved = 0u64
+  var pairs = 0u64
+  var maxParams = 0u64
+  var maxResults = 0u64
   for (f in 0u64 until JIT_MAX_FUNCS) {
     if (f >= nFuncs || st.failed != 0u64) { break }
-    jCompileFunction(code, work, vmBuf, st, f)
+    val sig = vmGet(vmBuf, OFF_FUNCS +% (f *% 2u64) +% 1u64)
+    val np = (sig >> 16u64) & 65535u64
+    val nr = sig >> 48u64
+    if (np > maxParams) { maxParams = np }
+    if (nr > maxResults) { maxResults = nr }
+    if (f < imports && np <= 8u64 && nr <= 8u64) {
+      // Align hot indirect branch targets to a 32-byte fetch block.
+      for (pad in 0u64 until 7u64) {
+        if ((st.pos & 7u64) == 0u64) { break }
+        jEmit(code, st, 0xD503_201Fu64)
+      }
+      st.funcEntry[f & 2047u64] = st.pos
+      st.funcNative[f & 2047u64] = 1u8
+      jEmitImportStub(code, st, f, np, nr)
+    } else {
+      jCompileFunction(code, work, vmBuf, st, f)
+      if (st.funcNative[f & 2047u64] != 0u8) {
+        saved = saved | st.savedRegs
+        // Recursive accumulator lowering also uses x19..x22 outside local allocation.
+        if (st.leaf == 0u64) { saved = saved | (15u64 << 19u64) }
+        if (st.fpPairs > pairs) { pairs = st.fpPairs }
+      }
+    }
   }
+  val fastAt = st.pos
+  jHardPatch(code, st, enterAt, fastAt)
+  jEmitTrampoline(code, st, saved, pairs, maxParams, maxResults)
   if (st.failed != 0u64) { return ERR_OUT_BUF_TOO_SMALL }
   for (k in 0u64 until JW_CALLP_CAP) {
     if (k >= st.nCallPatches) { break }
@@ -4517,5 +4611,6 @@ fun jitCompileModule(vmBuf: &Slice<U64>, code: &mut Slice<U32>, meta: &mut Slice
   jwWrite(meta, 4u64, 0u64)
   jwWrite(meta, 5u64, st.functab)
   jwWrite(meta, 6u64, st.trapExit)
+  jwWrite(meta, 7u64, fastAt)
   WASM_OK
 }
