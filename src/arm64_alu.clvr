@@ -471,6 +471,11 @@ private fun jBitBranch(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Sli
   true
 }
 
+private fun jZeroSrc(code: &mut Slice<U32>, st: &mut JitState, p: U64, scratch: U64): U64 {
+  if (st.vk[p & 255u64] == K_CONST && st.vv[p & 255u64] == 0u64) { return JR_ZR }
+  jSrc(code, st, p, scratch)
+}
+
 fun jEmitCompare(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState,
                          i: U64, op: U64): U64 {
   if (op != 0x45u64 && op != 0x50u64) {
@@ -527,6 +532,19 @@ fun jEmitCompare(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64
     }
     return 1u64
   }
+  if (pa > 0u64 && nop == 0x6Au64) {
+    val p = pa -% 1u64
+    val (target, keep) = jFuseTarget(work, vmBuf, st, i +% 1u64)
+    if (target != JNOLOCAL) { jFlushLocal(code, st, target, p) }
+    var c = JC_EQ
+    if (isEqz) { val ok = jCmpImm(code, st, pa, 0u64, is64) }
+    else { c = jEmitCmp(code, st, pa, pa +% 1u64, is64, cond0) }
+    val x = jZeroSrc(code, st, p, JR_S0)
+    val d = jDst(st, p, target)
+    jEmit(code, st, jitEncCsel(JO_CSINC, false, d, x, x, jitInvertCond(c)))
+    jFinish(code, st, p, d, target, keep)
+    return if (target == JNOLOCAL) { 1u64 } else { 2u64 }
+  }
   if (nop == 0x1Bu64 && pa >= 2u64) {
     val p1 = pa -% 2u64
     val (target, keep) = jFuseTarget(work, vmBuf, st, i +% 1u64)
@@ -535,8 +553,8 @@ fun jEmitCompare(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64
     var c = JC_EQ
     if (isEqz) { val ok = jCmpImm(code, st, pa, 0u64, is64) } else { c = jEmitCmp(code, st, pa, pa +% 1u64, is64, cond0) }
     if (jFpSelect(code, st, p1, c, target, keep)) { return used }
-    val r1 = jSrc(code, st, p1, JR_S0)
-    val r2 = jSrc(code, st, p1 +% 1u64, JR_S1)
+    val r1 = jZeroSrc(code, st, p1, JR_S0)
+    val r2 = jZeroSrc(code, st, p1 +% 1u64, JR_S1)
     val d = jDst(st, p1, target)
     jEmit(code, st, jitEncCsel(JO_CSEL, true, d, r1, r2, c))
     jFinish(code, st, p1, d, target, keep)
@@ -664,7 +682,7 @@ private inline fun jLogicBase(k: U64): U64 =
 // following local.get into the accumulator on commutative operations.
 // x15 is live across the second arm of if-conversion, so keep MADD out.
 private fun jFuseAlu(code: &mut Slice<U32>, work: &Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState,
-                     i: U64, k: U64, size: U64): U64 {
+                     i: U64, k: U64, size: U64, mulBase: U64): U64 {
   val wide = size == 64u64
   val add = if (wide) { 0x7Cu64 } else { 0x6Au64 }
   val a = st.depth -% 2u64
@@ -724,7 +742,7 @@ private fun jFuseAlu(code: &mut Slice<U32>, work: &Slice<U32>, vmBuf: &Slice<U64
   if (k == 2u64) {
     val bInReg = (b < st.nCanon && jOperandReg(st, b) < st.nCanon) ||
       (st.vk[b & 255u64] == K_LOCAL && jLocalHome(st, st.vv[b & 255u64]) < 31u64)
-    if ((bin != 0u64 && (bin != 1u64 || commute)) || st.inIfConv != 0u64 || (st.guardedOff != 0u64 && !bInReg)) { return 0u64 }
+    if ((bin != 0u64 && (bin != 1u64 || commute || mulBase != JO_MADD)) || st.inIfConv != 0u64 || (st.guardedOff != 0u64 && !bInReg)) { return 0u64 }
   } else {
     if (st.vk[b & 255u64] != K_CONST) { return 0u64 }
     if (!(bin >= 7u64 && bin <= 9u64) && !(k <= 12u64 && (bin == 0u64 || (bin == 1u64 && !commute)))) { return 0u64 }
@@ -746,11 +764,11 @@ private fun jFuseAlu(code: &mut Slice<U32>, work: &Slice<U32>, vmBuf: &Slice<U64
       jLdrSp(code, st, acc, jLocalSlot(st, local))
     }
   } else {
-    acc = jSrc(code, st, p, JR_S1)
+    acc = jZeroSrc(code, st, p, JR_S1)
   }
   if (k == 2u64) {
     val y = jSrc(code, st, b, JR_S2)
-    jEmit(code, st, jitEncDp3(if (bin == 1u64) { JO_MSUB } else { JO_MADD }, wide, dst, x, y, acc))
+    jEmit(code, st, jitEncDp3(if (bin == 1u64) { JO_MSUB } else { mulBase }, wide, dst, x, y, acc))
   } else {
     val sh = jitShiftAmt(st.vv[b & 255u64], size)
     val amt = if (k == 13u64) { jitRotlLsb(sh, size) } else { sh }
@@ -771,8 +789,8 @@ private fun jRotatePair(work: &Slice<U32>, vmBuf: &Slice<U64>, st: &JitState,
   if (st.vk[b] != K_CONST) { return 0u64 }
   val next = jPeekNext(work, vmBuf, st, i)
   val c = if (width == 64u64) { 0x42u64 } else { 0x41u64 }
-  if (!((next == 0x20u64 && st.vk[a] == K_LOCAL) || (next == c && st.vk[a] == K_CONST)) ||
-      jInsnW1(vmBuf, st.codeStart +% i +% 1u64) != st.vv[a]) { return 0u64 }
+  if (next != 0x20u64 && (next != c || st.vk[a] != K_CONST ||
+      jInsnW1(vmBuf, st.codeStart +% i +% 1u64) != st.vv[a])) { return 0u64 }
   val add = if (width == 64u64) { 0x7Cu64 } else { 0x6Au64 }
   if (jPeekNext(work, vmBuf, st, i +% 1u64) != c ||
       jPeekNext(work, vmBuf, st, i +% 2u64) != add +% 22u64 -% k) { return 0u64 }
@@ -816,6 +834,18 @@ private fun jBitFieldOp(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Sl
   if (next != lit) { return 0u64 }
   val last = jPeekNext(work, vmBuf, st, i +% 1u64)
   val base = if (wide) { 0x7Cu64 } else { 0x6Au64 }
+  if (k == 10u64) {
+    val left = jitShiftAmt(c, size)
+    val right = jitShiftAmt(jInsnW1(vmBuf, st.codeStart +% i +% 1u64), size)
+    if (last != base +% 11u64 || right < left) { return 0u64 }
+    val (target, keep) = jFuseTarget(work, vmBuf, st, end)
+    if (target != JNOLOCAL) { jFlushLocal(code, st, target, p) }
+    val d = jDst(st, p, target)
+    val r = jSrc(code, st, p, JR_S0)
+    jEmit(code, st, jitEncBitfield(JO_SBFM, wide, d, r, right -% left, size -% 1u64 -% left))
+    jFinish(code, st, p, d, target, keep)
+    return if (target == JNOLOCAL) { 2u64 } else { 3u64 }
+  }
   if (last != base +% (19u64 -% k)) { return 0u64 }
   val v = jInsnW1(vmBuf, st.codeStart +% i +% 1u64)
   val sh = jitShiftAmt(if (k == 7u64) { v } else { c }, size)
@@ -887,20 +917,50 @@ fun jEmitBinop(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>,
   var k = if (is64) { op -% 0x7Cu64 } else { op -% 0x6Au64 }
   val mask = if (is64) { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0xFFFF_FFFFu64 }
   val size = if (is64) { 64u64 } else { 32u64 }
-  if (k == 7u64 || k == 12u64) {
+  if (k == 0u64 || k == 1u64 || k == 9u64) {
+    val used = jSelectTransform(code, work, vmBuf, st, i, k, is64)
+    if (used != 0u64) { return used }
+  }
+  if (k == 7u64 || k == 10u64 || k == 12u64) {
+    val used = jPermutation(code, work, vmBuf, st, i, k, size)
+    if (used != 0u64) { return used }
+  }
+  if (op == 0x83u64 && st.vk[(st.depth -% 1u64) & 255u64] == K_CONST &&
+      st.vv[(st.depth -% 1u64) & 255u64] == 0xFFFF_FFFFu64) {
+    val used = jLongMul(code, work, vmBuf, st, i, op)
+    if (used != 0u64) { return used }
+  }
+  if (k == 7u64 || k == 12u64 || k == 10u64) {
     val used = jBitFieldOp(code, work, vmBuf, st, i, k, size)
     if (used != 0u64) { return used }
   }
   if (k == 10u64 || k == 12u64) {
     val rot = jRotatePair(work, vmBuf, st, i, k, size)
     if (rot != 0u64) {
+      val p = st.depth -% 2u64
+      val other = jInsnW1(vmBuf, st.codeStart +% i +% 1u64)
+      if (st.vk[p & 255u64] != K_LOCAL || st.vv[p & 255u64] != other) {
+        if (jPeekNext(work, vmBuf, st, i) == 0x20u64) {
+          val (target, keep) = jFuseTarget(work, vmBuf, st, i +% 4u64)
+          if (target != JNOLOCAL) { jFlushLocal(code, st, target, p) }
+          val q = (p +% 1u64) & 255u64
+          st.vk[q] = K_LOCAL
+          st.vv[q] = other
+          val a = jSrc(code, st, p, JR_S0)
+          val b = jSrc(code, st, q, JR_S1)
+          val d = jDst(st, p, target)
+          jEmit(code, st, jitEncExtr(is64, d, if (k == 10u64) { a } else { b }, if (k == 10u64) { b } else { a }, rot))
+          jFinish(code, st, p, d, target, keep)
+          return if (target == JNOLOCAL) { 4u64 } else { 5u64 }
+        }
+      }
       i = i +% 4u64
       k = 14u64
       st.vv[(st.depth -% 1u64) & 255u64] = rot
     }
   }
   if (k == 2u64 || k >= 10u64) {
-    val used = jFuseAlu(code, work, vmBuf, st, i, k, size)
+    val used = jFuseAlu(code, work, vmBuf, st, i, k, size, JO_MADD)
     if (used != 0u64) { return i -% start +% used }
   }
   if (k == 9u64) {
@@ -941,7 +1001,7 @@ fun jEmitBinop(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>,
   val bits = if (right) { vb } else { va }
   if ((product || combine) && (right || (ak == wanted && k != 1u64)) &&
       ((bits & 2048u64) != 0u64) == is64) {
-    val acc = jSrc(code, st, if (right) { pa } else { pb }, JR_S0)
+    val acc = jZeroSrc(code, st, if (right) { pa } else { pb }, JR_S0)
     val r = bits & 31u64
     val field = (bits >> 5u64) & 63u64
     if (product) {
@@ -1064,6 +1124,14 @@ fun jEmitBinop(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>,
     else { jEmit(code, st, jitEncDp2(JO_RORV, is64, d, ra, rb)) }
   }
   jFinish(code, st, pa, d, fuse, tee)
+  if (op == 0x71u64 && (kaConst || kbConst) && jPeekNext(work, vmBuf, st, i) == 0x0Eu64) {
+    val desc = jInsnW0(vmBuf, st.codeStart +% i +% 1u64)
+    val n = (desc >> 24u64) & 65535u64
+    if ((kaConst && va < n) || (kbConst && vb < n)) {
+      jEmitBrTable(code, work, vmBuf, st, n, (desc >> 40u64) | 0x100_0000u64)
+      return 1u64
+    }
+  }
   if (fuse == JNOLOCAL && !is64 && st.guardedKind == 2u64 && kbConst) {
     if (k == 1u64 && paWasGuardedLocal && st.guardedSub > 0u64 && vb <= st.guardedSub) {
       st.guardedSubPos = pa
@@ -1077,6 +1145,10 @@ fun jEmitBinop(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>,
 // clz / ctz / popcnt, wrap, extensions.
 fun jEmitUnary(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState,
                        i: U64, op: U64): U64 {
+  if (op == 0xACu64 || op == 0xADu64) {
+    val used = jLongMul(code, work, vmBuf, st, i, op)
+    if (used != 0u64) { return used }
+  }
   // i64.extend_i32_u is the identity: every i32 value is kept zero-extended.
   if (op == 0xADu64) { return 0u64 }
   val p = st.depth -% 1u64
@@ -1119,8 +1191,8 @@ fun jEmitSelect(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>
   if (fuse != JNOLOCAL) { jFlushLocal(code, st, fuse, p1) }
   val c = jCondition(code, st, pc)
   if (jFpSelect(code, st, p1, c, fuse, tee)) { return if (fuse != JNOLOCAL) { 1u64 } else { 0u64 } }
-  val r1 = jSrc(code, st, p1, JR_S0)
-  val r2 = jSrc(code, st, p1 +% 1u64, JR_S1)
+  val r1 = jZeroSrc(code, st, p1, JR_S0)
+  val r2 = jZeroSrc(code, st, p1 +% 1u64, JR_S1)
   val d = jDst(st, p1, fuse)
   jEmit(code, st, jitEncCsel(JO_CSEL, true, d, r1, r2, c))
   jFinish(code, st, p1, d, fuse, tee)
@@ -1150,4 +1222,242 @@ fun jEmitLocalSet(code: &mut Slice<U32>, st: &mut JitState, x: U64, tee: Bool) {
   } else {
     st.depth = p
   }
+}
+
+// Replace the second extension by its raw operand. Long multiply reads W
+// registers, including when the source expression was an X-sized AND.
+private fun jLongMul(code: &mut Slice<U32>, work: &Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState,
+                     i: U64, op: U64): U64 {
+  val masked = op == 0x83u64
+  val get = jPeekNext(work, vmBuf, st, i)
+  if (get != 0x20u64 && get != (if (masked) { 0x42u64 } else { 0x41u64 })) { return 0u64 }
+  if (masked && (jPeekNext(work, vmBuf, st, i +% 1u64) != 0x42u64 ||
+      jInsnW1(vmBuf, st.codeStart +% i +% 2u64) != 0xFFFF_FFFFu64)) { return 0u64 }
+  val end = i +% (if (masked) { 4u64 } else { 3u64 })
+  if (jPeekNext(work, vmBuf, st, end -% 2u64) != op ||
+      jPeekNext(work, vmBuf, st, end -% 1u64) != 0x7Eu64) { return 0u64 }
+  if (masked) { st.depth = st.depth -% 1u64 }
+  jPush(st, if (get == 0x20u64) { K_LOCAL } else { K_CONST }, jInsnW1(vmBuf, st.codeStart +% i +% 1u64))
+  val base = if (op == 0xACu64) { JO_SMADDL } else { JO_UMADDL }
+  val used = jFuseAlu(code, work, vmBuf, st, end, 2u64, 64u64, base)
+  if (used != 0u64) { return end -% i +% used }
+  val p = st.depth -% 2u64
+  val (target, keep) = jFuseTarget(work, vmBuf, st, end)
+  if (target != JNOLOCAL) { jFlushLocal(code, st, target, p) }
+  val a = jSrc(code, st, p, JR_S0)
+  val b = jSrc(code, st, p +% 1u64, JR_S1)
+  val d = jDst(st, p, target)
+  jEmit(code, st, jitEncDp3(base, true, d, a, b, JR_ZR))
+  jFinish(code, st, p, d, target, keep)
+  end -% i +% (if (target == JNOLOCAL) { 0u64 } else { 1u64 })
+}
+
+// Match before materializing the transformed arm. Only pure operands may
+// intervene, so the unmodified local still denotes the same value.
+private fun jSelectTransform(code: &mut Slice<U32>, work: &Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState,
+                             i: U64, k: U64, wide: Bool): U64 {
+  val p = st.depth -% 2u64
+  val q = p +% 1u64
+  val neg = k == 1u64
+  val x = (if (neg) { q } else { p }) & 255u64
+  val v = (if (neg) { p } else { q }) & 255u64
+  if (st.vk[x] != K_LOCAL || st.vk[v] != K_CONST) { return 0u64 }
+  val lit = st.vv[v]
+  if ((neg && lit != 0u64) || (k == 0u64 && lit != 1u64) || (k == 9u64 && !jitAllOnes(lit, wide))) { return 0u64 }
+  val local = st.vv[x]
+  val pc = st.codeStart +% i
+  if (jPeekNext(work, vmBuf, st, i) != 0x20u64 || jInsnW1(vmBuf, pc +% 1u64) != local ||
+      jPeekNext(work, vmBuf, st, i +% 1u64) != 0x20u64) { return 0u64 }
+  val rhs = jPeekNext(work, vmBuf, st, i +% 2u64)
+  var end = i +% 3u64
+  var cmp = rhs
+  if (rhs == 0x20u64 || rhs == 0x41u64 || rhs == 0x42u64) {
+    cmp = jPeekNext(work, vmBuf, st, end)
+    if (cmp < 0x46u64 || cmp == 0x50u64 || cmp > 0x5Au64) { return 0u64 }
+    end = end +% 2u64
+  } else if (rhs == 0x45u64 || rhs == 0x50u64) { end = end +% 1u64 }
+  if (jPeekNext(work, vmBuf, st, end -% 1u64) != 0x1Bu64) { return 0u64 }
+  val (target, keep) = jFuseTarget(work, vmBuf, st, end)
+  if (target != JNOLOCAL) { jFlushLocal(code, st, target, p) }
+  st.vk[p & 255u64] = K_LOCAL
+  st.vv[p & 255u64] = jInsnW1(vmBuf, pc +% 2u64)
+  var c = JC_NE
+  if (rhs == 0x1Bu64 || rhs == 0x45u64 || rhs == 0x50u64) {
+    val ok = jCmpImm(code, st, p, 0u64, rhs == 0x50u64)
+    if (rhs != 0x1Bu64) { c = JC_EQ }
+  } else {
+    st.vk[q & 255u64] = if (rhs == 0x20u64) { K_LOCAL } else { K_CONST }
+    st.vv[q & 255u64] = jInsnW1(vmBuf, pc +% 3u64)
+    c = jEmitCmp(code, st, p, q, cmp >= 0x51u64, jitCondFor(cmp))
+  }
+  st.vv[p & 255u64] = local
+  val r = jSrc(code, st, p, JR_S0)
+  val d = jDst(st, p, target)
+  val base = if (neg) { JO_CSNEG } else if (k == 0u64) { JO_CSINC } else { JO_CSINV }
+  jEmit(code, st, jitEncCsel(base, wide, d, r, r, jitInvertCond(c)))
+  jFinish(code, st, p, d, target, keep)
+  end -% i +% (if (target == JNOLOCAL) { 0u64 } else { 1u64 })
+}
+
+// AND followed by a disjoint, low-ones field. BFM reads its destination,
+// so preserve the source if the allocator gave it the output register.
+private fun jInsertField(code: &mut Slice<U32>, work: &Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState,
+                         i: U64, size: U64, clear: U64): U64 {
+  val wide = size == 64u64
+  val lit = if (wide) { 0x42u64 } else { 0x41u64 }
+  val add = if (wide) { 0x7Cu64 } else { 0x6Au64 }
+  if (jPeekNext(work, vmBuf, st, i) != 0x20u64 ||
+      jPeekNext(work, vmBuf, st, i +% 1u64) != lit ||
+      jPeekNext(work, vmBuf, st, i +% 3u64) != lit ||
+      jPeekNext(work, vmBuf, st, i +% 5u64) != add +% 8u64) { return 0u64 }
+  val a = jPeekNext(work, vmBuf, st, i +% 2u64) -% add
+  val b = jPeekNext(work, vmBuf, st, i +% 4u64) -% add
+  val insert = a == 7u64 && b == 10u64
+  if (!insert && !(a == 12u64 && b == 7u64)) { return 0u64 }
+  val pc = st.codeStart +% i
+  val u = jInsnW1(vmBuf, pc +% 2u64)
+  val v = jInsnW1(vmBuf, pc +% 4u64)
+  val sh = jitShiftAmt(if (insert) { v } else { u }, size)
+  val m = if (insert) { u } else { v }
+  val mask = 0xFFFF_FFFF_FFFF_FFFFu64 >> ((64u64 -% size) & 63u64)
+  if (m == 0u64 || (m & (m +% 1u64)) != 0u64 || m > (mask >> (sh & 63u64)) ||
+      (clear ^ mask) != (if (insert) { m << (sh & 63u64) } else { m })) { return 0u64 }
+  val p = st.depth -% 2u64
+  val q = (p +% 1u64) & 255u64
+  val (target, keep) = jFuseTarget(work, vmBuf, st, i +% 6u64)
+  if (target != JNOLOCAL) { jFlushLocal(code, st, target, p) }
+  st.vk[q] = K_LOCAL
+  st.vv[q] = jInsnW1(vmBuf, pc +% 1u64)
+  val x = jSrc(code, st, p, JR_S0)
+  var y = jSrc(code, st, q, JR_S1)
+  val d = jDst(st, p, target)
+  if (d == y && d != x) { jMov(code, st, JR_S1, y); y = JR_S1 }
+  jMov(code, st, d, x)
+  val r = if (insert) { jitLslImmr(sh, size) } else { sh }
+  val top = jLog2(m) +% (if (insert) { 0u64 } else { sh })
+  jEmit(code, st, jitEncBitfield(JO_BFM, wide, d, y, r, top))
+  jFinish(code, st, p, d, target, keep)
+  if (target == JNOLOCAL) { 6u64 } else { 7u64 }
+}
+
+// Recognize an OR tree of masked shifts/rotates of one local. Each term
+// contributes a set of destination bits and a uniform rotation. Require
+// complete coverage and the same source-index XOR for every surviving bit.
+// Thus the same matcher handles byte permutations and butterfly stages.
+private fun jPermStage(work: &Slice<U32>, vmBuf: &Slice<U64>, st: &JitState, start: U64,
+                       local: U64, size: U64, first: U64): (U64, U64) {
+  val lit = if (size == 64u64) { 0x42u64 } else { 0x41u64 }
+  val add = if (size == 64u64) { 0x7Cu64 } else { 0x6Au64 }
+  val mask = 0xFFFF_FFFF_FFFF_FFFFu64 >> ((64u64 -% size) & 63u64)
+  var at = start
+  var covered = 0u64
+  var flip = 64u64
+  var pending = 0u64
+  for (term in 0u64 until 8u64) {
+    var bits = mask
+    var rot = 0u64
+    for (step in 0u64 until 3u64) {
+      var v = first
+      if (term != 0u64 || step != 0u64) {
+        if (jPeekNext(work, vmBuf, st, at) != lit) { break }
+        at = at +% 1u64
+        v = jInsnW1(vmBuf, st.codeStart +% at)
+      }
+      val op = jPeekNext(work, vmBuf, st, at) -% add
+      if (op == 7u64) { bits = bits & v }
+      else if (op == 10u64 || op == 12u64 || op == 13u64 || op == 14u64) {
+        val sh = jitShiftAmt(v, size)
+        val left = if (op == 10u64 || op == 13u64) { sh } else { jitRotlLsb(sh, size) }
+        rot = jitShiftAmt(rot +% left, size)
+        if (op == 10u64) { bits = (bits << (sh & 63u64)) & mask }
+        else if (op == 12u64) { bits = bits >> (sh & 63u64) }
+        else { bits = ((bits << (left & 63u64)) | (bits >> (jitRotlLsb(left, size) & 63u64))) & mask }
+      } else { return (0u64, 0u64) }
+      at = at +% 1u64
+    }
+    if (bits == 0u64 || (covered & bits) != 0u64) { return (0u64, 0u64) }
+    for (bit in 0u64 until 64u64) {
+      if ((bits >> bit) == 0u64) { break }
+      if (((bits >> bit) & 1u64) != 0u64) {
+        val delta = bit ^ jitShiftAmt(bit -% rot, size)
+        if (flip == 64u64) { flip = delta }
+        if (flip != delta) { return (0u64, 0u64) }
+      }
+    }
+    covered = covered | bits
+    pending = pending +% 1u64
+    for (j in 0u64 until 7u64) {
+      if (pending <= 1u64 || jPeekNext(work, vmBuf, st, at) != add +% 8u64) { break }
+      pending = pending -% 1u64
+      at = at +% 1u64
+    }
+    if (covered == mask && pending == 1u64) { return (at, flip) }
+    if (jPeekNext(work, vmBuf, st, at) != 0x20u64 ||
+        jInsnW1(vmBuf, st.codeStart +% at +% 1u64) != local) { break }
+    at = at +% 1u64
+  }
+  (0u64, 0u64)
+}
+
+private fun jPermutation(code: &mut Slice<U32>, work: &Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState,
+                         i: U64, k: U64, size: U64): U64 {
+  val p = st.depth -% 2u64
+  val q = (p +% 1u64) & 255u64
+  if (st.vk[q] != K_CONST) { return 0u64 }
+  val first = st.vv[q]
+  if (k == 7u64) {
+    val used = jInsertField(code, work, vmBuf, st, i, size, first)
+    if (used != 0u64) { return used }
+  }
+  if (st.vk[p & 255u64] != K_LOCAL || i == 0u64) { return 0u64 }
+  val lit = if (size == 64u64) { 0x42u64 } else { 0x41u64 }
+  val next = jPeekNext(work, vmBuf, st, i)
+  if (next != lit && next != 0x20u64) { return 0u64 }
+  // Most masks and shifts are unrelated to permutations. Check for a
+  // second term before examining individual bits of the first one.
+  if (next == 0x20u64 && jInsnW1(vmBuf, st.codeStart +% i +% 1u64) != st.vv[p & 255u64]) { return 0u64 }
+  if (next == lit && jPeekNext(work, vmBuf, st, i +% 2u64) != 0x20u64) { return 0u64 }
+  val local = st.vv[p & 255u64]
+  var at = i -% 1u64
+  var value = first
+  var flip = 0u64
+  var saved = JNOLOCAL
+  var src = local
+  var best = 0u64
+  var base = 0u64
+  for (stage in 0u64 until 6u64) {
+    val (end, delta) = jPermStage(work, vmBuf, st, at, src, size, value)
+    if (end <= i || delta == 0u64) { break }
+    flip = flip ^ delta
+    val (dest, tee) = jFuseTarget(work, vmBuf, st, end)
+    // Intermediate writes can disappear only if the final write replaces them.
+    if (stage != 0u64 && dest != saved) {
+      val exit = jPeekNext(work, vmBuf, st, end)
+      if (st.inInline != 0u64 || (exit != 0x0Fu64 && exit != 0xF4u64)) { break }
+    }
+    if (flip == 8u64 || flip == 24u64 || flip == 56u64 || flip == size -% 1u64) {
+      best = end
+      base = if (flip == 8u64) { JO_REV16 } else if (flip == 24u64) { JO_REV32 }
+             else if (flip == 56u64) { JO_REV64 } else { JO_RBIT }
+    }
+    if (dest == JNOLOCAL) { break }
+    saved = dest
+    src = dest
+    at = end +% 1u64
+    if (!tee) {
+      if (jPeekNext(work, vmBuf, st, at) != 0x20u64 || jInsnW1(vmBuf, st.codeStart +% at +% 1u64) != dest) { break }
+      at = at +% 1u64
+    }
+    if (jPeekNext(work, vmBuf, st, at) != lit) { break }
+    at = at +% 1u64
+    value = jInsnW1(vmBuf, st.codeStart +% at)
+  }
+  if (best == 0u64) { return 0u64 }
+  val (target, keep) = jFuseTarget(work, vmBuf, st, best)
+  if (target != JNOLOCAL) { jFlushLocal(code, st, target, p) }
+  val x = jSrc(code, st, p, JR_S0)
+  val d = jDst(st, p, target)
+  jEmit(code, st, jitEncDp1(base, size == 64u64, d, x))
+  jFinish(code, st, p, d, target, keep)
+  best -% i +% (if (target == JNOLOCAL) { 0u64 } else { 1u64 })
 }

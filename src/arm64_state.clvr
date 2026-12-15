@@ -53,6 +53,8 @@ data JitState(
   val lastStOff: U64,
   val lastStOp: U64,
   val lastStReg: U64,
+  val lastGlobIdx: U64,
+  val lastGlobReg: U64,
   val baseLocal: Array<U64, 4>, // slots 0..2 use x15, x14, x13 respectively
   val baseHi: Array<U64, 4>,
   val baseAge: Array<U64, 4>,
@@ -123,7 +125,7 @@ fun jitInitState(): JitState = JitState(
   0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
   0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
   0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
-  0u64, 0u64, 0u64, JNOLOCAL, 0u64, 0u64, 0u64, JNOLOCAL, JNOLOCAL, 0u64, 0u64, 0u64, 0u64, 0u64, JNOLOCAL, 0u64, 0u64, 0u64, [JNOLOCAL; 4], [0u64; 4], [0u64; 4], 0u64, 0u64, JIT_NCANON,
+  0u64, 0u64, 0u64, JNOLOCAL, 0u64, 0u64, 0u64, JNOLOCAL, JNOLOCAL, 0u64, 0u64, 0u64, 0u64, 0u64, JNOLOCAL, 0u64, 0u64, 0u64, JNOLOCAL, JR_ZR, [JNOLOCAL; 4], [0u64; 4], [0u64; 4], 0u64, 0u64, JIT_NCANON,
   0u64, 0u64, 0u64, 0u64,
   [0u8; 1024], JNOLOCAL, 0u64, 0u64, [0u16; 16],
   [0u64; 8], [0u64; 8], [0u8; 8], [LH_NONE; 8],
@@ -152,6 +154,14 @@ fun jEmit(code: &mut Slice<U32>, st: &mut JitState, w: U64) {
   // Every scalar destination is in Rd. Treat non-writing encodings conservatively
   // as kills too. Paired restores and calls are outside cache lifetimes.
   val rd = w & 31u64
+  if (rd == st.lastGlobReg || (w & 0x1C00_0000u64) == 0x1400_0000u64 ||
+      (w & 0xFFC0_0000u64) == 0xA940_0000u64) { st.lastGlobIdx = JNOLOCAL }
+  // Only scaled X stores to the global region can populate the cache.
+  if ((w & 0xFFC0_03E0u64) == (JO_STR_X | (JR_CTX << 5u64))) {
+    val g = ((w >> 10u64) & 4095u64) -% (JCTX_VMWORDS +% OFF_GLOBALS)
+    st.lastGlobIdx = if (g < 512u64 && (rd < 15u64 || (rd >= 19u64 && rd <= 26u64))) { g } else { JNOLOCAL }
+    st.lastGlobReg = rd
+  }
   if (rd >= 13u64 && rd <= 15u64) { st.baseLocal[(15u64 -% rd) & 3u64] = JNOLOCAL }
   val control = (w & 0x1C00_0000u64) == 0x1400_0000u64
   if (control || rd == JR_S1 || (w & 0xFFC0_7C00u64) == 0xA940_4400u64) { st.immValid = 0u64 }
@@ -291,7 +301,11 @@ fun jStrSp(code: &mut Slice<U32>, st: &mut JitState, t: U64, slot: U64) {
 
 // ldr/str x`t`, [x28 + byteOff] (byteOff a multiple of 8 below 32 KiB)
 fun jLdrCtx(code: &mut Slice<U32>, st: &mut JitState, t: U64, byteOff: U64) {
-  jEmit(code, st, jitEncLdStImm(JO_LDR_X, t, JR_CTX, byteOff >> 3u64))
+  // Do the substitution here, since jEmit also appends raw literal data.
+  // Use the allocated destination so a later write cannot change this value.
+  val g = (byteOff >> 3u64) -% (JCTX_VMWORDS +% OFF_GLOBALS)
+  if (g < 512u64 && g == st.lastGlobIdx) { jMov(code, st, t, st.lastGlobReg) }
+  else { jEmit(code, st, jitEncLdStImm(JO_LDR_X, t, JR_CTX, byteOff >> 3u64)) }
 }
 
 fun jStrCtx(code: &mut Slice<U32>, st: &mut JitState, t: U64, byteOff: U64) {
@@ -415,6 +429,7 @@ fun jForgetLocal(st: &mut JitState, x: U64) {
 }
 
 fun jClearLastSt(st: &mut JitState) {
+  st.lastGlobIdx = JNOLOCAL
   st.nanReady = 0u64
   st.flagsLocal = JNOLOCAL
   st.flagsReg = JR_ZR
