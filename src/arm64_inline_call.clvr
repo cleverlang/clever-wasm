@@ -934,6 +934,64 @@ fun jEmitInsn(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, 
   used +% jEmitIfConv(code, work, vmBuf, st, i +% used, plan, cond)
 }
 
+// Tail duplication. A forward jump whose target starts a short latch
+// (locals, constants and integer ALU operations ending in a backward
+// jump) re-emits that latch in place: one taken branch and the join's
+// canonical moves fewer per trip. The stack must already have the
+// join's height `h`. No duplicated operation traps, calls or branches
+// before the final jump, so the copy has the same effect as the join.
+const JIT_TAIL_MAX: U64 = 10u64
+
+private fun jTailOp(op: U64): Bool =
+  op == 0x20u64 || op == 0x21u64 || op == 0x22u64 || op == 0x41u64 || op == 0x42u64 ||
+    (op >= 0x6Au64 && op <= 0x6Cu64) || (op >= 0x71u64 && op <= 0x76u64) ||
+    (op >= 0x7Cu64 && op <= 0x7Eu64) || (op >= 0x83u64 && op <= 0x88u64)
+
+private fun jTailDup(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState,
+                     i: U64, h: U64, ti: U64): Bool {
+  if (st.inInline != 0u64 || st.fuseLimit != 0u64 || st.inIfConv != 0u64 || ti <= i +% 1u64 || ti >= st.codeLen) { return false }
+  val head = jwRead(work, JW_INFO +% ti)
+  if ((head & JI_REACHED) == 0u64 || (head & JI_HMASK) != h) { return false }
+  var last = 0u64
+  for (k in 0u64 until JIT_TAIL_MAX) {
+    val j = ti +% k
+    if (j >= st.codeLen) { return false }
+    val inf = jwRead(work, JW_INFO +% j)
+    if ((inf & JI_REACHED) == 0u64 || (k != 0u64 && (inf & JI_JOIN) != 0u64)) { return false }
+    val pc = st.codeStart +% j
+    val op = jInsnW0(vmBuf, pc) & 0xFFu64
+    if (op == 0x0Cu64 || op == 0xF0u64) {
+      if (jTargetIdx(st, jInsnW1(vmBuf, pc)) > j) { return false }
+      last = j
+      break
+    }
+    if (!jTailOp(op)) { return false }
+  }
+  if (last == 0u64) { return false }
+  st.fuseLimit = last +% 1u64
+  var j = ti
+  for (k in 0u64 until JIT_TAIL_MAX) {
+    if (j > last || st.fnFailed != 0u64) { break }
+    val pc = st.codeStart +% j
+    val w0 = jInsnW0(vmBuf, pc)
+    val w1 = jInsnW1(vmBuf, pc)
+    val op = w0 & 0xFFu64
+    var used = 0u64
+    if (op == 0x20u64) { jPush(st, K_LOCAL, w1) }
+    else if (op == 0x41u64 || op == 0x42u64) { jPush(st, K_CONST, w1) }
+    else if (op == 0x21u64 || op == 0x22u64) { jEmitLocalSet(code, st, w1, op == 0x22u64) }
+    else if (op == 0x0Cu64) { jEmitBr(code, work, st, (w0 >> 8u64) & 0xFFFFu64, (w0 >> 24u64) & 0xFFFFu64, w1) }
+    else if (op == 0xF0u64) {
+      jCanon(code, st, st.depth)
+      jEmitBranch(code, work, st, JO_B, JP_LABEL, jTargetIdx(st, w1))
+    } else { used = jEmitBinop(code, work, vmBuf, st, j, op) }
+    j = j +% 1u64 +% used
+  }
+  st.fuseLimit = 0u64
+  st.live = 0u64
+  true
+}
+
 private fun jSelectInsn(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState, i: U64): U64 {
   val pc = st.codeStart +% i
   val w0 = jInsnW0(vmBuf, pc)
@@ -1011,12 +1069,17 @@ private fun jSelectInsn(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Sl
     return 0u64
   }
   if (op == 0xF0u64) {
+    if (jTailDup(code, work, vmBuf, st, i, st.depth +% st.nLocals, jTargetIdx(st, w1))) { return 0u64 }
     jCanon(code, st, st.depth)
     jEmitBranch(code, work, st, JO_B, JP_LABEL, jTargetIdx(st, w1))
     st.live = 0u64
     return 0u64
   }
-  if (op == 0x0Cu64) { jEmitBr(code, work, st, a1, a2, w1); return 0u64 }
+  if (op == 0x0Cu64) {
+    if (a2 +% a1 == st.depth +% st.nLocals && jTailDup(code, work, vmBuf, st, i, a2 +% a1, jTargetIdx(st, w1))) { return 0u64 }
+    jEmitBr(code, work, st, a1, a2, w1)
+    return 0u64
+  }
   if (op == 0x0Eu64) { jEmitBrTable(code, work, vmBuf, st, a2, a3); return 0u64 }
   if (op == 0x0Fu64) {
     jResultsToRegs(code, st, jResSig(work, vmBuf, st.curFn))

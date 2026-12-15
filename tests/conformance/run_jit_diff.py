@@ -24,6 +24,7 @@ import argparse
 import json
 import os
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -1709,6 +1710,101 @@ def adv_vectors():
     return "(module (memory 1) " + " ".join(data + funcs) + ")", calls
 
 
+def adv_tail_dup():
+    """Forward jumps into a short loop latch (the latch is re-emitted at each jump):
+    if/else arms with results, deferred locals the latch overwrites, constant arms,
+    i64 latches, `br` with a carried value, and nested ends that share one join."""
+    funcs, calls = [], []
+    data = '(data (i32.const 0) "\\01\\7f\\80\\ff\\00\\08\\d8\\00\\dc\\41\\00\\07\\ff\\ff\\00\\d8\\12\\34")'
+    # utf-like: three result arms joined by `local.set acc; i += 2; br loop`.
+    funcs.append('''(func (export "arms") (param i32 i32) (result i32) (local i32 i32)
+      block loop
+        local.get 0 local.get 1 i32.ge_u br_if 1
+        local.get 0 i32.load16_u local.tee 3 i32.const 128 i32.lt_u
+        if (result i32) local.get 2 i32.const 1 i32.add
+        else local.get 3 i32.const 2048 i32.lt_u
+          if (result i32) local.get 2 i32.const 2 i32.add
+          else local.get 3 i32.const 64512 i32.and i32.const 55296 i32.eq
+            if local.get 2 i32.const 4 i32.add local.set 2 local.get 0 i32.const 4 i32.add local.set 0 br 4 end
+            local.get 2 i32.const 3 i32.add
+          end
+        end
+        local.set 2 local.get 0 i32.const 2 i32.add local.set 0 br 0
+      end end local.get 2 local.get 0 i32.const 16 i32.shl i32.xor)''')
+    for a, n in ((0, 0), (0, 2), (0, 16), (2, 18), (1, 17), (6, 10), (0, 64), (16, 18), (5, 4)):
+        calls.append(("arms", [a, n], 0))
+    # The arm result is a deferred read of a local that the latch overwrites first.
+    funcs.append('''(func (export "deferred") (param i32 i32 i32) (result i32) (local i32)
+      loop
+        local.get 3 i32.const 1 i32.and
+        if (result i32) local.get 1 else local.get 2 end
+        local.set 2 local.get 1 local.get 2 i32.add local.set 1
+        local.get 3 i32.const 1 i32.add local.tee 3 local.get 0 i32.lt_u br_if 0
+      end
+      local.get 1 local.get 2 i32.const 7 i32.rotl i32.xor)''')
+    funcs.append('''(func (export "swap") (param i32 i32 i32) (result i32) (local i32)
+      block loop
+        local.get 3 local.get 0 i32.ge_u br_if 1
+        local.get 3 i32.const 3 i32.and
+        if (result i32) local.get 2 else local.get 1 i32.const 5 i32.shl end
+        local.get 1 local.set 2 local.set 1 local.get 3 i32.const 1 i32.add local.set 3 br 0
+      end end local.get 1 local.get 2 i32.sub)''')
+    funcs.append('''(func (export "consts") (param i32 i32) (result i32) (local i32)
+      block loop
+        local.get 2 local.get 0 i32.ge_u br_if 1
+        local.get 1 local.get 2 i32.shr_u i32.const 1 i32.and
+        if (result i32) i32.const 7 else i32.const -9 end
+        local.get 2 i32.const 1 i32.add local.set 2
+        local.get 1 i32.xor local.set 1 br 0
+      end end local.get 1)''')
+    funcs.append('''(func (export "wide") (param i64 i64) (result i64) (local i64)
+      block loop
+        local.get 2 local.get 0 i64.ge_u br_if 1
+        local.get 1 i64.const 1 i64.and i64.eqz
+        if (result i64) local.get 1 i64.const 1 i64.shr_u
+        else local.get 1 i64.const 3 i64.mul i64.const 1 i64.add end
+        local.set 1 local.get 2 i64.const 1 i64.add local.set 2 br 0
+      end end local.get 1 local.get 2 i64.const 40 i64.shl i64.or)''')
+    # `br` carrying a value out of a result block straight into the latch.
+    funcs.append('''(func (export "carried") (param i32 i32) (result i32) (local i32)
+      block loop
+        local.get 2 local.get 0 i32.ge_u br_if 1
+        block (result i32)
+          local.get 1 local.get 2 i32.add
+          local.get 2 i32.const 2 i32.rem_u br_if 0
+          drop local.get 1 i32.const 3 i32.mul
+          local.get 1 i32.const 0 i32.lt_s br_if 0
+          i32.const 1 i32.add
+        end
+        local.set 1 local.get 2 i32.const 1 i32.add local.set 2 br 0
+      end end local.get 1)''')
+    # A latch that also reaches a value two blocks up (unbalanced stack): no duplication.
+    funcs.append('''(func (export "deep") (param i32) (result i32) (local i32 i32)
+      i32.const 11
+      block (result i32) loop
+        local.get 1 local.get 0 i32.ge_u if local.get 2 br 2 end
+        local.get 1 i32.const 1 i32.and
+        if (result i32) local.get 2 i32.const 5 i32.add else local.get 2 i32.const 1 i32.shl end
+        local.set 2 local.get 1 i32.const 1 i32.add local.set 1 br 0
+      end unreachable end i32.add)''')
+    vec3 = [(0, 0, 0), (1, 2, 3), (7, 5, -3 & M32), (33, 0x7fffffff, 1), (64, 0xdeadbeef, 0x12345678), (3, M32, M32)]
+    for name in ("deferred", "swap"):
+        calls.extend((name, list(v), 0) for v in vec3)
+    for v in ((0, 0), (1, 1), (32, 0xa5a5a5a5), (31, M32), (17, 0x80000000)):
+        calls.append(("consts", list(v), 0))
+        calls.append(("carried", list(v), 0))
+    for v in ((0, 27), (100, 27), (7, 1 << 62), (64, M64), (3, 0)):
+        calls.append(("wide", list(v), 0))
+    for v in (0, 1, 9, 40):
+        calls.append(("deep", [v], 0))
+    # Each again past IR_MAX_VARS, so Tier 1 (which duplicates latches) compiles it.
+    pad = "(local " + "i64 " * 450 + ")"
+    t1 = [re.sub(r"\(local [^)]*\)", lambda m: m.group(0) + " " + pad,
+                 f.replace('(export "', '(export "t1_', 1), count=1) for f in funcs]
+    calls += [("t1_" + e, a, x) for e, a, x in calls]
+    return "(module (memory 1) " + data + " " + " ".join(funcs + t1) + ")", calls
+
+
 def suite_adversarial(td, jit_test, tally):
     for name, fn, native in (("memory", adv_memory, True), ("bigmem", adv_bigmem, True), ("div", adv_div, True),
                              ("control", adv_control, True), ("calls", adv_calls, False),
@@ -1719,7 +1815,8 @@ def suite_adversarial(td, jit_test, tally):
                              ("ir_frames", adv_ir_frames, True), ("ir_pressure", adv_ir_pressure, True),
                              ("call_pressure", adv_call_pressure, True), ("pinned", adv_pinned, True),
                              ("unique_table", adv_unique_table, True), ("changed_table", adv_changed_table, True),
-                             ("ranges", adv_ranges, True), ("vectors", adv_vectors, True), ("flag_shift", adv_flag_shift, True)):
+                             ("ranges", adv_ranges, True), ("vectors", adv_vectors, True), ("flag_shift", adv_flag_shift, True),
+                             ("tail_dup", adv_tail_dup, True)):
         wat, calls = fn()
         p = wat2wasm(wat, td, f"adv_{name}")
         tally.add("adversarial", run_batch(jit_test, p, calls, require_native=native,
