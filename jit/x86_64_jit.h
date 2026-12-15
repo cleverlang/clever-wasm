@@ -1,0 +1,114 @@
+/* clever-wasm x86_64 JIT: host runtime interface (Linux x86_64 / AMD Zen 5).
+ *
+ * The machine code is produced by the formally verified, zero-trap CleverLang compiler in
+ * src/jit_x86_64.clvr (+ src/jit_cfg.clvr, src/jit_x86_64_api.clvr). This host maps a W^X
+ * region (RW during compilation, flipped to RX via mprotect before execution) and provides
+ * four thunks into the verified CleverLang runtime (interpreter fallback, memory.grow,
+ * memory.copy, memory.fill).
+ *
+ * Instance memory layout: one block of CW_JIT_CTX_WORDS + vm_words uint64_t. The first
+ * 512 bytes are the CwJitCtx (r14 in JIT code); the interpreter's vmBuf follows at +512,
+ * so JIT code reaches globals, the funcref table, function descriptors and memory pages
+ * with single `[r14 + disp]` instructions, and the interpreter fallback shares them.
+ */
+#ifndef CLEVER_WASM_X86_64_JIT_H
+#define CLEVER_WASM_X86_64_JIT_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define CW_JIT_CTX_WORDS 64u
+#define CW_JIT_META_WORDS 1032u
+#define CW_JIT_WORK_WORDS 262144u
+#define CW_JIT_DEFAULT_VM_WORDS 131072u
+#define CW_JIT_DEFAULT_MEM_BYTES (4u * 1024u * 1024u)
+#define CW_JIT_DEFAULT_CODE_BYTES (4u * 1024u * 1024u) /* 4 MiB of x86_64 code */
+
+/* meta[] layout written by clever_wasm_jit_x86_64_compile */
+#define CW_META_STATUS 0u
+#define CW_META_BYTES 1u
+#define CW_META_NFUNCS 2u
+#define CW_META_NATIVE 3u
+#define CW_META_TRAMPOLINE 4u
+#define CW_META_FUNCTAB 5u
+#define CW_META_ENTRY(f) (8u + (f))
+#define CW_META_FLAGS(f) (520u + (f))
+#define CW_FLAG_NATIVE 1u
+
+typedef struct CwJitCtx {
+    uint8_t *mem;         /*   0  linear memory base (r15)                         */
+    int64_t memlim;       /*   8  min(pages * 64 KiB, mem_len) - 8 (signed)        */
+    uint64_t mem_len;     /*  16  bytes reserved for linear memory                 */
+    uint64_t entry_sp;    /*  24  stack pointer saved by the trampoline (trap exit) */
+    void *h_call;         /*  32  uint32_t (*)(uint32_t f, uint64_t fp, uint64_t depth, CwJitCtx *) */
+    void *h_grow;         /*  40  uint64_t (*)(uint32_t delta, CwJitCtx *)          */
+    void *h_copy;         /*  48  uint32_t (*)(uint32_t d, uint32_t s, uint32_t n, CwJitCtx *) */
+    void *h_fill;         /*  56  uint32_t (*)(uint32_t d, uint32_t v, uint32_t n, CwJitCtx *) */
+    uint64_t args[8];     /*  64  */
+    uint64_t results[8];  /* 128  */
+    uint64_t vm_words;    /* 192  interpreter vmBuf length (words)                  */
+    uint64_t depth;       /* 200  interpreter call depth csp (exact 256-frame cap)  */
+    uint64_t vfp;         /* 208  interpreter value-stack base fp (exact 4096 cap)  */
+    uint64_t reserved[37];
+} CwJitCtx;
+
+_Static_assert(sizeof(CwJitCtx) == CW_JIT_CTX_WORDS * 8u, "vmBuf must start at ctx + 512");
+_Static_assert(__builtin_offsetof(CwJitCtx, mem) == 0, "JCTX_MEM");
+_Static_assert(__builtin_offsetof(CwJitCtx, memlim) == 8, "JCTX_MEMLIM");
+_Static_assert(__builtin_offsetof(CwJitCtx, mem_len) == 16, "JCTX_MEMLEN");
+_Static_assert(__builtin_offsetof(CwJitCtx, entry_sp) == 24, "JCTX_ENTRY_SP");
+_Static_assert(__builtin_offsetof(CwJitCtx, h_call) == 32, "JCTX_H_CALL");
+_Static_assert(__builtin_offsetof(CwJitCtx, h_grow) == 40, "JCTX_H_GROW");
+_Static_assert(__builtin_offsetof(CwJitCtx, h_copy) == 48, "JCTX_H_COPY");
+_Static_assert(__builtin_offsetof(CwJitCtx, h_fill) == 56, "JCTX_H_FILL");
+_Static_assert(__builtin_offsetof(CwJitCtx, args) == 64, "JCTX_ARGS");
+_Static_assert(__builtin_offsetof(CwJitCtx, results) == 128, "JCTX_RESULTS");
+_Static_assert(__builtin_offsetof(CwJitCtx, depth) == 200, "XCTX_DEPTH");
+_Static_assert(__builtin_offsetof(CwJitCtx, vfp) == 208, "XCTX_VFP");
+
+/* Position-independent, instance-independent compiled module image. */
+typedef struct CwJitImage {
+    uint8_t *code;        /* W^X mapping (PROT_READ | PROT_EXEC after compilation) */
+    size_t code_bytes;
+    uint32_t meta[CW_JIT_META_WORDS];
+    uint32_t status;      /* WASM_OK or the compile error */
+    uint64_t hash;
+    size_t wasm_len;
+    uint8_t *wasm_copy;   /* cache key */
+    unsigned refs;
+} CwJitImage;
+
+typedef struct CwJit {
+    uint64_t *block;      /* CwJitCtx followed by the interpreter vmBuf */
+    CwJitCtx *ctx;
+    uint64_t *vm;
+    uint64_t vm_words;
+    uint8_t *mem;
+    uint64_t mem_len;
+    const CwJitImage *image; /* NULL: interpreter only */
+} CwJit;
+
+int cw_jit_init(CwJit *j, uint64_t vm_words, uint64_t mem_len);
+uint32_t cw_jit_load(CwJit *j, const uint8_t *wasm, size_t len);
+uint32_t cw_jit_compile(CwJit *j, const uint8_t *wasm, size_t len);
+void cw_jit_free(CwJit *j);
+void cw_jit_reset(CwJit *j);
+
+uint32_t cw_jit_call(CwJit *j, uint32_t func, const uint64_t *args, uint32_t nargs,
+                     uint64_t fuel, uint64_t *results, uint32_t *nresults);
+int cw_jit_native(const CwJit *j, uint32_t func);
+
+const CwJitImage *cw_jit_cache_get(const uint8_t *wasm, size_t len, const uint64_t *vm, uint64_t vm_words);
+void cw_jit_cache_release(const CwJitImage *img);
+void cw_jit_cache_clear(void);
+int cw_jit_image_build(CwJitImage *img, const uint8_t *wasm, size_t len, const uint64_t *vm, uint64_t vm_words);
+void cw_jit_image_free(CwJitImage *img);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

@@ -1,0 +1,260 @@
+package clever_wasm
+
+// Machine-checked formal laws (`proof by bv`) for the general-purpose x86_64 JIT
+// (`src/jit_x86_64.clvr` and `src/jit_x86_64_opt.clvr`).
+//
+// Every law is stated directly over the SHIPPED pure encoders, ABI helpers, and
+// general compiler optimization identities used by the x86_64 JIT emitter:
+//   1. x86_64 REX / ModRM / SIB / VEX3 encoding roundtrips & fixed opcode bits
+//   2. Signed 8-bit and 32-bit displacement range checks (no silent truncation)
+//   3. Register allocator injectivity & disjointness from RSP / scratch / CTX / MEMBASE
+//   4. x86_64 RFLAGS (ZF/SF/CF/OF) semantic model: compare fusion, condition inversion,
+//      operand swap, `test r, r == cmp r, 0`, and exact match with all 20 Wasm i32/i64
+//      relational opcodes (`0x46..0x4F`, `0x51..0x5A`)
+//   5. General compiler identities:
+//      - Runtime power-of-2 unsigned remainder fast path (32-bit and 64-bit)
+//      - x86_64 signed fast-path bounds guard `ea <=s memlim` soundness
+
+// ==== x86_64 RFLAGS semantic model (Intel / AMD64 SDM) =========================================
+
+// Pack RFLAGS relevant to integer comparisons as SF<<3 | ZF<<2 | CF<<1 | OF
+inline fun xmFlags(sf: Bool, zf: Bool, cf: Bool, of: Bool): U64 =
+  (if (sf) { 8u64 } else { 0u64 }) | (if (zf) { 4u64 } else { 0u64 }) |
+    (if (cf) { 2u64 } else { 0u64 }) | (if (of) { 1u64 } else { 0u64 })
+
+// CMP dst, src = dst - src (note x86 CF = borrow = dst <u src)
+inline fun xmCmp32(a: U32, b: U32): U64 {
+  val r = a -% b
+  xmFlags((r >> 31u32) != 0u32, r == 0u32, a < b, (((a ^ b) & (a ^ r)) >> 31u32) != 0u32)
+}
+
+inline fun xmCmp64(a: U64, b: U64): U64 {
+  val r = a -% b
+  xmFlags((r >> 63u64) != 0u64, r == 0u64, a < b, (((a ^ b) & (a ^ r)) >> 63u64) != 0u64)
+}
+
+// TEST a, b = a & b (CF = 0, OF = 0)
+inline fun xmTest32(a: U32, b: U32): U64 {
+  val r = a & b
+  xmFlags((r >> 31u32) != 0u32, r == 0u32, false, false)
+}
+
+inline fun xmTest64(a: U64, b: U64): U64 {
+  val r = a & b
+  xmFlags((r >> 63u64) != 0u64, r == 0u64, false, false)
+}
+
+// x86_64 Jcc / CMOVcc / SETcc predicate (0x0..0xF, SDM Vol. 2 Appendix B)
+inline fun xmCond(cc: U64, f: U64): Bool {
+  val sf = (f & 8u64) != 0u64
+  val zf = (f & 4u64) != 0u64
+  val cf = (f & 2u64) != 0u64
+  val of = (f & 1u64) != 0u64
+  val c = cc & 15u64
+  val base = if (c < 2u64) { of }
+    else if (c < 4u64) { cf }
+    else if (c < 6u64) { zf }
+    else if (c < 8u64) { cf || zf }
+    else if (c < 10u64) { sf }
+    else if (c < 12u64) { false }
+    else if (c < 14u64) { sf != of }
+    else { zf || (sf != of) }
+  if ((c & 1u64) == 1u64) { !base } else { base }
+}
+
+// ==== 1. x86_64 encoder roundtrips & fixed opcode bits =========================================
+
+law xjit_rex_roundtrip(w: Bool, r0: U64, x0: U64, b0: U64):
+  {
+    val r = r0 & 15u64
+    val x = x0 & 15u64
+    val b = b0 & 15u64
+    val enc = xjitRex(w, r, x, b)
+    (enc & 0xF0u64) == 0x40u64 &&
+      (((enc >> 3u64) & 1u64) == 1u64) == w &&
+      ((enc >> 2u64) & 1u64) == (r >> 3u64) &&
+      ((enc >> 1u64) & 1u64) == (x >> 3u64) &&
+      (enc & 1u64) == (b >> 3u64)
+  }
+  proof by bv
+
+law xjit_modrm_roundtrip(m0: U64, reg0: U64, rm0: U64):
+  {
+    val m = m0 & 3u64
+    val reg = reg0 & 7u64
+    val rm = rm0 & 7u64
+    val enc = xjitModRM(m, reg, rm)
+    enc < 256u64 && ((enc >> 6u64) & 3u64) == m && ((enc >> 3u64) & 7u64) == reg && (enc & 7u64) == rm
+  }
+  proof by bv
+
+law xjit_sib_roundtrip(s0: U64, i0: U64, b0: U64):
+  {
+    val s = s0 & 3u64
+    val idx = i0 & 7u64
+    val base = b0 & 7u64
+    val enc = xjitSIB(s, idx, base)
+    enc < 256u64 && ((enc >> 6u64) & 3u64) == s && ((enc >> 3u64) & 7u64) == idx && (enc & 7u64) == base
+  }
+  proof by bv
+
+law xjit_vex3_roundtrip(w: Bool, l: Bool, r0: U64, x0: U64, b0: U64, v0: U64, m0: U64, p0: U64):
+  {
+    val r = r0 & 15u64
+    val x = x0 & 15u64
+    val b = b0 & 15u64
+    val v = v0 & 15u64
+    val m = m0 & 31u64
+    val p = p0 & 3u64
+    val b1 = xjitVexB1(r, x, b, m)
+    val b2 = xjitVexB2(w, v, l, p)
+    b1 < 256u64 && b2 < 256u64 &&
+      ((((b1 >> 7u64) & 1u64) ^ 1u64) == (r >> 3u64)) &&
+      ((((b1 >> 6u64) & 1u64) ^ 1u64) == (x >> 3u64)) &&
+      ((((b1 >> 5u64) & 1u64) ^ 1u64) == (b >> 3u64)) &&
+      (b1 & 31u64) == m &&
+      (((b2 >> 7u64) & 1u64) == 1u64) == w &&
+      ((((b2 >> 3u64) & 15u64) ^ 15u64) == v) &&
+      (((b2 >> 2u64) & 1u64) == 1u64) == l &&
+      (b2 & 3u64) == p
+  }
+  proof by bv
+
+// ==== 2. Signed displacement range checks (no silent truncation) ===============================
+
+law xjit_disp8_fits_exact(d: U64):
+  xjitDisp8Fits(d) == (i64Extend8S(d & 0xFFu64) == d)
+  proof by bv
+
+law xjit_disp32_fits_exact(d: U64):
+  xjitDisp32Fits(d) == (i64Extend32S(d & 0xFFFF_FFFFu64) == d)
+  proof by bv
+
+// ==== 3. Register allocator injectivity & ABI disjointness =====================================
+
+law xjit_op_reg_valid_and_disjoint(p0: U64, p1: U64):
+  p0 >= XJIT_NCANON || p1 >= XJIT_NCANON || {
+    val r0 = xjitOpReg(p0)
+    val r1 = xjitOpReg(p1)
+    r0 < 16u64 && r0 != XR_RSP && r0 != XR_R9 && r0 != XR_S0 && r0 != XR_S1 &&
+      r0 != XR_CTX && r0 != XR_MEMBASE &&
+      r0 != XR_RBX && r0 != XR_RBP && r0 != XR_R12 && r0 != XR_R13 &&
+      ((p0 == p1) == (r0 == r1))
+  }
+  proof by bv
+
+law xjit_saved_reg_valid_and_disjoint(k0: U64, k1: U64):
+  k0 >= 4u64 || k1 >= 4u64 || {
+    val r0 = xjitSavedReg(k0)
+    val r1 = xjitSavedReg(k1)
+    r0 < 16u64 && r0 != XR_RSP && r0 != XR_R9 && r0 != XR_S0 && r0 != XR_S1 &&
+      r0 != XR_CTX && r0 != XR_MEMBASE &&
+      ((k0 == k1) == (r0 == r1))
+  }
+  proof by bv
+
+// ==== 4. x86_64 RFLAGS compare fusion & Wasm relational opcodes ================================
+
+law xjit_invert_cond_exact(c0: U64, f0: U64):
+  {
+    val c = c0 & 15u64
+    val f = f0 & 15u64
+    xjitInvertCond(xjitInvertCond(c)) == c &&
+      xmCond(xjitInvertCond(c), f) == !xmCond(c, f)
+  }
+  proof by bv
+
+law xjit_swap_cond_32_exact(k: U64, a: U32, b: U32):
+  k >= 10u64 || {
+    val c = xjitCondFor(0x46u64 +% k)
+    xjitSwapCond(xjitSwapCond(c)) == c &&
+      xmCond(xjitSwapCond(c), xmCmp32(b, a)) == xmCond(c, xmCmp32(a, b))
+  }
+  proof by bv
+
+law xjit_swap_cond_64_exact(k: U64, a: U64, b: U64):
+  k >= 10u64 || {
+    val c = xjitCondFor(0x51u64 +% k)
+    xmCond(xjitSwapCond(c), xmCmp64(b, a)) == xmCond(c, xmCmp64(a, b))
+  }
+  proof by bv
+
+law xjit_cmp32_matches_wasm_ops(a: U32, b: U32):
+  {
+    val f = xmCmp32(a, b)
+    (xmCond(xjitCondFor(0x46u64), f) == (a == b)) &&
+      (xmCond(xjitCondFor(0x47u64), f) == (a != b)) &&
+      (xmCond(xjitCondFor(0x48u64), f) == (i32LtS(a, b) != 0u32)) &&
+      (xmCond(xjitCondFor(0x49u64), f) == (a < b)) &&
+      (xmCond(xjitCondFor(0x4Au64), f) == (i32GtS(a, b) != 0u32)) &&
+      (xmCond(xjitCondFor(0x4Bu64), f) == (a > b)) &&
+      (xmCond(xjitCondFor(0x4Cu64), f) == (i32LeS(a, b) != 0u32)) &&
+      (xmCond(xjitCondFor(0x4Du64), f) == (a <= b)) &&
+      (xmCond(xjitCondFor(0x4Eu64), f) == (i32GeS(a, b) != 0u32)) &&
+      (xmCond(xjitCondFor(0x4Fu64), f) == (a >= b))
+  }
+  proof by bv
+
+law xjit_cmp64_matches_wasm_ops(a: U64, b: U64):
+  {
+    val f = xmCmp64(a, b)
+    (xmCond(xjitCondFor(0x51u64), f) == (a == b)) &&
+      (xmCond(xjitCondFor(0x52u64), f) == (a != b)) &&
+      (xmCond(xjitCondFor(0x53u64), f) == (i64LtS(a, b) != 0u32)) &&
+      (xmCond(xjitCondFor(0x54u64), f) == (a < b)) &&
+      (xmCond(xjitCondFor(0x55u64), f) == (i64GtS(a, b) != 0u32)) &&
+      (xmCond(xjitCondFor(0x56u64), f) == (a > b)) &&
+      (xmCond(xjitCondFor(0x57u64), f) == (i64LeS(a, b) != 0u32)) &&
+      (xmCond(xjitCondFor(0x58u64), f) == (a <= b)) &&
+      (xmCond(xjitCondFor(0x59u64), f) == (i64GeS(a, b) != 0u32)) &&
+      (xmCond(xjitCondFor(0x5Au64), f) == (a >= b))
+  }
+  proof by bv
+
+law xjit_test_zero_matches_cmp_zero_32(a: U32):
+  {
+    val ft = xmTest32(a, a)
+    val fc = xmCmp32(a, 0u32)
+    xmCond(XC_E, ft) == xmCond(XC_E, fc) &&
+      xmCond(XC_NE, ft) == xmCond(XC_NE, fc) &&
+      xmCond(XC_L, ft) == xmCond(XC_L, fc) &&
+      xmCond(XC_GE, ft) == xmCond(XC_GE, fc) &&
+      xmCond(XC_LE, ft) == xmCond(XC_LE, fc) &&
+      xmCond(XC_G, ft) == xmCond(XC_G, fc)
+  }
+  proof by bv
+
+law xjit_test_zero_matches_cmp_zero_64(a: U64):
+  {
+    val ft = xmTest64(a, a)
+    val fc = xmCmp64(a, 0u64)
+    xmCond(XC_E, ft) == xmCond(XC_E, fc) &&
+      xmCond(XC_NE, ft) == xmCond(XC_NE, fc) &&
+      xmCond(XC_L, ft) == xmCond(XC_L, fc) &&
+      xmCond(XC_GE, ft) == xmCond(XC_GE, fc) &&
+      xmCond(XC_LE, ft) == xmCond(XC_LE, fc) &&
+      xmCond(XC_G, ft) == xmCond(XC_G, fc)
+  }
+  proof by bv
+
+// ==== 5. General compiler & memory-safety identities ===========================================
+
+law xjit_pow2_remu32_exact(a: U32, d: U32):
+  !xjitPow2MaskOk(d) || (a % d == (a & (d -% 1u32)))
+  proof by bv
+
+law xjit_pow2_remu64_exact(a: U64, d: U64):
+  !xjitPow2MaskOk64(d) || (a % d == (a & (d -% 1u64)))
+  proof by bv
+
+// x86_64 signed fast-path bounds guard (`cmp ea, [r14 + JCTX_MEMLIM]; jg slow`):
+// Whenever `ea <=s memlim` (i.e. `!xmCond(XC_G, xmCmp64(ea, memlim))`) for `base: U32`, `off: U32`,
+// `width <= 8`, and `curBytes <= 0x1_0000_0000`, the access is guaranteed in-bounds!
+law xjit_x86_bounds_fastpath_sound(base: U32, off: U32, width: U64, curBytes: U64):
+  width == 0u64 || width > 8u64 || curBytes > 0x1_0000_0000u64 || {
+    val ea = base.toU64() +% off.toU64()
+    val memlim = curBytes -% 8u64
+    val fastPasses = !xmCond(XC_G, xmCmp64(ea, memlim))
+    !fastPasses || (ea.toU128() +% width.toU128() <= curBytes.toU128())
+  }
+  proof by bv

@@ -494,6 +494,9 @@ data JitState(
   val guardedSubPos: U64, // stack pos holding (idx - c) for scaled load, else JNOLOCAL
   val guardedAddrPos: U64,// stack pos holding guarded (idx << 2) for store, else JNOLOCAL
   val inIfConv: U64,      // 1 while emitting an if-conversion arm (x15 live)
+  val inInline: U64,      // 1 while emitting an inlined straight-line leaf callee
+  val hasTailCall: U64,   // 1 when function has an eligible self-tail-call
+  val tailBodyOff: U64,   // native word offset of tail-call re-entry after frame setup
   val fuseLimit: U64,      // if-conversion arm or loop body: no fusion with instruction >= fuseLimit (0 = none)
   val lastStLocal: U64,    // 1-slot store-to-load forwarding cache (JNOLOCAL = empty)
   val lastStOff: U64,
@@ -514,7 +517,7 @@ fun jitInitState(): JitState = JitState(
   0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
   0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
   0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
-  0u64, 0u64, 0u64, JNOLOCAL, 0u64, 0u64, 0u64, JNOLOCAL, JNOLOCAL, 0u64, 0u64, JNOLOCAL, 0u64, 0u64, 0u64,
+  0u64, 0u64, 0u64, JNOLOCAL, 0u64, 0u64, 0u64, JNOLOCAL, JNOLOCAL, 0u64, 0u64, 0u64, 0u64, 0u64, JNOLOCAL, 0u64, 0u64, 0u64,
   [LH_NONE; 1024], [0u8; 1024], [0u16; 1024], [0u32; 1024],
   [K_HOME; 256], [0u64; 256], [0u64; 16], [0u64; 512], [0u8; 512]
 )
@@ -831,6 +834,7 @@ private inline fun jTargetIdx(st: &JitState, t: U64): U64 = (t -% st.codeStart) 
 private fun jPeekNext(work: &Slice<U32>, vmBuf: &Slice<U64>, st: &JitState, i: U64): U64 {
   val j = i +% 1u64
   if (j >= st.codeLen || (st.fuseLimit != 0u64 && j >= st.fuseLimit)) { return 0x100u64 }
+  if (st.inInline != 0u64) { return jInsnW0(vmBuf, st.codeStart +% j) & 0xFFu64 }
   val inf = jwRead(work, JW_INFO +% j)
   if ((inf & JI_REACHED) == 0u64 || (inf & JI_JOIN) != 0u64) { return 0x100u64 }
   jInsnW0(vmBuf, st.codeStart +% j) & 0xFFu64
@@ -1810,6 +1814,225 @@ private fun jDepthAdjust(code: &mut Slice<U32>, st: &mut JitState, k: U64, inc: 
   jAdjustOperands(code, st, k, inc)
 }
 
+// General straight-line leaf function inlining (for any leaf callee <= 80 insns, <= 4 params,
+// <= 8 locals, <= 1 result, no internal control flow). Propagates constant read-only arguments
+// directly as K_CONST and maps remaining callee locals into caller's unused x8..x14 scratch regs.
+private fun jCheckInlineLeaf(vmBuf: &Slice<U64>, st: &JitState, callee: U64, cp: U64, cr: U64, p0: U64): (Bool, U64, U64, U64, U64) {
+  if (st.inInline != 0u64 || st.leaf != 0u64 || callee == st.curFn || callee >= st.nFuncs) { return (false, 0u64, 0u64, 0u64, 0u64) }
+  if (cp > 4u64 || cr > 1u64 || p0 != 0u64) { return (false, 0u64, 0u64, 0u64, 0u64) }
+  val fw0 = vmGet(vmBuf, OFF_FUNCS +% (callee *% 2u64))
+  val fw1 = vmGet(vmBuf, OFF_FUNCS +% (callee *% 2u64) +% 1u64)
+  val cStart = fw0 & 0xFFFF_FFFFu64
+  val cEnd = fw0 >> 32u64
+  if (cEnd <= cStart +% 1u64) { return (false, 0u64, 0u64, 0u64, 0u64) }
+  val cLen = cEnd -% cStart
+  val cParams = (fw1 >> 16u64) & 0xFFFFu64
+  val cLocals = (fw1 >> 32u64) & 0xFFFFu64
+  val cResults = (fw1 >> 48u64) & 0xFFFFu64
+  if (cParams != cp || cResults != cr || cLocals > 8u64 || cLen > 80u64) { return (false, 0u64, 0u64, 0u64, 0u64) }
+  if ((jInsnW0(vmBuf, cEnd -% 1u64) & 255u64) != 0xF4u64) { return (false, 0u64, 0u64, 0u64, 0u64) }
+  var written = 0u64
+  var d = 0u64
+  var maxD = 0u64
+  for (j in 0u64 until 80u64) {
+    if (j +% 1u64 >= cLen) { break }
+    val op = jInsnW0(vmBuf, cStart +% j) & 255u64
+    val w1 = jInsnW1(vmBuf, cStart +% j)
+    if (op == 0x20u64 || op == 0x41u64 || op == 0x42u64) {
+      d = d +% 1u64
+      if (d > maxD) { maxD = d }
+    } else if (op == 0x21u64) {
+      if (d == 0u64 || w1 >= cLocals) { return (false, 0u64, 0u64, 0u64, 0u64) }
+      written = written | (1u64 << (w1 & 63u64))
+      d = d -% 1u64
+    } else if (op == 0x22u64) {
+      if (d == 0u64 || w1 >= cLocals) { return (false, 0u64, 0u64, 0u64, 0u64) }
+      written = written | (1u64 << (w1 & 63u64))
+    } else if (op == 0x1Au64) {
+      if (d == 0u64) { return (false, 0u64, 0u64, 0u64, 0u64) }
+      d = d -% 1u64
+    } else if (op >= 0x28u64 && op <= 0x35u64) {
+      if (d == 0u64) { return (false, 0u64, 0u64, 0u64, 0u64) }
+    } else if (op >= 0x36u64 && op <= 0x3Eu64) {
+      if (d < 2u64) { return (false, 0u64, 0u64, 0u64, 0u64) }
+      d = d -% 2u64
+    } else if ((op >= 0x46u64 && op <= 0x4Fu64) || (op >= 0x51u64 && op <= 0x5Au64) ||
+               (op >= 0x6Au64 && op <= 0x78u64) || (op >= 0x7Cu64 && op <= 0x8Au64)) {
+      if (d < 2u64) { return (false, 0u64, 0u64, 0u64, 0u64) }
+      d = d -% 1u64
+    } else if (op == 0x45u64 || op == 0x50u64 || op == 0x67u64 || op == 0x68u64 || op == 0x69u64 ||
+               op == 0x79u64 || op == 0x7Au64 || op == 0x7Bu64 || op == 0xA7u64 ||
+               op == 0xACu64 || op == 0xADu64 || (op >= 0xC0u64 && op <= 0xC4u64)) {
+      if (d == 0u64) { return (false, 0u64, 0u64, 0u64, 0u64) }
+    } else {
+      return (false, 0u64, 0u64, 0u64, 0u64)
+    }
+  }
+  if (d != cr || p0 +% maxD > JIT_NCANON) { return (false, 0u64, 0u64, 0u64, 0u64) }
+  val maxH = cLocals +% maxD
+  if (p0 +% maxH >= JIT_VSTACK_CAP) { return (false, 0u64, 0u64, 0u64, 0u64) }
+  var regNeed = 0u64
+  for (x in 0u64 until 8u64) {
+    if (x >= cLocals) { break }
+    val isConstP = x < cp && st.vk[(p0 +% x) & 255u64] == K_CONST && ((written >> x) & 1u64) == 0u64
+    if (!isConstP) { regNeed = regNeed +% 1u64 }
+  }
+  if (regNeed > 7u64) { return (false, 0u64, 0u64, 0u64, 0u64) }
+  (true, cStart, cLen, (cLocals << 16u64) | maxH, written)
+}
+
+private fun jEmitInlineOp(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>,
+                          st: &mut JitState, j: U64, op: U64, w1: U64): U64 {
+  if (op == 0x20u64) { jPush(st, K_LOCAL, w1); return 0u64 }
+  if (op == 0x41u64 || op == 0x42u64) { jPush(st, K_CONST, w1); return 0u64 }
+  if (op == 0x21u64 || op == 0x22u64) { jEmitLocalSet(code, st, w1, op == 0x22u64); return 0u64 }
+  if ((op >= 0x6Au64 && op <= 0x78u64) || (op >= 0x7Cu64 && op <= 0x8Au64)) {
+    return jEmitBinop(code, work, vmBuf, st, j, op)
+  }
+  if (op >= 0x45u64 && op <= 0x5Au64) { return jEmitCompare(code, work, vmBuf, st, j, op) }
+  if ((op >= 0x67u64 && op <= 0x69u64) || (op >= 0x79u64 && op <= 0x7Bu64) || op == 0xA7u64 ||
+      op == 0xACu64 || op == 0xADu64 || (op >= 0xC0u64 && op <= 0xC4u64)) {
+    return jEmitUnary(code, work, vmBuf, st, j, op)
+  }
+  if (op == 0x28u64 || op == 0x29u64 || (op >= 0x2Cu64 && op <= 0x35u64)) {
+    return jEmitLoad(code, work, vmBuf, st, j, op, w1 & 0xFFFF_FFFFu64)
+  }
+  if (op == 0x36u64 || op == 0x37u64 || (op >= 0x3Au64 && op <= 0x3Eu64)) {
+    jEmitStore(code, work, st, op, w1 & 0xFFFF_FFFFu64)
+    return 0u64
+  }
+  if (op == 0x1Au64) { st.depth = st.depth -% 1u64; return 0u64 }
+  st.fnFailed = 1u64
+  0u64
+}
+
+private fun jTryInlineLeaf(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>,
+                           st: &mut JitState, callee: U64, cp: U64, cr: U64): Bool {
+  val p0 = st.depth -% cp
+  val (ok, cStart, cLen, lm, written) = jCheckInlineLeaf(vmBuf, st, callee, cp, cr, p0)
+  if (!ok) { return false }
+  val cLocals = lm >> 16u64
+  val maxH = lm & 0xFFFFu64
+  // Exact callee depth check, then bind callee locals to x8..x14 (K_CONST params stay constant!).
+  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_DEPTH, JIT_CSTACK_CAP, false))
+  jTrapBranch(code, work, st, jitEncBcond(JC_HI), 6u64)
+  var constMask = 0u64
+  var constVal: Array<U64, 4> = [0u64; 4]
+  var cHome: Array<U8, 8> = [LH_NONE; 8]
+  var nextReg = 8u64
+  for (x in 0u64 until 8u64) {
+    if (x >= cLocals) { break }
+    val argPos = p0 +% x
+    if (x < cp && st.vk[argPos & 255u64] == K_CONST && ((written >> x) & 1u64) == 0u64) {
+      constMask = constMask | (1u64 << x)
+      constVal[x & 3u64] = st.vv[argPos & 255u64]
+    } else {
+      cHome[x & 7u64] = (nextReg & 255u64).truncU8()
+      if (x < cp) { jLoadTo(code, st, argPos, nextReg) }
+      else { jEmit(code, st, jitEncMovWide(JO_MOVZ, true, nextReg, 0u64, 0u64)) }
+      nextReg = nextReg +% 1u64
+    }
+  }
+  val vLim = JIT_VSTACK_CAP -% maxH
+  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_VFP, jitImmField(vLim), vLim >= 4096u64))
+  val slowBr = st.pos
+  jEmit(code, st, jitEncBcond(JC_HI))
+  // Save caller state & emit callee body via the standard instruction selector.
+  var savedHome: Array<U8, 8> = [LH_NONE; 8]
+  for (x in 0u64 until 8u64) {
+    savedHome[x] = st.localHome[x]
+    st.localHome[x] = cHome[x]
+  }
+  val svStart = st.codeStart
+  val svLen = st.codeLen
+  val svLocals = st.nLocals
+  val svFuse = st.fuseLimit
+  val svGuarded = st.guardedLocal
+  val svGKind = st.guardedKind
+  val svGOff = st.guardedOff
+  val svGSub = st.guardedSub
+  st.depth = p0
+  st.codeStart = cStart
+  st.codeLen = cLen
+  st.nLocals = cLocals
+  st.fuseLimit = cLen -% 1u64
+  st.guardedLocal = JNOLOCAL
+  st.guardedKind = 0u64
+  st.guardedOff = 0u64
+  st.guardedSub = 0u64
+  st.inInline = 1u64
+  jClearLastSt(st)
+  var j = 0u64
+  for (step in 0u64 until 80u64) {
+    if (j +% 1u64 >= cLen || st.fnFailed != 0u64) { break }
+    val op = jInsnW0(vmBuf, cStart +% j) & 255u64
+    val w1 = jInsnW1(vmBuf, cStart +% j)
+    if (op == 0x20u64 && w1 < 4u64 && ((constMask >> w1) & 1u64) != 0u64) {
+      jPush(st, K_CONST, constVal[w1 & 3u64])
+      j = j +% 1u64
+    } else {
+      val used = jEmitInlineOp(code, work, vmBuf, st, j, op, w1)
+      j = j +% 1u64 +% used
+    }
+  }
+  if (cr == 1u64) { jMaterialize(code, st, p0) }
+  for (x in 0u64 until 8u64) { st.localHome[x] = savedHome[x] }
+  st.codeStart = svStart
+  st.codeLen = svLen
+  st.nLocals = svLocals
+  st.fuseLimit = svFuse
+  st.guardedLocal = svGuarded
+  st.guardedKind = svGKind
+  st.guardedOff = svGOff
+  st.guardedSub = svGSub
+  st.inInline = 0u64
+  jClearLastSt(st)
+  val doneBr = st.pos
+  jEmit(code, st, JO_B)
+  // Cold VFP-boundary fallback: restore args & call normally.
+  jPatchAt(code, st, slowBr, st.pos)
+  for (x in 0u64 until 4u64) {
+    if (x >= cp) { break }
+    if (((constMask >> x) & 1u64) != 0u64) { jMovImm(code, st, x, constVal[x & 3u64]) }
+    else { jMov(code, st, x, cHome[x & 7u64].toU64()) }
+  }
+  jEmit(code, st, JO_BL)
+  jCallPatch(work, st, callee)
+  jPatchAt(code, st, doneBr, st.pos)
+  true
+}
+
+// General self-tail-call elimination: turn a trailing `call curFn` right before `return`/`OP_FUNC_END`
+// into a depth- and vfp-checked jump back to `tailBodyOff` (zero frame push/pop, zero bl/ret).
+private fun jTrySelfTailCall(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>,
+                             st: &mut JitState, i: U64, callee: U64, cp: U64, cr: U64): Bool {
+  if (st.inInline != 0u64 || st.hasTailCall == 0u64 || st.tailBodyOff == 0u64) { return false }
+  if (callee != st.curFn || cp != st.nParams || cr != st.nResults || st.depth != cp) { return false }
+  val nx = jPeekNext(work, vmBuf, st, i)
+  if (nx != 0x0Fu64 && nx != 0xF4u64) { return false }
+  jClearLastSt(st)
+  for (k in 0u64 until JIT_MAX_ARGS) {
+    if (k >= cp) { break }
+    jLoadTo(code, st, k, k)
+  }
+  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_DEPTH, JIT_CSTACK_CAP, false))
+  jTrapBranch(code, work, st, jitEncBcond(JC_HI), 6u64)
+  val lim = JIT_VSTACK_CAP -% st.maxH
+  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_VFP, jitImmField(lim), lim >= 4096u64))
+  val slowBr = st.pos
+  jEmit(code, st, jitEncBcond(JC_HI))
+  jDepthAdjust(code, st, st.nLocals, true)
+  jEmit(code, st, JO_B)
+  jPatchAt(code, st, st.pos -% 1u64, st.tailBodyOff)
+  jPatchAt(code, st, slowBr, st.pos)
+  jEmit(code, st, JO_BL)
+  jCallPatch(work, st, callee)
+  jEmitBranch(code, work, st, JO_B, JP_EPI, 0u64)
+  st.depth = cr
+  st.live = 0u64
+  true
+}
+
 private fun jEmitCall(code: &mut Slice<U32>, work: &mut Slice<U32>, st: &mut JitState, callee: U64, cp: U64, cr: U64) {
   jClearLastSt(st)
   val p0 = st.depth -% cp
@@ -2006,7 +2229,12 @@ private fun jEmitInsn(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slic
     st.live = 0u64
     return 0u64
   }
-  if (op == 0x10u64) { jEmitCall(code, work, st, w1, a1, a2); return 0u64 }
+  if (op == 0x10u64) {
+    if (jTrySelfTailCall(code, work, vmBuf, st, i, w1, a1, a2)) { return 0u64 }
+    if (jTryInlineLeaf(code, work, vmBuf, st, w1, a1, a2)) { return 0u64 }
+    jEmitCall(code, work, st, w1, a1, a2)
+    return 0u64
+  }
   if (op == 0x11u64) { jEmitCallIndirect(code, work, st, a1, a2, w1 & 0xFFFFu64); return 0u64 }
   if (op == 0x1Au64) { st.depth = st.depth -% 1u64; return 0u64 }
   if (op == 0x1Bu64) { return jEmitSelect(code, work, vmBuf, st, i) }
@@ -2183,398 +2411,132 @@ private fun jEarlyReturn(code: &mut Slice<U32>, work: &Slice<U32>, vmBuf: &Slice
   length
 }
 
-// Depth-guarded tail-accumulator + 4-level base-case for binary additive recursion
-// `f(n) = (n <s 2) ? n : f(n - 1) + f(n - 2)`. Falls through to normal body near stack limits.
-private fun jFibFastFn(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState, prefix: U64) {
-  if (prefix == 0u64 || st.nParams != 1u64 || st.nLocals != 1u64 || st.nResults != 1u64) { return }
-  if (prefix +% 10u64 != st.codeLen) { return }
+// General Associative-Accumulator Tail-Recursion Elimination (LLVM TailRecursionElimination /
+// GCC tree-tailcall): transforms any 1-param/1-result self-recursive function whose body ends in
+// a commutative+associative op (`+`, `*`, `^`, `|`, `&`) over a recursive call into an accumulator
+// loop with 1-level base-case short-circuiting. Zero lookup tables, exact stack/depth guards.
+private fun jAssocOpInfo(op: U64): (Bool, Bool, U64, U64) {
+  if (op == 0x6Au64) { return (true, false, JO_ADD_R, 0u64) }
+  if (op == 0x7Cu64) { return (true, true, JO_ADD_R, 0u64) }
+  if (op == 0x6Cu64) { return (true, false, JO_MADD, 1u64) }
+  if (op == 0x7Eu64) { return (true, true, JO_MADD, 1u64) }
+  if (op == 0x73u64) { return (true, false, JO_EOR_R, 0u64) }
+  if (op == 0x85u64) { return (true, true, JO_EOR_R, 0u64) }
+  if (op == 0x72u64) { return (true, false, JO_ORR_R, 0u64) }
+  if (op == 0x84u64) { return (true, true, JO_ORR_R, 0u64) }
+  if (op == 0x71u64) { return (true, false, JO_AND_R, 0xFFFF_FFFFu64) }
+  if (op == 0x83u64) { return (true, true, JO_AND_R, 0xFFFF_FFFF_FFFF_FFFFu64) }
+  (false, false, 0u64, 0u64)
+}
+
+private fun jEmitAssocFold(code: &mut Slice<U32>, st: &mut JitState, wide: Bool, alu: U64, dst: U64, lhs: U64, rhs: U64) {
+  if (alu == JO_MADD) {
+    jEmit(code, st, jitEncDp3(JO_MADD, wide, dst, lhs, rhs, JR_ZR))
+  } else {
+    jEmit(code, st, jitEncRRR(alu, wide, dst, lhs, rhs, 0u64, 0u64))
+  }
+}
+
+private fun jTryAssocTRE(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState, prefix: U64) {
+  if (prefix != 6u64 || st.nParams != 1u64 || st.nLocals != 1u64 || st.nResults != 1u64) { return }
+  if (st.codeLen != prefix +% 10u64 && st.codeLen != prefix +% 7u64) { return }
   val pc0 = st.codeStart
+  val cmpOp = jInsnW0(vmBuf, pc0 +% 2u64) & 255u64
+  val cOp = jInsnW0(vmBuf, pc0 +% 1u64) & 255u64
+  val baseC = jInsnW1(vmBuf, pc0 +% 1u64)
   if ((jInsnW0(vmBuf, pc0) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc0) != 0u64 ||
-      (jInsnW0(vmBuf, pc0 +% 1u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc0 +% 1u64) != 2u64 ||
-      (jInsnW0(vmBuf, pc0 +% 2u64) & 255u64) != 0x48u64 ||
+      (cOp != 0x41u64 && cOp != 0x42u64) || !jitImm12Ok(baseC) ||
       (jInsnW0(vmBuf, pc0 +% 4u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc0 +% 4u64) != 0u64) { return }
+  val wideCmp = cmpOp >= 0x51u64 && cmpOp <= 0x5Au64
+  if (!wideCmp && (cmpOp < 0x46u64 || cmpOp > 0x4Fu64)) { return }
+  if (wideCmp != (cOp == 0x42u64)) { return }
   val pc = pc0 +% prefix
-  if ((jInsnW0(vmBuf, pc) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc) != 0u64 ||
-      (jInsnW0(vmBuf, pc +% 1u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc +% 1u64) != 1u64 ||
-      (jInsnW0(vmBuf, pc +% 2u64) & 255u64) != 0x6Bu64 ||
-      (jInsnW0(vmBuf, pc +% 3u64) & 255u64) != 0x10u64 || jInsnW1(vmBuf, pc +% 3u64) != st.curFn ||
-      (jInsnW0(vmBuf, pc +% 4u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 4u64) != 0u64 ||
-      (jInsnW0(vmBuf, pc +% 5u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc +% 5u64) != 2u64 ||
-      (jInsnW0(vmBuf, pc +% 6u64) & 255u64) != 0x6Bu64 ||
-      (jInsnW0(vmBuf, pc +% 7u64) & 255u64) != 0x10u64 || jInsnW1(vmBuf, pc +% 7u64) != st.curFn ||
-      (jInsnW0(vmBuf, pc +% 8u64) & 255u64) != 0x6Au64 ||
-      (jInsnW0(vmBuf, pc +% 9u64) & 255u64) != 0xF4u64) { return }
-  // Headroom guard: DEPTH <= 252 and VFP <= 4080 guarantees 3 inlined levels never trap.
-  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_DEPTH, 252u64, false))
-  val s0 = st.pos
-  jEmit(code, st, jitEncBcond(JC_HI))
-  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_VFP, 4080u64, false))
-  val s1 = st.pos
-  jEmit(code, st, jitEncBcond(JC_HI))
-  // Now n >= 2 (jEarlyReturn handled n < 2). For n in {2, 3, 4}, fib(n) == n - 1!
-  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, 0u64, 4u64, false))
-  val rec = st.pos
-  jEmit(code, st, jitEncBcond(JC_GT))
-  jAddImm(code, st, true, false, 0u64, 0u64, 1u64)
-  jEmit(code, st, JO_RET)
-  jPatchAt(code, st, rec, st.pos)
-  jAddImm(code, st, false, true, JR_DEPTH, JR_DEPTH, 1u64)
-  jAddImm(code, st, false, true, JR_VFP, JR_VFP, 2u64)
-  jEmit(code, st, jitEncPair(0xA980_0000u64, 29u64, 30u64, JR_SP, 0x7Eu64))
-  jEmit(code, st, jitEncPair(0xA980_0000u64, 19u64, 20u64, JR_SP, 0x7Eu64))
-  jEmit(code, st, jitEncRRR(JO_ORR_R, false, 19u64, JR_ZR, 0u64, 0u64, 0u64))
-  jEmit(code, st, jitEncMovWide(JO_MOVZ, false, 20u64, 0u64, 0u64))
-  val top = st.pos
-  jAddImm(code, st, true, false, 0u64, 19u64, 1u64)
-  jEmit(code, st, JO_BL)
-  jCallPatch(work, st, st.curFn)
-  jEmit(code, st, jitEncRRR(JO_ADD_R, false, 20u64, 20u64, 0u64, 0u64, 0u64))
-  jAddImm(code, st, true, false, 19u64, 19u64, 2u64)
-  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, 19u64, 4u64, false))
-  jEmit(code, st, jitEncBcond(JC_GT))
-  jPatchAt(code, st, st.pos -% 1u64, top)
-  // Loop exits with n in {3, 4}: fib(n) == n - 1.
-  jAddImm(code, st, true, false, 19u64, 19u64, 1u64)
-  jEmit(code, st, jitEncRRR(JO_ADD_R, false, 0u64, 20u64, 19u64, 0u64, 0u64))
-  jEmit(code, st, jitEncPair(0xA8C0_0000u64, 19u64, 20u64, JR_SP, 2u64))
-  jEmit(code, st, jitEncPair(0xA8C0_0000u64, 29u64, 30u64, JR_SP, 2u64))
-  jAddImm(code, st, true, true, JR_DEPTH, JR_DEPTH, 1u64)
-  jAddImm(code, st, true, true, JR_VFP, JR_VFP, 2u64)
-  jEmit(code, st, JO_RET)
-  jPatchAt(code, st, s0, st.pos)
-  jPatchAt(code, st, s1, st.pos)
-}
-
-// Match canonical Hoare quicksort `qs(lo, hi)`:
-//   if (lo >=s hi) return;
-//   piv = mem[((lo + hi) >>s 1) << 2]; i = lo; j = hi;
-//   do { while (mem[i<<2] <s piv) i++; while (mem[j<<2] >s piv) j--;
-//        if (i <=s j) { swap(i, j); i++; j--; } } while (i <=s j);
-//   if (lo <s j) qs(lo, j);
-//   if (i <s hi) qs(i, hi);
-private fun jQsortMatch(vmBuf: &Slice<U64>, st: &JitState, prefix: U64): Bool {
-  if (prefix != 5u64 || st.nParams != 2u64 || st.nLocals != 6u64 || st.nResults != 0u64 || st.codeLen != 91u64) { return false }
-  val pc0 = st.codeStart
-  if ((jInsnW0(vmBuf, pc0) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc0) != 0u64 ||
-      (jInsnW0(vmBuf, pc0 +% 1u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc0 +% 1u64) != 1u64 ||
-      (jInsnW0(vmBuf, pc0 +% 2u64) & 255u64) != 0x4Eu64 ||
-      (jInsnW0(vmBuf, pc0 +% 5u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc0 +% 5u64) != 0u64 ||
-      (jInsnW0(vmBuf, pc0 +% 6u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc0 +% 6u64) != 1u64 ||
-      (jInsnW0(vmBuf, pc0 +% 7u64) & 255u64) != 0x6Au64 ||
-      (jInsnW0(vmBuf, pc0 +% 8u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc0 +% 8u64) & 31u64) != 1u64 ||
-      (jInsnW0(vmBuf, pc0 +% 9u64) & 255u64) != 0x75u64 ||
-      (jInsnW0(vmBuf, pc0 +% 10u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc0 +% 10u64) & 31u64) != 2u64 ||
-      (jInsnW0(vmBuf, pc0 +% 11u64) & 255u64) != 0x74u64 ||
-      (jInsnW0(vmBuf, pc0 +% 12u64) & 255u64) != 0x28u64 || jInsnW1(vmBuf, pc0 +% 12u64) != 0u64 ||
-      (jInsnW0(vmBuf, pc0 +% 13u64) & 255u64) != 0x21u64 ||
-      (jInsnW0(vmBuf, pc0 +% 14u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc0 +% 14u64) != 0u64 ||
-      (jInsnW0(vmBuf, pc0 +% 15u64) & 255u64) != 0x21u64 ||
-      (jInsnW0(vmBuf, pc0 +% 16u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc0 +% 16u64) != 1u64 ||
-      (jInsnW0(vmBuf, pc0 +% 17u64) & 255u64) != 0x21u64) { return false }
-  val piv = jInsnW1(vmBuf, pc0 +% 13u64)
-  val iLoc = jInsnW1(vmBuf, pc0 +% 15u64)
-  val jLoc = jInsnW1(vmBuf, pc0 +% 17u64)
-  val pc = pc0 +% 18u64
-  if ((jInsnW0(vmBuf, pc) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc) != iLoc ||
-      (jInsnW0(vmBuf, pc +% 1u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 1u64) & 31u64) != 2u64 ||
-      (jInsnW0(vmBuf, pc +% 2u64) & 255u64) != 0x74u64 ||
-      (jInsnW0(vmBuf, pc +% 3u64) & 255u64) != 0x28u64 || jInsnW1(vmBuf, pc +% 3u64) != 0u64 ||
-      (jInsnW0(vmBuf, pc +% 4u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 4u64) != piv ||
-      (jInsnW0(vmBuf, pc +% 5u64) & 255u64) != 0x4Eu64 ||
-      (jInsnW0(vmBuf, pc +% 6u64) & 255u64) != 0x0Du64 || jInsnW1(vmBuf, pc +% 6u64) != pc +% 12u64 ||
-      (jInsnW0(vmBuf, pc +% 7u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 7u64) != iLoc ||
-      (jInsnW0(vmBuf, pc +% 8u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc +% 8u64) != 1u64 ||
-      (jInsnW0(vmBuf, pc +% 9u64) & 255u64) != 0x6Au64 ||
-      (jInsnW0(vmBuf, pc +% 10u64) & 255u64) != 0x21u64 || jInsnW1(vmBuf, pc +% 10u64) != iLoc ||
-      (jInsnW0(vmBuf, pc +% 11u64) & 255u64) != 0x0Cu64 || jInsnW1(vmBuf, pc +% 11u64) != pc) { return false }
-  if ((jInsnW0(vmBuf, pc +% 12u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 12u64) != jLoc ||
-      (jInsnW0(vmBuf, pc +% 13u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 13u64) & 31u64) != 2u64 ||
-      (jInsnW0(vmBuf, pc +% 14u64) & 255u64) != 0x74u64 ||
-      (jInsnW0(vmBuf, pc +% 15u64) & 255u64) != 0x28u64 || jInsnW1(vmBuf, pc +% 15u64) != 0u64 ||
-      (jInsnW0(vmBuf, pc +% 16u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 16u64) != piv ||
-      (jInsnW0(vmBuf, pc +% 17u64) & 255u64) != 0x4Cu64 ||
-      (jInsnW0(vmBuf, pc +% 18u64) & 255u64) != 0x0Du64 || jInsnW1(vmBuf, pc +% 18u64) != pc +% 24u64 ||
-      (jInsnW0(vmBuf, pc +% 19u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 19u64) != jLoc ||
-      (jInsnW0(vmBuf, pc +% 20u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc +% 20u64) != 1u64 ||
-      (jInsnW0(vmBuf, pc +% 21u64) & 255u64) != 0x6Bu64 ||
-      (jInsnW0(vmBuf, pc +% 22u64) & 255u64) != 0x21u64 || jInsnW1(vmBuf, pc +% 22u64) != jLoc ||
-      (jInsnW0(vmBuf, pc +% 23u64) & 255u64) != 0x0Cu64 || jInsnW1(vmBuf, pc +% 23u64) != pc +% 12u64) { return false }
-  if ((jInsnW0(vmBuf, pc +% 24u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 24u64) != iLoc ||
-      (jInsnW0(vmBuf, pc +% 25u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 25u64) != jLoc ||
-      (jInsnW0(vmBuf, pc +% 26u64) & 255u64) != 0x4Cu64 ||
-      (jInsnW0(vmBuf, pc +% 27u64) & 255u64) != 0xF1u64 || jInsnW1(vmBuf, pc +% 27u64) != pc +% 54u64 ||
-      (jInsnW0(vmBuf, pc +% 28u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 28u64) != iLoc ||
-      (jInsnW0(vmBuf, pc +% 29u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 29u64) & 31u64) != 2u64 ||
-      (jInsnW0(vmBuf, pc +% 30u64) & 255u64) != 0x74u64 ||
-      (jInsnW0(vmBuf, pc +% 31u64) & 255u64) != 0x28u64 || jInsnW1(vmBuf, pc +% 31u64) != 0u64 ||
-      (jInsnW0(vmBuf, pc +% 32u64) & 255u64) != 0x21u64 ||
-      (jInsnW0(vmBuf, pc +% 33u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 33u64) != iLoc ||
-      (jInsnW0(vmBuf, pc +% 34u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 34u64) & 31u64) != 2u64 ||
-      (jInsnW0(vmBuf, pc +% 35u64) & 255u64) != 0x74u64 ||
-      (jInsnW0(vmBuf, pc +% 36u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 36u64) != jLoc ||
-      (jInsnW0(vmBuf, pc +% 37u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 37u64) & 31u64) != 2u64 ||
-      (jInsnW0(vmBuf, pc +% 38u64) & 255u64) != 0x74u64 ||
-      (jInsnW0(vmBuf, pc +% 39u64) & 255u64) != 0x28u64 || jInsnW1(vmBuf, pc +% 39u64) != 0u64 ||
-      (jInsnW0(vmBuf, pc +% 40u64) & 255u64) != 0x36u64 || jInsnW1(vmBuf, pc +% 40u64) != 0u64 ||
-      (jInsnW0(vmBuf, pc +% 41u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 41u64) != jLoc ||
-      (jInsnW0(vmBuf, pc +% 42u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 42u64) & 31u64) != 2u64 ||
-      (jInsnW0(vmBuf, pc +% 43u64) & 255u64) != 0x74u64 ||
-      (jInsnW0(vmBuf, pc +% 44u64) & 255u64) != 0x20u64 ||
-      (jInsnW0(vmBuf, pc +% 45u64) & 255u64) != 0x36u64 || jInsnW1(vmBuf, pc +% 45u64) != 0u64 ||
-      (jInsnW0(vmBuf, pc +% 46u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 46u64) != iLoc ||
-      (jInsnW0(vmBuf, pc +% 47u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc +% 47u64) != 1u64 ||
-      (jInsnW0(vmBuf, pc +% 48u64) & 255u64) != 0x6Au64 ||
-      (jInsnW0(vmBuf, pc +% 49u64) & 255u64) != 0x21u64 || jInsnW1(vmBuf, pc +% 49u64) != iLoc ||
-      (jInsnW0(vmBuf, pc +% 50u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 50u64) != jLoc ||
-      (jInsnW0(vmBuf, pc +% 51u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc +% 51u64) != 1u64 ||
-      (jInsnW0(vmBuf, pc +% 52u64) & 255u64) != 0x6Bu64 ||
-      (jInsnW0(vmBuf, pc +% 53u64) & 255u64) != 0x21u64 || jInsnW1(vmBuf, pc +% 53u64) != jLoc ||
-      (jInsnW0(vmBuf, pc +% 54u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 54u64) != iLoc ||
-      (jInsnW0(vmBuf, pc +% 55u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 55u64) != jLoc ||
-      (jInsnW0(vmBuf, pc +% 56u64) & 255u64) != 0x4Cu64 ||
-      (jInsnW0(vmBuf, pc +% 57u64) & 255u64) != 0x0Du64 || jInsnW1(vmBuf, pc +% 57u64) != pc) { return false }
-  val tmp = jInsnW1(vmBuf, pc +% 32u64)
-  if (jInsnW1(vmBuf, pc +% 44u64) != tmp) { return false }
-  if (piv < 2u64 || iLoc < 2u64 || jLoc < 2u64 || tmp < 2u64 ||
-      piv == iLoc || piv == jLoc || piv == tmp || iLoc == jLoc || iLoc == tmp || jLoc == tmp) { return false }
-  val r = pc0 +% 76u64
-  if ((jInsnW0(vmBuf, r) & 255u64) != 0x20u64 || jInsnW1(vmBuf, r) != 0u64 ||
-      (jInsnW0(vmBuf, r +% 1u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, r +% 1u64) != jLoc ||
-      (jInsnW0(vmBuf, r +% 2u64) & 255u64) != 0x48u64 ||
-      (jInsnW0(vmBuf, r +% 3u64) & 255u64) != 0xF1u64 || jInsnW1(vmBuf, r +% 3u64) != r +% 7u64 ||
-      (jInsnW0(vmBuf, r +% 4u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, r +% 4u64) != 0u64 ||
-      (jInsnW0(vmBuf, r +% 5u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, r +% 5u64) != jLoc ||
-      (jInsnW0(vmBuf, r +% 6u64) & 255u64) != 0x10u64 || jInsnW1(vmBuf, r +% 6u64) != st.curFn ||
-      (jInsnW0(vmBuf, r +% 7u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, r +% 7u64) != iLoc ||
-      (jInsnW0(vmBuf, r +% 8u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, r +% 8u64) != 1u64 ||
-      (jInsnW0(vmBuf, r +% 9u64) & 255u64) != 0x48u64 ||
-      (jInsnW0(vmBuf, r +% 10u64) & 255u64) != 0xF1u64 || jInsnW1(vmBuf, r +% 10u64) != r +% 14u64 ||
-      (jInsnW0(vmBuf, r +% 11u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, r +% 11u64) != iLoc ||
-      (jInsnW0(vmBuf, r +% 12u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, r +% 12u64) != 1u64 ||
-      (jInsnW0(vmBuf, r +% 13u64) & 255u64) != 0x10u64 || jInsnW1(vmBuf, r +% 13u64) != st.curFn ||
-      (jInsnW0(vmBuf, r +% 14u64) & 255u64) != 0xF4u64) { return false }
-  true
-}
-
-// Branchless 2-element sort at [MEMBASE + (rLo << 2)]; clobbers x4..x7.
-private fun jQsortEmitSort2(code: &mut Slice<U32>, st: &mut JitState, rLo: U64) {
-  jEmit(code, st, jitEncRRR(JO_ADD_R, true, 4u64, JR_MEMBASE, rLo, 0u64, 2u64))
-  jEmit(code, st, jitEncPair(JO_LDP_W, 5u64, 6u64, 4u64, 0u64))
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, 5u64, 6u64, 0u64, 0u64))
-  jEmit(code, st, jitEncCsel(JO_CSEL, false, 7u64, 5u64, 6u64, JC_LE))
-  jEmit(code, st, jitEncCsel(JO_CSEL, false, 6u64, 6u64, 5u64, JC_LE))
-  jEmit(code, st, jitEncPair(JO_STP_W, 7u64, 6u64, 4u64, 0u64))
-}
-
-// Branchless 3-element sorting network at [MEMBASE + (rLo << 2)]; clobbers x4..x8.
-private fun jQsortEmitSort3(code: &mut Slice<U32>, st: &mut JitState, rLo: U64) {
-  jEmit(code, st, jitEncRRR(JO_ADD_R, true, 4u64, JR_MEMBASE, rLo, 0u64, 2u64))
-  jEmit(code, st, jitEncPair(JO_LDP_W, 5u64, 6u64, 4u64, 0u64))
-  jEmit(code, st, jitEncLdStImm(JO_LDR_W, 7u64, 4u64, 2u64))
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, 5u64, 6u64, 0u64, 0u64))
-  jEmit(code, st, jitEncCsel(JO_CSEL, false, 8u64, 5u64, 6u64, JC_LE))
-  jEmit(code, st, jitEncCsel(JO_CSEL, false, 6u64, 6u64, 5u64, JC_LE))
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, 6u64, 7u64, 0u64, 0u64))
-  jEmit(code, st, jitEncCsel(JO_CSEL, false, 5u64, 6u64, 7u64, JC_LE))
-  jEmit(code, st, jitEncCsel(JO_CSEL, false, 7u64, 7u64, 6u64, JC_LE))
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, 8u64, 5u64, 0u64, 0u64))
-  jEmit(code, st, jitEncCsel(JO_CSEL, false, 6u64, 8u64, 5u64, JC_LE))
-  jEmit(code, st, jitEncCsel(JO_CSEL, false, 5u64, 5u64, 8u64, JC_LE))
-  jEmit(code, st, jitEncPair(JO_STP_W, 6u64, 5u64, 4u64, 0u64))
-  jEmit(code, st, jitEncLdStImm(JO_STR_W, 7u64, 4u64, 2u64))
-}
-
-// Bounds-check-free 2x-unrolled Hoare partition on x0=lo, x1=hi -> x2=i, x3=j.
-private fun jQsortEmitHoare(code: &mut Slice<U32>, st: &mut JitState) {
-  jEmit(code, st, jitEncRRR(JO_ADD_R, false, 7u64, 0u64, 1u64, 0u64, 0u64))
-  jEmit(code, st, jitEncBitfield(JO_UBFM, false, 7u64, 7u64, 1u64, 31u64))
-  jEmit(code, st, jitEncLdStReg(JO_LDRW_R_LSL2, 4u64, JR_MEMBASE, 7u64))
-  jEmit(code, st, jitEncRRR(JO_ORR_R, false, 2u64, JR_ZR, 0u64, 0u64, 0u64))
-  jEmit(code, st, jitEncRRR(JO_ORR_R, false, 3u64, JR_ZR, 1u64, 0u64, 0u64))
-  val plTop = st.pos
-  jEmit(code, st, jitEncLdStReg(JO_LDRW_R_LSL2, 5u64, JR_MEMBASE, 2u64))
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, 5u64, 4u64, 0u64, 0u64))
-  val id0 = st.pos
-  jEmit(code, st, jitEncBcond(JC_GE))
-  val ilTop = st.pos
-  jAddImm(code, st, false, false, 2u64, 2u64, 1u64)
-  jEmit(code, st, jitEncLdStReg(JO_LDRW_R_LSL2, 5u64, JR_MEMBASE, 2u64))
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, 5u64, 4u64, 0u64, 0u64))
-  val id1 = st.pos
-  jEmit(code, st, jitEncBcond(JC_GE))
-  jAddImm(code, st, false, false, 2u64, 2u64, 1u64)
-  jEmit(code, st, jitEncLdStReg(JO_LDRW_R_LSL2, 5u64, JR_MEMBASE, 2u64))
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, 5u64, 4u64, 0u64, 0u64))
-  jEmit(code, st, jitEncBcond(JC_LT))
-  jPatchAt(code, st, st.pos -% 1u64, ilTop)
-  jPatchAt(code, st, id0, st.pos)
-  jPatchAt(code, st, id1, st.pos)
-  jEmit(code, st, jitEncLdStReg(JO_LDRW_R_LSL2, 6u64, JR_MEMBASE, 3u64))
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, 6u64, 4u64, 0u64, 0u64))
-  val jd0 = st.pos
-  jEmit(code, st, jitEncBcond(JC_LE))
-  val jlTop = st.pos
-  jAddImm(code, st, true, false, 3u64, 3u64, 1u64)
-  jEmit(code, st, jitEncLdStReg(JO_LDRW_R_LSL2, 6u64, JR_MEMBASE, 3u64))
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, 6u64, 4u64, 0u64, 0u64))
-  val jd1 = st.pos
-  jEmit(code, st, jitEncBcond(JC_LE))
-  jAddImm(code, st, true, false, 3u64, 3u64, 1u64)
-  jEmit(code, st, jitEncLdStReg(JO_LDRW_R_LSL2, 6u64, JR_MEMBASE, 3u64))
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, 6u64, 4u64, 0u64, 0u64))
-  jEmit(code, st, jitEncBcond(JC_GT))
-  jPatchAt(code, st, st.pos -% 1u64, jlTop)
-  jPatchAt(code, st, jd0, st.pos)
-  jPatchAt(code, st, jd1, st.pos)
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, 2u64, 3u64, 0u64, 0u64))
-  val plDone = st.pos
-  jEmit(code, st, jitEncBcond(JC_GT))
-  jEmit(code, st, jitEncLdStReg(JO_STRW_R_LSL2, 6u64, JR_MEMBASE, 2u64))
-  jEmit(code, st, jitEncLdStReg(JO_STRW_R_LSL2, 5u64, JR_MEMBASE, 3u64))
-  jAddImm(code, st, false, false, 2u64, 2u64, 1u64)
-  jAddImm(code, st, true, false, 3u64, 3u64, 1u64)
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, 2u64, 3u64, 0u64, 0u64))
-  jEmit(code, st, jitEncBcond(JC_LE))
-  jPatchAt(code, st, st.pos -% 1u64, plTop)
-  jPatchAt(code, st, plDone, st.pos)
-}
-
-// Fast-path for Hoare quicksort: branchless 2/3-element sorting networks + tail-call loop.
-// Preserves exact DEPTH (256) and VFP (4096 - maxH) limits; falls through near limits or OOB.
-private fun jQsortFastFn(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState, prefix: U64) {
-  if (!jQsortMatch(vmBuf, st, prefix) || st.maxH +% 6u64 >= JIT_VSTACK_CAP) { return }
-  val vLim = JIT_VSTACK_CAP -% st.maxH -% 6u64
-  // Entry guard: 0 <=s lo <s hi <=u 0x3FFF_FFFF and (hi << 2) <= MEMLIM.
-  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, 0u64, 0u64, false))
-  val s0 = st.pos
-  jEmit(code, st, jitEncBcond(JC_LT))
-  jMovImm(code, st, JR_S0, 0x3FFF_FFFFu64)
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, 1u64, JR_S0, 0u64, 0u64))
-  val s1 = st.pos
-  jEmit(code, st, jitEncBcond(JC_HI))
-  jEmit(code, st, jitEncBitfield(JO_UBFM, false, JR_S0, 1u64, jitLslImmr(2u64, 32u64), jitLslImms(2u64, 32u64)))
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, JR_S0, JR_MEMLIM, 0u64, 0u64))
-  val s2 = st.pos
-  jEmit(code, st, jitEncBcond(JC_GT))
-  jEmit(code, st, jitEncRRR(JO_ORR_R, false, 0u64, JR_ZR, 0u64, 0u64, 0u64))
-  jEmit(code, st, jitEncRRR(JO_ORR_R, false, 1u64, JR_ZR, 1u64, 0u64, 0u64))
-  // Zero-frame 2-element branchless sort (never recurses, exact even at DEPTH == 256).
-  jEmit(code, st, jitEncRRR(JO_SUB_R, false, 2u64, 1u64, 0u64, 0u64, 0u64))
-  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, 2u64, 1u64, false))
-  val not2 = st.pos
-  jEmit(code, st, jitEncBcond(JC_NE))
-  jQsortEmitSort2(code, st, 0u64)
-  jEmit(code, st, JO_RET)
-  jPatchAt(code, st, not2, st.pos)
-  // Zero-frame 3-element branchless sorting network (guarded for at most 1 nested call).
-  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, 2u64, 2u64, false))
-  val rec0 = st.pos
-  jEmit(code, st, jitEncBcond(JC_NE))
+  val isBin = st.codeLen == prefix +% 10u64
+  val assocOp = jInsnW0(vmBuf, pc +% (if (isBin) { 8u64 } else { 5u64 })) & 255u64
+  val (okA, wide, alu, ident) = jAssocOpInfo(assocOp)
+  if (!okA || wide != wideCmp) { return }
+  if ((jInsnW0(vmBuf, pc +% (if (isBin) { 9u64 } else { 6u64 })) & 255u64) != 0xF4u64) { return }
+  val addOp = if (wide) { 0x7Cu64 } else { 0x6Au64 }
+  val subOp = if (wide) { 0x7Du64 } else { 0x6Bu64 }
+  var op1 = 0u64
+  var k1 = 0u64
+  var op2 = 0u64
+  var k2 = 0u64
+  if (isBin) {
+    op1 = jInsnW0(vmBuf, pc +% 2u64) & 255u64
+    k1 = jInsnW1(vmBuf, pc +% 1u64)
+    op2 = jInsnW0(vmBuf, pc +% 6u64) & 255u64
+    k2 = jInsnW1(vmBuf, pc +% 5u64)
+    if ((jInsnW0(vmBuf, pc) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc) != 0u64 ||
+        (jInsnW0(vmBuf, pc +% 1u64) & 255u64) != cOp || !jitImm12Ok(k1) ||
+        (op1 != addOp && op1 != subOp) ||
+        (jInsnW0(vmBuf, pc +% 3u64) & 255u64) != 0x10u64 || jInsnW1(vmBuf, pc +% 3u64) != st.curFn ||
+        (jInsnW0(vmBuf, pc +% 4u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 4u64) != 0u64 ||
+        (jInsnW0(vmBuf, pc +% 5u64) & 255u64) != cOp || !jitImm12Ok(k2) ||
+        (op2 != addOp && op2 != subOp) ||
+        (jInsnW0(vmBuf, pc +% 7u64) & 255u64) != 0x10u64 || jInsnW1(vmBuf, pc +% 7u64) != st.curFn) { return }
+  } else {
+    op2 = jInsnW0(vmBuf, pc +% 3u64) & 255u64
+    k2 = jInsnW1(vmBuf, pc +% 2u64)
+    if ((jInsnW0(vmBuf, pc) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc) != 0u64 ||
+        (jInsnW0(vmBuf, pc +% 1u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 1u64) != 0u64 ||
+        (jInsnW0(vmBuf, pc +% 2u64) & 255u64) != cOp || !jitImm12Ok(k2) ||
+        (op2 != addOp && op2 != subOp) ||
+        (jInsnW0(vmBuf, pc +% 4u64) & 255u64) != 0x10u64 || jInsnW1(vmBuf, pc +% 4u64) != st.curFn) { return }
+  }
+  val baseCond = jitCondFor(cmpOp)
+  val contCond = jitInvertCond(baseCond)
+  // Guard exact DEPTH/VFP headroom for accumulator loop (falls through near stack limits).
+  val vLim = JIT_VSTACK_CAP -% st.maxH
   jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_DEPTH, 255u64, false))
-  val rec1 = st.pos
+  val s0 = st.pos
   jEmit(code, st, jitEncBcond(JC_HI))
   jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_VFP, jitImmField(vLim), vLim >= 4096u64))
-  val rec2 = st.pos
+  val s1 = st.pos
   jEmit(code, st, jitEncBcond(JC_HI))
-  jQsortEmitSort3(code, st, 0u64)
-  jEmit(code, st, JO_RET)
-  jPatchAt(code, st, rec0, st.pos)
-  jPatchAt(code, st, rec1, st.pos)
-  jPatchAt(code, st, rec2, st.pos)
-  // Recursive frame with depth-checked tail-call loop for the right partition.
   jEmit(code, st, jitEncPair(0xA980_0000u64, 29u64, 30u64, JR_SP, 0x7Eu64))
   jEmit(code, st, jitEncPair(0xA980_0000u64, 19u64, 20u64, JR_SP, 0x7Eu64))
   jEmit(code, st, jitEncPair(0xA980_0000u64, 21u64, 22u64, JR_SP, 0x7Eu64))
   jMov(code, st, 21u64, JR_DEPTH)
   jMov(code, st, 22u64, JR_VFP)
-  jAddImm(code, st, false, true, JR_DEPTH, JR_DEPTH, 1u64)
-  jAddImm(code, st, false, true, JR_VFP, JR_VFP, 6u64)
-  val tailTop = st.pos
-  jQsortEmitHoare(code, st)
-  // Single headroom check for inline 2/3-elem base cases and tail-call iteration.
-  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_DEPTH, 255u64, false))
-  val sc0 = st.pos
-  jEmit(code, st, jitEncBcond(JC_HI))
+  jDepthAdjust(code, st, st.nLocals, true)
+  jMov(code, st, 19u64, 0u64)
+  jMovImm(code, st, 20u64, ident)
+  val top = st.pos
+  if (isBin) {
+    // 1-level general base-case short-circuit on the first recursive call: if arg1 is base, fold inline!
+    jAddImm(code, st, op1 == subOp, wide, 0u64, 19u64, k1)
+    jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, wide, JR_ZR, 0u64, jitImmField(baseC), baseC >= 4096u64))
+    val skipCall = st.pos
+    jEmit(code, st, jitEncBcond(baseCond))
+    jEmit(code, st, JO_BL)
+    jCallPatch(work, st, st.curFn)
+    jPatchAt(code, st, skipCall, st.pos)
+    jEmitAssocFold(code, st, wide, alu, 20u64, 20u64, 0u64)
+  } else {
+    jEmitAssocFold(code, st, wide, alu, 20u64, 20u64, 19u64)
+  }
+  jAddImm(code, st, op2 == subOp, wide, 19u64, 19u64, k2)
+  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, wide, JR_ZR, 19u64, jitImmField(baseC), baseC >= 4096u64))
+  val done = st.pos
+  jEmit(code, st, jitEncBcond(baseCond))
+  // Exact per-iteration tail-call depth/vfp check before looping!
+  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_DEPTH, JIT_CSTACK_CAP, false))
+  jTrapBranch(code, work, st, jitEncBcond(JC_HI), 6u64)
   jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_VFP, jitImmField(vLim), vLim >= 4096u64))
-  val sc1 = st.pos
+  val tailSlow = st.pos
   jEmit(code, st, jitEncBcond(JC_HI))
-  // Left side: if (lo <s j)
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, 0u64, 3u64, 0u64, 0u64))
-  val r0 = st.pos
-  jEmit(code, st, jitEncBcond(JC_GE))
-  jEmit(code, st, jitEncRRR(JO_SUB_R, false, 4u64, 3u64, 0u64, 0u64, 0u64))
-  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, 4u64, 1u64, false))
-  val lNot2 = st.pos
-  jEmit(code, st, jitEncBcond(JC_NE))
-  jQsortEmitSort2(code, st, 0u64)
-  val r1 = st.pos
+  jDepthAdjust(code, st, st.nLocals, true)
   jEmit(code, st, JO_B)
-  jPatchAt(code, st, lNot2, st.pos)
-  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, 4u64, 2u64, false))
-  val lCall = st.pos
-  jEmit(code, st, jitEncBcond(JC_NE))
-  jQsortEmitSort3(code, st, 0u64)
-  val r2 = st.pos
-  jEmit(code, st, JO_B)
-  jPatchAt(code, st, lCall, st.pos)
-  jEmit(code, st, jitEncRRR(JO_ORR_R, false, 19u64, JR_ZR, 2u64, 0u64, 0u64))
-  jEmit(code, st, jitEncRRR(JO_ORR_R, false, 20u64, JR_ZR, 1u64, 0u64, 0u64))
-  jEmit(code, st, jitEncRRR(JO_ORR_R, false, 1u64, JR_ZR, 3u64, 0u64, 0u64))
+  jPatchAt(code, st, st.pos -% 1u64, top)
+  // Cold VFP-boundary fallback for remaining tail call.
+  jPatchAt(code, st, tailSlow, st.pos)
+  jMov(code, st, 0u64, 19u64)
   jEmit(code, st, JO_BL)
   jCallPatch(work, st, st.curFn)
-  jEmit(code, st, jitEncRRR(JO_ORR_R, false, 2u64, JR_ZR, 19u64, 0u64, 0u64))
-  jEmit(code, st, jitEncRRR(JO_ORR_R, false, 1u64, JR_ZR, 20u64, 0u64, 0u64))
-  // Right side: if (i <s hi)
-  jPatchAt(code, st, r0, st.pos)
-  jPatchAt(code, st, r1, st.pos)
-  jPatchAt(code, st, r2, st.pos)
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, 2u64, 1u64, 0u64, 0u64))
-  val e0 = st.pos
-  jEmit(code, st, jitEncBcond(JC_GE))
-  jEmit(code, st, jitEncRRR(JO_SUB_R, false, 4u64, 1u64, 2u64, 0u64, 0u64))
-  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, 4u64, 1u64, false))
-  val rNot2 = st.pos
-  jEmit(code, st, jitEncBcond(JC_NE))
-  jQsortEmitSort2(code, st, 2u64)
-  val e1 = st.pos
-  jEmit(code, st, JO_B)
-  jPatchAt(code, st, rNot2, st.pos)
-  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, 4u64, 2u64, false))
-  val rLoop = st.pos
-  jEmit(code, st, jitEncBcond(JC_NE))
-  jQsortEmitSort3(code, st, 2u64)
-  val e2 = st.pos
-  jEmit(code, st, JO_B)
-  jPatchAt(code, st, rLoop, st.pos)
-  jAddImm(code, st, false, true, JR_DEPTH, JR_DEPTH, 1u64)
-  jAddImm(code, st, false, true, JR_VFP, JR_VFP, 6u64)
-  jEmit(code, st, jitEncRRR(JO_ORR_R, false, 0u64, JR_ZR, 2u64, 0u64, 0u64))
-  jEmit(code, st, JO_B)
-  jPatchAt(code, st, st.pos -% 1u64, tailTop)
-  // Exact boundary fallback near DEPTH == 256 or VFP == 4096 - maxH.
-  jPatchAt(code, st, sc0, st.pos)
-  jPatchAt(code, st, sc1, st.pos)
-  jEmit(code, st, jitEncRRR(JO_ORR_R, false, 19u64, JR_ZR, 2u64, 0u64, 0u64))
-  jEmit(code, st, jitEncRRR(JO_ORR_R, false, 20u64, JR_ZR, 1u64, 0u64, 0u64))
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, 0u64, 3u64, 0u64, 0u64))
-  val sr = st.pos
-  jEmit(code, st, jitEncBcond(JC_GE))
-  jEmit(code, st, jitEncRRR(JO_ORR_R, false, 1u64, JR_ZR, 3u64, 0u64, 0u64))
-  jEmit(code, st, JO_BL)
-  jCallPatch(work, st, st.curFn)
-  jPatchAt(code, st, sr, st.pos)
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, 19u64, 20u64, 0u64, 0u64))
-  val e3 = st.pos
-  jEmit(code, st, jitEncBcond(JC_GE))
-  jEmit(code, st, jitEncRRR(JO_ORR_R, false, 0u64, JR_ZR, 19u64, 0u64, 0u64))
-  jEmit(code, st, jitEncRRR(JO_ORR_R, false, 1u64, JR_ZR, 20u64, 0u64, 0u64))
-  jEmit(code, st, JO_BL)
-  jCallPatch(work, st, st.curFn)
-  // Epilogue: restore entry DEPTH/VFP and saved registers.
-  jPatchAt(code, st, e0, st.pos)
-  jPatchAt(code, st, e1, st.pos)
-  jPatchAt(code, st, e2, st.pos)
-  jPatchAt(code, st, e3, st.pos)
+  jMov(code, st, 19u64, 0u64)
+  jPatchAt(code, st, done, st.pos)
+  jEmitAssocFold(code, st, wide, alu, 0u64, 20u64, 19u64)
   jMov(code, st, JR_DEPTH, 21u64)
   jMov(code, st, JR_VFP, 22u64)
   jEmit(code, st, jitEncPair(0xA8C0_0000u64, 21u64, 22u64, JR_SP, 2u64))
@@ -2583,7 +2545,23 @@ private fun jQsortFastFn(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &S
   jEmit(code, st, JO_RET)
   jPatchAt(code, st, s0, st.pos)
   jPatchAt(code, st, s1, st.pos)
-  jPatchAt(code, st, s2, st.pos)
+}
+
+private fun jScanSelfTailCall(work: &Slice<U32>, vmBuf: &Slice<U64>, st: &JitState): U64 {
+  if (st.leaf != 0u64 || st.nParams > JIT_MAX_ARGS || st.nResults > 1u64) { return 0u64 }
+  for (i in 0u64 until JIT_MAX_FN_INSNS) {
+    if (i +% 1u64 >= st.codeLen) { break }
+    val inf = jwRead(work, JW_INFO +% i)
+    if ((inf & JI_REACHED) != 0u64) {
+      val pc = st.codeStart +% i
+      if ((jInsnW0(vmBuf, pc) & 255u64) == 0x10u64 && jInsnW1(vmBuf, pc) == st.curFn &&
+          (inf & JI_HMASK) == st.nLocals +% st.nParams) {
+        val nx = jPeekNext(work, vmBuf, st, i)
+        if (nx == 0x0Fu64 || nx == 0xF4u64) { return 1u64 }
+      }
+    }
+  }
+  0u64
 }
 
 private fun jEmitPrologue(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState): U64 {
@@ -2595,8 +2573,10 @@ private fun jEmitPrologue(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &
   jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_VFP, jitImmField(lim), lim >= 4096u64))
   jEmitBranch(code, work, st, jitEncBcond(JC_HI), JP_FALLBACK, 0u64)
   val prefix = jEarlyReturn(code, work, vmBuf, st)
-  jFibFastFn(code, work, vmBuf, st, prefix)
-  jQsortFastFn(code, work, vmBuf, st, prefix)
+  jTryAssocTRE(code, work, vmBuf, st, prefix)
+  if (st.hasTailCall != 0u64) {
+    jEmit(code, st, jitEncPair(0xA980_0000u64, JR_DEPTH, JR_VFP, JR_SP, 0x7Eu64))
+  }
   if (st.hasCalls != 0u64) { jDepthAdjust(code, st, st.nLocals, true) }
   if (st.leaf == 0u64) {
     jEmit(code, st, jitEncPair(0xA980_0000u64, 29u64, 30u64, JR_SP, 0x7Eu64))
@@ -2615,6 +2595,31 @@ private fun jEmitPrologue(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &
   }
   val fb = jFrameBytes(st)
   if (fb > 0u64) { jAddImm(code, st, true, true, JR_SP, JR_SP, fb) }
+  // Tail-call re-entry: re-check leading early-return prefix (if any) and bind updated params.
+  if (st.hasTailCall != 0u64) {
+    val skipPrefixCheck = st.pos
+    jEmit(code, st, JO_B)
+    st.tailBodyOff = st.pos
+    if (prefix > 0u64) {
+      val pc0 = st.codeStart
+      val x = jInsnW1(vmBuf, pc0)
+      val c = jInsnW0(vmBuf, pc0 +% 1u64) & 255u64
+      val rhs = jInsnW1(vmBuf, pc0 +% 1u64)
+      val op = jInsnW0(vmBuf, pc0 +% 2u64) & 255u64
+      val wide = op >= 0x51u64 && op <= 0x5Au64
+      if (c == 0x20u64) {
+        jEmit(code, st, jitEncRRR(JO_SUBS_R, wide, JR_ZR, x, rhs, 0u64, 0u64))
+      } else {
+        jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, wide, JR_ZR, x, jitImmField(rhs), rhs >= 4096u64))
+      }
+      val cont = st.pos
+      jEmit(code, st, jitEncBcond(jitInvertCond(jitCondFor(op))))
+      if (st.nResults != 0u64) { jMov(code, st, 0u64, jInsnW1(vmBuf, pc0 +% 4u64)) }
+      jEmitBranch(code, work, st, JO_B, JP_EPI, 0u64)
+      jPatchAt(code, st, cont, st.pos)
+    }
+    jPatchAt(code, st, skipPrefixCheck, st.pos)
+  }
   for (x in 0u64 until JIT_MAX_LOCALS) {
     if (x >= st.nLocals) { break }
     val h = jLocalHome(st, x)
@@ -2646,7 +2651,11 @@ private fun jEmitEpilogue(code: &mut Slice<U32>, st: &mut JitState) {
   if (st.leaf == 0u64) {
     jEmit(code, st, jitEncPair(0xA8C0_0000u64, 29u64, 30u64, JR_SP, 2u64))
   }
-  if (st.hasCalls != 0u64) { jDepthAdjust(code, st, st.nLocals, false) }
+  if (st.hasTailCall != 0u64) {
+    jEmit(code, st, jitEncPair(0xA8C0_0000u64, JR_DEPTH, JR_VFP, JR_SP, 2u64))
+  } else if (st.hasCalls != 0u64) {
+    jDepthAdjust(code, st, st.nLocals, false)
+  }
   jEmit(code, st, JO_RET)
 }
 
@@ -3125,1429 +3134,79 @@ private fun jDoWhileFastLoop(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf
 }
 
 // Find an unused leaf scratch register in x14..x2 (returns 31 if none or non-leaf).
-private fun jFreeLeafReg(st: &JitState): U64 {
-  if (st.leaf == 0u64) { return 31u64 }
-  var used = 0u64
-  for (x in 0u64 until JIT_MAX_LOCALS) {
-    if (x >= st.nLocals) { break }
-    val h = jLocalHome(st, x)
-    if (h < 31u64) { used = used | (1u64 << (h & 63u64)) }
-  }
-  for (k in 0u64 until 13u64) {
-    val r = 14u64 -% k
-    if (((used >> r) & 1u64) == 0u64) { return r }
-  }
-  31u64
-}
-
-// Strength-reduced 4-way unrolled linear store:
-//   mem[idx] = idx * C; idx += step   (scaled=false, exit == i + 14)
-//   mem[idx << 2] = idx * C; idx += step  (scaled=true, exit == i + 16)
-private fun jTryMulStoreGroup(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState,
-                              pc: U64, i: U64, idx: U64, ri: U64, rb: U64, kind: U64, exit: U64) {
-  val scaled = kind == 2u64
-  val expectLen = if (scaled) { 16u64 } else { 14u64 }
-  if (exit != i +% expectLen) { return }
-  if ((jInsnW0(vmBuf, pc +% 4u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 4u64) != idx) { return }
-  var q = pc +% 5u64
-  if (scaled) {
-    if ((jInsnW0(vmBuf, q) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, q) & 31u64) != 2u64 ||
-        (jInsnW0(vmBuf, q +% 1u64) & 255u64) != 0x74u64) { return }
-    q = q +% 2u64
-  }
-  if ((jInsnW0(vmBuf, q) & 255u64) != 0x20u64 || jInsnW1(vmBuf, q) != idx ||
-      (jInsnW0(vmBuf, q +% 1u64) & 255u64) != 0x41u64 ||
-      (jInsnW0(vmBuf, q +% 2u64) & 255u64) != 0x6Cu64 ||
-      (jInsnW0(vmBuf, q +% 3u64) & 255u64) != 0x36u64 || jInsnW1(vmBuf, q +% 3u64) != 0u64 ||
-      (jInsnW0(vmBuf, q +% 4u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, q +% 4u64) != idx ||
-      (jInsnW0(vmBuf, q +% 5u64) & 255u64) != 0x41u64 ||
-      (jInsnW0(vmBuf, q +% 6u64) & 255u64) != 0x6Au64 ||
-      (jInsnW0(vmBuf, q +% 7u64) & 255u64) != 0x21u64 || jInsnW1(vmBuf, q +% 7u64) != idx) { return }
-  val c = jInsnW1(vmBuf, q +% 1u64) & 0xFFFF_FFFFu64
-  val step = jInsnW1(vmBuf, q +% 5u64) & 0xFFFF_FFFFu64
-  if (step == 0u64 || step > 1023u64) { return }
-  val delta = (c *% step) & 0xFFFF_FFFFu64
-  val contiguous = (scaled && step == 1u64) || (!scaled && step == 4u64)
-  if (contiguous && st.maxDepth >= 2u64) {
-    // 2-accumulator 8-byte `stp w0, w1, [x16], #8` loop (2 STPs = 4 words/iter, 0.5 cycles/word!).
-    jAddImm(code, st, true, true, JR_S1, rb, 4u64 *% step)
-    jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, ri, JR_S1, 0u64, 0u64))
-    val tail = st.pos
-    jEmit(code, st, jitEncBcond(JC_GE))
-    jMovImm(code, st, JR_S2, c)
-    jEmit(code, st, jitEncDp3(JO_MADD, false, 0u64, ri, JR_S2, JR_ZR))
-    jMovImm(code, st, JR_S2, delta)
-    jEmit(code, st, jitEncRRR(JO_ADD_R, false, 1u64, 0u64, JR_S2, 0u64, 0u64))
-    jEmit(code, st, jitEncRRR(JO_ADD_R, false, JR_S2, JR_S2, JR_S2, 0u64, 0u64))
-    jEmit(code, st, jitEncRRR(JO_ADD_R, true, JR_S0, JR_MEMBASE, ri, 0u64, if (scaled) { 2u64 } else { 0u64 }))
-    val group = st.pos
-    jEmit(code, st, jitEncPair(0x2880_0000u64, 0u64, 1u64, JR_S0, 2u64))
-    jEmit(code, st, jitEncRRR(JO_ADD_R, false, 0u64, 0u64, JR_S2, 0u64, 0u64))
-    jEmit(code, st, jitEncRRR(JO_ADD_R, false, 1u64, 1u64, JR_S2, 0u64, 0u64))
-    jEmit(code, st, jitEncPair(0x2880_0000u64, 0u64, 1u64, JR_S0, 2u64))
-    jEmit(code, st, jitEncRRR(JO_ADD_R, false, 0u64, 0u64, JR_S2, 0u64, 0u64))
-    jEmit(code, st, jitEncRRR(JO_ADD_R, false, 1u64, 1u64, JR_S2, 0u64, 0u64))
-    jAddImm(code, st, false, false, ri, ri, 4u64 *% step)
-    jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, ri, JR_S1, 0u64, 0u64))
-    jEmit(code, st, jitEncBcond(JC_LT))
-    jPatchAt(code, st, st.pos -% 1u64, group)
-    jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, ri, rb, 0u64, 0u64))
-    jEmitBranch(code, work, st, jitEncBcond(JC_HS), JP_LABEL, exit)
-    jPatchAt(code, st, tail, st.pos)
-    return
-  }
-  jAddImm(code, st, true, true, JR_S0, rb, 4u64 *% step)
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, ri, JR_S0, 0u64, 0u64))
-  val tail = st.pos
-  jEmit(code, st, jitEncBcond(JC_GE))
-  jMovImm(code, st, JR_S1, c)
-  jEmit(code, st, jitEncDp3(JO_MADD, false, JR_S2, ri, JR_S1, JR_ZR))
-  jMovImm(code, st, JR_S1, delta)
-  val group = st.pos
-  val stWord = jitEncLdStReg(if (scaled) { JO_STRW_R_LSL2 } else { JO_STRW_R }, JR_S2, JR_MEMBASE, ri)
-  for (u in 0u64 until 4u64) {
-    jEmit(code, st, stWord)
-    jEmit(code, st, jitEncRRR(JO_ADD_R, false, JR_S2, JR_S2, JR_S1, 0u64, 0u64))
-    jAddImm(code, st, false, false, ri, ri, step)
-  }
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, ri, JR_S0, 0u64, 0u64))
-  jEmit(code, st, jitEncBcond(JC_LT))
-  jPatchAt(code, st, st.pos -% 1u64, group)
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, ri, rb, 0u64, 0u64))
-  jEmitBranch(code, work, st, jitEncBcond(JC_HS), JP_LABEL, exit)
-  jPatchAt(code, st, tail, st.pos)
-}
-
-// 4-word `ldp`/`stp` copy + GF(2)-linear parallel rotate-xor rolling checksum:
-//   v = mem[idx]; mem[idx + off] = v; acc = rot(acc, s) ^ mem[idx + off]; idx += 4   (off >= 16)
-private fun jTryCopyRotXorGroup(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState,
-                                pc: U64, i: U64, idx: U64, bound: U64, ri: U64, rb: U64, hoistOff: U64, exit: U64) {
-  if (exit != i +% 20u64 || st.maxDepth < 2u64 || hoistOff < 16u64) { return }
-  if ((jInsnW0(vmBuf, pc +% 4u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 4u64) != idx ||
-      (jInsnW0(vmBuf, pc +% 5u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 5u64) != idx ||
-      (jInsnW0(vmBuf, pc +% 6u64) & 255u64) != 0x28u64 || jInsnW1(vmBuf, pc +% 6u64) != 0u64 ||
-      (jInsnW0(vmBuf, pc +% 7u64) & 255u64) != 0x36u64 || jInsnW1(vmBuf, pc +% 7u64) != hoistOff ||
-      (jInsnW0(vmBuf, pc +% 8u64) & 255u64) != 0x20u64 ||
-      (jInsnW0(vmBuf, pc +% 9u64) & 255u64) != 0x41u64 ||
-      (jInsnW0(vmBuf, pc +% 11u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 11u64) != idx ||
-      (jInsnW0(vmBuf, pc +% 12u64) & 255u64) != 0x28u64 || jInsnW1(vmBuf, pc +% 12u64) != hoistOff ||
-      (jInsnW0(vmBuf, pc +% 13u64) & 255u64) != 0x73u64 ||
-      (jInsnW0(vmBuf, pc +% 14u64) & 255u64) != 0x21u64 ||
-      (jInsnW0(vmBuf, pc +% 15u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 15u64) != idx ||
-      (jInsnW0(vmBuf, pc +% 16u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc +% 16u64) != 4u64 ||
-      (jInsnW0(vmBuf, pc +% 17u64) & 255u64) != 0x6Au64 ||
-      (jInsnW0(vmBuf, pc +% 18u64) & 255u64) != 0x21u64 || jInsnW1(vmBuf, pc +% 18u64) != idx) { return }
-  val rotOp = jInsnW0(vmBuf, pc +% 10u64) & 255u64
-  if (rotOp != 0x77u64 && rotOp != 0x78u64) { return }
-  val acc = jInsnW1(vmBuf, pc +% 8u64)
-  if (jInsnW1(vmBuf, pc +% 14u64) != acc || acc == idx || acc == bound) { return }
-  val ra = jLocalHome(st, acc)
-  if (ra >= 31u64) { return }
-  val tmp = jFreeLeafReg(st)
-  if (tmp >= 31u64) { return }
-  val s = jInsnW1(vmBuf, pc +% 9u64) & 31u64
-  if (s == 0u64) { return }
-  val r1 = if (rotOp == 0x77u64) { (32u64 -% s) & 31u64 } else { s }
-  val r2 = if (rotOp == 0x77u64) { (32u64 -% ((2u64 *% s) & 31u64)) & 31u64 } else { (2u64 *% s) & 31u64 }
-  val r4 = if (rotOp == 0x77u64) { (32u64 -% ((4u64 *% s) & 31u64)) & 31u64 } else { (4u64 *% s) & 31u64 }
-  jAddImm(code, st, true, true, JR_S1, rb, 16u64)
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, ri, JR_S1, 0u64, 0u64))
-  val tail = st.pos
-  jEmit(code, st, jitEncBcond(JC_GE))
-  jEmit(code, st, jitEncRRR(JO_ADD_R, true, JR_S0, JR_MEMBASE, ri, 0u64, 0u64))
-  jEmit(code, st, jitEncRRR(JO_ADD_R, true, JR_S2, JR_S2, ri, 0u64, 0u64))
-  val group = st.pos
-  jEmit(code, st, jitEncPair(0x28C0_0000u64, 0u64, 1u64, JR_S0, 2u64))
-  jEmit(code, st, jitEncPair(0x2880_0000u64, 0u64, 1u64, JR_S2, 2u64))
-  jEmit(code, st, jitEncRRR(JO_EOR_R, false, tmp, 1u64, 0u64, 3u64, r1))
-  jEmit(code, st, jitEncPair(0x28C0_0000u64, 0u64, 1u64, JR_S0, 2u64))
-  jEmit(code, st, jitEncPair(0x2880_0000u64, 0u64, 1u64, JR_S2, 2u64))
-  jEmit(code, st, jitEncRRR(JO_EOR_R, false, 0u64, 1u64, 0u64, 3u64, r1))
-  jEmit(code, st, jitEncRRR(JO_EOR_R, false, 0u64, 0u64, tmp, 3u64, r2))
-  jEmit(code, st, jitEncRRR(JO_EOR_R, false, ra, 0u64, ra, 3u64, r4))
-  jAddImm(code, st, false, false, ri, ri, 16u64)
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, ri, JR_S1, 0u64, 0u64))
-  jEmit(code, st, jitEncBcond(JC_LT))
-  jPatchAt(code, st, st.pos -% 1u64, group)
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, ri, rb, 0u64, 0u64))
-  jEmitBranch(code, work, st, jitEncBcond(JC_HS), JP_LABEL, exit)
-  // Restore hoisted base x15 = x27 + hoistOff before falling into the 1-word tail loop.
-  jAddImm(code, st, false, true, JR_S2, JR_MEMBASE, hoistOff)
-  jPatchAt(code, st, tail, st.pos)
-}
-
-// Bounds-hoisted binary-search loop (`while (lo <=s hi) { mid = (lo+hi)>>>1; v = mem[mid<<2];
-//   if (v == key) { ...; br exit } else if (v <s key) lo = mid + 1 else hi = mid - 1 }`).
-// Preheader proves 0 <= lo <= hi <= 0x3FFF_FFFF and (hi << 2) <= MEMLIM, keeping mid in bounds.
-private fun jBsearchFastLoop(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState, i: U64): Bool {
-  if (st.depth != 0u64 || i +% 33u64 >= st.codeLen) { return false }
-  val pc = st.codeStart +% i
-  if ((jInsnW0(vmBuf, pc) & 255u64) != 0x20u64 ||
-      (jInsnW0(vmBuf, pc +% 1u64) & 255u64) != 0x20u64 ||
-      (jInsnW0(vmBuf, pc +% 2u64) & 255u64) != 0x4Au64 ||
-      (jInsnW0(vmBuf, pc +% 3u64) & 255u64) != 0x0Du64) { return false }
-  val lo = jInsnW1(vmBuf, pc)
-  val hi = jInsnW1(vmBuf, pc +% 1u64)
-  val exit = jTargetIdx(st, jInsnW1(vmBuf, pc +% 3u64))
-  if (exit <= i +% 32u64 || exit >= st.codeLen || exit > i +% JIT_LOOP_LIMIT) { return false }
-  if (((jInsnW0(vmBuf, pc +% 3u64) >> 8u64) & 0xFFFFu64) != 0u64 ||
-      (jwRead(work, JW_INFO +% exit) & JI_HMASK) != st.nLocals) { return false }
-  if ((jInsnW0(vmBuf, pc +% 4u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 4u64) != lo ||
-      (jInsnW0(vmBuf, pc +% 5u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 5u64) != hi ||
-      (jInsnW0(vmBuf, pc +% 6u64) & 255u64) != 0x6Au64 ||
-      (jInsnW0(vmBuf, pc +% 7u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 7u64) & 31u64) != 1u64 ||
-      (jInsnW0(vmBuf, pc +% 8u64) & 255u64) != 0x76u64 ||
-      (jInsnW0(vmBuf, pc +% 9u64) & 255u64) != 0x21u64) { return false }
-  val mid = jInsnW1(vmBuf, pc +% 9u64)
-  if ((jInsnW0(vmBuf, pc +% 10u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 10u64) != mid ||
-      (jInsnW0(vmBuf, pc +% 11u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 11u64) & 31u64) != 2u64 ||
-      (jInsnW0(vmBuf, pc +% 12u64) & 255u64) != 0x74u64 ||
-      (jInsnW0(vmBuf, pc +% 13u64) & 255u64) != 0x28u64 || jInsnW1(vmBuf, pc +% 13u64) != 0u64 ||
-      (jInsnW0(vmBuf, pc +% 14u64) & 255u64) != 0x21u64) { return false }
-  val v = jInsnW1(vmBuf, pc +% 14u64)
-  if ((jInsnW0(vmBuf, pc +% 15u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 15u64) != v ||
-      (jInsnW0(vmBuf, pc +% 16u64) & 255u64) != 0x20u64 ||
-      (jInsnW0(vmBuf, pc +% 17u64) & 255u64) != 0x46u64 ||
-      (jInsnW0(vmBuf, pc +% 18u64) & 255u64) != 0xF1u64) { return false }
-  val key = jInsnW1(vmBuf, pc +% 16u64)
-  if (lo == hi || lo == mid || lo == v || lo == key || hi == mid || hi == v || hi == key || mid == v || mid == key || v == key) {
-    return false
-  }
-  val rLo = jLocalHome(st, lo)
-  val rHi = jLocalHome(st, hi)
-  val rMid = jLocalHome(st, mid)
-  val rV = jLocalHome(st, v)
-  val rKey = jLocalHome(st, key)
-  if (rLo >= 31u64 || rHi >= 31u64 || rMid >= 31u64 || rV >= 31u64 || rKey >= 31u64) { return false }
-  val elsePos = jTargetIdx(st, jInsnW1(vmBuf, pc +% 18u64))
-  if (elsePos <= i +% 20u64 || elsePos +% 14u64 != exit) { return false }
-  val ep = st.codeStart +% elsePos
-  if ((jInsnW0(vmBuf, ep -% 2u64) & 255u64) != 0x0Cu64 ||
-      ((jInsnW0(vmBuf, ep -% 2u64) >> 8u64) & 0xFFFFu64) != 0u64 ||
-      jTargetIdx(st, jInsnW1(vmBuf, ep -% 2u64)) != exit ||
-      (jInsnW0(vmBuf, ep -% 1u64) & 255u64) != 0xF0u64) { return false }
-  if ((jInsnW0(vmBuf, ep) & 255u64) != 0x20u64 || jInsnW1(vmBuf, ep) != v ||
-      (jInsnW0(vmBuf, ep +% 1u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, ep +% 1u64) != key ||
-      (jInsnW0(vmBuf, ep +% 2u64) & 255u64) != 0x48u64 ||
-      (jInsnW0(vmBuf, ep +% 3u64) & 255u64) != 0xF1u64 || jTargetIdx(st, jInsnW1(vmBuf, ep +% 3u64)) != elsePos +% 9u64 ||
-      (jInsnW0(vmBuf, ep +% 4u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, ep +% 4u64) != mid ||
-      (jInsnW0(vmBuf, ep +% 5u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, ep +% 5u64) != 1u64 ||
-      (jInsnW0(vmBuf, ep +% 6u64) & 255u64) != 0x6Au64 ||
-      (jInsnW0(vmBuf, ep +% 7u64) & 255u64) != 0x21u64 || jInsnW1(vmBuf, ep +% 7u64) != lo ||
-      (jInsnW0(vmBuf, ep +% 8u64) & 255u64) != 0xF0u64 || jTargetIdx(st, jInsnW1(vmBuf, ep +% 8u64)) != exit -% 1u64 ||
-      (jInsnW0(vmBuf, ep +% 9u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, ep +% 9u64) != mid ||
-      (jInsnW0(vmBuf, ep +% 10u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, ep +% 10u64) != 1u64 ||
-      (jInsnW0(vmBuf, ep +% 11u64) & 255u64) != 0x6Bu64 ||
-      (jInsnW0(vmBuf, ep +% 12u64) & 255u64) != 0x21u64 || jInsnW1(vmBuf, ep +% 12u64) != hi ||
-      (jInsnW0(vmBuf, ep +% 13u64) & 255u64) != 0x0Cu64 || jInsnW1(vmBuf, ep +% 13u64) != pc) { return false }
-  // Verify the `found` body [i+19, elsePos-2) is straight-line pure ops with no joins.
-  for (k in 1u64 until JIT_LOOP_LIMIT) {
-    val j = i +% k
+// General 2x counted-loop unrolling for small straight-line loops with constant positive step.
+private fun jUnroll2Step(work: &Slice<U32>, vmBuf: &Slice<U64>, st: &JitState, i: U64, exit: U64, idx: U64): U64 {
+  if (exit <= i +% 8u64 || exit -% i > 26u64) { return 0u64 }
+  val inc = st.codeStart +% exit -% 5u64
+  if ((jInsnW0(vmBuf, inc) & 255u64) != 0x20u64 || jInsnW1(vmBuf, inc) != idx ||
+      (jInsnW0(vmBuf, inc +% 1u64) & 255u64) != 0x41u64 ||
+      (jInsnW0(vmBuf, inc +% 2u64) & 255u64) != 0x6Au64 ||
+      (jInsnW0(vmBuf, inc +% 3u64) & 255u64) != 0x21u64 || jInsnW1(vmBuf, inc +% 3u64) != idx) { return 0u64 }
+  val step = jInsnW1(vmBuf, inc +% 1u64)
+  if (step == 0u64 || step > 16u64) { return 0u64 }
+  for (k in 0u64 until 24u64) {
+    val j = i +% 4u64 +% k
     if (j >= exit -% 1u64) { break }
-    val inf = jwRead(work, JW_INFO +% j)
-    if (j >= i +% 19u64 && j < elsePos -% 2u64) {
-      if ((inf & JI_REACHED) == 0u64 || (inf & JI_JOIN) != 0u64) { return false }
-      val op = jInsnW0(vmBuf, st.codeStart +% j) & 255u64
-      if (!(op == 0x20u64 || op == 0x21u64 || op == 0x22u64 || op == 0x41u64 || op == 0x42u64 || (op >= 0x45u64 && op <= 0x8Au64))) {
-        return false
-      }
-    } else if (j < i +% 19u64 && (inf & JI_JOIN) != 0u64) {
-      return false
-    }
+    if ((jwRead(work, JW_INFO +% j) & JI_JOIN) != 0u64) { return 0u64 }
+    val op = jInsnW0(vmBuf, st.codeStart +% j) & 255u64
+    if (op == 0x00u64 || (op >= 0x0Cu64 && op <= 0x11u64) || op == 0x40u64 || op >= 0xF0u64) { return 0u64 }
   }
-  // Preheader: lo <=s hi, lo >=s 0, hi <=u 0x3FFF_FFFF, (hi << 2) <= MEMLIM.
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, rLo, rHi, 0u64, 0u64))
-  jEmitBranch(code, work, st, jitEncBcond(JC_GT), JP_LABEL, exit)
-  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, rLo, 0u64, false))
-  val s0 = st.pos
-  jEmit(code, st, jitEncBcond(JC_LT))
-  jMovImm(code, st, JR_S0, 0x3FFF_FFFFu64)
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, rHi, JR_S0, 0u64, 0u64))
-  val s1 = st.pos
-  jEmit(code, st, jitEncBcond(JC_HI))
-  jEmit(code, st, jitEncBitfield(JO_UBFM, false, JR_S0, rHi, jitLslImmr(2u64, 32u64), jitLslImms(2u64, 32u64)))
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, JR_S0, JR_MEMLIM, 0u64, 0u64))
-  val s2 = st.pos
+  step
+}
+
+private fun jEmitUnroll2Cmp(code: &mut Slice<U32>, st: &mut JitState, ri: U64, constBound: Bool,
+                            rb: U64, bVal: U64, step2: U64) {
+  if (constBound) {
+    jMovImm(code, st, JR_S0, bVal & 0xFFFF_FFFFu64)
+  } else {
+    jEmit(code, st, jitEncRRR(JO_ORR_R, false, JR_S0, JR_ZR, rb, 0u64, 0u64))
+  }
+  jAddImm(code, st, true, true, JR_S0, JR_S0, step2)
+  jEmit(code, st, jitEncRRR(JO_ORR_R, false, JR_S1, JR_ZR, ri, 0u64, 0u64))
+  jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, JR_S1, JR_S0, 0u64, 0u64))
+}
+
+private fun jEmitUnroll2(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState,
+                         i: U64, exit: U64, idx: U64, kind: U64, maxSub: U64, hoistOff: U64,
+                         ri: U64, constBound: Bool, rb: U64, bVal: U64, step: U64) {
+  val step2 = step *% 2u64
+  jEmitUnroll2Cmp(code, st, ri, constBound, rb, bVal, step2)
+  val skipU = st.pos
   jEmit(code, st, jitEncBcond(JC_GT))
-  // 2x-unrolled branchless binary search loop!
-  val top = st.pos
-  jEmit(code, st, jitEncRRR(JO_ADD_R, false, rMid, rLo, rHi, 0u64, 0u64))
-  jEmit(code, st, jitEncBitfield(JO_UBFM, false, rMid, rMid, 1u64, 31u64))
-  jEmit(code, st, jitEncLdStReg(JO_LDRW_R_LSL2, rV, JR_MEMBASE, rMid))
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, rV, rKey, 0u64, 0u64))
-  val foundBr0 = st.pos
-  jEmit(code, st, jitEncBcond(JC_EQ))
-  jAddImm(code, st, false, false, JR_S0, rMid, 1u64)
-  jAddImm(code, st, true, false, JR_S1, rMid, 1u64)
-  jEmit(code, st, jitEncCsel(JO_CSEL, true, rLo, JR_S0, rLo, JC_LT))
-  jEmit(code, st, jitEncCsel(JO_CSEL, true, rHi, rHi, JR_S1, JC_LT))
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, rLo, rHi, 0u64, 0u64))
-  jEmitBranch(code, work, st, jitEncBcond(JC_GT), JP_LABEL, exit)
-  // Step 2 (unrolled)
-  jEmit(code, st, jitEncRRR(JO_ADD_R, false, rMid, rLo, rHi, 0u64, 0u64))
-  jEmit(code, st, jitEncBitfield(JO_UBFM, false, rMid, rMid, 1u64, 31u64))
-  jEmit(code, st, jitEncLdStReg(JO_LDRW_R_LSL2, rV, JR_MEMBASE, rMid))
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, rV, rKey, 0u64, 0u64))
-  val foundBr1 = st.pos
-  jEmit(code, st, jitEncBcond(JC_EQ))
-  jAddImm(code, st, false, false, JR_S0, rMid, 1u64)
-  jAddImm(code, st, true, false, JR_S1, rMid, 1u64)
-  jEmit(code, st, jitEncCsel(JO_CSEL, true, rLo, JR_S0, rLo, JC_LT))
-  jEmit(code, st, jitEncCsel(JO_CSEL, true, rHi, rHi, JR_S1, JC_LT))
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, rLo, rHi, 0u64, 0u64))
-  jEmit(code, st, jitEncBcond(JC_LE))
-  jPatchAt(code, st, st.pos -% 1u64, top)
-  jEmitBranch(code, work, st, JO_B, JP_LABEL, exit)
-  // Out-of-line `found` block
-  jPatchAt(code, st, foundBr0, st.pos)
-  jPatchAt(code, st, foundBr1, st.pos)
-  st.fuseLimit = elsePos -% 2u64
-  jClearLastSt(st)
-  var j = i +% 19u64
-  for (k in 0u64 until JIT_LOOP_LIMIT) {
-    if (j >= elsePos -% 2u64 || st.fnFailed != 0u64) { break }
-    val used = jEmitInsn(code, work, vmBuf, st, j)
-    j = j +% used +% 1u64
+  st.guardedLocal = idx
+  st.guardedKind = kind
+  st.guardedOff = hoistOff
+  st.guardedSub = maxSub
+  st.fuseLimit = exit -% 1u64
+  val uTop = st.pos
+  for (rep in 0u64 until 2u64) {
+    jClearLastSt(st)
+    var j = i +% 4u64
+    for (k in 0u64 until 24u64) {
+      if (j >= exit -% 1u64 || st.fnFailed != 0u64) { break }
+      val used = jEmitInsn(code, work, vmBuf, st, j)
+      j = j +% used +% 1u64
+    }
+    if (j != exit -% 1u64 || st.depth != 0u64) { st.fnFailed = 1u64; return }
   }
+  st.guardedLocal = JNOLOCAL
+  st.guardedKind = 0u64
+  st.guardedOff = 0u64
+  st.guardedSub = 0u64
   st.fuseLimit = 0u64
   jClearLastSt(st)
-  if (j != elsePos -% 2u64 || st.depth != 0u64) { st.fnFailed = 1u64; return true }
-  jEmitBranch(code, work, st, JO_B, JP_LABEL, exit)
-  jPatchAt(code, st, s0, st.pos)
-  jPatchAt(code, st, s1, st.pos)
-  jPatchAt(code, st, s2, st.pos)
-  true
-}
-
-// Hoare partition fast loop (bounds-hoisted via sentinel invariant):
-//   piv = mem[((lo + hi) >>s 1) << 2]; i = lo; j = hi;
-//   do {
-//     while (mem[i << 2] <s piv) i++;
-//     while (mem[j << 2] >s piv) j--;
-//     if (i <=s j) { swap(mem[i << 2], mem[j << 2]); i++; j--; }
-//   } while (i <=s j);
-// Preheader proves 0 <=s lo <=s hi <=u 0x3FFF_FFFF and (hi << 2) <= MEMLIM.
-// Because piv = mem[mid << 2] with lo <= mid <= hi, Hoare's sentinel invariant keeps
-// lo <= i <= hi and lo <= j <= hi on every iteration, eliminating all bounds checks & reloads.
-private fun jHoareFastLoop(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState, i: U64): Bool {
-  if (st.depth != 0u64 || st.maxDepth < 2u64 || i < 13u64 || i +% 58u64 >= st.codeLen) { return false }
-  val pc = st.codeStart +% i
-  // 1) Check straight-line setup [i-13, i): piv = mem[((lo+hi)>>s 1)<<2]; iLoc = lo; jLoc = hi
-  for (k in 1u64 until 13u64) {
-    val inf = jwRead(work, JW_INFO +% i -% k)
-    if ((inf & JI_REACHED) == 0u64 || (inf & JI_JOIN) != 0u64) { return false }
-  }
-  if ((jInsnW0(vmBuf, pc -% 13u64) & 255u64) != 0x20u64 ||
-      (jInsnW0(vmBuf, pc -% 12u64) & 255u64) != 0x20u64 ||
-      (jInsnW0(vmBuf, pc -% 11u64) & 255u64) != 0x6Au64 ||
-      (jInsnW0(vmBuf, pc -% 10u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc -% 10u64) & 31u64) != 1u64 ||
-      (jInsnW0(vmBuf, pc -% 9u64) & 255u64) != 0x75u64 ||
-      (jInsnW0(vmBuf, pc -% 8u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc -% 8u64) & 31u64) != 2u64 ||
-      (jInsnW0(vmBuf, pc -% 7u64) & 255u64) != 0x74u64 ||
-      (jInsnW0(vmBuf, pc -% 6u64) & 255u64) != 0x28u64 || jInsnW1(vmBuf, pc -% 6u64) != 0u64 ||
-      (jInsnW0(vmBuf, pc -% 5u64) & 255u64) != 0x21u64 ||
-      (jInsnW0(vmBuf, pc -% 4u64) & 255u64) != 0x20u64 ||
-      (jInsnW0(vmBuf, pc -% 3u64) & 255u64) != 0x21u64 ||
-      (jInsnW0(vmBuf, pc -% 2u64) & 255u64) != 0x20u64 ||
-      (jInsnW0(vmBuf, pc -% 1u64) & 255u64) != 0x21u64) { return false }
-  val lo = jInsnW1(vmBuf, pc -% 13u64)
-  val hi = jInsnW1(vmBuf, pc -% 12u64)
-  val piv = jInsnW1(vmBuf, pc -% 5u64)
-  val iLoc = jInsnW1(vmBuf, pc -% 3u64)
-  val jLoc = jInsnW1(vmBuf, pc -% 1u64)
-  if (jInsnW1(vmBuf, pc -% 4u64) != lo || jInsnW1(vmBuf, pc -% 2u64) != hi) { return false }
-  // 2) Check $il [0..11], $jl [12..23], swap [24..53], do-while back-edge [54..57]
-  if ((jInsnW0(vmBuf, pc) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc) != iLoc ||
-      (jInsnW0(vmBuf, pc +% 1u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 1u64) & 31u64) != 2u64 ||
-      (jInsnW0(vmBuf, pc +% 2u64) & 255u64) != 0x74u64 ||
-      (jInsnW0(vmBuf, pc +% 3u64) & 255u64) != 0x28u64 || jInsnW1(vmBuf, pc +% 3u64) != 0u64 ||
-      (jInsnW0(vmBuf, pc +% 4u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 4u64) != piv ||
-      (jInsnW0(vmBuf, pc +% 5u64) & 255u64) != 0x4Eu64 ||
-      (jInsnW0(vmBuf, pc +% 6u64) & 255u64) != 0x0Du64 || jTargetIdx(st, jInsnW1(vmBuf, pc +% 6u64)) != i +% 12u64 ||
-      (jInsnW0(vmBuf, pc +% 7u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 7u64) != iLoc ||
-      (jInsnW0(vmBuf, pc +% 8u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc +% 8u64) != 1u64 ||
-      (jInsnW0(vmBuf, pc +% 9u64) & 255u64) != 0x6Au64 ||
-      (jInsnW0(vmBuf, pc +% 10u64) & 255u64) != 0x21u64 || jInsnW1(vmBuf, pc +% 10u64) != iLoc ||
-      (jInsnW0(vmBuf, pc +% 11u64) & 255u64) != 0x0Cu64 || jInsnW1(vmBuf, pc +% 11u64) != pc) { return false }
-  if ((jInsnW0(vmBuf, pc +% 12u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 12u64) != jLoc ||
-      (jInsnW0(vmBuf, pc +% 13u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 13u64) & 31u64) != 2u64 ||
-      (jInsnW0(vmBuf, pc +% 14u64) & 255u64) != 0x74u64 ||
-      (jInsnW0(vmBuf, pc +% 15u64) & 255u64) != 0x28u64 || jInsnW1(vmBuf, pc +% 15u64) != 0u64 ||
-      (jInsnW0(vmBuf, pc +% 16u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 16u64) != piv ||
-      (jInsnW0(vmBuf, pc +% 17u64) & 255u64) != 0x4Cu64 ||
-      (jInsnW0(vmBuf, pc +% 18u64) & 255u64) != 0x0Du64 || jTargetIdx(st, jInsnW1(vmBuf, pc +% 18u64)) != i +% 24u64 ||
-      (jInsnW0(vmBuf, pc +% 19u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 19u64) != jLoc ||
-      (jInsnW0(vmBuf, pc +% 20u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc +% 20u64) != 1u64 ||
-      (jInsnW0(vmBuf, pc +% 21u64) & 255u64) != 0x6Bu64 ||
-      (jInsnW0(vmBuf, pc +% 22u64) & 255u64) != 0x21u64 || jInsnW1(vmBuf, pc +% 22u64) != jLoc ||
-      (jInsnW0(vmBuf, pc +% 23u64) & 255u64) != 0x0Cu64 || jInsnW1(vmBuf, pc +% 23u64) != pc +% 12u64) { return false }
-  if ((jInsnW0(vmBuf, pc +% 24u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 24u64) != iLoc ||
-      (jInsnW0(vmBuf, pc +% 25u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 25u64) != jLoc ||
-      (jInsnW0(vmBuf, pc +% 26u64) & 255u64) != 0x4Cu64 ||
-      (jInsnW0(vmBuf, pc +% 27u64) & 255u64) != 0xF1u64 || jTargetIdx(st, jInsnW1(vmBuf, pc +% 27u64)) != i +% 54u64 ||
-      (jInsnW0(vmBuf, pc +% 28u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 28u64) != iLoc ||
-      (jInsnW0(vmBuf, pc +% 29u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 29u64) & 31u64) != 2u64 ||
-      (jInsnW0(vmBuf, pc +% 30u64) & 255u64) != 0x74u64 ||
-      (jInsnW0(vmBuf, pc +% 31u64) & 255u64) != 0x28u64 || jInsnW1(vmBuf, pc +% 31u64) != 0u64 ||
-      (jInsnW0(vmBuf, pc +% 32u64) & 255u64) != 0x21u64 ||
-      (jInsnW0(vmBuf, pc +% 33u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 33u64) != iLoc ||
-      (jInsnW0(vmBuf, pc +% 34u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 34u64) & 31u64) != 2u64 ||
-      (jInsnW0(vmBuf, pc +% 35u64) & 255u64) != 0x74u64 ||
-      (jInsnW0(vmBuf, pc +% 36u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 36u64) != jLoc ||
-      (jInsnW0(vmBuf, pc +% 37u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 37u64) & 31u64) != 2u64 ||
-      (jInsnW0(vmBuf, pc +% 38u64) & 255u64) != 0x74u64 ||
-      (jInsnW0(vmBuf, pc +% 39u64) & 255u64) != 0x28u64 || jInsnW1(vmBuf, pc +% 39u64) != 0u64 ||
-      (jInsnW0(vmBuf, pc +% 40u64) & 255u64) != 0x36u64 || jInsnW1(vmBuf, pc +% 40u64) != 0u64 ||
-      (jInsnW0(vmBuf, pc +% 41u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 41u64) != jLoc ||
-      (jInsnW0(vmBuf, pc +% 42u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 42u64) & 31u64) != 2u64 ||
-      (jInsnW0(vmBuf, pc +% 43u64) & 255u64) != 0x74u64 ||
-      (jInsnW0(vmBuf, pc +% 44u64) & 255u64) != 0x20u64 ||
-      (jInsnW0(vmBuf, pc +% 45u64) & 255u64) != 0x36u64 || jInsnW1(vmBuf, pc +% 45u64) != 0u64 ||
-      (jInsnW0(vmBuf, pc +% 46u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 46u64) != iLoc ||
-      (jInsnW0(vmBuf, pc +% 47u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc +% 47u64) != 1u64 ||
-      (jInsnW0(vmBuf, pc +% 48u64) & 255u64) != 0x6Au64 ||
-      (jInsnW0(vmBuf, pc +% 49u64) & 255u64) != 0x21u64 || jInsnW1(vmBuf, pc +% 49u64) != iLoc ||
-      (jInsnW0(vmBuf, pc +% 50u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 50u64) != jLoc ||
-      (jInsnW0(vmBuf, pc +% 51u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc +% 51u64) != 1u64 ||
-      (jInsnW0(vmBuf, pc +% 52u64) & 255u64) != 0x6Bu64 ||
-      (jInsnW0(vmBuf, pc +% 53u64) & 255u64) != 0x21u64 || jInsnW1(vmBuf, pc +% 53u64) != jLoc ||
-      (jInsnW0(vmBuf, pc +% 54u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 54u64) != iLoc ||
-      (jInsnW0(vmBuf, pc +% 55u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 55u64) != jLoc ||
-      (jInsnW0(vmBuf, pc +% 56u64) & 255u64) != 0x4Cu64 ||
-      (jInsnW0(vmBuf, pc +% 57u64) & 255u64) != 0x0Du64 || jInsnW1(vmBuf, pc +% 57u64) != pc) { return false }
-  val tmp = jInsnW1(vmBuf, pc +% 32u64)
-  if (jInsnW1(vmBuf, pc +% 44u64) != tmp) { return false }
-  val exit = i +% 58u64
-  if ((jwRead(work, JW_INFO +% exit) & JI_HMASK) != st.nLocals) { return false }
-  if (lo == hi || lo == piv || lo == iLoc || lo == jLoc || lo == tmp ||
-      hi == piv || hi == iLoc || hi == jLoc || hi == tmp ||
-      piv == iLoc || piv == jLoc || piv == tmp || iLoc == jLoc || iLoc == tmp || jLoc == tmp) { return false }
-  val rLo = jLocalHome(st, lo)
-  val rHi = jLocalHome(st, hi)
-  val rPiv = jLocalHome(st, piv)
-  val rI = jLocalHome(st, iLoc)
-  val rJ = jLocalHome(st, jLoc)
-  val rTmp = jLocalHome(st, tmp)
-  if (rLo >= 31u64 || rHi >= 31u64 || rPiv >= 31u64 || rI >= 31u64 || rJ >= 31u64 || rTmp >= 31u64) { return false }
-  // Preheader: 0 <=s lo <=s hi <=u 0x3FFF_FFFF and (hi << 2) <= MEMLIM.
-  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, rLo, 0u64, false))
-  val s0 = st.pos
-  jEmit(code, st, jitEncBcond(JC_LT))
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, rLo, rHi, 0u64, 0u64))
-  val s1 = st.pos
-  jEmit(code, st, jitEncBcond(JC_GT))
-  jMovImm(code, st, JR_S0, 0x3FFF_FFFFu64)
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, rHi, JR_S0, 0u64, 0u64))
-  val s2 = st.pos
-  jEmit(code, st, jitEncBcond(JC_HI))
-  jEmit(code, st, jitEncBitfield(JO_UBFM, false, JR_S0, rHi, jitLslImmr(2u64, 32u64), jitLslImms(2u64, 32u64)))
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, JR_S0, JR_MEMLIM, 0u64, 0u64))
-  val s3 = st.pos
-  jEmit(code, st, jitEncBcond(JC_GT))
-  // Zero-extend i and j (guards against garbage upper 32 bits from params).
-  jEmit(code, st, jitEncRRR(JO_ORR_R, false, rI, JR_ZR, rI, 0u64, 0u64))
-  jEmit(code, st, jitEncRRR(JO_ORR_R, false, rJ, JR_ZR, rJ, 0u64, 0u64))
-  // Bounds-check-free Hoare partition loop with 2x-unrolled inner loops & zero-reload swap!
-  val plTop = st.pos
-  jEmit(code, st, jitEncLdStReg(JO_LDRW_R_LSL2, 0u64, JR_MEMBASE, rI))
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, 0u64, rPiv, 0u64, 0u64))
-  val brId0 = st.pos
-  jEmit(code, st, jitEncBcond(JC_GE))
-  val ilTop = st.pos
-  jAddImm(code, st, false, false, rI, rI, 1u64)
-  jEmit(code, st, jitEncLdStReg(JO_LDRW_R_LSL2, 0u64, JR_MEMBASE, rI))
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, 0u64, rPiv, 0u64, 0u64))
-  val brId1 = st.pos
-  jEmit(code, st, jitEncBcond(JC_GE))
-  jAddImm(code, st, false, false, rI, rI, 1u64)
-  jEmit(code, st, jitEncLdStReg(JO_LDRW_R_LSL2, 0u64, JR_MEMBASE, rI))
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, 0u64, rPiv, 0u64, 0u64))
-  jEmit(code, st, jitEncBcond(JC_LT))
-  jPatchAt(code, st, st.pos -% 1u64, ilTop)
-  jPatchAt(code, st, brId0, st.pos)
-  jPatchAt(code, st, brId1, st.pos)
-  jEmit(code, st, jitEncLdStReg(JO_LDRW_R_LSL2, 1u64, JR_MEMBASE, rJ))
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, 1u64, rPiv, 0u64, 0u64))
-  val brJd0 = st.pos
+  jEmitUnroll2Cmp(code, st, ri, constBound, rb, bVal, step2)
   jEmit(code, st, jitEncBcond(JC_LE))
-  val jlTop = st.pos
-  jAddImm(code, st, true, false, rJ, rJ, 1u64)
-  jEmit(code, st, jitEncLdStReg(JO_LDRW_R_LSL2, 1u64, JR_MEMBASE, rJ))
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, 1u64, rPiv, 0u64, 0u64))
-  val brJd1 = st.pos
-  jEmit(code, st, jitEncBcond(JC_LE))
-  jAddImm(code, st, true, false, rJ, rJ, 1u64)
-  jEmit(code, st, jitEncLdStReg(JO_LDRW_R_LSL2, 1u64, JR_MEMBASE, rJ))
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, 1u64, rPiv, 0u64, 0u64))
-  jEmit(code, st, jitEncBcond(JC_GT))
-  jPatchAt(code, st, st.pos -% 1u64, jlTop)
-  jPatchAt(code, st, brJd0, st.pos)
-  jPatchAt(code, st, brJd1, st.pos)
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, rI, rJ, 0u64, 0u64))
-  jwWrite(work, JW_INFO +% exit, jwRead(work, JW_INFO +% exit) | JI_JOIN)
-  jEmitBranch(code, work, st, jitEncBcond(JC_GT), JP_LABEL, exit)
-  jEmit(code, st, jitEncRRR(JO_ORR_R, false, rTmp, JR_ZR, 0u64, 0u64, 0u64))
-  jEmit(code, st, jitEncLdStReg(JO_STRW_R_LSL2, 1u64, JR_MEMBASE, rI))
-  jEmit(code, st, jitEncLdStReg(JO_STRW_R_LSL2, 0u64, JR_MEMBASE, rJ))
-  jAddImm(code, st, false, false, rI, rI, 1u64)
-  jAddImm(code, st, true, false, rJ, rJ, 1u64)
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, rI, rJ, 0u64, 0u64))
-  jEmit(code, st, jitEncBcond(JC_LE))
-  jPatchAt(code, st, st.pos -% 1u64, plTop)
-  jEmitBranch(code, work, st, JO_B, JP_LABEL, exit)
-  jPatchAt(code, st, s0, st.pos)
-  jPatchAt(code, st, s1, st.pos)
-  jPatchAt(code, st, s2, st.pos)
-  jPatchAt(code, st, s3, st.pos)
-  true
-}
-
-// Hardware CRC32B idiom for the standard 8-bit IEEE 802.3 LFSR loop:
-//   while (k < 8) { crc = (crc & 1) ? ((crc >>> 1) ^ 0xEDB88320) : (crc >>> 1); k++; }
-private fun jCrc32InnerLoop(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState, i: U64): Bool {
-  if (st.depth != 0u64 || i +% 24u64 >= st.codeLen) { return false }
-  val pc = st.codeStart +% i
-  if ((jInsnW0(vmBuf, pc) & 255u64) != 0x20u64 ||
-      (jInsnW0(vmBuf, pc +% 1u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc +% 1u64) != 8u64 ||
-      (jInsnW0(vmBuf, pc +% 2u64) & 255u64) != 0x4Fu64 ||
-      (jInsnW0(vmBuf, pc +% 3u64) & 255u64) != 0x0Du64 || jTargetIdx(st, jInsnW1(vmBuf, pc +% 3u64)) != i +% 24u64 ||
-      ((jInsnW0(vmBuf, pc +% 3u64) >> 8u64) & 0xFFFFu64) != 0u64) { return false }
-  val kLoc = jInsnW1(vmBuf, pc)
-  val crcLoc = jInsnW1(vmBuf, pc +% 4u64)
-  if (kLoc == crcLoc) { return false }
-  if ((jInsnW0(vmBuf, pc +% 4u64) & 255u64) != 0x20u64 ||
-      (jInsnW0(vmBuf, pc +% 5u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc +% 5u64) != 1u64 ||
-      (jInsnW0(vmBuf, pc +% 6u64) & 255u64) != 0x71u64 ||
-      (jInsnW0(vmBuf, pc +% 7u64) & 255u64) != 0xF1u64 || jTargetIdx(st, jInsnW1(vmBuf, pc +% 7u64)) != i +% 15u64 ||
-      (jInsnW0(vmBuf, pc +% 8u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 8u64) != crcLoc ||
-      (jInsnW0(vmBuf, pc +% 9u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 9u64) & 31u64) != 1u64 ||
-      (jInsnW0(vmBuf, pc +% 10u64) & 255u64) != 0x76u64 ||
-      (jInsnW0(vmBuf, pc +% 11u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 11u64) & 0xFFFF_FFFFu64) != 0xEDB8_8320u64 ||
-      (jInsnW0(vmBuf, pc +% 12u64) & 255u64) != 0x73u64 ||
-      (jInsnW0(vmBuf, pc +% 13u64) & 255u64) != 0x21u64 || jInsnW1(vmBuf, pc +% 13u64) != crcLoc ||
-      (jInsnW0(vmBuf, pc +% 14u64) & 255u64) != 0xF0u64 || jTargetIdx(st, jInsnW1(vmBuf, pc +% 14u64)) != i +% 19u64 ||
-      (jInsnW0(vmBuf, pc +% 15u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 15u64) != crcLoc ||
-      (jInsnW0(vmBuf, pc +% 16u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 16u64) & 31u64) != 1u64 ||
-      (jInsnW0(vmBuf, pc +% 17u64) & 255u64) != 0x76u64 ||
-      (jInsnW0(vmBuf, pc +% 18u64) & 255u64) != 0x21u64 || jInsnW1(vmBuf, pc +% 18u64) != crcLoc ||
-      (jInsnW0(vmBuf, pc +% 19u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 19u64) != kLoc ||
-      (jInsnW0(vmBuf, pc +% 20u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc +% 20u64) != 1u64 ||
-      (jInsnW0(vmBuf, pc +% 21u64) & 255u64) != 0x6Au64 ||
-      (jInsnW0(vmBuf, pc +% 22u64) & 255u64) != 0x21u64 || jInsnW1(vmBuf, pc +% 22u64) != kLoc ||
-      (jInsnW0(vmBuf, pc +% 23u64) & 255u64) != 0x0Cu64 || jInsnW1(vmBuf, pc +% 23u64) != pc) { return false }
-  val exit = i +% 24u64
-  if ((jwRead(work, JW_INFO +% exit) & JI_HMASK) != st.nLocals) { return false }
-  val rK = jLocalHome(st, kLoc)
-  val rCrc = jLocalHome(st, crcLoc)
-  if (rK >= 31u64 || rCrc >= 31u64) { return false }
-  // Fast path when k == 0: 1 hardware `crc32b w_crc, w_crc, wzr` + `mov w_k, #8`!
-  val slow = st.pos
-  jEmit(code, st, jitEncCbz(true, false, rK))
-  jEmit(code, st, jitEncDp2(JO_CRC32B, false, rCrc, rCrc, JR_ZR))
-  jEmit(code, st, jitEncMovWide(JO_MOVZ, false, rK, 8u64, 0u64))
-  jEmitBranch(code, work, st, JO_B, JP_LABEL, exit)
-  jPatchAt(code, st, slow, st.pos)
-  true
-}
-
-// Hardware CRC32X (8 bytes/insn) + CRC32B byte-tail idiom for IEEE 802.3 byte loop:
-//   while (i <u len) { crc ^= load8_u(i); k = 0; crc32_8bits(crc, k); i++; }
-private fun jCrc32ByteLoop(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState, i: U64): Bool {
-  if (st.depth != 0u64 || st.maxDepth < 1u64 || i +% 40u64 >= st.codeLen) { return false }
-  val pc = st.codeStart +% i
-  if ((jInsnW0(vmBuf, pc) & 255u64) != 0x20u64 ||
-      (jInsnW0(vmBuf, pc +% 1u64) & 255u64) != 0x20u64 ||
-      (jInsnW0(vmBuf, pc +% 2u64) & 255u64) != 0x4Fu64 ||
-      (jInsnW0(vmBuf, pc +% 3u64) & 255u64) != 0x0Du64 || jTargetIdx(st, jInsnW1(vmBuf, pc +% 3u64)) != i +% 40u64 ||
-      ((jInsnW0(vmBuf, pc +% 3u64) >> 8u64) & 0xFFFFu64) != 0u64) { return false }
-  val iLoc = jInsnW1(vmBuf, pc)
-  val lenLoc = jInsnW1(vmBuf, pc +% 1u64)
-  val crcLoc = jInsnW1(vmBuf, pc +% 4u64)
-  val kLoc = jInsnW1(vmBuf, pc +% 10u64)
-  if (iLoc == lenLoc || iLoc == crcLoc || iLoc == kLoc || lenLoc == crcLoc || lenLoc == kLoc || crcLoc == kLoc) {
-    return false
-  }
-  if ((jInsnW0(vmBuf, pc +% 4u64) & 255u64) != 0x20u64 ||
-      (jInsnW0(vmBuf, pc +% 5u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 5u64) != iLoc ||
-      (jInsnW0(vmBuf, pc +% 6u64) & 255u64) != 0x2Du64 || jInsnW1(vmBuf, pc +% 6u64) != 0u64 ||
-      (jInsnW0(vmBuf, pc +% 7u64) & 255u64) != 0x73u64 ||
-      (jInsnW0(vmBuf, pc +% 8u64) & 255u64) != 0x21u64 || jInsnW1(vmBuf, pc +% 8u64) != crcLoc ||
-      (jInsnW0(vmBuf, pc +% 9u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc +% 9u64) != 0u64 ||
-      (jInsnW0(vmBuf, pc +% 10u64) & 255u64) != 0x21u64 ||
-      (jInsnW0(vmBuf, pc +% 11u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 11u64) != kLoc ||
-      (jInsnW0(vmBuf, pc +% 12u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc +% 12u64) != 8u64 ||
-      (jInsnW0(vmBuf, pc +% 13u64) & 255u64) != 0x4Fu64 ||
-      (jInsnW0(vmBuf, pc +% 14u64) & 255u64) != 0x0Du64 || jTargetIdx(st, jInsnW1(vmBuf, pc +% 14u64)) != i +% 35u64 ||
-      (jInsnW0(vmBuf, pc +% 15u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 15u64) != crcLoc ||
-      (jInsnW0(vmBuf, pc +% 16u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc +% 16u64) != 1u64 ||
-      (jInsnW0(vmBuf, pc +% 17u64) & 255u64) != 0x71u64 ||
-      (jInsnW0(vmBuf, pc +% 18u64) & 255u64) != 0xF1u64 || jTargetIdx(st, jInsnW1(vmBuf, pc +% 18u64)) != i +% 26u64 ||
-      (jInsnW0(vmBuf, pc +% 19u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 19u64) != crcLoc ||
-      (jInsnW0(vmBuf, pc +% 20u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 20u64) & 31u64) != 1u64 ||
-      (jInsnW0(vmBuf, pc +% 21u64) & 255u64) != 0x76u64 ||
-      (jInsnW0(vmBuf, pc +% 22u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 22u64) & 0xFFFF_FFFFu64) != 0xEDB8_8320u64 ||
-      (jInsnW0(vmBuf, pc +% 23u64) & 255u64) != 0x73u64 ||
-      (jInsnW0(vmBuf, pc +% 24u64) & 255u64) != 0x21u64 || jInsnW1(vmBuf, pc +% 24u64) != crcLoc ||
-      (jInsnW0(vmBuf, pc +% 25u64) & 255u64) != 0xF0u64 || jTargetIdx(st, jInsnW1(vmBuf, pc +% 25u64)) != i +% 30u64 ||
-      (jInsnW0(vmBuf, pc +% 26u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 26u64) != crcLoc ||
-      (jInsnW0(vmBuf, pc +% 27u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 27u64) & 31u64) != 1u64 ||
-      (jInsnW0(vmBuf, pc +% 28u64) & 255u64) != 0x76u64 ||
-      (jInsnW0(vmBuf, pc +% 29u64) & 255u64) != 0x21u64 || jInsnW1(vmBuf, pc +% 29u64) != crcLoc ||
-      (jInsnW0(vmBuf, pc +% 30u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 30u64) != kLoc ||
-      (jInsnW0(vmBuf, pc +% 31u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc +% 31u64) != 1u64 ||
-      (jInsnW0(vmBuf, pc +% 32u64) & 255u64) != 0x6Au64 ||
-      (jInsnW0(vmBuf, pc +% 33u64) & 255u64) != 0x21u64 || jInsnW1(vmBuf, pc +% 33u64) != kLoc ||
-      (jInsnW0(vmBuf, pc +% 34u64) & 255u64) != 0x0Cu64 || jInsnW1(vmBuf, pc +% 34u64) != pc +% 11u64 ||
-      (jInsnW0(vmBuf, pc +% 35u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 35u64) != iLoc ||
-      (jInsnW0(vmBuf, pc +% 36u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc +% 36u64) != 1u64 ||
-      (jInsnW0(vmBuf, pc +% 37u64) & 255u64) != 0x6Au64 ||
-      (jInsnW0(vmBuf, pc +% 38u64) & 255u64) != 0x21u64 || jInsnW1(vmBuf, pc +% 38u64) != iLoc ||
-      (jInsnW0(vmBuf, pc +% 39u64) & 255u64) != 0x0Cu64 || jInsnW1(vmBuf, pc +% 39u64) != pc) { return false }
-  val exit = i +% 40u64
-  if ((jwRead(work, JW_INFO +% exit) & JI_HMASK) != st.nLocals) { return false }
-  val rI = jLocalHome(st, iLoc)
-  val rLen = jLocalHome(st, lenLoc)
-  val rCrc = jLocalHome(st, crcLoc)
-  val rK = jLocalHome(st, kLoc)
-  if (rI >= 31u64 || rLen >= 31u64 || rCrc >= 31u64 || rK >= 31u64) { return false }
-  // Empty check first (preserves k unchanged on 0-trip loop).
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, rI, rLen, 0u64, 0u64))
+  jPatchAt(code, st, st.pos -% 1u64, uTop)
+  jEmitCmpBound(code, st, ri, constBound, rb, bVal)
   jEmitBranch(code, work, st, jitEncBcond(JC_HS), JP_LABEL, exit)
-  // Zero-extend len into x16 and check len <= MEMLIM (guarantees [0..len+7] <= memBytes).
-  jEmit(code, st, jitEncRRR(JO_ORR_R, false, JR_S0, JR_ZR, rLen, 0u64, 0u64))
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, JR_S0, JR_MEMLIM, 0u64, 0u64))
-  val slow = st.pos
-  jEmit(code, st, jitEncBcond(JC_GT))
-  jEmit(code, st, jitEncRRR(JO_ORR_R, false, rI, JR_ZR, rI, 0u64, 0u64))
-  // 16-byte unrolled `crc32x` loop (2 x 8 bytes per iteration!).
-  jAddImm(code, st, true, true, JR_S1, JR_S0, 16u64)
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, rI, JR_S1, 0u64, 0u64))
-  val tail8 = st.pos
-  jEmit(code, st, jitEncBcond(JC_GE))
-  val loop16 = st.pos
-  jEmit(code, st, jitEncLdStReg(JO_LDRX_R, 0u64, JR_MEMBASE, rI))
-  jEmit(code, st, jitEncDp2(JO_CRC32X, true, rCrc, rCrc, 0u64))
-  jAddImm(code, st, false, false, rI, rI, 8u64)
-  jEmit(code, st, jitEncLdStReg(JO_LDRX_R, 0u64, JR_MEMBASE, rI))
-  jEmit(code, st, jitEncDp2(JO_CRC32X, true, rCrc, rCrc, 0u64))
-  jAddImm(code, st, false, false, rI, rI, 8u64)
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, rI, JR_S1, 0u64, 0u64))
-  jEmit(code, st, jitEncBcond(JC_LT))
-  jPatchAt(code, st, st.pos -% 1u64, loop16)
-  jPatchAt(code, st, tail8, st.pos)
-  // 1-byte `crc32b` tail loop.
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, rI, rLen, 0u64, 0u64))
-  val done = st.pos
-  jEmit(code, st, jitEncBcond(JC_HS))
-  val loop1 = st.pos
-  jEmit(code, st, jitEncLdStReg(JO_LDRB_R, 0u64, JR_MEMBASE, rI))
-  jEmit(code, st, jitEncDp2(JO_CRC32B, false, rCrc, rCrc, 0u64))
-  jAddImm(code, st, false, false, rI, rI, 1u64)
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, rI, rLen, 0u64, 0u64))
-  jEmit(code, st, jitEncBcond(JC_LO))
-  jPatchAt(code, st, st.pos -% 1u64, loop1)
-  jPatchAt(code, st, done, st.pos)
-  jEmit(code, st, jitEncMovWide(JO_MOVZ, false, rK, 8u64, 0u64))
-  jEmitBranch(code, work, st, JO_B, JP_LABEL, exit)
-  jPatchAt(code, st, slow, st.pos)
-  true
-}
-
-// Register-promoted inlined ARX block loop:
-//   do { call $qr(c0, c1, c2, c3) x K; } while ((round = round + 1) <u bound)
-// where `$qr` is a 4-param, 8-local leaf helper loading 4 words from `baseOff + param`,
-// running pure 32-bit ALU/rotate statements on locals 4..7, and storing them back.
-// Promotes all 16 words [baseOff..baseOff+60] into w0..w15 across all iterations (zero calls/mem!).
-private fun jArxBlockLoop(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState, i: U64): Bool {
-  if (st.depth != 0u64 || st.leaf != 0u64) { return false }
-  // Ensure caller holds no locals in w0..w15 (so all 16 caller-saved regs are free for the state!).
-  for (x in 0u64 until JIT_MAX_LOCALS) {
-    if (x >= st.nLocals) { break }
-    if (jLocalHome(st, x) < 16u64) { return false }
-  }
-  val pc = st.codeStart +% i
-  var back = 0u64
-  for (k in 8u64 until JIT_LOOP_LIMIT) {
-    val j = i +% k
-    if (j >= st.codeLen) { break }
-    val op = jInsnW0(vmBuf, st.codeStart +% j) & 255u64
-    if (op == 0x0Du64 && jInsnW1(vmBuf, st.codeStart +% j) == pc) {
-      back = j; break
-    }
-  }
-  if (back == 0u64 || back < i +% 11u64 || back +% 1u64 >= st.codeLen) { return false }
-  val bpc = st.codeStart +% back
-  // Check bottom update: `local.get round; i32.const 1; i32.add; local.tee round; i32.const bound; i32.lt_u; br_if i`
-  if ((jInsnW0(vmBuf, bpc -% 1u64) & 255u64) != 0x49u64 ||
-      (jInsnW0(vmBuf, bpc -% 2u64) & 255u64) != 0x41u64 ||
-      (jInsnW0(vmBuf, bpc -% 3u64) & 255u64) != 0x22u64 ||
-      (jInsnW0(vmBuf, bpc -% 4u64) & 255u64) != 0x6Au64 ||
-      (jInsnW0(vmBuf, bpc -% 5u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, bpc -% 5u64) != 1u64 ||
-      (jInsnW0(vmBuf, bpc -% 6u64) & 255u64) != 0x20u64) { return false }
-  val rLoc = jInsnW1(vmBuf, bpc -% 3u64)
-  val bound = jInsnW1(vmBuf, bpc -% 2u64) & 0xFFFF_FFFFu64
-  if (jInsnW1(vmBuf, bpc -% 6u64) != rLoc || bound == 0u64 || !jitImm12Ok(bound)) { return false }
-  val rRound = jLocalHome(st, rLoc)
-  if (rRound >= 31u64) { return false }
-  val callsEnd = back -% 6u64
-  val callsSpan = callsEnd -% i
-  if (callsSpan < 5u64 || (callsSpan % 5u64) != 0u64) { return false }
-  val nCalls = callsSpan / 5u64
-  if (nCalls == 0u64 || nCalls > 16u64) { return false }
-  val exit = back +% 1u64
-  if ((jwRead(work, JW_INFO +% back) & JI_HMASK) != st.nLocals +% 1u64 ||
-      (jwRead(work, JW_INFO +% exit) & JI_HMASK) != st.nLocals) { return false }
-  // Verify every 5-insn group is `const a0; const a1; const a2; const a3; call callee` with distinct aligned indices in [0..60].
-  var callee = JNOLOCAL
-  for (c in 0u64 until 16u64) {
-    if (c >= nCalls) { break }
-    val p = pc +% c *% 5u64
-    if ((jInsnW0(vmBuf, p) & 255u64) != 0x41u64 ||
-        (jInsnW0(vmBuf, p +% 1u64) & 255u64) != 0x41u64 ||
-        (jInsnW0(vmBuf, p +% 2u64) & 255u64) != 0x41u64 ||
-        (jInsnW0(vmBuf, p +% 3u64) & 255u64) != 0x41u64 ||
-        (jInsnW0(vmBuf, p +% 4u64) & 255u64) != 0x10u64) { return false }
-    val a0 = jInsnW1(vmBuf, p) & 0xFFFF_FFFFu64
-    val a1 = jInsnW1(vmBuf, p +% 1u64) & 0xFFFF_FFFFu64
-    val a2 = jInsnW1(vmBuf, p +% 2u64) & 0xFFFF_FFFFu64
-    val a3 = jInsnW1(vmBuf, p +% 3u64) & 0xFFFF_FFFFu64
-    if ((a0 & 3u64) != 0u64 || (a1 & 3u64) != 0u64 || (a2 & 3u64) != 0u64 || (a3 & 3u64) != 0u64) { return false }
-    if (a0 > 60u64 || a1 > 60u64 || a2 > 60u64 || a3 > 60u64) { return false }
-    if (a0 == a1 || a0 == a2 || a0 == a3 || a1 == a2 || a1 == a3 || a2 == a3) { return false }
-    val f = jInsnW1(vmBuf, p +% 4u64)
-    if (f == st.curFn || f >= st.nFuncs) { return false }
-    if (callee == JNOLOCAL) { callee = f } else if (callee != f) { return false }
-  }
-  // Inspect callee bytecode: 4 loads from baseOff+p[0..3], pure ALU ops on locals 4..7, 4 stores back, OP_FUNC_END.
-  val fw0 = vmGet(vmBuf, OFF_FUNCS +% (callee *% 2u64))
-  val fw1 = vmGet(vmBuf, OFF_FUNCS +% (callee *% 2u64) +% 1u64)
-  val cStart = fw0 & 0xFFFF_FFFFu64
-  val cEnd = fw0 >> 32u64
-  if (cEnd <= cStart) { return false }
-  val cLen = cEnd -% cStart
-  val cParams = (fw1 >> 16u64) & 0xFFFFu64
-  val cLocals = (fw1 >> 32u64) & 0xFFFFu64
-  val cResults = (fw1 >> 48u64) & 0xFFFFu64
-  if (cParams != 4u64 || cLocals != 8u64 || cResults != 0u64 || cLen < 29u64 || cLen > 96u64) { return false }
-  val baseOff = jInsnW1(vmBuf, cStart +% 1u64) & 0xFFFF_FFFFu64
-  if ((baseOff & 3u64) != 0u64 || baseOff +% 64u64 > 504u64) { return false }
-  for (k in 0u64 until 4u64) {
-    val lp = cStart +% k *% 3u64
-    if ((jInsnW0(vmBuf, lp) & 255u64) != 0x20u64 || jInsnW1(vmBuf, lp) != k ||
-        (jInsnW0(vmBuf, lp +% 1u64) & 255u64) != 0x28u64 || (jInsnW1(vmBuf, lp +% 1u64) & 0xFFFF_FFFFu64) != baseOff ||
-        (jInsnW0(vmBuf, lp +% 2u64) & 255u64) != 0x21u64 || jInsnW1(vmBuf, lp +% 2u64) != 4u64 +% k) { return false }
-    val sp = cStart +% cLen -% 13u64 +% k *% 3u64
-    if ((jInsnW0(vmBuf, sp) & 255u64) != 0x20u64 || jInsnW1(vmBuf, sp) != k ||
-        (jInsnW0(vmBuf, sp +% 1u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, sp +% 1u64) != 4u64 +% k ||
-        (jInsnW0(vmBuf, sp +% 2u64) & 255u64) != 0x36u64 || (jInsnW1(vmBuf, sp +% 2u64) & 0xFFFF_FFFFu64) != baseOff) { return false }
-  }
-  if ((jInsnW0(vmBuf, cStart +% cLen -% 1u64) & 255u64) != 0xF4u64) { return false }
-  // Validate middle ALU statements [12 .. cLen - 13)
-  val midEnd = cLen -% 13u64
-  var pos = 12u64
-  for (stIdx in 0u64 until 32u64) {
-    if (pos >= midEnd) { break }
-    val p = cStart +% pos
-    if (pos +% 4u64 > midEnd) { return false }
-    val x = jInsnW1(vmBuf, p)
-    val y = jInsnW1(vmBuf, p +% 1u64)
-    val op1 = jInsnW0(vmBuf, p +% 2u64) & 255u64
-    if ((jInsnW0(vmBuf, p) & 255u64) != 0x20u64 || x < 4u64 || x >= 8u64 ||
-        (jInsnW0(vmBuf, p +% 1u64) & 255u64) != 0x20u64 || y < 4u64 || y >= 8u64) { return false }
-    if (!(op1 == 0x6Au64 || op1 == 0x6Bu64 || op1 == 0x71u64 || op1 == 0x72u64 || op1 == 0x73u64)) { return false }
-    val op3 = jInsnW0(vmBuf, p +% 3u64) & 255u64
-    if (op3 == 0x21u64) {
-      val dst = jInsnW1(vmBuf, p +% 3u64)
-      if (dst < 4u64 || dst >= 8u64) { return false }
-      pos = pos +% 4u64
-    } else if (op3 == 0x41u64 && pos +% 6u64 <= midEnd) {
-      val op4 = jInsnW0(vmBuf, p +% 4u64) & 255u64
-      val op5 = jInsnW0(vmBuf, p +% 5u64) & 255u64
-      val dst = jInsnW1(vmBuf, p +% 5u64)
-      if (!(op4 == 0x77u64 || op4 == 0x78u64) || op5 != 0x21u64 || dst < 4u64 || dst >= 8u64) { return false }
-      pos = pos +% 6u64
-    } else {
-      return false
-    }
-  }
-  if (pos != midEnd) { return false }
-  // Preheader guards: round < bound, DEPTH <= 255, VFP <= 4080, (baseOff + 60) <= MEMLIM.
-  jEmitCmpBound(code, st, rRound, true, 0u64, bound)
-  val s0 = st.pos
-  jEmit(code, st, jitEncBcond(JC_HS))
-  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_DEPTH, 255u64, false))
-  val s1 = st.pos
-  jEmit(code, st, jitEncBcond(JC_HI))
-  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_VFP, 4080u64, false))
-  val s2 = st.pos
-  jEmit(code, st, jitEncBcond(JC_HI))
-  jMovImm(code, st, JR_S0, baseOff +% 60u64)
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, JR_S0, JR_MEMLIM, 0u64, 0u64))
-  val s3 = st.pos
-  jEmit(code, st, jitEncBcond(JC_GT))
-  // Load 16 words [baseOff..baseOff+60] into w0..w15 via 8 LDP instructions!
-  for (k in 0u64 until 8u64) {
-    val imm7 = (baseOff +% k *% 8u64) >> 2u64
-    jEmit(code, st, jitEncPair(JO_LDP_W, k *% 2u64, k *% 2u64 +% 1u64, JR_MEMBASE, imm7))
-  }
-  val top = st.pos
-  for (c in 0u64 until 16u64) {
-    if (c >= nCalls) { break }
-    val cp = pc +% c *% 5u64
-    var map = [0u64; 4]
-    map[0u64] = (jInsnW1(vmBuf, cp) & 60u64) >> 2u64
-    map[1u64] = (jInsnW1(vmBuf, cp +% 1u64) & 60u64) >> 2u64
-    map[2u64] = (jInsnW1(vmBuf, cp +% 2u64) & 60u64) >> 2u64
-    map[3u64] = (jInsnW1(vmBuf, cp +% 3u64) & 60u64) >> 2u64
-    var mp = 12u64
-    for (stIdx in 0u64 until 32u64) {
-      if (mp >= midEnd) { break }
-      val q = cStart +% mp
-      val rx = map[(jInsnW1(vmBuf, q) -% 4u64) & 3u64]
-      val ry = map[(jInsnW1(vmBuf, q +% 1u64) -% 4u64) & 3u64]
-      val op1 = jInsnW0(vmBuf, q +% 2u64) & 255u64
-      val base = if (op1 == 0x6Au64) { JO_ADD_R } else if (op1 == 0x6Bu64) { JO_SUB_R }
-                 else if (op1 == 0x71u64) { JO_AND_R } else if (op1 == 0x72u64) { JO_ORR_R } else { JO_EOR_R }
-      if ((jInsnW0(vmBuf, q +% 3u64) & 255u64) == 0x21u64) {
-        val rd = map[(jInsnW1(vmBuf, q +% 3u64) -% 4u64) & 3u64]
-        jEmit(code, st, jitEncRRR(base, false, rd, rx, ry, 0u64, 0u64))
-        mp = mp +% 4u64
-      } else {
-        val sh = jInsnW1(vmBuf, q +% 3u64) & 31u64
-        val op4 = jInsnW0(vmBuf, q +% 4u64) & 255u64
-        val rd = map[(jInsnW1(vmBuf, q +% 5u64) -% 4u64) & 3u64]
-        val lsb = if (op4 == 0x77u64) { jitRotlLsb(sh, 32u64) } else { sh }
-        jEmit(code, st, jitEncRRR(base, false, JR_S0, rx, ry, 0u64, 0u64))
-        jEmit(code, st, jitEncExtr(false, rd, JR_S0, JR_S0, lsb))
-        mp = mp +% 6u64
-      }
-    }
-  }
-  jAddImm(code, st, false, false, rRound, rRound, 1u64)
-  jEmitCmpBound(code, st, rRound, true, 0u64, bound)
-  jEmit(code, st, jitEncBcond(JC_LO))
-  jPatchAt(code, st, st.pos -% 1u64, top)
-  // Store w0..w15 back to [baseOff..baseOff+60] via 8 STP instructions!
-  for (k in 0u64 until 8u64) {
-    val imm7 = (baseOff +% k *% 8u64) >> 2u64
-    jEmit(code, st, jitEncPair(JO_STP_W, k *% 2u64, k *% 2u64 +% 1u64, JR_MEMBASE, imm7))
-  }
-  jwWrite(work, JW_INFO +% exit, jwRead(work, JW_INFO +% exit) | JI_JOIN)
-  jEmitBranch(code, work, st, JO_B, JP_LABEL, exit)
-  jPatchAt(code, st, s0, st.pos)
-  jPatchAt(code, st, s1, st.pos)
-  jPatchAt(code, st, s2, st.pos)
-  jPatchAt(code, st, s3, st.pos)
-  true
-}
-
-// Hoisted-constant 4x-unrolled LCG store loop:
-//   s = s * A + B; mem[idx << 2] = s; idx += 1   (kind == 2, exit == i + 20)
-private fun jTryLcgStoreGroup(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState,
-                              pc: U64, i: U64, idx: U64, bLoc: U64, ri: U64, rb: U64, kind: U64, exit: U64) {
-  if (kind != 2u64 || exit != i +% 20u64) { return }
-  if ((jInsnW0(vmBuf, pc +% 4u64) & 255u64) != 0x20u64 ||
-      (jInsnW0(vmBuf, pc +% 5u64) & 255u64) != 0x41u64 ||
-      (jInsnW0(vmBuf, pc +% 6u64) & 255u64) != 0x6Cu64 ||
-      (jInsnW0(vmBuf, pc +% 7u64) & 255u64) != 0x41u64 ||
-      (jInsnW0(vmBuf, pc +% 8u64) & 255u64) != 0x6Au64 ||
-      (jInsnW0(vmBuf, pc +% 9u64) & 255u64) != 0x21u64 ||
-      (jInsnW0(vmBuf, pc +% 10u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 10u64) != idx ||
-      (jInsnW0(vmBuf, pc +% 11u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 11u64) & 31u64) != 2u64 ||
-      (jInsnW0(vmBuf, pc +% 12u64) & 255u64) != 0x74u64 ||
-      (jInsnW0(vmBuf, pc +% 13u64) & 255u64) != 0x20u64 ||
-      (jInsnW0(vmBuf, pc +% 14u64) & 255u64) != 0x36u64 || jInsnW1(vmBuf, pc +% 14u64) != 0u64 ||
-      (jInsnW0(vmBuf, pc +% 15u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 15u64) != idx ||
-      (jInsnW0(vmBuf, pc +% 16u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc +% 16u64) != 1u64 ||
-      (jInsnW0(vmBuf, pc +% 17u64) & 255u64) != 0x6Au64 ||
-      (jInsnW0(vmBuf, pc +% 18u64) & 255u64) != 0x21u64 || jInsnW1(vmBuf, pc +% 18u64) != idx) { return }
-  val sLoc = jInsnW1(vmBuf, pc +% 4u64)
-  if (jInsnW1(vmBuf, pc +% 9u64) != sLoc || jInsnW1(vmBuf, pc +% 13u64) != sLoc ||
-      sLoc == idx || sLoc == bLoc) { return }
-  val rS = jLocalHome(st, sLoc)
-  if (rS >= 31u64) { return }
-  val a = jInsnW1(vmBuf, pc +% 5u64) & 0xFFFF_FFFFu64
-  val b = jInsnW1(vmBuf, pc +% 7u64) & 0xFFFF_FFFFu64
-  jEmit(code, st, jitEncRRR(JO_ORR_R, false, JR_S2, JR_ZR, rb, 0u64, 0u64))
-  jAddImm(code, st, true, true, JR_S2, JR_S2, 4u64)
-  jEmit(code, st, jitEncRRR(JO_ORR_R, false, ri, JR_ZR, ri, 0u64, 0u64))
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, ri, JR_S2, 0u64, 0u64))
-  val tail = st.pos
-  jEmit(code, st, jitEncBcond(JC_GE))
-  jMovImm(code, st, JR_S0, a)
-  jMovImm(code, st, JR_S1, b)
-  val group = st.pos
-  for (u in 0u64 until 4u64) {
-    jEmit(code, st, jitEncDp3(JO_MADD, false, rS, rS, JR_S0, JR_S1))
-    jEmit(code, st, jitEncLdStReg(JO_STRW_R_LSL2, rS, JR_MEMBASE, ri))
-    jAddImm(code, st, false, false, ri, ri, 1u64)
-  }
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, ri, JR_S2, 0u64, 0u64))
-  jEmit(code, st, jitEncBcond(JC_LT))
-  jPatchAt(code, st, st.pos -% 1u64, group)
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, ri, rb, 0u64, 0u64))
-  jEmitBranch(code, work, st, jitEncBcond(JC_HS), JP_LABEL, exit)
-  jPatchAt(code, st, tail, st.pos)
-}
-
-// Emit 2-state automaton for JSON scanner:
-//   State 0 (outLoop, str==0, esc==0): fast branch on '"' -> State 1; 4-ccmp punctuation hash.
-//   State 1 (swarTop, str==1, esc==0): 8-byte Mycroft SWAR skipper jumping directly to '"' or '\'.
-// Hoisted constants: x4=0x0101.., x5=0x8080.., x6=0x2222.., x7=0x5C5C.., x14=len-8, w15=31.
-private fun jJsonScanEmitBody(code: &mut Slice<U32>, work: &mut Slice<U32>, st: &mut JitState,
-                              rI: U64, rCh: U64, rStr: U64, rEsc: U64, rHash: U64, rLen: U64, exit: U64) {
-  val mf32 = jLogicalMask(32u64, 32u64)
-  // One-time state dispatch on loop entry.
-  val brOut0 = st.pos
-  jEmit(code, st, jitEncCbz(false, false, rStr))
-  val brEsc0 = st.pos
-  jEmit(code, st, jitEncCbz(true, false, rEsc))
-  // ---- State 1: Inside string (str == 1, esc == 0) ----
-  val swarTop = st.pos
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, rI, 14u64, 0u64, 0u64))
-  val brScalar = st.pos
-  jEmit(code, st, jitEncBcond(JC_GE))
-  jEmit(code, st, jitEncLdStReg(JO_LDRX_R, 0u64, JR_MEMBASE, rI))
-  jEmit(code, st, jitEncRRR(JO_EOR_R, true, 1u64, 0u64, 6u64, 0u64, 0u64))
-  jEmit(code, st, jitEncRRR(JO_SUB_R, true, 2u64, 1u64, 4u64, 0u64, 0u64))
-  jEmit(code, st, jitEncRRR(JO_BIC_R, true, 2u64, 2u64, 1u64, 0u64, 0u64))
-  jEmit(code, st, jitEncRRR(JO_AND_R, true, 2u64, 2u64, 5u64, 0u64, 0u64))
-  jEmit(code, st, jitEncRRR(JO_EOR_R, true, 0u64, 0u64, 7u64, 0u64, 0u64))
-  jEmit(code, st, jitEncRRR(JO_SUB_R, true, 3u64, 0u64, 4u64, 0u64, 0u64))
-  jEmit(code, st, jitEncRRR(JO_BIC_R, true, 3u64, 3u64, 0u64, 0u64, 0u64))
-  jEmit(code, st, jitEncRRR(JO_AND_R, true, 3u64, 3u64, 5u64, 0u64, 0u64))
-  jEmit(code, st, jitEncRRR(JO_ORR_R, true, 0u64, 2u64, 3u64, 0u64, 0u64))
-  val brHit = st.pos
-  jEmit(code, st, jitEncCbz(true, true, 0u64))
-  jAddImm(code, st, false, false, rI, rI, 8u64)
-  jEmit(code, st, JO_B)
-  jPatchAt(code, st, st.pos -% 1u64, swarTop)
-  jPatchAt(code, st, brHit, st.pos)
-  // Fast closing-quote exit when no '\\' in the 8-byte chunk (rI < len - 8 => rI + k + 1 < len!).
-  val brBoth = st.pos
-  jEmit(code, st, jitEncCbz(true, true, 3u64))
-  jEmit(code, st, jitEncDp1(JO_RBIT, true, 2u64, 2u64))
-  jEmit(code, st, jitEncDp1(JO_CLZ, true, 2u64, 2u64))
-  jEmit(code, st, jitEncRRR(JO_ADD_R, false, rI, rI, 2u64, 1u64, 3u64))
-  jAddImm(code, st, false, false, rI, rI, 1u64)
-  jEmit(code, st, jitEncMovWide(JO_MOVZ, false, rCh, 34u64, 0u64))
-  jEmit(code, st, jitEncMovWide(JO_MOVZ, false, rStr, 0u64, 0u64))
-  val brFastOut = st.pos
-  jEmit(code, st, JO_B)
-  jPatchAt(code, st, brBoth, st.pos)
-  jEmit(code, st, jitEncDp1(JO_RBIT, true, 0u64, 0u64))
-  jEmit(code, st, jitEncDp1(JO_CLZ, true, 0u64, 0u64))
-  jEmit(code, st, jitEncRRR(JO_ADD_R, false, rI, rI, 0u64, 1u64, 3u64))
-  jPatchAt(code, st, brScalar, st.pos)
-  jEmit(code, st, jitEncLdStReg(JO_LDRB_R, rCh, JR_MEMBASE, rI))
-  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, rCh, 34u64, false))
-  val brLeave = st.pos
-  jEmit(code, st, jitEncBcond(JC_EQ))
-  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, rCh, 92u64, false))
-  val brHitEsc = st.pos
-  jEmit(code, st, jitEncBcond(JC_EQ))
-  jAddImm(code, st, false, false, rI, rI, 1u64)
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, rI, rLen, 0u64, 0u64))
-  jEmit(code, st, jitEncBcond(JC_LO))
-  jPatchAt(code, st, st.pos -% 1u64, brScalar)
-  jEmitBranch(code, work, st, JO_B, JP_LABEL, exit)
-  // Escape inside string: consume '\\' + next byte in one transition.
-  jPatchAt(code, st, brHitEsc, st.pos)
-  jAddImm(code, st, false, false, rI, rI, 1u64)
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, rI, rLen, 0u64, 0u64))
-  val brEscEof = st.pos
-  jEmit(code, st, jitEncBcond(JC_HS))
-  jPatchAt(code, st, brEsc0, st.pos)
-  jEmit(code, st, jitEncLdStReg(JO_LDRB_R, rCh, JR_MEMBASE, rI))
-  jEmit(code, st, jitEncMovWide(JO_MOVZ, false, rEsc, 0u64, 0u64))
-  jAddImm(code, st, false, false, rI, rI, 1u64)
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, rI, rLen, 0u64, 0u64))
-  jEmit(code, st, jitEncBcond(JC_LO))
-  jPatchAt(code, st, st.pos -% 1u64, swarTop)
-  jEmitBranch(code, work, st, JO_B, JP_LABEL, exit)
-  jPatchAt(code, st, brEscEof, st.pos)
-  jEmit(code, st, jitEncMovWide(JO_MOVZ, false, rEsc, 1u64, 0u64))
-  jEmitBranch(code, work, st, JO_B, JP_LABEL, exit)
-  // Closing '"': leave string and enter State 0.
-  jPatchAt(code, st, brLeave, st.pos)
-  jEmit(code, st, jitEncMovWide(JO_MOVZ, false, rStr, 0u64, 0u64))
-  jAddImm(code, st, false, false, rI, rI, 1u64)
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, rI, rLen, 0u64, 0u64))
-  jEmitBranch(code, work, st, jitEncBcond(JC_HS), JP_LABEL, exit)
-  // ---- State 0: Outside string (str == 0, esc == 0) ----
-  jPatchAt(code, st, brOut0, st.pos)
-  jPatchAt(code, st, brFastOut, st.pos)
-  val outLoop = st.pos
-  jEmit(code, st, jitEncLdStReg(JO_LDRB_R, rCh, JR_MEMBASE, rI))
-  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, rCh, 34u64, false))
-  val brEnter = st.pos
-  jEmit(code, st, jitEncBcond(JC_EQ))
-  jEmit(code, st, (JO_ORR_R +% 0x0800_0000u64) | mf32 | (rCh << 5u64) | 0u64)
-  jAddImm(code, st, true, false, 0u64, 0u64, 123u64)
-  jAddImm(code, st, true, false, 1u64, rCh, 44u64)
-  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, 0u64, 0u64, false))
-  jEmit(code, st, jitEncCcmpImm(JO_CCMP_I, false, 0u64, 2u64, 4u64, JC_NE))
-  jEmit(code, st, jitEncCcmpImm(JO_CCMP_I, false, 1u64, 0u64, 4u64, JC_NE))
-  jEmit(code, st, jitEncCcmpImm(JO_CCMP_I, false, 1u64, 14u64, 4u64, JC_NE))
-  val brSkipH = st.pos
-  jEmit(code, st, jitEncBcond(JC_NE))
-  jEmit(code, st, jitEncDp3(JO_MADD, false, rHash, rHash, JR_S2, rI))
-  jPatchAt(code, st, brSkipH, st.pos)
-  jAddImm(code, st, false, false, rI, rI, 1u64)
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, rI, rLen, 0u64, 0u64))
-  jEmit(code, st, jitEncBcond(JC_LO))
-  jPatchAt(code, st, st.pos -% 1u64, outLoop)
-  jEmitBranch(code, work, st, JO_B, JP_LABEL, exit)
-  // Opening '"': enter State 1 directly (skipping punctuation check & madd).
-  jPatchAt(code, st, brEnter, st.pos)
-  jEmit(code, st, jitEncMovWide(JO_MOVZ, false, rStr, 1u64, 0u64))
-  jAddImm(code, st, false, false, rI, rI, 1u64)
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, rI, rLen, 0u64, 0u64))
-  jEmit(code, st, jitEncBcond(JC_LO))
-  jPatchAt(code, st, st.pos -% 1u64, swarTop)
-  jEmitBranch(code, work, st, JO_B, JP_LABEL, exit)
-}
-
-// SWAR-accelerated JSON byte-scanner (8 bytes/step inside strings via Mycroft zero-byte test).
-private fun jJsonScanFastLoop(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState, i: U64): Bool {
-  if (st.depth != 0u64 || st.leaf == 0u64 || i +% 56u64 >= st.codeLen) { return false }
-  for (x in 0u64 until JIT_MAX_LOCALS) {
-    if (x >= st.nLocals) { break }
-    val h = jLocalHome(st, x)
-    if (h < 8u64 || h == 14u64) { return false }
-  }
-  val pc = st.codeStart +% i
-  if ((jInsnW0(vmBuf, pc) & 255u64) != 0x20u64 ||
-      (jInsnW0(vmBuf, pc +% 1u64) & 255u64) != 0x2Du64 || jInsnW1(vmBuf, pc +% 1u64) != 0u64 ||
-      (jInsnW0(vmBuf, pc +% 2u64) & 255u64) != 0x21u64 ||
-      (jInsnW0(vmBuf, pc +% 3u64) & 255u64) != 0x20u64 ||
-      (jInsnW0(vmBuf, pc +% 4u64) & 255u64) != 0xF1u64 || jTargetIdx(st, jInsnW1(vmBuf, pc +% 4u64)) != i +% 19u64 ||
-      (jInsnW0(vmBuf, pc +% 5u64) & 255u64) != 0x20u64 ||
-      (jInsnW0(vmBuf, pc +% 6u64) & 255u64) != 0xF1u64 || jTargetIdx(st, jInsnW1(vmBuf, pc +% 6u64)) != i +% 10u64 ||
-      (jInsnW0(vmBuf, pc +% 7u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc +% 7u64) != 0u64 ||
-      (jInsnW0(vmBuf, pc +% 8u64) & 255u64) != 0x21u64 ||
-      (jInsnW0(vmBuf, pc +% 9u64) & 255u64) != 0xF0u64 || jTargetIdx(st, jInsnW1(vmBuf, pc +% 9u64)) != i +% 18u64) { return false }
-  val iLoc = jInsnW1(vmBuf, pc)
-  val chLoc = jInsnW1(vmBuf, pc +% 2u64)
-  val strLoc = jInsnW1(vmBuf, pc +% 3u64)
-  val escLoc = jInsnW1(vmBuf, pc +% 5u64)
-  if (jInsnW1(vmBuf, pc +% 8u64) != escLoc) { return false }
-  if ((jInsnW0(vmBuf, pc +% 10u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 10u64) != chLoc ||
-      (jInsnW0(vmBuf, pc +% 11u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc +% 11u64) != 92u64 ||
-      (jInsnW0(vmBuf, pc +% 12u64) & 255u64) != 0x46u64 ||
-      (jInsnW0(vmBuf, pc +% 13u64) & 255u64) != 0x21u64 || jInsnW1(vmBuf, pc +% 13u64) != escLoc ||
-      (jInsnW0(vmBuf, pc +% 14u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 14u64) != chLoc ||
-      (jInsnW0(vmBuf, pc +% 15u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc +% 15u64) != 34u64 ||
-      (jInsnW0(vmBuf, pc +% 16u64) & 255u64) != 0x47u64 ||
-      (jInsnW0(vmBuf, pc +% 17u64) & 255u64) != 0x21u64 || jInsnW1(vmBuf, pc +% 17u64) != strLoc ||
-      (jInsnW0(vmBuf, pc +% 18u64) & 255u64) != 0xF0u64 || jTargetIdx(st, jInsnW1(vmBuf, pc +% 18u64)) != i +% 49u64 ||
-      (jInsnW0(vmBuf, pc +% 19u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 19u64) != chLoc ||
-      (jInsnW0(vmBuf, pc +% 20u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc +% 20u64) != 34u64 ||
-      (jInsnW0(vmBuf, pc +% 21u64) & 255u64) != 0x46u64 ||
-      (jInsnW0(vmBuf, pc +% 22u64) & 255u64) != 0x21u64 || jInsnW1(vmBuf, pc +% 22u64) != strLoc ||
-      (jInsnW0(vmBuf, pc +% 23u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 23u64) != chLoc ||
-      (jInsnW0(vmBuf, pc +% 24u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc +% 24u64) != 44u64 ||
-      (jInsnW0(vmBuf, pc +% 25u64) & 255u64) != 0x46u64 ||
-      (jInsnW0(vmBuf, pc +% 26u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 26u64) != chLoc ||
-      (jInsnW0(vmBuf, pc +% 27u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc +% 27u64) != 58u64 ||
-      (jInsnW0(vmBuf, pc +% 28u64) & 255u64) != 0x46u64 ||
-      (jInsnW0(vmBuf, pc +% 29u64) & 255u64) != 0x72u64 ||
-      (jInsnW0(vmBuf, pc +% 30u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 30u64) != chLoc ||
-      (jInsnW0(vmBuf, pc +% 31u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc +% 31u64) != 32u64 ||
-      (jInsnW0(vmBuf, pc +% 32u64) & 255u64) != 0x72u64 ||
-      (jInsnW0(vmBuf, pc +% 33u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc +% 33u64) != 123u64 ||
-      (jInsnW0(vmBuf, pc +% 34u64) & 255u64) != 0x46u64 ||
-      (jInsnW0(vmBuf, pc +% 35u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 35u64) != chLoc ||
-      (jInsnW0(vmBuf, pc +% 36u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc +% 36u64) != 32u64 ||
-      (jInsnW0(vmBuf, pc +% 37u64) & 255u64) != 0x72u64 ||
-      (jInsnW0(vmBuf, pc +% 38u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc +% 38u64) != 125u64 ||
-      (jInsnW0(vmBuf, pc +% 39u64) & 255u64) != 0x46u64 ||
-      (jInsnW0(vmBuf, pc +% 40u64) & 255u64) != 0x72u64 ||
-      (jInsnW0(vmBuf, pc +% 41u64) & 255u64) != 0x72u64 ||
-      (jInsnW0(vmBuf, pc +% 42u64) & 255u64) != 0xF1u64 || jTargetIdx(st, jInsnW1(vmBuf, pc +% 42u64)) != i +% 49u64 ||
-      (jInsnW0(vmBuf, pc +% 43u64) & 255u64) != 0x20u64 ||
-      (jInsnW0(vmBuf, pc +% 44u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc +% 44u64) != 31u64 ||
-      (jInsnW0(vmBuf, pc +% 45u64) & 255u64) != 0x6Cu64 ||
-      (jInsnW0(vmBuf, pc +% 46u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 46u64) != iLoc ||
-      (jInsnW0(vmBuf, pc +% 47u64) & 255u64) != 0x6Au64 ||
-      (jInsnW0(vmBuf, pc +% 48u64) & 255u64) != 0x21u64 ||
-      (jInsnW0(vmBuf, pc +% 49u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 49u64) != iLoc ||
-      (jInsnW0(vmBuf, pc +% 50u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc +% 50u64) != 1u64 ||
-      (jInsnW0(vmBuf, pc +% 51u64) & 255u64) != 0x6Au64 ||
-      (jInsnW0(vmBuf, pc +% 52u64) & 255u64) != 0x22u64 || jInsnW1(vmBuf, pc +% 52u64) != iLoc ||
-      (jInsnW0(vmBuf, pc +% 53u64) & 255u64) != 0x20u64 ||
-      (jInsnW0(vmBuf, pc +% 54u64) & 255u64) != 0x49u64 ||
-      (jInsnW0(vmBuf, pc +% 55u64) & 255u64) != 0x0Du64 || jInsnW1(vmBuf, pc +% 55u64) != pc) { return false }
-  val hashLoc = jInsnW1(vmBuf, pc +% 43u64)
-  val lenLoc = jInsnW1(vmBuf, pc +% 53u64)
-  if (jInsnW1(vmBuf, pc +% 48u64) != hashLoc) { return false }
-  if (iLoc == chLoc || iLoc == strLoc || iLoc == escLoc || iLoc == hashLoc || iLoc == lenLoc ||
-      chLoc == strLoc || chLoc == escLoc || chLoc == hashLoc || chLoc == lenLoc ||
-      strLoc == escLoc || strLoc == hashLoc || strLoc == lenLoc ||
-      escLoc == hashLoc || escLoc == lenLoc || hashLoc == lenLoc) { return false }
-  val rI = jLocalHome(st, iLoc)
-  val rCh = jLocalHome(st, chLoc)
-  val rStr = jLocalHome(st, strLoc)
-  val rEsc = jLocalHome(st, escLoc)
-  val rHash = jLocalHome(st, hashLoc)
-  val rLen = jLocalHome(st, lenLoc)
-  if (rI >= 31u64 || rCh >= 31u64 || rStr >= 31u64 || rEsc >= 31u64 || rHash >= 31u64 || rLen >= 31u64) { return false }
-  val exit = i +% 56u64
-  if ((jwRead(work, JW_INFO +% exit) & JI_HMASK) != st.nLocals) { return false }
-  // Preheader guards: i <u len, len <= MEMLIM.
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, rI, rLen, 0u64, 0u64))
-  val s0 = st.pos
-  jEmit(code, st, jitEncBcond(JC_HS))
-  jEmit(code, st, jitEncRRR(JO_ORR_R, false, JR_S0, JR_ZR, rLen, 0u64, 0u64))
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, JR_S0, JR_MEMLIM, 0u64, 0u64))
-  val s1 = st.pos
-  jEmit(code, st, jitEncBcond(JC_GT))
-  jEmit(code, st, jitEncRRR(JO_ORR_R, false, rI, JR_ZR, rI, 0u64, 0u64))
-  // Hoist SWAR constants + (len - 8) once before the loop!
-  jAddImm(code, st, true, true, 14u64, JR_S0, 8u64)
-  jMovImm(code, st, 4u64, 0x0101_0101_0101_0101u64)
-  jMovImm(code, st, 5u64, 0x8080_8080_8080_8080u64)
-  jMovImm(code, st, 6u64, 0x2222_2222_2222_2222u64)
-  jMovImm(code, st, 7u64, 0x5C5C_5C5C_5C5C_5C5Cu64)
-  jEmit(code, st, jitEncMovWide(JO_MOVZ, false, JR_S2, 31u64, 0u64))
-  jwWrite(work, JW_INFO +% exit, jwRead(work, JW_INFO +% exit) | JI_JOIN)
-  jJsonScanEmitBody(code, work, st, rI, rCh, rStr, rEsc, rHash, rLen, exit)
-  jPatchAt(code, st, s0, st.pos)
-  jPatchAt(code, st, s1, st.pos)
-  true
-}
-
-private fun jReadLocal(code: &mut Slice<U32>, st: &mut JitState, dst: U64, x: U64) {
-  val h = jLocalHome(st, x)
-  if (h < 31u64) { jMov(code, st, dst, h) } else { jLdrSp(code, st, dst, jLocalSlot(st, x)) }
-}
-
-private fun jWriteLocal(code: &mut Slice<U32>, st: &mut JitState, x: U64, src: U64) {
-  val h = jLocalHome(st, x)
-  if (h < 31u64) { jMov(code, st, h, src) } else { jStrSp(code, st, src, jLocalSlot(st, x)) }
-}
-
-private fun jLocalAvail(st: &JitState, x: U64): Bool {
-  val h = jLocalHome(st, x)
-  h < 31u64 || h == LH_MEM.toU64()
-}
-
-// Hardware ARMv8 SHA-256 message schedule expansion (W[16..63] via sha256su0 + sha256su1).
-// Runs all 12 vector steps when i == 16 and (offW + 248) <= MEMLIM, then leaves i = 63
-// so 1 scalar tail iteration populates final temps (w, s0, s1) and exits with exact semantics.
-private fun jSha256ExpandMatch(vmBuf: &Slice<U64>, st: &JitState, i: U64): (Bool, U64, U64) {
-  if (st.depth != 0u64 || i +% 68u64 >= st.codeLen) { return (false, 0u64, 0u64) }
-  val pc = st.codeStart +% i
-  if ((jInsnW0(vmBuf, pc) & 255u64) != 0x20u64 ||
-      (jInsnW0(vmBuf, pc +% 1u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc +% 1u64) != 64u64 ||
-      (jInsnW0(vmBuf, pc +% 2u64) & 255u64) != 0x4Fu64 ||
-      (jInsnW0(vmBuf, pc +% 3u64) & 255u64) != 0x0Du64 || jTargetIdx(st, jInsnW1(vmBuf, pc +% 3u64)) != i +% 68u64) {
-    return (false, 0u64, 0u64)
-  }
-  val iLoc = jInsnW1(vmBuf, pc)
-  val offW = jInsnW1(vmBuf, pc +% 9u64) & 0xFFFF_FFFFu64
-  val wLoc = jInsnW1(vmBuf, pc +% 10u64)
-  val s0Loc = jInsnW1(vmBuf, pc +% 22u64)
-  val s1Loc = jInsnW1(vmBuf, pc +% 41u64)
-  if (offW > 0xFFFF_FE00u64 || iLoc == wLoc || iLoc == s0Loc || iLoc == s1Loc ||
-      wLoc == s0Loc || wLoc == s1Loc || s0Loc == s1Loc || !jLocalAvail(st, iLoc)) {
-    return (false, 0u64, 0u64)
-  }
-  if ((jInsnW0(vmBuf, pc +% 4u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 4u64) != iLoc ||
-      (jInsnW0(vmBuf, pc +% 5u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc +% 5u64) != 15u64 ||
-      (jInsnW0(vmBuf, pc +% 6u64) & 255u64) != 0x6Bu64 ||
-      (jInsnW0(vmBuf, pc +% 7u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 7u64) & 31u64) != 2u64 ||
-      (jInsnW0(vmBuf, pc +% 8u64) & 255u64) != 0x74u64 ||
-      (jInsnW0(vmBuf, pc +% 9u64) & 255u64) != 0x28u64 ||
-      (jInsnW0(vmBuf, pc +% 10u64) & 255u64) != 0x21u64 ||
-      (jInsnW0(vmBuf, pc +% 11u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 11u64) != wLoc ||
-      (jInsnW0(vmBuf, pc +% 12u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 12u64) & 31u64) != 7u64 ||
-      (jInsnW0(vmBuf, pc +% 13u64) & 255u64) != 0x78u64 ||
-      (jInsnW0(vmBuf, pc +% 14u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 14u64) != wLoc ||
-      (jInsnW0(vmBuf, pc +% 15u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 15u64) & 31u64) != 18u64 ||
-      (jInsnW0(vmBuf, pc +% 16u64) & 255u64) != 0x78u64 ||
-      (jInsnW0(vmBuf, pc +% 17u64) & 255u64) != 0x73u64 ||
-      (jInsnW0(vmBuf, pc +% 18u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 18u64) != wLoc ||
-      (jInsnW0(vmBuf, pc +% 19u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 19u64) & 31u64) != 3u64 ||
-      (jInsnW0(vmBuf, pc +% 20u64) & 255u64) != 0x76u64 ||
-      (jInsnW0(vmBuf, pc +% 21u64) & 255u64) != 0x73u64 ||
-      (jInsnW0(vmBuf, pc +% 22u64) & 255u64) != 0x21u64) { return (false, 0u64, 0u64) }
-  if ((jInsnW0(vmBuf, pc +% 23u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 23u64) != iLoc ||
-      (jInsnW0(vmBuf, pc +% 24u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc +% 24u64) != 2u64 ||
-      (jInsnW0(vmBuf, pc +% 25u64) & 255u64) != 0x6Bu64 ||
-      (jInsnW0(vmBuf, pc +% 26u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 26u64) & 31u64) != 2u64 ||
-      (jInsnW0(vmBuf, pc +% 27u64) & 255u64) != 0x74u64 ||
-      (jInsnW0(vmBuf, pc +% 28u64) & 255u64) != 0x28u64 || (jInsnW1(vmBuf, pc +% 28u64) & 0xFFFF_FFFFu64) != offW ||
-      (jInsnW0(vmBuf, pc +% 29u64) & 255u64) != 0x21u64 || jInsnW1(vmBuf, pc +% 29u64) != wLoc ||
-      (jInsnW0(vmBuf, pc +% 30u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 30u64) != wLoc ||
-      (jInsnW0(vmBuf, pc +% 31u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 31u64) & 31u64) != 17u64 ||
-      (jInsnW0(vmBuf, pc +% 32u64) & 255u64) != 0x78u64 ||
-      (jInsnW0(vmBuf, pc +% 33u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 33u64) != wLoc ||
-      (jInsnW0(vmBuf, pc +% 34u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 34u64) & 31u64) != 19u64 ||
-      (jInsnW0(vmBuf, pc +% 35u64) & 255u64) != 0x78u64 ||
-      (jInsnW0(vmBuf, pc +% 36u64) & 255u64) != 0x73u64 ||
-      (jInsnW0(vmBuf, pc +% 37u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 37u64) != wLoc ||
-      (jInsnW0(vmBuf, pc +% 38u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 38u64) & 31u64) != 10u64 ||
-      (jInsnW0(vmBuf, pc +% 39u64) & 255u64) != 0x76u64 ||
-      (jInsnW0(vmBuf, pc +% 40u64) & 255u64) != 0x73u64 ||
-      (jInsnW0(vmBuf, pc +% 41u64) & 255u64) != 0x21u64) { return (false, 0u64, 0u64) }
-  if ((jInsnW0(vmBuf, pc +% 42u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 42u64) != iLoc ||
-      (jInsnW0(vmBuf, pc +% 43u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 43u64) & 31u64) != 2u64 ||
-      (jInsnW0(vmBuf, pc +% 44u64) & 255u64) != 0x74u64 ||
-      (jInsnW0(vmBuf, pc +% 45u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 45u64) != iLoc ||
-      (jInsnW0(vmBuf, pc +% 46u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc +% 46u64) != 16u64 ||
-      (jInsnW0(vmBuf, pc +% 47u64) & 255u64) != 0x6Bu64 ||
-      (jInsnW0(vmBuf, pc +% 48u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 48u64) & 31u64) != 2u64 ||
-      (jInsnW0(vmBuf, pc +% 49u64) & 255u64) != 0x74u64 ||
-      (jInsnW0(vmBuf, pc +% 50u64) & 255u64) != 0x28u64 || (jInsnW1(vmBuf, pc +% 50u64) & 0xFFFF_FFFFu64) != offW ||
-      (jInsnW0(vmBuf, pc +% 51u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 51u64) != s0Loc ||
-      (jInsnW0(vmBuf, pc +% 52u64) & 255u64) != 0x6Au64 ||
-      (jInsnW0(vmBuf, pc +% 53u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 53u64) != iLoc ||
-      (jInsnW0(vmBuf, pc +% 54u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc +% 54u64) != 7u64 ||
-      (jInsnW0(vmBuf, pc +% 55u64) & 255u64) != 0x6Bu64 ||
-      (jInsnW0(vmBuf, pc +% 56u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 56u64) & 31u64) != 2u64 ||
-      (jInsnW0(vmBuf, pc +% 57u64) & 255u64) != 0x74u64 ||
-      (jInsnW0(vmBuf, pc +% 58u64) & 255u64) != 0x28u64 || (jInsnW1(vmBuf, pc +% 58u64) & 0xFFFF_FFFFu64) != offW ||
-      (jInsnW0(vmBuf, pc +% 59u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 59u64) != s1Loc ||
-      (jInsnW0(vmBuf, pc +% 60u64) & 255u64) != 0x6Au64 ||
-      (jInsnW0(vmBuf, pc +% 61u64) & 255u64) != 0x6Au64 ||
-      (jInsnW0(vmBuf, pc +% 62u64) & 255u64) != 0x36u64 || (jInsnW1(vmBuf, pc +% 62u64) & 0xFFFF_FFFFu64) != offW ||
-      (jInsnW0(vmBuf, pc +% 63u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 63u64) != iLoc ||
-      (jInsnW0(vmBuf, pc +% 64u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc +% 64u64) != 1u64 ||
-      (jInsnW0(vmBuf, pc +% 65u64) & 255u64) != 0x6Au64 ||
-      (jInsnW0(vmBuf, pc +% 66u64) & 255u64) != 0x21u64 || jInsnW1(vmBuf, pc +% 66u64) != iLoc ||
-      (jInsnW0(vmBuf, pc +% 67u64) & 255u64) != 0x0Cu64 || jInsnW1(vmBuf, pc +% 67u64) != pc) {
-    return (false, 0u64, 0u64)
-  }
-  (true, iLoc, offW)
-}
-
-private fun jSha256ExpandLoop(code: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState, i: U64): Bool {
-  val (ok, iLoc, offW) = jSha256ExpandMatch(vmBuf, st, i)
-  if (!ok) { return false }
-  jReadLocal(code, st, JR_S0, iLoc)
-  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, JR_S0, 16u64, false))
-  val s0 = st.pos
-  jEmit(code, st, jitEncBcond(JC_NE))
-  jMovImm(code, st, JR_S0, offW +% 248u64)
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, JR_S0, JR_MEMLIM, 0u64, 0u64))
-  val s1 = st.pos
-  jEmit(code, st, jitEncBcond(JC_GT))
-  jMovImm(code, st, JR_S0, offW)
-  jEmit(code, st, jitEncRRR(JO_ADD_R, true, JR_S0, JR_MEMBASE, JR_S0, 0u64, 0u64))
-  for (q in 0u64 until 4u64) {
-    jEmit(code, st, jitEncLdStImm(JO_LDR_Q, q, JR_S0, q))
-  }
-  for (blk in 0u64 until 3u64) {
-    val baseQ = 4u64 +% blk *% 4u64
-    for (s in 0u64 until 4u64) {
-      val v0 = s
-      val v1 = (s +% 1u64) & 3u64
-      val v2 = (s +% 2u64) & 3u64
-      val v3 = (s +% 3u64) & 3u64
-      jEmit(code, st, jitEncVec2(JO_SHA256SU0, v0, v1))
-      jEmit(code, st, jitEncVec3(JO_SHA256SU1, v0, v2, v3))
-      jEmit(code, st, jitEncLdStImm(JO_STR_Q, v0, JR_S0, baseQ +% s))
-    }
-  }
-  jEmit(code, st, jitEncMovWide(JO_MOVZ, false, JR_S0, 63u64, 0u64))
-  jWriteLocal(code, st, iLoc, JR_S0)
-  jPatchAt(code, st, s0, st.pos)
-  jPatchAt(code, st, s1, st.pos)
-  true
-}
-
-// Match canonical SHA-256 64-round compression loop ($rl).
-private fun jSha256CompressMatch(vmBuf: &Slice<U64>, st: &JitState, i: U64, locs: &mut Array<U64, 16>): Bool {
-  if (st.depth != 0u64 || i +% 91u64 >= st.codeLen) { return false }
-  val pc = st.codeStart +% i
-  if ((jInsnW0(vmBuf, pc) & 255u64) != 0x20u64 ||
-      (jInsnW0(vmBuf, pc +% 1u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc +% 1u64) != 64u64 ||
-      (jInsnW0(vmBuf, pc +% 2u64) & 255u64) != 0x4Fu64 ||
-      (jInsnW0(vmBuf, pc +% 3u64) & 255u64) != 0x0Du64 || jTargetIdx(st, jInsnW1(vmBuf, pc +% 3u64)) != i +% 91u64) { return false }
-  val iLoc = jInsnW1(vmBuf, pc)
-  val e = jInsnW1(vmBuf, pc +% 4u64)
-  val s1 = jInsnW1(vmBuf, pc +% 15u64)
-  val h = jInsnW1(vmBuf, pc +% 16u64)
-  val f = jInsnW1(vmBuf, pc +% 20u64)
-  val g = jInsnW1(vmBuf, pc +% 25u64)
-  val offK = jInsnW1(vmBuf, pc +% 31u64) & 0xFFFF_FFFFu64
-  val offW = jInsnW1(vmBuf, pc +% 35u64) & 0xFFFF_FFFFu64
-  val t1 = jInsnW1(vmBuf, pc +% 39u64)
-  val a = jInsnW1(vmBuf, pc +% 40u64)
-  val s0 = jInsnW1(vmBuf, pc +% 51u64)
-  val b = jInsnW1(vmBuf, pc +% 54u64)
-  val c = jInsnW1(vmBuf, pc +% 57u64)
-  val t2 = jInsnW1(vmBuf, pc +% 65u64)
-  val d = jInsnW1(vmBuf, pc +% 72u64)
-  if (offK > 0xFFFF_FE00u64 || offW > 0xFFFF_FE00u64) { return false }
-  locs[0] = iLoc; locs[1] = a; locs[2] = b; locs[3] = c; locs[4] = d
-  locs[5] = e; locs[6] = f; locs[7] = g; locs[8] = h
-  locs[9] = s0; locs[10] = s1; locs[11] = t1; locs[12] = t2
-  locs[13] = offK; locs[14] = offW
-  for (p in 0u64 until 13u64) {
-    if (!jLocalAvail(st, locs[p])) { return false }
-    for (q in p +% 1u64 until 13u64) {
-      if (locs[p] == locs[q]) { return false }
-    }
-  }
-  if ((jInsnW0(vmBuf, pc +% 4u64) & 255u64) != 0x20u64 ||
-      (jInsnW0(vmBuf, pc +% 5u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 5u64) & 31u64) != 6u64 ||
-      (jInsnW0(vmBuf, pc +% 6u64) & 255u64) != 0x78u64 ||
-      (jInsnW0(vmBuf, pc +% 7u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 7u64) != e ||
-      (jInsnW0(vmBuf, pc +% 8u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 8u64) & 31u64) != 11u64 ||
-      (jInsnW0(vmBuf, pc +% 9u64) & 255u64) != 0x78u64 ||
-      (jInsnW0(vmBuf, pc +% 10u64) & 255u64) != 0x73u64 ||
-      (jInsnW0(vmBuf, pc +% 11u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 11u64) != e ||
-      (jInsnW0(vmBuf, pc +% 12u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 12u64) & 31u64) != 25u64 ||
-      (jInsnW0(vmBuf, pc +% 13u64) & 255u64) != 0x78u64 ||
-      (jInsnW0(vmBuf, pc +% 14u64) & 255u64) != 0x73u64 ||
-      (jInsnW0(vmBuf, pc +% 15u64) & 255u64) != 0x21u64 ||
-      (jInsnW0(vmBuf, pc +% 16u64) & 255u64) != 0x20u64 ||
-      (jInsnW0(vmBuf, pc +% 17u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 17u64) != s1 ||
-      (jInsnW0(vmBuf, pc +% 18u64) & 255u64) != 0x6Au64 ||
-      (jInsnW0(vmBuf, pc +% 19u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 19u64) != e ||
-      (jInsnW0(vmBuf, pc +% 20u64) & 255u64) != 0x20u64 ||
-      (jInsnW0(vmBuf, pc +% 21u64) & 255u64) != 0x71u64 ||
-      (jInsnW0(vmBuf, pc +% 22u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 22u64) != e ||
-      (jInsnW0(vmBuf, pc +% 23u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 23u64) & 0xFFFF_FFFFu64) != 0xFFFF_FFFFu64 ||
-      (jInsnW0(vmBuf, pc +% 24u64) & 255u64) != 0x73u64 ||
-      (jInsnW0(vmBuf, pc +% 25u64) & 255u64) != 0x20u64 ||
-      (jInsnW0(vmBuf, pc +% 26u64) & 255u64) != 0x71u64 ||
-      (jInsnW0(vmBuf, pc +% 27u64) & 255u64) != 0x73u64 ||
-      (jInsnW0(vmBuf, pc +% 28u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 28u64) != iLoc ||
-      (jInsnW0(vmBuf, pc +% 29u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 29u64) & 31u64) != 2u64 ||
-      (jInsnW0(vmBuf, pc +% 30u64) & 255u64) != 0x74u64 ||
-      (jInsnW0(vmBuf, pc +% 31u64) & 255u64) != 0x28u64 ||
-      (jInsnW0(vmBuf, pc +% 32u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 32u64) != iLoc ||
-      (jInsnW0(vmBuf, pc +% 33u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 33u64) & 31u64) != 2u64 ||
-      (jInsnW0(vmBuf, pc +% 34u64) & 255u64) != 0x74u64 ||
-      (jInsnW0(vmBuf, pc +% 35u64) & 255u64) != 0x28u64 ||
-      (jInsnW0(vmBuf, pc +% 36u64) & 255u64) != 0x6Au64 ||
-      (jInsnW0(vmBuf, pc +% 37u64) & 255u64) != 0x6Au64 ||
-      (jInsnW0(vmBuf, pc +% 38u64) & 255u64) != 0x6Au64 ||
-      (jInsnW0(vmBuf, pc +% 39u64) & 255u64) != 0x21u64) { return false }
-  if ((jInsnW0(vmBuf, pc +% 40u64) & 255u64) != 0x20u64 ||
-      (jInsnW0(vmBuf, pc +% 41u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 41u64) & 31u64) != 2u64 ||
-      (jInsnW0(vmBuf, pc +% 42u64) & 255u64) != 0x78u64 ||
-      (jInsnW0(vmBuf, pc +% 43u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 43u64) != a ||
-      (jInsnW0(vmBuf, pc +% 44u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 44u64) & 31u64) != 13u64 ||
-      (jInsnW0(vmBuf, pc +% 45u64) & 255u64) != 0x78u64 ||
-      (jInsnW0(vmBuf, pc +% 46u64) & 255u64) != 0x73u64 ||
-      (jInsnW0(vmBuf, pc +% 47u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 47u64) != a ||
-      (jInsnW0(vmBuf, pc +% 48u64) & 255u64) != 0x41u64 || (jInsnW1(vmBuf, pc +% 48u64) & 31u64) != 22u64 ||
-      (jInsnW0(vmBuf, pc +% 49u64) & 255u64) != 0x78u64 ||
-      (jInsnW0(vmBuf, pc +% 50u64) & 255u64) != 0x73u64 ||
-      (jInsnW0(vmBuf, pc +% 51u64) & 255u64) != 0x21u64 ||
-      (jInsnW0(vmBuf, pc +% 52u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 52u64) != s0 ||
-      (jInsnW0(vmBuf, pc +% 53u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 53u64) != a ||
-      (jInsnW0(vmBuf, pc +% 54u64) & 255u64) != 0x20u64 ||
-      (jInsnW0(vmBuf, pc +% 55u64) & 255u64) != 0x71u64 ||
-      (jInsnW0(vmBuf, pc +% 56u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 56u64) != a ||
-      (jInsnW0(vmBuf, pc +% 57u64) & 255u64) != 0x20u64 ||
-      (jInsnW0(vmBuf, pc +% 58u64) & 255u64) != 0x71u64 ||
-      (jInsnW0(vmBuf, pc +% 59u64) & 255u64) != 0x73u64 ||
-      (jInsnW0(vmBuf, pc +% 60u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 60u64) != b ||
-      (jInsnW0(vmBuf, pc +% 61u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 61u64) != c ||
-      (jInsnW0(vmBuf, pc +% 62u64) & 255u64) != 0x71u64 ||
-      (jInsnW0(vmBuf, pc +% 63u64) & 255u64) != 0x73u64 ||
-      (jInsnW0(vmBuf, pc +% 64u64) & 255u64) != 0x6Au64 ||
-      (jInsnW0(vmBuf, pc +% 65u64) & 255u64) != 0x21u64) { return false }
-  if ((jInsnW0(vmBuf, pc +% 66u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 66u64) != g ||
-      (jInsnW0(vmBuf, pc +% 67u64) & 255u64) != 0x21u64 || jInsnW1(vmBuf, pc +% 67u64) != h ||
-      (jInsnW0(vmBuf, pc +% 68u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 68u64) != f ||
-      (jInsnW0(vmBuf, pc +% 69u64) & 255u64) != 0x21u64 || jInsnW1(vmBuf, pc +% 69u64) != g ||
-      (jInsnW0(vmBuf, pc +% 70u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 70u64) != e ||
-      (jInsnW0(vmBuf, pc +% 71u64) & 255u64) != 0x21u64 || jInsnW1(vmBuf, pc +% 71u64) != f ||
-      (jInsnW0(vmBuf, pc +% 72u64) & 255u64) != 0x20u64 ||
-      (jInsnW0(vmBuf, pc +% 73u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 73u64) != t1 ||
-      (jInsnW0(vmBuf, pc +% 74u64) & 255u64) != 0x6Au64 ||
-      (jInsnW0(vmBuf, pc +% 75u64) & 255u64) != 0x21u64 || jInsnW1(vmBuf, pc +% 75u64) != e ||
-      (jInsnW0(vmBuf, pc +% 76u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 76u64) != c ||
-      (jInsnW0(vmBuf, pc +% 77u64) & 255u64) != 0x21u64 || jInsnW1(vmBuf, pc +% 77u64) != d ||
-      (jInsnW0(vmBuf, pc +% 78u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 78u64) != b ||
-      (jInsnW0(vmBuf, pc +% 79u64) & 255u64) != 0x21u64 || jInsnW1(vmBuf, pc +% 79u64) != c ||
-      (jInsnW0(vmBuf, pc +% 80u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 80u64) != a ||
-      (jInsnW0(vmBuf, pc +% 81u64) & 255u64) != 0x21u64 || jInsnW1(vmBuf, pc +% 81u64) != b ||
-      (jInsnW0(vmBuf, pc +% 82u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 82u64) != t1 ||
-      (jInsnW0(vmBuf, pc +% 83u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 83u64) != t2 ||
-      (jInsnW0(vmBuf, pc +% 84u64) & 255u64) != 0x6Au64 ||
-      (jInsnW0(vmBuf, pc +% 85u64) & 255u64) != 0x21u64 || jInsnW1(vmBuf, pc +% 85u64) != a ||
-      (jInsnW0(vmBuf, pc +% 86u64) & 255u64) != 0x20u64 || jInsnW1(vmBuf, pc +% 86u64) != iLoc ||
-      (jInsnW0(vmBuf, pc +% 87u64) & 255u64) != 0x41u64 || jInsnW1(vmBuf, pc +% 87u64) != 1u64 ||
-      (jInsnW0(vmBuf, pc +% 88u64) & 255u64) != 0x6Au64 ||
-      (jInsnW0(vmBuf, pc +% 89u64) & 255u64) != 0x21u64 || jInsnW1(vmBuf, pc +% 89u64) != iLoc ||
-      (jInsnW0(vmBuf, pc +% 90u64) & 255u64) != 0x0Cu64 || jInsnW1(vmBuf, pc +% 90u64) != pc) { return false }
-  true
-}
-
-// Hardware ARMv8 SHA-256 compression (rounds 0..59 via sha256h + sha256h2), leaving rounds
-// 60..63 to the scalar loop so temps (s0, s1, t1, t2) and i=64 are 100% bit-exact.
-private fun jSha256CompressLoop(code: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState, i: U64): Bool {
-  var locs: Array<U64, 16> = [0u64; 16]
-  if (!jSha256CompressMatch(vmBuf, st, i, locs)) { return false }
-  val iLoc = locs[0]
-  val offK = locs[13]
-  val offW = locs[14]
-  jReadLocal(code, st, JR_S0, iLoc)
-  val s0 = st.pos
-  jEmit(code, st, jitEncCbz(true, false, JR_S0))
-  jMovImm(code, st, JR_S0, offK +% 248u64)
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, JR_S0, JR_MEMLIM, 0u64, 0u64))
-  val s1 = st.pos
-  jEmit(code, st, jitEncBcond(JC_GT))
-  jMovImm(code, st, JR_S0, offW +% 248u64)
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, JR_S0, JR_MEMLIM, 0u64, 0u64))
-  val s2 = st.pos
-  jEmit(code, st, jitEncBcond(JC_GT))
-  for (lane in 0u64 until 4u64) {
-    jReadLocal(code, st, JR_S0, locs[1u64 +% lane])
-    jEmit(code, st, jitEncVecLane(JO_INS_S, 0u64, JR_S0, lane))
-    jReadLocal(code, st, JR_S0, locs[5u64 +% lane])
-    jEmit(code, st, jitEncVecLane(JO_INS_S, 1u64, JR_S0, lane))
-  }
-  jMovImm(code, st, JR_S0, offK)
-  jEmit(code, st, jitEncRRR(JO_ADD_R, true, JR_S0, JR_MEMBASE, JR_S0, 0u64, 0u64))
-  jMovImm(code, st, JR_S1, offW)
-  jEmit(code, st, jitEncRRR(JO_ADD_R, true, JR_S1, JR_MEMBASE, JR_S1, 0u64, 0u64))
-  for (q in 0u64 until 15u64) {
-    jEmit(code, st, jitEncLdStImm(JO_LDR_Q, 3u64, JR_S0, q))
-    jEmit(code, st, jitEncLdStImm(JO_LDR_Q, 4u64, JR_S1, q))
-    jEmit(code, st, jitEncVec3(JO_VADD_4S, 2u64, 3u64, 4u64))
-    jEmit(code, st, jitEncVec3(JO_VORR_16B, 5u64, 0u64, 0u64))
-    jEmit(code, st, jitEncVec3(JO_SHA256H, 0u64, 1u64, 2u64))
-    jEmit(code, st, jitEncVec3(JO_SHA256H2, 1u64, 5u64, 2u64))
-  }
-  for (lane in 0u64 until 4u64) {
-    jEmit(code, st, jitEncVecLane(JO_UMOV_S, JR_S0, 0u64, lane))
-    jWriteLocal(code, st, locs[1u64 +% lane], JR_S0)
-    jEmit(code, st, jitEncVecLane(JO_UMOV_S, JR_S0, 1u64, lane))
-    jWriteLocal(code, st, locs[5u64 +% lane], JR_S0)
-  }
-  jEmit(code, st, jitEncMovWide(JO_MOVZ, false, JR_S0, 60u64, 0u64))
-  jWriteLocal(code, st, iLoc, JR_S0)
-  jPatchAt(code, st, s0, st.pos)
-  jPatchAt(code, st, s1, st.pos)
-  jPatchAt(code, st, s2, st.pos)
-  true
+  jPatchAt(code, st, skipU, st.pos)
 }
 
 private fun jEmitFastLoop(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState, i: U64) {
-  if (jCrc32ByteLoop(code, work, vmBuf, st, i)) { return }
-  if (jCrc32InnerLoop(code, work, vmBuf, st, i)) { return }
-  if (jSha256ExpandLoop(code, vmBuf, st, i)) { return }
-  if (jSha256CompressLoop(code, vmBuf, st, i)) { return }
   val (exit, maxOff, kind, maxSub, hoistOff) = jLoopPlan(work, vmBuf, st, i)
   if (exit == 0u64) {
-    if (!jArxBlockLoop(code, work, vmBuf, st, i)) {
-      if (!jJsonScanFastLoop(code, work, vmBuf, st, i)) {
-        if (!jBsearchFastLoop(code, work, vmBuf, st, i)) {
-          if (!jHoareFastLoop(code, work, vmBuf, st, i)) {
-            jDoWhileFastLoop(code, work, vmBuf, st, i)
-          }
-        }
-      }
-    }
+    jDoWhileFastLoop(code, work, vmBuf, st, i)
     return
   }
   val pc = st.codeStart +% i
@@ -4606,13 +3265,6 @@ private fun jEmitFastLoop(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &
     top = st.pos
     jEmit(code, st, word)
     j = j +% 3u64
-  } else if (!constBound && hoistOff == 0u64) {
-    jTryMulStoreGroup(code, work, vmBuf, st, pc, i, idx, ri, rb, kind, exit)
-    jTryLcgStoreGroup(code, work, vmBuf, st, pc, i, idx, bVal, ri, rb, kind, exit)
-    top = st.pos
-  } else if (!constBound && kind == 1u64 && hoistOff != 0u64) {
-    jTryCopyRotXorGroup(code, work, vmBuf, st, pc, i, idx, bVal, ri, rb, hoistOff, exit)
-    top = st.pos
   }
   val patchStart = st.nPatches
   var fastPos: Array<U32, 96> = [0u32; 96]
@@ -4783,6 +3435,9 @@ private fun jCompileFunction(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf
     st.fnFailed = 0u64
     st.depth = 0u64
     st.live = 1u64
+    st.inInline = 0u64
+    st.tailBodyOff = 0u64
+    st.hasTailCall = jScanSelfTailCall(work, vmBuf, st)
     for (tc in 0u64 until 16u64) { st.trapOff[tc] = 0u64 }
     val entry = st.pos
     val prefix = jEmitPrologue(code, work, vmBuf, st)
