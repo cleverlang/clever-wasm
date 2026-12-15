@@ -144,21 +144,21 @@ int main(int argc, char **argv) {
     }
     int worst = 0;
     if (!batch) {
-        uint64_t args[16] = {0};
+        uint64_t args[32] = {0};
         uint32_t nargs = 0;
-        for (int i = a + 2; i < argc && nargs < 16; i++) args[nargs++] = strtoull(argv[i], NULL, 0);
+        for (int i = a + 2; i < argc && nargs < 32; i++) args[nargs++] = strtoull(argv[i], NULL, 0);
         worst = run_call(&ji, &jj, wasm, len, argv[a + 1], args, nargs, &o);
     } else {
         char line[4096];
         unsigned calls = 0, bad = 0;
         while (fgets(line, sizeof line, stdin)) {
-            char *tok[20];
+            char *tok[33];
             int nt = 0;
-            for (char *t = strtok(line, " \t\r\n"); t && nt < 20; t = strtok(NULL, " \t\r\n")) tok[nt++] = t;
+            for (char *t = strtok(line, " \t\r\n"); t && nt < 33; t = strtok(NULL, " \t\r\n")) tok[nt++] = t;
             if (nt == 0 || tok[0][0] == '#') continue;
-            uint64_t args[16] = {0};
+            uint64_t args[32] = {0};
             uint32_t nargs = 0;
-            for (int i = 1; i < nt && nargs < 16; i++) args[nargs++] = strtoull(tok[i], NULL, 0);
+            for (int i = 1; i < nt && nargs < 32; i++) args[nargs++] = strtoull(tok[i], NULL, 0);
             int r = run_call(&ji, &jj, wasm, len, tok[0], args, nargs, &o);
             calls++;
             if (r) bad++;

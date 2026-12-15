@@ -54,13 +54,28 @@ static uint64_t median_run(CwJit *j, uint32_t func, const uint64_t *args, uint32
     return m;
 }
 
+/* Optional typed identity import for measuring the SysV host boundary. */
+static uint32_t identity(void *ud, uint32_t f, const uint64_t *args, uint32_t np, uint64_t *out, uint32_t nr) {
+    (void)ud;
+    if (f || np != 1 || nr != 1) return 24u;
+    out[0] = args[0];
+    return 0;
+}
+
 int main(int argc, char **argv) {
-    int no_interp = 0, a = 1;
+    int no_interp = 0, host_identity = 0, a = 1;
     const char *dump = NULL;
+    uint64_t start_fuel = 100000000ull;
     for (;;) {
-        if (a < argc && !strcmp(argv[a], "--no-interp")) {
+        if (a < argc && !strcmp(argv[a], "--host-identity")) {
+            host_identity = 1;
+            a++;
+        } else if (a < argc && !strcmp(argv[a], "--no-interp")) {
             no_interp = 1;
             a++;
+        } else if (a + 1 < argc && !strcmp(argv[a], "--start-fuel")) {
+            start_fuel = strtoull(argv[a + 1], NULL, 0);
+            a += 2;
         } else if (a + 1 < argc && !strcmp(argv[a], "--warmup-ms")) {
             warmup_ns = strtoull(argv[a + 1], NULL, 0) * 1000000ull;
             a += 2;
@@ -72,7 +87,7 @@ int main(int argc, char **argv) {
         }
     }
     if (argc - a < 3) {
-        fprintf(stderr, "usage: %s [--no-interp] [--warmup-ms N] [--dump FILE] <file.wasm> <export> <iters> [args...]\n", argv[0]);
+        fprintf(stderr, "usage: %s [--no-interp] [--host-identity] [--start-fuel N] [--warmup-ms N] [--dump FILE] <file.wasm> <export> <iters> [args...]\n", argv[0]);
         return 2;
     }
     size_t len = 0;
@@ -81,14 +96,23 @@ int main(int argc, char **argv) {
     const char *name = argv[a + 1];
     unsigned iters = (unsigned)strtoul(argv[a + 2], NULL, 0);
     if (!iters) iters = 1;
-    uint64_t args[16] = {0};
+    uint64_t args[32] = {0};
     uint32_t nargs = 0;
-    for (int i = a + 3; i < argc && nargs < 16; i++) args[nargs++] = strtoull(argv[i], NULL, 0);
+    for (int i = a + 3; i < argc && nargs < 32; i++) args[nargs++] = strtoull(argv[i], NULL, 0);
     CwJit jj, ji;
-    if (cw_jit_init(&jj, CW_JIT_DEFAULT_VM_WORDS, CW_JIT_DEFAULT_MEM_BYTES) ||
-        cw_jit_init(&ji, CW_JIT_DEFAULT_VM_WORDS, CW_JIT_DEFAULT_MEM_BYTES))
+    if (cw_jit_init(&jj, CW_JIT_DEFAULT_VM_WORDS, (128ull << 20)) ||
+        cw_jit_init(&ji, CW_JIT_DEFAULT_VM_WORDS, (128ull << 20)))
         return 2;
-    if (cw_jit_load(&jj, wasm, len) || cw_jit_load(&ji, wasm, len)) return 2;
+    if (host_identity) {
+        cw_jit_set_host_fn(&jj, identity, NULL);
+        cw_jit_set_host_fn(&ji, identity, NULL);
+    }
+    uint32_t load = cw_jit_load_with_start_fuel(&jj, wasm, len, start_fuel);
+    if (!load && !no_interp) load = cw_jit_load_with_start_fuel(&ji, wasm, len, start_fuel);
+    if (load) {
+        fprintf(stderr, "load status=%u\n", load);
+        return 2;
+    }
     uint64_t c0 = now_ns();
     uint32_t cst = cw_jit_compile(&jj, wasm, len);
     uint64_t compile_ns = now_ns() - c0;
@@ -109,10 +133,11 @@ int main(int argc, char **argv) {
     uint64_t tj = median_run(&jj, func, args, nargs, 0, iters, rj, &sj);
     warmup_ns = 0;
     uint64_t ti = no_interp ? 0 : median_run(&ji, func, args, nargs, UINT64_MAX, iters < 5 ? iters : 5, ri, &si);
-    printf("jit_ns=%llu interp_ns=%llu res=%llu status=%u interp_res=%llu native=%d compile_status=%u compile_ns=%llu code_bytes=%u\n",
+    printf("jit_ns=%llu interp_ns=%llu res=%llu status=%u interp_res=%llu native=%d compile_status=%u compile_ns=%llu code_bytes=%u native_funcs=%u funcs=%u\n",
            (unsigned long long)tj, (unsigned long long)ti, (unsigned long long)rj[0], sj,
            (unsigned long long)ri[0], cw_jit_native(&jj, func), cst, (unsigned long long)compile_ns,
-           jj.image ? jj.image->meta[CW_META_BYTES] : 0u);
+           jj.image ? jj.image->meta[CW_META_BYTES] : 0u,
+           jj.image ? jj.image->meta[CW_META_NATIVE] : 0u, jj.image ? jj.image->meta[CW_META_NFUNCS] : 0u);
     cw_jit_free(&jj);
     cw_jit_free(&ji);
     free(wasm);
