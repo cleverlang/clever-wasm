@@ -216,20 +216,23 @@ static void fp_types(const uint8_t *wasm, size_t len, uint32_t *types) {
         if (!read_uleb(&p, end, &count) || count > 512) return;
         for (unsigned i = 0; i < count; ++i) {
             if (p == end || *p++ != 0x60) return;
-            uint32_t mask = 0;
+            uint32_t fp[2] = {0}, wide[2] = {0};
             int small = 1;
             for (unsigned part = 0; part < 2; ++part) {
                 uint32_t n;
                 if (!read_uleb(&p, end, &n) || n > (size_t)(end - p)) return;
-                if (n > 8) small = 0;
-                for (unsigned k = 0; k < n && k < 8; ++k) {
-                    unsigned bit = k + 8 * part;
-                    if (p[k] == 0x7d || p[k] == 0x7c) mask |= 1u << bit;
-                    if (p[k] == 0x7c) mask |= 1u << (bit + 16);
+                if (n > (part ? 8u : 32u)) small = 0;
+                for (unsigned k = 0; small && k < n; ++k) {
+                    if (p[k] == 0x7d || p[k] == 0x7c) fp[part] |= 1u << k;
+                    if (p[k] == 0x7c) wide[part] |= 1u << k;
                 }
                 p += n;
             }
-            types[i] = small ? mask : 0;
+            if (small) {
+                types[i] = fp[0];
+                types[512 + i] = wide[0];
+                types[1024 + i] = fp[1] | (wide[1] << 8);
+            }
         }
         return;
     }
@@ -259,8 +262,9 @@ int cw_jit_image_build(CwJitImage *img, const uint8_t *wasm, size_t len, const u
         for (uint32_t f = 0; f < img->meta[CW_META_NFUNCS] && f < CW_JIT_MAX_FUNCS; ++f) {
             unsigned canon = vm[OFF_FUNCS + 2 * f + 1] & 511u;
             uint32_t sig = work[CW_JIT_TYPE_BASE + canon];
-            img->fp_results[f] = sig >> 8;
-            img->f32_params[f] = sig & ~(sig >> 16);
+            img->fp_results[f] = work[CW_JIT_TYPE_BASE + 1024 + canon] & 255u;
+            img->fp_params[f] = sig & 255u;
+            img->f32_params[f] = (sig & ~work[CW_JIT_TYPE_BASE + 512 + canon]) & 255u;
         }
     }
     munmap(work, work_bytes);
@@ -566,13 +570,22 @@ static inline void collect_results(uint64_t *dst, CwJitCtx *ctx, uint32_t nr, ui
         dst[k] = (fp >> k) & 1 ? ctx->reserved[27 + k] : ctx->results[k];
 }
 
+static inline void pack_args(CwJitCtx *ctx, const uint64_t *args, uint32_t np, uint32_t params) {
+    if (!params) { copy_values(ctx->args, args, np); return; }
+    unsigned gp = 0, fp = 0;
+    for (unsigned k = 0; k < np; ++k) {
+        if ((params >> k) & 1u) ctx->reserved[27 + fp++] = args[k];
+        else ctx->args[gp++] = args[k];
+    }
+}
+
 static __attribute__((noinline)) uint32_t nested_call(CwJit *j, void *entry, const uint64_t *args,
-                                                      uint32_t np, uint64_t *results, uint32_t nr, uint32_t fp) {
+                                                      uint32_t np, uint64_t *results, uint32_t nr, uint32_t fp, uint32_t params) {
     CwTrapFrame prev = cw_tls_trap;
     CwJitCtx *ctx = j->ctx;
     CwJitCtx saved = *ctx;
     const CwJitImage *img = j->image;
-    copy_values(ctx->args, args, np);
+    pack_args(ctx, args, np, params);
     arm_trap(&cw_tls_trap, img, ctx);
     cw_trampoline_fn tramp = (cw_trampoline_fn)(img->code + img->meta[CW_META_FAST_TRAMPOLINE]);
     uint32_t rc = tramp(ctx, entry);
@@ -583,7 +596,7 @@ static __attribute__((noinline)) uint32_t nested_call(CwJit *j, void *entry, con
     memcpy(ctx->args, saved.args, sizeof ctx->args);
     memcpy(ctx->results, saved.results, sizeof ctx->results);
     /* Restore extra parameters, depth and value-stack base, retaining growth. */
-    memcpy(ctx->reserved + 1, saved.reserved + 1, 26 * sizeof(uint64_t));
+    memcpy(ctx->reserved + 1, saved.reserved + 1, 34 * sizeof(uint64_t));
     if (!rc) copy_values(results, out, nr);
     return rc;
 }
@@ -595,15 +608,15 @@ static inline int canonical(const uint64_t *args, uint32_t np, uint32_t mask) {
 }
 
 static inline uint32_t enter(CwJit *j, void *entry, const uint64_t *args, uint32_t np,
-                             uint64_t *results, uint32_t nr, uint32_t *nresults, uint32_t fp) {
+                             uint64_t *results, uint32_t nr, uint32_t *nresults, uint32_t fp, uint32_t params) {
     CwJitCtx *ctx = j->ctx;
     const CwJitImage *img = j->image;
     CwTrapFrame *t = &cw_tls_trap;
     uint32_t rc;
     if (__builtin_expect(t->active != 0, 0)) {
-        rc = nested_call(j, entry, args, np, results, nr, fp);
+        rc = nested_call(j, entry, args, np, results, nr, fp, params);
     } else {
-        copy_values(ctx->args, args, np);
+        pack_args(ctx, args, np, params);
         arm_trap(t, img, ctx);
         cw_trampoline_fn tramp = (cw_trampoline_fn)(img->code + img->meta[CW_META_FAST_TRAMPOLINE]);
         rc = tramp(ctx, entry);
@@ -629,6 +642,7 @@ int cw_jit_prepare(const CwJit *j, uint32_t func, CwJitFn *out) {
         /* The interpreter preserves all 64 bits of raw local.get arguments.
          * Send noncanonical narrow values through that path. */
         out->i32_mask = (flags >> 24) | img->f32_params[func];
+        out->fp_params = img->fp_params[func];
         out->fp_results = img->fp_results[func];
         if (np <= 8 && nr <= 8 && np == ((flags >> 8) & 255) && nr == ((flags >> 16) & 255))
             out->entry = img->code + img->meta[CW_META_ENTRY(func)];
@@ -639,7 +653,7 @@ int cw_jit_prepare(const CwJit *j, uint32_t func, CwJitFn *out) {
 uint32_t cw_jit_call_fn(CwJit *j, const CwJitFn *fn, const uint64_t *args, uint32_t nargs,
                         uint64_t *results, uint32_t *nresults) {
     if (fn->entry && nargs == fn->nparams && canonical(args, nargs, fn->i32_mask))
-        return enter(j, fn->entry, args, nargs, results, fn->nresults, nresults, fn->fp_results);
+        return enter(j, fn->entry, args, nargs, results, fn->nresults, nresults, fn->fp_results, fn->fp_params);
     return cw_jit_call_slow(j, fn->func, args, nargs, 0, results, nresults);
 }
 
@@ -648,6 +662,6 @@ uint32_t cw_jit_call(CwJit *j, uint32_t func, const uint64_t *args, uint32_t nar
     CwJitFn fn;
     if (!fuel && j->image && cw_jit_prepare(j, func, &fn) == 0 && fn.entry &&
         nargs == fn.nparams && canonical(args, nargs, fn.i32_mask))
-        return enter(j, fn.entry, args, nargs, results, fn.nresults, nresults, fn.fp_results);
+        return enter(j, fn.entry, args, nargs, results, fn.nresults, nresults, fn.fp_results, fn.fp_params);
     return cw_jit_call_slow(j, func, args, nargs, fuel, results, nresults);
 }

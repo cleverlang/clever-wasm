@@ -77,8 +77,8 @@ data JitState(
   val globalWritten: Array<U64, 4>,
   val globalW: Array<U32, 256>,
   val globalReg: Array<U8, 256>,
-  val spillKey: Array<U64, 2>,  // spilled local index, or JNOLOCAL
-  val spillVal: Array<U64, 2>,
+  val spillKey: Array<U64, 4>,  // frame slot, or JNOLOCAL
+  val spillVal: Array<U64, 4>,
   val spillNext: U64,
   val cacheKey: Array<U64, 8>,  // op << 5 | base, bit 12 distinguishes arithmetic
   val cacheImm: Array<U64, 8>,
@@ -91,8 +91,8 @@ data JitState(
   val localW: Array<U32, 1024>,
   val localFirst: Array<U32, 1024>,
   val localLast: Array<U32, 1024>,
-  val constVal: Array<U64, 8>,
-  val constW: Array<U32, 8>,
+  val constVal: Array<U64, 12>,
+  val constW: Array<U32, 12>,
   val constReg: Array<U8, 8>,
   val vk: Array<U8, 256>,
   val vv: Array<U64, 256>,
@@ -118,6 +118,12 @@ data JitState(
   val literalUses: U64,
   val literalBits: Array<U64, 64>,
   val literalSites: Array<U32, 256>,
+  val ifPlan: U64,
+  val ifCond: U64,
+  val guardChildren: U64,
+  val fastDelta: U64,
+  val skipDepthUpdate: U64,
+  val nIntParams: U64,
   val funcNative: Array<U8, 32768>
 )
 
@@ -130,13 +136,13 @@ fun jitInitState(): JitState = JitState(
   [0u8; 1024], JNOLOCAL, 0u64, 0u64, [0u16; 16],
   [0u64; 8], [0u64; 8], [0u8; 8], [LH_NONE; 8],
   [0u64; 4], [0u32; 256], [LH_NONE; 256],
-  [JNOLOCAL; 2], [0u64; 2], 0u64, [0u64; 8], [0u64; 8], [0u64; 8], 0u64,
+  [JNOLOCAL; 4], [0u64; 4], 0u64, [0u64; 8], [0u64; 8], [0u64; 8], 0u64,
   [LH_NONE; 1024], [0u8; 1024], [0u8; 1024], [0u16; 1024], [0u32; 1024], [0u32; 1024], [0u32; 1024],
-  [0u64; 8], [0u32; 8], [LH_NONE; 8],
+  [0u64; 12], [0u32; 12], [LH_NONE; 8],
   [K_HOME; 256], [0u64; 256], [0u64; 16], [0u64; 32768],
   [0u32; 1024], 0u64, 0u64, [0u32; 8], [0u32; 8], [0u32; 8],
   0u64, 31u64, JNOLOCAL, 0u64, 0u64, [0u8; 1024],
-  0u64, 0u64, 0u64, [0u32; 256], 0u64, 0u64, [0u64; 64], [0u32; 256], [0u8; 32768]
+  0u64, 0u64, 0u64, [0u32; 256], 0u64, 0u64, [0u64; 64], [0u32; 256], 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, [0u8; 32768]
 )
 
 // ---------------------------------------------------------------------------------------------
@@ -173,8 +179,20 @@ fun jEmit(code: &mut Slice<U32>, st: &mut JitState, w: U64) {
     st.flagsReg = JR_ZR
     st.flagsLocal = JNOLOCAL
   } else if (rd == st.flagsReg) { st.flagsReg = JR_ZR }
-  for (i in 0u64 until 2u64) {
-    if (st.spillVal[i] == rd) { st.spillKey[i] = JNOLOCAL }
+  val form = w & 0xFFC0_03E0u64
+  val sp = JR_SP << 5u64
+  val pair = (w & 0xFFC0_0000u64) == JO_LDP_X
+  val reset = control || (rd == JR_SP && (w & 0x1F00_0000u64) == 0x1100_0000u64) ||
+      form == (JO_STP_X | sp) || form == (0x6D00_0000u64 | sp) ||
+      (w & 0xBFC0_03E0u64) == (0xBD00_0000u64 | sp) ||
+      (w & 0x3B80_03E0u64) == (0x2980_0000u64 | sp) ||
+      (w & 0x3B80_03E0u64) == (0x2880_0000u64 | sp)
+  for (i in 0u64 until 4u64) {
+    val reg = st.spillVal[i]
+    if (reset || reg == rd || (pair && reg == ((w >> 10u64) & 31u64)) ||
+        (form == (JO_STR_X | sp) && st.spillKey[i] == ((w >> 10u64) & 4095u64))) {
+      st.spillKey[i] = JNOLOCAL
+    }
   }
   for (i in 0u64 until 8u64) {
     if (st.cacheDst[i] == rd || (st.cacheKey[i] & 31u64) == rd) { st.cacheKey[i] = 0u64 }
@@ -193,7 +211,7 @@ fun jEmit(code: &mut Slice<U32>, st: &mut JitState, w: U64) {
 // function (CVE-2026-115893: never a truncated PC-relative immediate).
 fun jPatchAt(code: &mut Slice<U32>, st: &mut JitState, at: U64, target: U64) {
   if (at >= code.len) { st.fnFailed = 1u64; return }
-  if (target == st.pos) { st.immValid = 0u64; st.flagsLocal = JNOLOCAL; st.flagsReg = JR_ZR }
+  if (target == st.pos) { jClearSlots(st); st.immValid = 0u64; st.flagsLocal = JNOLOCAL; st.flagsReg = JR_ZR }
   val old = code[at].toU64()
   if (!jitPatchFits(old, target -% at)) { st.fnFailed = 1u64; return }
   code[at] = (jitPatchField(old, target -% at) & 0xFFFF_FFFFu64).truncU32()
@@ -291,12 +309,44 @@ private fun jWriteImm(code: &mut Slice<U32>, st: &mut JitState, d: U64, v: U64) 
   }
 }
 
+fun jClearSlots(st: &mut JitState) {
+  for (i in 0u64 until 4u64) { st.spillKey[i] = JNOLOCAL }
+}
+
+private fun jForgetSlot(st: &mut JitState, slot: U64) {
+  for (i in 0u64 until 4u64) {
+    if (st.spillKey[i] == slot) { st.spillKey[i] = JNOLOCAL }
+  }
+}
+
+private fun jRememberSlot(st: &mut JitState, slot: U64, r: U64) {
+  jForgetSlot(st, slot)
+  if (r >= 31u64) { return }
+  val i = st.spillNext & 3u64
+  st.spillKey[i] = slot
+  st.spillVal[i] = r
+  st.spillNext = i +% 1u64
+}
+
+private fun jCachedSlot(st: &JitState, slot: U64): U64 {
+  for (i in 0u64 until 4u64) {
+    if (st.spillKey[i] == slot) { return st.spillVal[i] }
+  }
+  31u64
+}
+
 fun jLdrSp(code: &mut Slice<U32>, st: &mut JitState, t: U64, slot: U64) {
-  jEmit(code, st, jitEncLdStImm(JO_LDR_X, t, JR_SP, slot))
+  val r = jCachedSlot(st, slot)
+  if (r < 31u64 && r == t) { return }
+  val word = if (r < 31u64) { jitEncRRR(JO_ORR_R, true, t, JR_ZR, r, 0u64, 0u64) }
+             else { jitEncLdStImm(JO_LDR_X, t, JR_SP, slot) }
+  jEmit(code, st, word)
+  jRememberSlot(st, slot, t)
 }
 
 fun jStrSp(code: &mut Slice<U32>, st: &mut JitState, t: U64, slot: U64) {
   jEmit(code, st, jitEncLdStImm(JO_STR_X, t, JR_SP, slot))
+  jRememberSlot(st, slot, t)
 }
 
 // ldr/str x`t`, [x28 + byteOff] (byteOff a multiple of 8 below 32 KiB)
@@ -339,20 +389,6 @@ private fun jFindConstReg(st: &JitState, v: U64): U64 {
   31u64
 }
 
-private fun jRememberLocal(st: &mut JitState, x: U64, r: U64) {
-  val i = st.spillNext & 1u64
-  st.spillKey[i] = x
-  st.spillVal[i] = r
-  st.spillNext = i ^ 1u64
-}
-
-private fun jCachedLocal(st: &JitState, x: U64): U64 {
-  for (i in 0u64 until 2u64) {
-    if (st.spillKey[i] == x) { return st.spillVal[i] }
-  }
-  31u64
-}
-
 // Copy the value of entry `p` into register `d` (no scratch registers used).
 fun jLoadTo(code: &mut Slice<U32>, st: &mut JitState, p: U64, d: U64) {
   val pi = p & 255u64
@@ -378,9 +414,7 @@ fun jLoadTo(code: &mut Slice<U32>, st: &mut JitState, p: U64, d: U64) {
     else if (h == LH_MEM.toU64() && st.localFp[x & 1023u64] == LF_F32) {
       jEmit(code, st, jitEncLdStImm(0xB940_0000u64, d, JR_SP, jLocalSlot(st, x) *% 2u64))
     } else if (h < 31u64) { jMov(code, st, d, h) } else {
-      val r = jCachedLocal(st, x)
-      if (r < 31u64) { jMov(code, st, d, r) }
-      else { jLdrSp(code, st, d, jLocalSlot(st, x)); jRememberLocal(st, x, d) }
+      jLdrSp(code, st, d, jLocalSlot(st, x))
     }
   } else if (k == K_CONST) {
     val cr = jFindConstReg(st, st.vv[pi])
@@ -396,12 +430,19 @@ fun jSrc(code: &mut Slice<U32>, st: &mut JitState, p: U64, scratch: U64): U64 {
   val pi = p & 255u64
   val k = st.vk[pi]
   if (k == K_REG || k == K_GLOBAL) { return st.vv[pi] }
-  if (k == K_HOME && p < st.nCanon) { return p }
+  if (k == K_HOME) {
+    if (p < st.nCanon) { return p }
+    val r = jCachedSlot(st, jOpSlot(st, p))
+    if (r < 15u64 || r == scratch || (r >= 19u64 && r < 31u64)) { return r }
+  }
   if (k == K_SPILL && p < st.spillRegs) { return st.spillReg +% p }
   if (k == K_LOCAL) {
     val h = jLocalHome(st, st.vv[pi])
     if (h < 31u64) { return h }
-    val r = jCachedLocal(st, st.vv[pi])
+    val x = st.vv[pi]
+    val r = if (h == LH_MEM.toU64() && st.localFp[x & 1023u64] == 0u8) {
+      jCachedSlot(st, jLocalSlot(st, x))
+    } else { JR_ZR }
     if (r < 15u64 || r == scratch || (r >= 19u64 && r < 31u64)) { return r }
   }
   if (k == K_CONST) {
@@ -421,9 +462,7 @@ private fun jForgetBase(st: &mut JitState, x: U64, reg: U64) {
 }
 
 fun jForgetLocal(st: &mut JitState, x: U64) {
-  for (i in 0u64 until 2u64) {
-    if (st.spillKey[i] == x) { st.spillKey[i] = JNOLOCAL }
-  }
+  if (jLocalHome(st, x) == LH_MEM.toU64()) { jForgetSlot(st, jLocalSlot(st, x)) }
   if (st.lastStLocal == x) { st.lastStLocal = JNOLOCAL }
   jForgetBase(st, x, jLocalHome(st, x))
 }
@@ -434,7 +473,7 @@ fun jClearLastSt(st: &mut JitState) {
   st.flagsLocal = JNOLOCAL
   st.flagsReg = JR_ZR
   st.immValid = 0u64
-  for (i in 0u64 until 2u64) { st.spillKey[i] = JNOLOCAL }
+  jClearSlots(st)
   for (i in 0u64 until 8u64) { st.cacheKey[i] = 0u64 }
   st.lastStLocal = JNOLOCAL
   for (k in 0u64 until 4u64) { st.baseLocal[k] = JNOLOCAL }
@@ -602,10 +641,6 @@ fun jDst(st: &JitState, p: U64, fuse: U64): U64 {
 
 fun jStoreLocal(code: &mut Slice<U32>, st: &mut JitState, x: U64, r: U64) {
   jStrSp(code, st, r, jLocalSlot(st, x))
-  for (i in 0u64 until 2u64) {
-    if (st.spillKey[i] == x) { st.spillKey[i] = JNOLOCAL }
-  }
-  jRememberLocal(st, x, r)
 }
 
 fun jFinish(code: &mut Slice<U32>, st: &mut JitState, p: U64, reg: U64, fuse: U64, tee: Bool) {

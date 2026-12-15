@@ -774,12 +774,71 @@ def adv_fastpaths():
             + "\n".join(fs) + ")"), calls
 
 
+def adv_arm64_abi():
+    # Direct, indirect and interpreter fallback paths all use the same
+    # interleaved signature. Expose every argument in a distinct memory slot.
+    types = ["f32", "i64", "f64", "i32"] * 8
+    params = " ".join(types)
+    args = " ".join(f"({ty}.const {i + 1})" for i, ty in enumerate(types))
+    stores = "\n".join(f"({ty}.store (i32.const {8*i}) (local.get {i}))" for i, ty in enumerate(types))
+    deep = "i32.const 0 " * 260 + "drop " * 260
+    fs = [f"""(type $mixed (func (param {params}) (result f64 i32 f32 i64)))
+      (memory 1 3) (table 1 funcref) (elem (i32.const 0) $native)
+      (func $native (type $mixed) {stores} local.get 30 local.get 7 local.get 16 local.get 1)
+      (func $slow (type $mixed) {deep} {stores} local.get 30 local.get 7 local.get 16 local.get 1)
+      (func (export "direct") (result f64 i32 f32 i64) (call $native {args}))
+      (func (export "indirect") (result f64 i32 f32 i64)
+        (call_indirect (type $mixed) {args} (i32.const 0)))
+      (func (export "fallback") (result f64 i32 f32 i64) (call $slow {args}))
+      (func (export "host") (param f64 i32 f32 i64) (result i64 f32 i32 f64)
+        local.get 3 local.get 2 local.get 1 local.get 0)
+      (func $inner (param f64 i32) (result f64)
+        (f64.add (local.get 0) (f64.convert_i32_u (local.get 1))))
+      (func $outer (param f64 i32) (result f64)
+        (f64.add (local.get 0) (call $inner (local.get 0) (local.get 1))))
+      (func (export "nested") (param f64 i32) (result f64)
+        (f64.sub (local.get 0) (call $outer (local.get 0) (local.get 1))))
+      (func $grow (param i32) (result i32)
+        (i32.add (memory.grow (local.get 0)) (memory.size)))
+      (func (export "growth") (param i32) (result i32)
+        (i32.add (local.get 0) (call $grow (local.get 0))))
+      (func $loop (param i32) (result i32) (local i32)
+        (loop $again
+          (local.set 1 (i32.add (local.get 1) (local.get 0)))
+          (br_if $again (local.tee 0 (i32.sub (local.get 0) (i32.const 1)))))
+        local.get 1)
+      (func (export "loop") (param i32) (result i32)
+        (i32.add (local.get 0) (call $loop (local.get 0))))
+      (func (export "flags") (param i32 i32) (result i32 i32 i32 i32)
+        (select (i32.const 1) (i32.const 2) (i32.and (local.get 0) (i32.lt_u (local.get 1) (i32.const 3))))
+        (select (i32.const 3) (i32.const 4) (i32.or (local.get 0) (i32.gt_s (local.get 1) (i32.const 0))))
+        (i32.eqz (i32.and (local.get 0) (local.get 1)))
+        (i32.eqz (i32.and (local.get 0) (i32.const 255))))"""]
+    calls = [(name, [], 0) for name in ("direct", "indirect", "fallback")]
+    calls += [("host", [0x8000000000000000, 9, 0x7fc00123, M64], 0),
+              ("nested", [0x4008000000000000, 7], 0)]
+    calls += [("growth", [n], 0) for n in (0, 1, 2, 3, M32)]
+    calls += [("loop", [n], 0) for n in (1, 2, 29)]
+    calls += [("flags", [x, y], 0) for x in (0, 1, 2, 256, M32) for y in (0, 2, 3, M32)]
+    # Sixteen frames of 1023 slots leave exactly 16 for the last leaf.
+    for extra in (0, 1):
+        fs.append(f'(func $end{extra} (result i32) (local {"i32 " * (15 + extra)}) i32.const 9)')
+        target = f"$end{extra}"
+        for j in range(16):
+            name = f"$frame{extra}_{j}"
+            export = f'(export "stack{extra}")' if j == 15 else ""
+            fs.append(f'(func {name} {export} (result i32) (local {"i32 " * 1023}) call {target})')
+            target = name
+        calls.append((f"stack{extra}", [], 7 if extra else 0))
+    return "(module\n" + "\n".join(fs) + ")", calls
+
+
 def suite_adversarial(td, jit_test, tally):
     for name, fn, native in (("memory", adv_memory, True), ("bigmem", adv_bigmem, True), ("div", adv_div, True),
                              ("control", adv_control, True), ("calls", adv_calls, False),
                              ("upper_bits", adv_upper_bits, False), ("leafregs", adv_leafregs, True),
                              ("ifconv", adv_ifconv, True), ("notfuse", adv_notfuse, True),
-                             ("fastpaths", adv_fastpaths, True)):
+                             ("fastpaths", adv_fastpaths, True), ("arm64_abi", adv_arm64_abi, True)):
         wat, calls = fn()
         p = wat2wasm(wat, td, f"adv_{name}")
         tally.add("adversarial", run_batch(jit_test, p, calls, require_native=native), group=name)

@@ -162,6 +162,7 @@ fun jFpPairs(code: &mut Slice<U32>, st: &mut JitState, pairs: U64, pop: Bool) {
 }
 
 private fun jFpSp(code: &mut Slice<U32>, st: &mut JitState, load: Bool, wide: Bool, r: U64, slot: U64) {
+  if (!load) { jClearSlots(st) }
   val base = if (wide) { 0xFD00_0000u64 } else { 0xBD00_0000u64 }
   jEmit(code, st, jitEncLdStImm(if (load) { base | 0x0040_0000u64 } else { base },
                                r, JR_SP, if (wide) { slot } else { slot *% 2u64 }))
@@ -419,7 +420,8 @@ fun jEmitFpCompare(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U
     if (plan != 0u64) {
       jEmitFcmpNative(code, st, pa, pb, is64)
       st.depth = pa
-      return jEmitIfConv(code, work, vmBuf, st, i +% 1u64, plan, c) +% 1u64
+      jPlanArms(st, plan, c)
+      return 1u64
     }
   }
   if (nop == 0x0Du64 || nop == 0xF1u64) {
@@ -639,16 +641,46 @@ fun jEmitFpConv(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>
   if (fuse != JNOLOCAL) { 1u64 } else { 0u64 }
 }
 
-// Optional host extension to the scratch arena. Each canonical type has
-// eight parameter and eight result bits, with matching f64 bits above.
-const JW_SUMMARY: U64 = JW_WORDS +% 512u64
+// Three parallel tables indexed by canonical type: FP and F64 parameter
+// masks, then the two result masks in the low and high bytes.
+const JW_SUMMARY: U64 = JW_WORDS +% 1536u64
 // Queue length and two leaf fallback addresses precede three-word cold records.
 const JW_COLD: U64 = JW_SUMMARY +% (JIT_MAX_FUNCS *% 10u64)
 inline fun jSummary(f: U64): U64 = JW_SUMMARY +% (f & 32767u64) *% 10u64
-inline fun jSignature(work: &Slice<U32>, vmBuf: &Slice<U64>, f: U64): U64 =
-  jwRead(work, JW_WORDS +% (vmGet(vmBuf, OFF_FUNCS +% 2u64 *% f +% 1u64) & 511u64))
+inline fun jCanonType(vmBuf: &Slice<U64>, f: U64): U64 =
+  vmGet(vmBuf, OFF_FUNCS +% 2u64 *% f +% 1u64) & 511u64
+
+inline fun jParamFp(work: &Slice<U32>, vmBuf: &Slice<U64>, f: U64): U64 =
+  jwRead(work, JW_WORDS +% jCanonType(vmBuf, f))
+
+inline fun jParamF64(work: &Slice<U32>, vmBuf: &Slice<U64>, f: U64): U64 =
+  jwRead(work, JW_WORDS +% 512u64 +% jCanonType(vmBuf, f))
+
+inline fun jResSig(work: &Slice<U32>, vmBuf: &Slice<U64>, f: U64): U64 =
+  jwRead(work, JW_WORDS +% 1024u64 +% jCanonType(vmBuf, f))
 
 inline fun jFpBit(sig: U64, k: U64): Bool = ((sig >> (k & 31u64)) & 1u64) != 0u64
+
+fun jFpCount(sig: U64, n: U64): U64 {
+  var count = 0u64
+  for (k in 0u64 until JIT_MAX_PARAMS) {
+    if (k >= n) { break }
+    if (jFpBit(sig, k)) { count = count +% 1u64 }
+  }
+  count
+}
+
+// Bank index below eight, otherwise eight plus the number of preceding
+// excess arguments from both banks. Also works for reverse fallback moves.
+fun jArgLoc(sig: U64, k: U64): U64 {
+  if (sig == 0u64) { return k }
+  val fp = jFpCount(sig, k)
+  val gp = k -% fp
+  val idx = if (jFpBit(sig, k)) { fp } else { gp }
+  if (idx < 8u64) { return idx }
+  val other = k -% idx
+  idx +% (if (other > 8u64) { other -% 8u64 } else { 0u64 })
+}
 
 fun jFpCtx(code: &mut Slice<U32>, st: &mut JitState, load: Bool, off: U64, mask: U64) {
   for (k in 0u64 until 8u64) {
@@ -661,12 +693,19 @@ fun jFpCtx(code: &mut Slice<U32>, st: &mut JitState, load: Bool, off: U64, mask:
 // Remove native FP sources from the GP parallel copy. Remaining entries
 // (including the indirect selector) are canonicalized before overwriting
 // any v0..v7 temporaries. A cycle needs only one temporary in x15.
-fun jPrepareArgs(code: &mut Slice<U32>, st: &mut JitState, p0: U64, n: U64, sig: U64, keep: U64) {
+fun jPrepareArgs(code: &mut Slice<U32>, st: &mut JitState, p0: U64, n: U64, sig: U64, widths: U64, keep: U64, results: Bool) {
   var src: Array<U8, 8> = [255u8; 8]
-  for (k in 0u64 until 8u64) {
-    if (k >= n) { break }
-    if (jFpBit(sig, k)) {
-      val p = (p0 +% k) & 255u64
+  var param: Array<U64, 8> = [32u64; 8]
+  for (x in 0u64 until JIT_MAX_PARAMS) {
+    if (x >= n) { break }
+    val loc = if (results) { x } else { jArgLoc(sig, x) }
+    if (loc >= 8u64) {
+      val r = jSrc(code, st, p0 +% x, JR_S0)
+      jStrCtx(code, st, r, JCTX_XARGS +% (loc -% 8u64) *% 8u64)
+    } else if (jFpBit(sig, x)) {
+      val k = loc & 7u64
+      param[k] = x
+      val p = (p0 +% x) & 255u64
       val kind = st.vk[p]
       val v = st.vv[p]
       if (kind == K_FREG32 || kind == K_FREG64) {
@@ -690,18 +729,18 @@ fun jPrepareArgs(code: &mut Slice<U32>, st: &mut JitState, p0: U64, n: U64, sig:
           displaced = true
         }
       }
-      jEmit(code, st, jitEncFpUn(0x1E20_4000u64, jFpBit(sig, k +% 16u64), k, r))
+      jEmit(code, st, jitEncFpUn(0x1E20_4000u64, jFpBit(widths, param[k]), k, r))
       if (displaced) { jEmit(code, st, jitEncFmovToFp(true, r, JR_S2)) }
     }
   }
   for (k in 0u64 until 8u64) {
     if (k >= n) { break }
     val r = src[k].toU64()
-    if (r >= 8u64 && jFpBit(sig, k)) {
-      val wide = jFpBit(sig, k +% 16u64)
+    if (r >= 8u64 && param[k] < n) {
+      val wide = jFpBit(widths, param[k])
       if (r < 32u64) { jEmit(code, st, jitEncFpUn(0x1E20_4000u64, wide, k, r)) }
       else {
-        jLoadTo(code, st, p0 +% k, JR_S1)
+        jLoadTo(code, st, p0 +% param[k], JR_S1)
         jEmit(code, st, jitEncFmovToFp(wide, k, JR_S1))
       }
     }
@@ -714,7 +753,7 @@ fun jReceive(code: &mut Slice<U32>, st: &mut JitState, p0: U64, n: U64, sig: U64
     val k = n -% i -% 1u64
     val p = p0 +% k
     if (jFpBit(sig, k)) {
-      st.vk[p & 255u64] = if (jFpBit(sig, k +% 16u64)) { K_FREG64 } else { K_FREG32 }
+      st.vk[p & 255u64] = if (jFpBit(sig, k +% 8u64)) { K_FREG64 } else { K_FREG32 }
       st.vv[p & 255u64] = k
     } else {
       if (p < st.nCanon) { jMov(code, st, p, k) } else { jStrSp(code, st, k, jOpSlot(st, p)) }

@@ -36,8 +36,8 @@ private fun jColdLength(vmBuf: &Slice<U64>, pc: U64, end: U64): U64 {
   0u64
 }
 
-// Forward edges carry stack heights. Bit 16 of written marks a
-// control-flow body, whose branch sites must never fuse with caller labels.
+// Bits 16..18 distinguish control flow, returning calls and cold calls.
+// Back edges must agree with the stack height already seen at the header.
 fun jCheckInlineLeaf(vmBuf: &Slice<U64>, st: &JitState, callee: U64, cp: U64, cr: U64, p0: U64): (Bool, U64, U64, U64, U64) {
   if (st.inInline != 0u64 || callee == st.curFn || callee >= st.nFuncs) { return (false, 0u64, 0u64, 0u64, 0u64) }
   if (cp > 8u64 || cr > 1u64 || p0 > JIT_MAX_DEPTH) { return (false, 0u64, 0u64, 0u64, 0u64) }
@@ -58,6 +58,8 @@ fun jCheckInlineLeaf(vmBuf: &Slice<U64>, st: &JitState, callee: U64, cp: U64, cr
   var joins: Array<U16, 128> = [0u16; 128]
   var live = true
   var cold = 0u64
+  var hasBackEdge = false
+  var entryD: Array<U16, 128> = [0u16; 128]
   for (j in 0u64 until 120u64) {
     if (j >= cLen) { break }
     val join = joins[j].toU64()
@@ -66,6 +68,7 @@ fun jCheckInlineLeaf(vmBuf: &Slice<U64>, st: &JitState, callee: U64, cp: U64, cr
       d = join -% 1u64
       live = true
     }
+    if (live) { entryD[j] = (d +% 1u64).truncU16() }
     val pc = cStart +% j
     val w0 = jInsnW0(vmBuf, pc)
     val op = w0 & 255u64
@@ -78,21 +81,21 @@ fun jCheckInlineLeaf(vmBuf: &Slice<U64>, st: &JitState, callee: U64, cp: U64, cr
       if (j +% 1u64 != cLen || d != cr) { return (false, 0u64, 0u64, 0u64, 0u64) }
     } else if (op == 0x00u64 || op == 0x10u64) {
       if (op == 0x10u64) {
-        cold = cold +% 1u64
-        if (cold > 2u64 || ar > d || ar > 8u64 || w1 >= st.nFuncs || j +% 1u64 >= cLen ||
+        if (ar > d || ar > 8u64 || w1 >= st.nFuncs || j +% 1u64 >= cLen ||
             jColdLength(vmBuf, pc, cEnd) == 0u64) { return (false, 0u64, 0u64, 0u64, 0u64) }
+        cold = cold +% 1u64
+        if (cold > 2u64) { return (false, 0u64, 0u64, 0u64, 0u64) }
+        written = written | 262144u64 | 255u64
         val sig = vmGet(vmBuf, OFF_FUNCS +% 2u64 *% w1 +% 1u64)
         if (((sig >> 16u64) & 65535u64) != ar || (sig >> 48u64) != h || h > 8u64) { return (false, 0u64, 0u64, 0u64, 0u64) }
         d = d -% ar +% h
         if (d > maxD) { maxD = d }
-        // Deferred blocks reconstruct physical homes, including constant arguments.
-        written = written | 255u64
       } else { live = false }
       written = written | 65536u64
     } else if (op == 0x0Cu64 || op == 0x0Du64 || op == 0xF0u64 || op == 0xF1u64 || op == 0x0Fu64) {
       written = written | 65536u64
       val target = if (op == 0x0Fu64) { cEnd -% 1u64 } else { w1 }
-      if (target <= pc || target >= cEnd) { return (false, 0u64, 0u64, 0u64, 0u64) }
+      if (target < cStart || target >= cEnd) { return (false, 0u64, 0u64, 0u64, 0u64) }
       live = op == 0x0Du64 || op == 0xF1u64
       if (live) {
         if (d == 0u64) { return (false, 0u64, 0u64, 0u64, 0u64) }
@@ -100,11 +103,20 @@ fun jCheckInlineLeaf(vmBuf: &Slice<U64>, st: &JitState, callee: U64, cp: U64, cr
       }
       val dest = if (op == 0x0Fu64) { cr } else if (op >= 0xF0u64) { d } else { h -% cLocals +% ar }
       val ti = (target -% cStart) & 127u64
+      if (target <= pc) {
+        if (entryD[ti].toU64() != dest +% 1u64) { return (false, 0u64, 0u64, 0u64, 0u64) }
+        hasBackEdge = true
+        written = written | 524288u64 | 255u64
+      }
       if (dest > d || (op <= 0x0Du64 && h < cLocals) ||
           (joins[ti] != 0u16 && joins[ti].toU64() != dest +% 1u64)) { return (false, 0u64, 0u64, 0u64, 0u64) }
       joins[ti] = (dest +% 1u64).truncU16()
     } else if (op == 0x20u64 && w1 >= cLocals) { return (false, 0u64, 0u64, 0u64, 0u64) }
-    else if (op == 0x20u64 || op == 0x41u64 || op == 0x42u64 || op == 0x43u64 || op == 0x44u64 || op == 0x23u64) {
+    else if (op == 0x40u64) {
+      if (d == 0u64) { return (false, 0u64, 0u64, 0u64, 0u64) }
+      written = written | 131072u64
+    }
+    else if (op == 0x3Fu64 || op == 0x20u64 || op == 0x41u64 || op == 0x42u64 || op == 0x43u64 || op == 0x44u64 || op == 0x23u64) {
       d = d +% 1u64
       if (d > maxD) { maxD = d }
     } else if (op == 0x21u64) {
@@ -142,14 +154,68 @@ fun jCheckInlineLeaf(vmBuf: &Slice<U64>, st: &JitState, callee: U64, cp: U64, cr
   }
   // Never inline functions with no returning path (e.g. cold panic/abort handlers):
   // inlining them bloats the caller and steals x8..x14 inlineRegs from hot loops.
-  if (!live || (written >= 65536u64 && cLen > 65u64) || p0 +% maxD > JIT_MAX_DEPTH) { return (false, 0u64, 0u64, 0u64, 0u64) }
+  if (!live || (written >= 65536u64 && (cLen > 105u64 || st.codeLen > 4096u64)) || p0 +% maxD > JIT_MAX_DEPTH) { return (false, 0u64, 0u64, 0u64, 0u64) }
+  val expanded = hasBackEdge || (written & 131072u64) != 0u64 || (written >= 65536u64 && cLen > 65u64)
+  if (expanded && cLocals > 6u64 && st.nLocals > 16u64) { return (false, 0u64, 0u64, 0u64, 0u64) }
   val maxH = cLocals +% maxD
   if (p0 +% maxH >= JIT_VSTACK_CAP) { return (false, 0u64, 0u64, 0u64, 0u64) }
   (true, cStart, cLen, (cLocals << 16u64) | maxH, written)
 }
 
+// Keep the caller's register homes and the inline local map intact.
+private fun jInlineSave(code: &mut Slice<U32>, st: &mut JitState, pop: Bool) {
+  if (!pop) { jAddImm(code, st, true, true, JR_SP, JR_SP, 256u64) }
+  for (k in 0u64 until 8u64) {
+    val r = k *% 2u64
+    jEmit(code, st, jitEncPair(if (pop) { JO_LDP_X } else { JO_STP_X }, r, r +% 1u64, JR_SP, r))
+    val v = r +% 16u64
+    jEmit(code, st, jitEncPair(if (pop) { 0x6D40_0000u64 } else { 0x6D00_0000u64 }, v, v +% 1u64, JR_SP, v))
+  }
+  if (pop) { jAddImm(code, st, false, true, JR_SP, JR_SP, 256u64) }
+}
+
+private fun jInlineCall(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>,
+                        st: &mut JitState, grow: Bool, callee: U64, argc: U64, nr: U64) {
+  val base = st.depth -% argc
+  jCanon(code, st, st.depth)
+  if (grow) { jLoadTo(code, st, base, JR_S0) }
+  else { jDepthAdjust(code, st, base +% st.nLocals, true) }
+  jInlineSave(code, st, false)
+  if (grow) {
+    jMov(code, st, 0u64, JR_S0)
+    jMov(code, st, 1u64, JR_CTX)
+    jLdrCtx(code, st, JR_S1, JCTX_H_GROW)
+    jEmit(code, st, jitEncBlr(JR_S1))
+    jMov(code, st, JR_S0, 0u64)
+  } else {
+    jStackArgs(code, st, base, argc, jParamFp(work, vmBuf, callee), jParamF64(work, vmBuf, callee), 32u64)
+    jEmit(code, st, JO_BL)
+    jCallPatch(work, st, callee)
+    val res = jResSig(work, vmBuf, callee)
+    if (nr != 0u64) {
+      if (jFpBit(res, 0u64)) { jEmit(code, st, jitEncFmovFromFp(jFpBit(res, 8u64), JR_S2, 0u64)) }
+      else { jMov(code, st, JR_S2, 0u64) }
+    }
+    // Undo the virtual frame before restoring x15 from the save area.
+    jDepthAdjust(code, st, base +% st.nLocals, false)
+    if (nr != 0u64) { jMov(code, st, JR_S0, JR_S2) }
+  }
+  jInlineSave(code, st, true)
+  jClearLastSt(st)
+  if (nr != 0u64) {
+    if (base < st.nCanon) { jMov(code, st, base, JR_S0) }
+    else { jStrSp(code, st, JR_S0, jOpSlot(st, base)) }
+    st.vk[base & 255u64] = K_HOME
+  }
+  st.depth = base +% nr
+}
+
 private fun jEmitInlineOp(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>,
                           st: &mut JitState, j: U64, op: U64, w1: U64): U64 {
+  if (op == 0x40u64) {
+    jInlineCall(code, work, vmBuf, st, true, 0u64, 1u64, 1u64)
+    return 0u64
+  }
   if (op == 0x43u64 || op == 0x44u64) { jFpConst(code, st, op == 0x44u64, w1); return 0u64 }
   if (op >= 0x5Bu64 && op <= 0x66u64) { return jEmitFpCompare(code, work, vmBuf, st, j, op) }
   if ((op >= 0x92u64 && op <= 0x98u64) || (op >= 0xA0u64 && op <= 0xA6u64)) {
@@ -181,14 +247,14 @@ private fun jEmitInlineOp(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &
   }
   if (op == 0x1Au64) { st.depth = st.depth -% 1u64; return 0u64 }
   if (op == 0x1Bu64) { return jEmitSelect(code, work, vmBuf, st, j) }
-  if (op == 0x23u64) {
+  if (op == 0x23u64 || op == 0x3Fu64) {
     val p = st.depth
     val d = jDst(st, p, JNOLOCAL)
-    if (w1 < 256u64) {
+    if (op == 0x23u64 && w1 < 256u64) {
       val gr = st.globalReg[w1 & 255u64].toU64()
       if (gr < 31u64) { jPush(st, K_GLOBAL, gr); return 0u64 }
     }
-    jLdrCtx(code, st, d, jVmOff(OFF_GLOBALS +% (w1 & 511u64)))
+    jLdrCtx(code, st, d, jVmOff(if (op == 0x3Fu64) { HDR_MEM_PAGES } else { OFF_GLOBALS +% (w1 & 511u64) }))
     jFinish(code, st, p, d, JNOLOCAL, false)
     return 0u64
   }
@@ -262,11 +328,27 @@ private fun jTryInlineLeaf(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: 
   var targets: Array<U8, 128> = [0u8; 128]
   var labels: Array<U32, 128> = [0u32; 128]
   var joins: Array<U16, 128> = [0u16; 128]
+  // Mark loop headers before emission. The checker proved that their
+  // fallthrough depth matches every back edge. Ignore dead branch sites.
+  if ((written & 65536u64) != 0u64) {
+    for (k in 0u64 until 120u64) {
+      if (k >= cLen) { break }
+      val pc = cStart +% k
+      val op = jInsnW0(vmBuf, pc) & 255u64
+      if (op == 0x0Cu64 || op == 0x0Du64 || op == 0xF0u64 || op == 0xF1u64) {
+        val target = jInsnW1(vmBuf, pc)
+        if (target >= cStart && target <= pc) { joins[(target -% cStart) & 127u64] = 65535u16 }
+      }
+    }
+  }
   var live = true
   var j = 0u64
   for (step in 0u64 until 120u64) {
     if (j >= cLen || st.fnFailed != 0u64) { break }
     val ix = j & 127u64
+    if (joins[ix] == 65535u16) {
+      joins[ix] = if (live) { (st.depth +% 1u64).truncU16() } else { 0u16 }
+    }
     if (joins[ix] != 0u16) {
       if (live) { jCanon(code, st, st.depth) }
       labels[ix] = st.pos.truncU32()
@@ -283,6 +365,9 @@ private fun jTryInlineLeaf(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: 
     val op = w0 & 255u64
     val w1 = jInsnW1(vmBuf, cStart +% j)
     if (!live) {
+      j = j +% 1u64
+    } else if (op == 0x10u64 && jColdLength(vmBuf, cStart +% j, cStart +% cLen) == 0u64) {
+      jInlineCall(code, work, vmBuf, st, false, w1, (w0 >> 8u64) & 65535u64, (w0 >> 24u64) & 65535u64)
       j = j +% 1u64
     } else if (op == 0x00u64 || op == 0x10u64) {
       if (op == 0x00u64) { jTrapBranch(code, work, st, JO_B, 1u64) }
@@ -338,7 +423,7 @@ private fun jTryInlineLeaf(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: 
   if (live && cr == 1u64) { jCanon(code, st, p0 +% cr) }
   st.depth = p0 +% cr
   if (written >= 65536u64) {
-    for (k in 0u64 until 65u64) {
+    for (k in 0u64 until 120u64) {
       if (k >= cLen) { break }
       if (sites[k] != 0u32) { jPatchAt(code, st, sites[k].toU64(), labels[targets[k].toU64() & 127u64].toU64()) }
     }
@@ -375,9 +460,24 @@ private fun jQueuePanic(code: &mut Slice<U32>, work: &mut Slice<U32>, st: &mut J
   jEmit(code, st, word)
 }
 
+// Canonical inputs in x0..x3 and frame slots, with an optional save area.
+private fun jStackArgs(code: &mut Slice<U32>, st: &mut JitState, base: U64, argc: U64,
+                       sig: U64, widths: U64, extra: U64) {
+  for (k in 0u64 until 8u64) {
+    if (k >= argc) { break }
+    val p = base +% k
+    val r = jArgLoc(sig, k)
+    val t = if (jFpBit(sig, k)) { JR_S0 } else { r }
+    if (p < st.nCanon) { jMov(code, st, t, p) }
+    else { jLdrSp(code, st, t, jOpSlot(st, p) +% extra) }
+    if (jFpBit(sig, k)) { jEmit(code, st, jitEncFmovToFp(jFpBit(widths, k), r, t)) }
+  }
+}
+
 private fun jPanicCall(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>,
                        st: &mut JitState, callee: U64, argc: U64, nr: U64, last: Bool) {
-  val sig = jSignature(work, vmBuf, callee)
+  val sig = jParamFp(work, vmBuf, callee)
+  val widths = jParamF64(work, vmBuf, callee)
   val base = st.depth -% argc
   jCanon(code, st, st.depth)
   jDepthAdjust(code, st, base +% st.nLocals, true)
@@ -390,19 +490,14 @@ private fun jPanicCall(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Sli
       jEmit(code, st, jitEncPair(JO_STP_X, r, r +% 1u64, JR_SP, r))
     }
   }
-  for (k in 0u64 until 8u64) {
-    if (k >= argc) { break }
-    val p = base +% k
-    if (p < st.nCanon) { jMov(code, st, k, p) }
-    else { jLdrSp(code, st, k, jOpSlot(st, p) +% (if (last) { 0u64 } else { 16u64 })) }
-    if (jFpBit(sig, k)) { jEmit(code, st, jitEncFmovToFp(jFpBit(sig, k +% 16u64), k, k)) }
-  }
+  jStackArgs(code, st, base, argc, sig, widths, if (last) { 0u64 } else { 16u64 })
+  val res = jResSig(work, vmBuf, callee)
   jEmit(code, st, JO_BL)
   jCallPatch(work, st, callee)
   if (!last) {
     for (k in 0u64 until 8u64) {
       if (k >= nr) { break }
-      if (jFpBit(sig, k +% 8u64)) { jEmit(code, st, jitEncFmovFromFp(jFpBit(sig, k +% 24u64), k, k)) }
+      if (jFpBit(res, k)) { jEmit(code, st, jitEncFmovFromFp(jFpBit(res, k +% 8u64), k, k)) }
       jStrCtx(code, st, k, JCTX_RESULTS +% k *% 8u64)
     }
     for (k in 0u64 until 8u64) {
@@ -485,15 +580,19 @@ private fun jTrySelfTailCall(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf
   val nx = jPeekNext(work, vmBuf, st, i)
   if (nx != 0x0Fu64 && nx != 0xF4u64) { return false }
   jClearLastSt(st)
-  val sig = jSignature(work, vmBuf, callee)
-  jPrepareArgs(code, st, 0u64, cp, sig, 0u64)
+  val sig = jParamFp(work, vmBuf, callee)
+  val widths = jParamF64(work, vmBuf, callee)
+  jPrepareArgs(code, st, 0u64, cp, sig, widths, 0u64, false)
   for (k in 0u64 until JIT_MAX_ARGS) {
     if (k >= cp) { break }
-    if (!jFpBit(sig, k)) { jLoadTo(code, st, k, k) }
+    if (!jFpBit(sig, k)) { jLoadTo(code, st, k, jArgLoc(sig, k)) }
   }
   jLdrCtx(code, st, JR_S0, JCTX_DEPTH)
   jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_S0, JIT_CSTACK_CAP, false))
   jTrapBranch(code, work, st, jitEncBcond(JC_HI), 6u64)
+  // A tail re-entry also bypasses the prologue guard for inline/fast children.
+  val depthBr = st.pos
+  if (st.guardChildren != 0u64) { jEmit(code, st, jitEncBcond(JC_HS)) }
   val lim = JIT_VSTACK_CAP -% st.maxH
   jLdrCtx(code, st, JR_S0, JCTX_VFP)
   jCompareVfp(code, st, lim)
@@ -502,6 +601,7 @@ private fun jTrySelfTailCall(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf
   jDepthAdjust(code, st, st.nLocals, true)
   jEmit(code, st, JO_B)
   jPatchAt(code, st, st.pos -% 1u64, st.tailBodyOff)
+  if (st.guardChildren != 0u64) { jPatchAt(code, st, depthBr, st.pos) }
   jPatchAt(code, st, slowBr, st.pos)
   jEmit(code, st, JO_BL)
   jCallPatch(work, st, callee)
@@ -547,28 +647,30 @@ private fun jCallerRegs(code: &mut Slice<U32>, st: &mut JitState, save: Bool, cl
   }
 }
 
-private fun jEmitCall(code: &mut Slice<U32>, work: &mut Slice<U32>, st: &mut JitState, callee: U64, cp: U64, cr: U64, sig: U64, clobber: U64) {
-  jClearLastSt(st)
-  val p0 = st.depth -% cp
-  jPrepareArgs(code, st, p0, cp, sig, p0)
-  jCallerRegs(code, st, true, clobber)
-  jSpillBelow(code, st, p0)
-  if (cp > JIT_MAX_ARGS) {
-    for (k in JIT_MAX_ARGS until JIT_MAX_PARAMS) {
-      if (k >= cp) { break }
-      val r = jSrc(code, st, p0 +% k, JR_S0)
-      jEmit(code, st, jitEncLdStImm(JO_STR_X, r, JR_CTX, (JCTX_XARGS >> 3u64) +% (k -% JIT_MAX_ARGS)))
+private fun jIntegerArgs(code: &mut Slice<U32>, st: &mut JitState, p0: U64, cp: U64, sig: U64) {
+  var gp = 0u64
+  for (k in 0u64 until JIT_MAX_PARAMS) {
+    if (k >= cp || gp >= 8u64) { break }
+    if (!jFpBit(sig, k)) {
+      jLoadTo(code, st, p0 +% k, gp)
+      gp = gp +% 1u64
     }
   }
-  for (k in 0u64 until JIT_MAX_ARGS) {
-    if (k >= cp) { break }
-    if (!jFpBit(sig, k)) { jLoadTo(code, st, p0 +% k, k) }
-  }
-  jAdjustOperands(code, st, p0, true)
+}
+
+private fun jEmitCall(code: &mut Slice<U32>, work: &mut Slice<U32>, st: &mut JitState, callee: U64, cp: U64, cr: U64, sig: U64, widths: U64, res: U64, clobber: U64) {
+  jClearLastSt(st)
+  val p0 = st.depth -% cp
+  jPrepareArgs(code, st, p0, cp, sig, widths, p0, false)
+  jCallerRegs(code, st, true, clobber)
+  jSpillBelow(code, st, p0)
+  jIntegerArgs(code, st, p0, cp, sig)
+  val fast = st.inInline == 0u64 && jwRead(work, jSummary(callee) +% 9u64) != 0u64
+  if (!fast) { jAdjustOperands(code, st, p0, true) }
   jEmit(code, st, JO_BL)
-  jCallPatch(work, st, callee)
-  jAdjustOperands(code, st, p0, false)
-  jReceive(code, st, p0, cr, sig >> 8u64)
+  jCallPatch(work, st, if (fast) { callee | 0x8000_0000u64 } else { callee })
+  if (!fast) { jAdjustOperands(code, st, p0, false) }
+  jReceive(code, st, p0, cr, res)
   jCallerRegs(code, st, false, clobber)
   jClearLastSt(st)
 }
@@ -577,11 +679,14 @@ private fun jEmitCall(code: &mut Slice<U32>, work: &mut Slice<U32>, st: &mut Jit
 // callee prologue checks call depth and value-stack room.
 private fun jEmitCallIndirect(code: &mut Slice<U32>, work: &mut Slice<U32>, st: &mut JitState, cp: U64, cr: U64, canon: U64) {
   jClearLastSt(st)
-  val sig = jwRead(work, JW_WORDS +% (canon & 511u64))
+  val at = JW_WORDS +% (canon & 511u64)
+  val sig = jwRead(work, at)
+  val widths = jwRead(work, at +% 512u64)
+  val res = jwRead(work, at +% 1024u64)
   val clobber = 0xFFFF_FFFFu64
   val ps = st.depth -% 1u64
   val p0 = ps -% cp
-  jPrepareArgs(code, st, p0, cp, sig, p0)
+  jPrepareArgs(code, st, p0, cp, sig, widths, p0, false)
   jCallerRegs(code, st, true, clobber)
   val rs = jSrc(code, st, ps, JR_S0)
   jMov(code, st, JR_S0, rs)
@@ -625,21 +730,11 @@ private fun jEmitCallIndirect(code: &mut Slice<U32>, work: &mut Slice<U32>, st: 
   }
   jEmit(code, st, jitEncRRR(JO_ADD_R, true, JR_S0, JR_S1, JR_S0, 0u64, 2u64))
   jSpillBelow(code, st, p0)
-  if (cp > JIT_MAX_ARGS) {
-    for (k in JIT_MAX_ARGS until JIT_MAX_PARAMS) {
-      if (k >= cp) { break }
-      val r = jSrc(code, st, p0 +% k, JR_S1)
-      jEmit(code, st, jitEncLdStImm(JO_STR_X, r, JR_CTX, (JCTX_XARGS >> 3u64) +% (k -% JIT_MAX_ARGS)))
-    }
-  }
-  for (k in 0u64 until JIT_MAX_ARGS) {
-    if (k >= cp) { break }
-    if (!jFpBit(sig, k)) { jLoadTo(code, st, p0 +% k, k) }
-  }
+  jIntegerArgs(code, st, p0, cp, sig)
   jAdjustOperands(code, st, p0, true)
   jEmit(code, st, jitEncBlr(JR_S0))
   jAdjustOperands(code, st, p0, false)
-  jReceive(code, st, p0, cr, sig >> 8u64)
+  jReceive(code, st, p0, cr, res)
   jCallerRegs(code, st, false, clobber)
   jClearLastSt(st)
 }
@@ -741,7 +836,7 @@ fun jEmitBrTable(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64
 private fun jResultsToRegs(code: &mut Slice<U32>, st: &mut JitState, sig: U64) {
   val n = st.nResults
   val src = st.depth -% n
-  if (n > 1u64 || (sig & 255u64) != 0u64) { jPrepareArgs(code, st, src, n, sig, 0u64) }
+  if (n > 1u64 || (sig & 255u64) != 0u64) { jPrepareArgs(code, st, src, n, sig, sig >> 8u64, 0u64, true) }
   for (j in 0u64 until JIT_MAX_ARGS) {
     if (j >= n) { break }
     if (!jFpBit(sig, j)) { jLoadTo(code, st, src +% j, j) }
@@ -750,6 +845,16 @@ private fun jResultsToRegs(code: &mut Slice<U32>, st: &mut JitState, sig: U64) {
 
 // Emit bytecode instruction i; returns how many following instructions it consumed by fusion.
 fun jEmitInsn(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState, i: U64): U64 {
+  st.ifPlan = 0u64
+  val used = jSelectInsn(code, work, vmBuf, st, i)
+  if (st.ifPlan == 0u64) { return used }
+  val plan = st.ifPlan
+  val cond = st.ifCond
+  st.ifPlan = 0u64
+  used +% jEmitIfConv(code, work, vmBuf, st, i +% used, plan, cond)
+}
+
+private fun jSelectInsn(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState, i: U64): U64 {
   val pc = st.codeStart +% i
   val w0 = jInsnW0(vmBuf, pc)
   val w1 = jInsnW1(vmBuf, pc)
@@ -812,7 +917,8 @@ fun jEmitInsn(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, 
       val pc0 = st.depth -% 1u64
       val c = jCondition(code, st, pc0)
       st.depth = pc0
-      return jEmitIfConv(code, work, vmBuf, st, i, plan, c)
+      jPlanArms(st, plan, c)
+      return 0u64
     }
     val p = st.depth -% 1u64
     st.depth = p
@@ -829,13 +935,13 @@ fun jEmitInsn(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, 
   if (op == 0x0Cu64) { jEmitBr(code, work, st, a1, a2, w1); return 0u64 }
   if (op == 0x0Eu64) { jEmitBrTable(code, work, vmBuf, st, a2, a3); return 0u64 }
   if (op == 0x0Fu64) {
-    jResultsToRegs(code, st, jSignature(work, vmBuf, st.curFn) >> 8u64)
+    jResultsToRegs(code, st, jResSig(work, vmBuf, st.curFn))
     jEmitBranch(code, work, st, JO_B, JP_EPI, 0u64)
     st.live = 0u64
     return 0u64
   }
   if (op == 0xF4u64) {
-    jResultsToRegs(code, st, jSignature(work, vmBuf, st.curFn) >> 8u64)
+    jResultsToRegs(code, st, jResSig(work, vmBuf, st.curFn))
     st.live = 0u64
     return 0u64
   }
@@ -846,12 +952,18 @@ fun jEmitInsn(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, 
   }
   if (op == 0x10u64) {
     if (jTrySelfTailCall(code, work, vmBuf, st, i, w1, a1, a2)) { return 0u64 }
-    if (jTryInlineLeaf(code, work, vmBuf, st, w1, a1, a2)) { return 0u64 }
-    val sig = jSignature(work, vmBuf, w1)
+    if ((jwRead(work, JW_INFO +% i) & JI_INLINE) != 0u64) {
+      if (!jTryInlineLeaf(code, work, vmBuf, st, w1, a1, a2)) { st.fnFailed = 1u64 }
+      return 0u64
+    }
+    val sig = jParamFp(work, vmBuf, w1)
     val summary = jwRead(work, jSummary(w1))
-    val clobber = if (summary == 0u64) { 0xFFFF_FFFFu64 } else { summary }
+    // A checked leaf can expand its arguments into x4..x7 on fallback.
+    val clobber = if (summary == 0u64) { 0xFFFF_FFFFu64 }
+                  else if (a1 > 4u64 && sig != 0u64 && jwRead(work, jSummary(w1) +% 9u64) == 0u64) { summary | 240u64 }
+                  else { summary }
     jFpCall(code, st, i, false, clobber)
-    jEmitCall(code, work, st, w1, a1, a2, sig, clobber)
+    jEmitCall(code, work, st, w1, a1, a2, sig, jParamF64(work, vmBuf, w1), jResSig(work, vmBuf, w1), clobber)
     jFpCall(code, st, i, true, clobber)
     return 0u64
   }
