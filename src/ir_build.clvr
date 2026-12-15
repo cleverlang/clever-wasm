@@ -1,0 +1,1160 @@
+package clever_wasm
+
+// Input heights and absolute branch targets have been checked by jitAnalyze.
+// A stack slot can have unrelated types at different program points. Keep
+// its type on each SSA definition and infer it across live joins only.
+private inline fun irIsTerm(op: U64): Bool =
+  op == 0u64 || (op >= 0x0Cu64 && op <= 0x0Fu64) || op == 0xF0u64 || op == 0xF1u64 || op == 0xF4u64
+
+private inline fun irUnary(op: U64): Bool =
+  op == 0x45u64 || op == 0x50u64 || (op >= 0x67u64 && op <= 0x69u64) ||
+  (op >= 0x79u64 && op <= 0x7Bu64) || (op >= 0x8Bu64 && op <= 0x91u64) ||
+  (op >= 0x99u64 && op <= 0x9Fu64) || (op >= 0xA7u64 && op <= 0xC4u64) ||
+  (op >= 0xF5u64 && op <= 0xFCu64)
+
+private inline fun irSupported(op: U64): Bool =
+  irIsTerm(op) || op == 0x10u64 || op == 0x11u64 || op == 0x1Au64 || op == 0x1Bu64 ||
+  (op >= 0x20u64 && op <= 0x24u64) || (op >= 0x28u64 && op <= 0x40u64) || op == 0xF2u64 || op == 0xF3u64 ||
+  (op >= 0x41u64 && op <= 0xC4u64) || (op >= 0xF5u64 && op <= 0xFCu64)
+
+// Calls and terminators check their variable arity separately. Reject a
+// stale height before reading an uninitialized operand as an instruction.
+private inline fun irRequiredDepth(op: U64): U64 {
+  if (op == 0x1Bu64 || op == 0xF2u64 || op == 0xF3u64) { return 3u64 }
+  if ((op >= 0x36u64 && op <= 0x3Eu64) || (op >= 0x45u64 && op < 0xF0u64 && !irUnary(op))) { return 2u64 }
+  if (op == 0x40u64 || op == 0x1Au64 || op == 0x21u64 || op == 0x22u64 || op == 0x24u64 ||
+      (op >= 0x28u64 && op <= 0x35u64) || irUnary(op)) { 1u64 } else { 0u64 }
+}
+
+private fun irResultType(op: U64): U64 {
+  if (op >= 0x28u64 && op <= 0x2Bu64) { return op -% 0x27u64 }
+  if (op <= 0x2Fu64) { return IR_TY_I32 }
+  if (op <= 0x35u64) { return IR_TY_I64 }
+  if (op >= 0x41u64 && op <= 0x44u64) { return op -% 0x40u64 }
+  if (op <= 0x78u64 || (op >= 0xA7u64 && op <= 0xABu64) || op == 0xBCu64 ||
+      op == 0xC0u64 || op == 0xC1u64 || (op >= 0xF5u64 && op <= 0xF8u64)) { return IR_TY_I32 }
+  if (op <= 0x8Au64 || (op >= 0xACu64 && op <= 0xB1u64) || op == 0xBDu64 || op >= 0xC2u64) { return IR_TY_I64 }
+  if (op <= 0x98u64 || (op >= 0xB2u64 && op <= 0xB6u64) || op == 0xBEu64) { IR_TY_F32 } else { IR_TY_F64 }
+}
+
+private fun irInputType(op: U64): U64 {
+  if (op >= 0x36u64 && op <= 0x39u64) { return op -% 0x35u64 }
+  if (op <= 0x3Bu64) { return IR_TY_I32 }
+  if (op <= 0x3Eu64) { return IR_TY_I64 }
+  if (op <= 0x4Fu64) { return IR_TY_I32 }
+  if (op <= 0x5Au64) { return IR_TY_I64 }
+  if (op <= 0x60u64) { return IR_TY_F32 }
+  if (op <= 0x66u64) { return IR_TY_F64 }
+  if (op == 0xA7u64 || op == 0xB4u64 || op == 0xB5u64 || op == 0xB9u64 || op == 0xBAu64 || op == 0xBFu64) { return IR_TY_I64 }
+  if (op == 0xACu64 || op == 0xADu64 || op == 0xB2u64 || op == 0xB3u64 || op == 0xB7u64 || op == 0xB8u64 || op == 0xBEu64) { return IR_TY_I32 }
+  if (op == 0xA8u64 || op == 0xA9u64 || op == 0xAEu64 || op == 0xAFu64 || op == 0xBBu64 || op == 0xBCu64 ||
+      op == 0xF5u64 || op == 0xF6u64 || op == 0xF9u64 || op == 0xFAu64) { return IR_TY_F32 }
+  if ((op >= 0xA8u64 && op <= 0xBDu64) || op >= 0xF5u64) { return IR_TY_F64 }
+  irResultType(op)
+}
+
+// The host mask distinguishes f32/f64. Only the VM's parameter mask
+// distinguishes i32/i64 for the first 8 parameters. Leave other widths open for inference.
+private fun irParamType(w: &Slice<U32>, canon: U64, mask: U64, k: U64): U64 {
+  val fp = jwRead(w, JW_WORDS +% (canon & 511u64))
+  if (k < 32u64 && jFpBit(fp, k)) {
+    val f64 = jwRead(w, JW_WORDS +% 512u64 +% (canon & 511u64))
+    return if (jFpBit(f64, k)) { IR_TY_F64 } else { IR_TY_F32 }
+  }
+  if (k < 8u64 && jFpBit(mask, k)) { IR_TY_I32 } else { IR_TY_VOID }
+}
+
+private fun irResType(w: &Slice<U32>, canon: U64, k: U64): U64 {
+  val res = jwRead(w, JW_WORDS +% 1024u64 +% (canon & 511u64))
+  if (k < 8u64 && jFpBit(res, k)) {
+    return if (jFpBit(res, k +% 8u64)) { IR_TY_F64 } else { IR_TY_F32 }
+  }
+  IR_TY_VOID
+}
+
+private inline fun irCanon(vm: &Slice<U64>, f: U64): U64 =
+  vmGet(vm, OFF_FUNCS +% f *% 2u64 +% 1u64) & 511u64
+
+// In structured bytecode a backward branch spans the loop body. Keep
+// the earliest destination of all branches in the suffix, including tables.
+fun irBackTarget(vm: &Slice<U64>, pc: U64, op: U64): U64 {
+  var target = pc +% 1u64
+  if (op == 0x0Eu64) {
+    val word = jInsnW0(vm, pc)
+    val off = insnAux3(word).toU64()
+    val n = insnAux2(word).toU64()
+    for (k in 0u64 until 2049u64) {
+      if (k > n || off +% k >= VM_BRTAB_CAP.toU64()) { break }
+      val t = vmGet(vm, OFF_BRTAB +% off +% k) & 0xFFFF_FFFFu64
+      if (t < target) { target = t }
+    }
+  } else if (op == 0x0Cu64 || op == 0x0Du64 || op == 0xF0u64 || op == 0xF1u64) {
+    target = jInsnW1(vm, pc)
+  }
+  target
+}
+
+private fun irDiscover(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut IrState): Bool {
+  val canon = irCanon(vm, st.curFn)
+  val mask = vmGet(vm, OFF_TYPES +% canon) >> (24u64 & 63u64)
+  for (k in 0u64 until IR_MAX_VARS) {
+    if (k >= ir.nVars) { break }
+    var ty = IR_TY_VOID
+    if (k < st.nLocals) { ty = IR_TY_I32 }
+    if (k < st.nParams) {
+      val pt = irParamType(w, canon, mask, k)
+      if (pt != IR_TY_VOID) { ty = pt }
+      else if (k < 8u64) { ty = IR_TY_I64 }
+    }
+    ir.varTy[k & 511u64] = ty.truncU8()
+  }
+  var start = true
+  var b = IR_NO_BLK
+  for (i in 0u64 until IR_MAX_BC) {
+    if (i >= st.codeLen) { break }
+    val pc = st.codeStart +% i
+    val word = jInsnW0(vm, pc)
+    val op = word & 255u64
+    if (!irSupported(op)) { return false }
+    if (op >= 0x20u64 && op <= 0x22u64) {
+      val x = jInsnW1(vm, pc)
+      if (x >= st.nLocals) { return false }
+      val t = insnAux1(word).toU64() & 255u64
+      if (t >= 0x7Cu64 && t <= 0x7Fu64) { ir.varTy[x & 511u64] = (128u64 -% t).truncU8() }
+    }
+    val info = jwRead(w, JW_INFO +% i)
+    if ((info & JI_REACHED) == 0u64) {
+      if (i == 0u64) { return false }
+      jwWrite(w, IRW_BCBLK +% i, IR_NO_BLK)
+    } else {
+      val h = info & JI_HMASK
+      if (h < st.nLocals || h > ir.nVars || (i == 0u64 && h != st.nLocals)) { return false }
+      val join = (info & JI_JOIN) != 0u64
+      // An entry back edge must bypass the parameter/zero definitions.
+      if (i == 0u64 && join) { irNewBlock(w, ir) }
+      if (start || join) {
+        b = irNewBlock(w, ir)
+        if (ir.failed != 0u64) { return false }
+        irSetBlockStart(w, b, h)
+        jwWrite(w, IRW_BCBLK +% i, irPair(b, 1u64))
+      } else { jwWrite(w, IRW_BCBLK +% i, b) }
+      start = irIsTerm(op)
+    }
+  }
+  true
+}
+
+private fun irFlush(w: &mut Slice<U32>, ir: &mut IrState, b: U64, stack: &Array<U64, 512>,
+                    dst: U64, src: U64, n: U64) {
+  if (dst > ir.nVars || n > ir.nVars -% dst || src > IR_MAX_VARS) { ir.failed = 1u64; return }
+  for (k in 0u64 until IR_MAX_VARS) {
+    if (k >= n || ir.failed != 0u64) { break }
+    val value = stack[(src +% k) & 511u64]
+    // An unchanged stack prefix already has this definition on every edge.
+    if (value >= IR_MAX_INSTS || irOp(w, value) != IR_VGET || irC(w, value) != dst +% k) {
+      irEmit(w, ir, b, IR_VSET, IR_TY_VOID, 0u64, value, IR_NONE, dst +% k, 0u64)
+    }
+  }
+}
+
+// Before SSA, GVN and undo storage hold the three suspended bytecode maps.
+private fun irInlineTarget(info: &mut Array<U32, 256>, i: U64, t: U64, len: U64, h: U64): Bool {
+  if (t >= len) { return false }
+  val prev = info[t & 255u64].toU64()
+  if (prev == 0u64 && t <= i) { return false }
+  if (prev != 0u64 && (prev & JI_HMASK) != h) { return false }
+  info[t & 255u64] = jitInfoPack(true, h).truncU32()
+  true
+}
+
+private fun irCheckInline(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut IrState,
+                          f: U64, cp: U64, cr: U64, depth: U64, curH: U64): Bool {
+  if (depth >= 3u64 || f >= st.nFuncs || f < vmGet(vm, HDR_NUM_IMPORTED_FUNCS)) { return false }
+  val desc = vmGet(vm, OFF_FUNCS +% f *% 2u64)
+  val meta = vmGet(vm, OFF_FUNCS +% f *% 2u64 +% 1u64)
+  val cs = desc & 0xFFFF_FFFFu64
+  val ce = desc >> (32u64 & 63u64)
+  val len = ce -% cs
+  val base = (meta >> (32u64 & 63u64)) & IR_NONE
+  if (len < 2u64 || len > 220u64 || len > ir.inlineBudget || ce > vmGet(vm, HDR_CODE_LEN) ||
+      OFF_CODE +% ce *% 2u64 > vm.len || (jInsnW0(vm, ce -% 1u64) & 255u64) != 0xF4u64 ||
+      (f == st.curFn && (depth != 0u64 || len > 120u64)) || cp > JIT_MAX_PARAMS || cr > JIT_MAX_ARGS ||
+      ((meta >> (16u64 & 63u64)) & IR_NONE) != cp || meta >> (48u64 & 63u64) != cr ||
+      base > 32u64 || cp > base || ir.nVars +% base +% cr > IR_MAX_VARS ||
+      ir.nInsts +% len *% 2u64 +% 1024u64 > IR_MAX_INSTS) { return false }
+  var info: Array<U32, 256> = [0u32; 256]
+  var blocks: Array<U16, 256> = [65535u16; 256]
+  val canon = irCanon(vm, f)
+  val mask = vmGet(vm, OFF_TYPES +% canon) >> (24u64 & 63u64)
+  for (k in 0u64 until 32u64) {
+    if (k >= base) { break }
+    var ty = IR_TY_I32
+    if (k < cp) {
+      val pt = irParamType(w, canon, mask, k)
+      if (pt != IR_TY_VOID) { ty = pt }
+      else if (k < 8u64) { ty = IR_TY_I64 }
+    }
+    ir.varTy[(ir.nVars +% k) & 511u64] = ty.truncU8()
+  }
+  var h = base
+  var peak = base
+  var fall = true
+  var returns = false
+  val brLen = vmGet(vm, HDR_BRTAB_LEN)
+  for (i in 0u64 until 220u64) {
+    if (i >= len) { break }
+    val pc = cs +% i
+    val word = jInsnW0(vm, pc)
+    val op = word & 255u64
+    val x = jInsnW1(vm, pc)
+    if (!irSupported(op)) { return false }
+    if (op >= 0x20u64 && op <= 0x22u64) {
+      if (x >= base) { return false }
+      val ty = insnAux1(word).toU64() & 255u64
+      if (ty >= 124u64 && ty <= 127u64) { ir.varTy[(ir.nVars +% x) & 511u64] = (128u64 -% ty).truncU8() }
+    }
+    val prev = info[i & 255u64].toU64()
+    if (fall || prev != 0u64) {
+      if (!fall) { h = prev & JI_HMASK }
+      if (prev != 0u64 && (prev & JI_HMASK) != h) { return false }
+      info[i & 255u64] = (prev | JI_REACHED | h).truncU32()
+      val a = insnAux1(word).toU64()
+      val n = insnAux2(word).toU64()
+      fall = !irIsTerm(op) || op == 0x0Du64 || op == 0xF1u64
+      if (irIsTerm(op)) {
+        if (op == 0x0Fu64 || op == 0xF4u64) {
+          if (a != cr || h < base +% cr || (op == 0xF4u64 && i +% 1u64 != len)) { return false }
+          returns = true
+        } else if (op != 0u64) {
+          if (fall || op == 0x0Eu64) {
+            if (h <= base) { return false }
+            h = h -% 1u64
+          }
+          if (op == 0x0Eu64) {
+            val off = insnAux3(word).toU64()
+            if (n > 2048u64 || off +% n >= brLen || off +% n >= VM_BRTAB_CAP.toU64()) { return false }
+            for (k in 0u64 until 2049u64) {
+              if (k > n) { break }
+              val ent = vmGet(vm, OFF_BRTAB +% off +% k)
+              val th = ent >> (48u64 & 63u64)
+              val destH = th +% ((ent >> (32u64 & 63u64)) & IR_NONE)
+              if (th < base || destH > h || !irInlineTarget(info, i, (ent & 0xFFFF_FFFFu64) -% cs, len, destH)) { return false }
+            }
+          } else {
+            var destH = h
+            if (op == 0x0Cu64 || op == 0x0Du64) {
+              if (n < base || n +% a > h) { return false }
+              destH = n +% a
+            }
+            if (!irInlineTarget(info, i, x -% cs, len, destH)) { return false }
+          }
+        }
+      } else if (op == 0x10u64 || op == 0x11u64) {
+        val args = if (op == 0x11u64) { a +% 1u64 } else { a }
+        if (a > JIT_MAX_PARAMS || n > JIT_MAX_ARGS || h < base +% args || x > IR_NONE) { return false }
+        if (op == 0x10u64) {
+          if (x >= st.nFuncs) { return false }
+          val m = vmGet(vm, OFF_FUNCS +% x *% 2u64 +% 1u64)
+          if (((m >> (16u64 & 63u64)) & IR_NONE) != a || m >> (48u64 & 63u64) != n) { return false }
+        }
+        h = h -% args +% n
+      } else {
+        val pop = irRequiredDepth(op)
+        if (h < base +% pop || ((op == 0x23u64 || op == 0x24u64) && x >= st.nGlobals) ||
+            (op >= 0x28u64 && op <= 0x3Eu64 && x > 0xFFFF_FFFFu64)) { return false }
+        h = h -% pop
+        if (op != 0x1Au64 && op != 0x21u64 && op != 0x24u64 && !(op >= 0x36u64 && op <= 0x3Eu64) &&
+            op != 0xF2u64 && op != 0xF3u64) { h = h +% 1u64 }
+      }
+      if (h > peak) { peak = h }
+    }
+  }
+  if (!returns || peak > base +% 48u64 || curH +% peak >= JIT_VSTACK_CAP ||
+      ir.nVars +% peak +% cr > IR_MAX_VARS) { return false }
+  var count = 0u64
+  var start = true
+  val offset = depth *% 256u64
+  for (i in 0u64 until 220u64) {
+    if (i >= len) { break }
+    val inf = info[i & 255u64].toU64()
+    if (inf != 0u64) {
+      if (start || (inf & JI_JOIN) != 0u64) { count = count +% 1u64 }
+      blocks[i & 255u64] = (ir.nBlocks +% count -% 1u64).truncU16()
+      start = irIsTerm(jInsnW0(vm, cs +% i) & 255u64)
+    }
+  }
+  if (count > 96u64 || ir.nBlocks +% count +% 64u64 > IR_MAX_BLOCKS) { return false }
+  for (i in 0u64 until 220u64) {
+    if (i >= len) { break }
+    val inf = info[i & 255u64].toU64()
+    val b = blocks[i & 255u64].toU64()
+    val first = b == ir.nBlocks
+    if (first) {
+      irNewBlock(w, ir)
+      irSetBlockStart(w, b, ir.nVars +% (inf & JI_HMASK))
+      irSetBlockPos(w, b, ir.nVars)
+    }
+    jwWrite(w, IRW_GVN +% offset +% i, irPair(b, if (first) { 1u64 } else { 0u64 }))
+    jwWrite(w, IRW_UNDO +% offset +% i, inf)
+  }
+  for (k in 0u64 until 56u64) {
+    if (k >= peak -% base +% cr) { break }
+    ir.varTy[(ir.nVars +% base +% k) & 511u64] = 0u8
+  }
+  ir.nVars = ir.nVars +% peak +% cr
+  ir.inlineBudget = ir.inlineBudget -% len
+  ir.inlined = 1u64
+  if (depth +% 1u64 > ir.inlineDepth) { ir.inlineDepth = depth +% 1u64 }
+  if (curH +% peak > ir.maxH) { ir.maxH = curH +% peak }
+  true
+}
+
+private inline fun irTarget(w: &Slice<U32>, cs: U64, len: U64, map: U64, pc: U64): U64 {
+  val i = pc -% cs
+  if (i < len && irIsStart(w, map +% i) != 0u64) { irBcBlk(w, map +% i) } else { IR_NO_BLK }
+}
+
+private fun irJump(w: &mut Slice<U32>, ir: &mut IrState, b: U64, dst: U64) {
+  irSetTerm(w, b, TERM_JMP, IR_NONE, dst, IR_NO_BLK, 0u64)
+  irAddPred(w, ir, dst, b)
+}
+
+private fun irTaken(w: &mut Slice<U32>, ir: &mut IrState,
+                    target: U64, h: U64, base: U64, arity: U64, depth: U64): U64 {
+  if (target >= ir.nBlocks || h < base || h +% arity > base +% depth) { ir.failed = 1u64; return IR_NO_BLK }
+  if (arity == 0u64 || h +% arity == base +% depth) { return target }
+  val tramp = irNewBlock(w, ir)
+  if (tramp == IR_NO_BLK) { return tramp }
+  // Read the flushed prefix on the edge, even when several unrolled
+  // iterations now share this stack-shuffling trampoline.
+  irSetBlockPos(w, tramp, base)
+  irSetBlockStart(w, tramp, base +% depth)
+  for (k in 0u64 until IR_MAX_VARS) {
+    if (k >= arity) { break }
+    val v = irEmit(w, ir, tramp, IR_VGET, IR_TY_VOID, 0u64, IR_NONE, IR_NONE, base +% depth -% arity +% k, 0u64)
+    irEmit(w, ir, tramp, IR_VSET, IR_TY_VOID, 0u64, v, IR_NONE, h +% k, 0u64)
+  }
+  irJump(w, ir, tramp, target)
+  tramp
+}
+
+private fun irLowerTerm(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut IrState,
+                        stack: &Array<U64, 512>, b: U64, pc: U64, d: U64, cs: U64, len: U64,
+                        map: U64, vb: U64, base: U64, ret: U64, rb: U64) {
+  val word = jInsnW0(vm, pc)
+  val op = word & 255u64
+  val a = insnAux1(word).toU64()
+  val h = insnAux2(word).toU64() +% (if (op == 0x0Eu64) { 0u64 } else { vb })
+  if (op == 0u64) {
+    irSetTerm(w, b, TERM_TRAP, IR_NONE, IR_NO_BLK, IR_NO_BLK, TRAP_UNREACHABLE.toU64())
+    return
+  }
+  if (op == 0x0Fu64 || op == 0xF4u64) {
+    if (ret != IR_NO_BLK) {
+      if (d < a) { ir.failed = 1u64; return }
+      irFlush(w, ir, b, stack, rb, d -% a, a)
+      irJump(w, ir, b, ret)
+      return
+    }
+    val n = st.nResults
+    val at = irReserveArgs(ir, n)
+    if (at == IR_NONE || d < n) { ir.failed = 1u64; return }
+    for (k in 0u64 until JIT_MAX_ARGS) {
+      if (k >= n) { break }
+      irSetArg(w, at +% k, stack[(d -% n +% k) & 511u64])
+    }
+    irSetTerm(w, b, TERM_RET, IR_NONE, at, n, 0u64)
+    return
+  }
+  val target = irTarget(w, cs, len, map, jInsnW1(vm, pc))
+  if (op == 0x0Cu64 || op == 0xF0u64) {
+    if (op == 0x0Cu64) {
+      if (h < base || h +% a > d +% base) { ir.failed = 1u64; return }
+      irFlush(w, ir, b, stack, base, 0u64, h -% base)
+      irFlush(w, ir, b, stack, h, d -% a, a)
+    } else { irFlush(w, ir, b, stack, base, 0u64, d) }
+    irJump(w, ir, b, target)
+    return
+  }
+  if (d == 0u64) { ir.failed = 1u64; return }
+  val depth = d -% 1u64
+  val cond = stack[depth & 511u64]
+  irFlush(w, ir, b, stack, base, 0u64, depth)
+  if (op == 0x0Eu64) {
+    val off = insnAux3(word).toU64()
+    if (h > 2048u64 || off +% h >= VM_BRTAB_CAP.toU64()) { ir.failed = 1u64; return }
+    val at = irReserveArgs(ir, h +% 1u64)
+    if (at == IR_NONE) { return }
+    for (k in 0u64 until 2049u64) {
+      if (k > h || ir.failed != 0u64) { break }
+      val ent = vmGet(vm, OFF_BRTAB +% off +% k)
+      val dst = irTarget(w, cs, len, map, ent & 0xFFFF_FFFFu64)
+      val edge = irTaken(w, ir, dst, vb +% (ent >> (48u64 & 63u64)), base, (ent >> (32u64 & 63u64)) & IR_NONE, depth)
+      irSetArg(w, at +% k, edge)
+      irAddPred(w, ir, edge, b)
+    }
+    irSetTerm(w, b, TERM_BR_TAB, cond, at, h +% 1u64, 0u64)
+    return
+  }
+  val fall = irTarget(w, cs, len, map, pc +% 1u64)
+  var s0 = target
+  var s1 = fall
+  if (op == 0x0Du64) {
+    s0 = fall
+    s1 = irTaken(w, ir, target, h, base, a, depth)
+  }
+  if (s0 == s1) { irJump(w, ir, b, s0) } else {
+    irSetTerm(w, b, TERM_BR_IF, cond, s0, s1, 0u64)
+    irAddPred(w, ir, s0, b)
+    irAddPred(w, ir, s1, b)
+  }
+}
+
+// Only frame locals are cached. Stack slots retain their own edge flushes.
+private fun irFlushLocals(w: &mut Slice<U32>, ir: &mut IrState, b: U64, locVal: &mut Array<U16, 512>,
+                          locDirty: &mut Array<U8, 512>, touched: &Array<U16, 512>, n: U64): U64 {
+  for (k in 0u64 until IR_MAX_VARS) {
+    if (k >= n) { break }
+    val v = touched[k & 511u64].toU64()
+    if (locDirty[v & 511u64] != 0u8) {
+      irEmit(w, ir, b, IR_VSET, IR_TY_VOID, 0u64, locVal[v & 511u64].toU64(), IR_NONE, v, 0u64)
+      locDirty[v & 511u64] = 0u8
+    }
+    locVal[v & 511u64] = 0xFFFFu16
+  }
+  0u64
+}
+
+private fun irLower(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut IrState): Bool {
+  var locVal: Array<U16, 512> = [0xFFFFu16; 512]
+  var locDirty: Array<U8, 512> = [0u8; 512]
+  var touched: Array<U16, 512> = [0u16; 512]
+  var nTouched = 0u64
+  var stack: Array<U64, 512> = [IR_NONE; 512]
+  var base = st.nLocals
+  for (k in 0u64 until IR_MAX_VARS) {
+    if (k >= base) { break }
+    if (k < st.nParams || st.localW[k & 1023u64] != 0u32) {
+      val param = k < st.nParams
+      val v = irEmit(w, ir, 0u64, if (param) { IR_PARAM } else { IR_CONST }, ir.varTy[k & 511u64].toU64(),
+                     IR_PURE, IR_NONE, IR_NONE, IR_NONE, if (param) { k } else { 0u64 })
+      irEmit(w, ir, 0u64, IR_VSET, IR_TY_VOID, 0u64, v, IR_NONE, k, 0u64)
+    }
+  }
+  if (irBcBlk(w, 0u64) != 0u64) { irJump(w, ir, 0u64, irBcBlk(w, 0u64)) }
+  // The operand array is reused by each frame. Suspend live prefixes as
+  // virtual variables, so even the continuation has only block-local uses.
+  var frames: Array<U64, 64> = [0u64; 64]
+  var level = 0u64
+  var cs = st.codeStart
+  var len = st.codeLen
+  var map = 0u64
+  var vb = 0u64
+  var ret = IR_NO_BLK
+  var rb = 0u64
+  var height = 0u64
+  var cursor = 0u64
+  var b = IR_NO_BLK
+  var d = 0u64
+  for (step in 0u64 until 19000u64) {
+    if (ir.failed != 0u64) { return false }
+    var resume = false
+    var results = 0u64
+    var resultBase = 0u64
+    if (cursor >= len) {
+      if (nTouched != 0u64) { nTouched = irFlushLocals(w, ir, b, locVal, locDirty, touched, nTouched) }
+      if (level == 0u64) { return ir.failed == 0u64 }
+      level = level -% 1u64
+      val slot = level *% 16u64
+      b = ret
+      resultBase = rb
+      cs = frames[slot & 63u64]
+      len = frames[(slot +% 1u64) & 63u64]
+      map = frames[(slot +% 2u64) & 63u64]
+      vb = frames[(slot +% 3u64) & 63u64]
+      base = frames[(slot +% 4u64) & 63u64]
+      ret = frames[(slot +% 5u64) & 63u64]
+      rb = frames[(slot +% 6u64) & 63u64]
+      height = frames[(slot +% 7u64) & 63u64]
+      cursor = frames[(slot +% 8u64) & 63u64]
+      d = frames[(slot +% 9u64) & 63u64]
+      results = frames[(slot +% 10u64) & 63u64]
+      resume = true
+    }
+    val i = cursor
+    cursor = cursor +% 1u64
+    if (irBcBlk(w, map +% i) != IR_NO_BLK) {
+      val infoAt = if (level == 0u64) { JW_INFO } else { IRW_UNDO +% (level -% 1u64) *% 256u64 }
+      val entry = (jwRead(w, infoAt +% i) & JI_HMASK) +% vb -% base
+      if (!resume && irIsStart(w, map +% i) != 0u64) {
+        b = irBcBlk(w, map +% i)
+        d = entry
+        for (k in 0u64 until IR_MAX_VARS) {
+          if (k >= d) { break }
+          stack[k & 511u64] = irEmit(w, ir, b, IR_VGET, IR_TY_VOID, 0u64, IR_NONE, IR_NONE, base +% k, 0u64)
+        }
+      }
+      if ((!resume && d != entry) || ir.failed != 0u64) { return false }
+      val pc = cs +% i
+      val word = jInsnW0(vm, pc)
+      val op = word & 255u64
+      val x = jInsnW1(vm, pc)
+      if (!resume && d < irRequiredDepth(op)) { return false }
+      val top = stack[(d -% 1u64) & 511u64]
+      val left = stack[(d -% 2u64) & 511u64]
+      var push = IR_NONE
+      if (resume) {
+        for (k in 0u64 until IR_MAX_VARS) {
+          if (k >= d +% results) { break }
+          val v = if (k < d) { base +% k } else { resultBase +% k -% d }
+          stack[k & 511u64] = irEmit(w, ir, b, IR_VGET, IR_TY_VOID, 0u64, IR_NONE, IR_NONE, v, 0u64)
+        }
+        d = d +% results
+      } else if (irIsTerm(op)) {
+        nTouched = irFlushLocals(w, ir, b, locVal, locDirty, touched, nTouched)
+        irLowerTerm(vm, w, st, ir, stack, b, pc, d, cs, len, map, vb, base, ret, rb)
+      } else if (op == 0x10u64 || op == 0x11u64) {
+        val indirect = op == 0x11u64
+        val cp = insnAux1(word).toU64()
+        val cr = insnAux2(word).toU64()
+        if (indirect) { d = d -% 1u64 }
+        if (cp > JIT_MAX_PARAMS || cr > JIT_MAX_ARGS || d > IR_MAX_VARS || d < cp || x > IR_NONE) { return false }
+        d = d -% cp
+        val curH = height +% base -% vb +% d
+        val child = ir.nBlocks
+        val locals = ir.nVars
+        if (!indirect && irCheckInline(vm, w, st, ir, x, cp, cr, level, curH)) {
+          val slot = level *% 16u64
+          frames[slot & 63u64] = cs
+          frames[(slot +% 1u64) & 63u64] = len
+          frames[(slot +% 2u64) & 63u64] = map
+          frames[(slot +% 3u64) & 63u64] = vb
+          frames[(slot +% 4u64) & 63u64] = base
+          frames[(slot +% 5u64) & 63u64] = ret
+          frames[(slot +% 6u64) & 63u64] = rb
+          frames[(slot +% 7u64) & 63u64] = height
+          frames[(slot +% 8u64) & 63u64] = i
+          frames[(slot +% 9u64) & 63u64] = d
+          frames[(slot +% 10u64) & 63u64] = cr
+          irFlush(w, ir, b, stack, base, 0u64, d)
+          irFlush(w, ir, b, stack, locals, d, cp)
+          val desc = vmGet(vm, OFF_FUNCS +% x *% 2u64)
+          val nl = (vmGet(vm, OFF_FUNCS +% x *% 2u64 +% 1u64) >> (32u64 & 63u64)) & IR_NONE
+          for (k in 0u64 until 32u64) {
+            if (k >= nl) { break }
+            if (k >= cp) {
+              val v = locals +% k
+              val z = irEmit(w, ir, b, IR_CONST, ir.varTy[v & 511u64].toU64(), IR_PURE, IR_NONE, IR_NONE, IR_NONE, 0u64)
+              irEmit(w, ir, b, IR_VSET, IR_TY_VOID, 0u64, z, IR_NONE, v, 0u64)
+            }
+          }
+          nTouched = irFlushLocals(w, ir, b, locVal, locDirty, touched, nTouched)
+          irJump(w, ir, b, child)
+          cs = desc & 0xFFFF_FFFFu64
+          len = (desc >> (32u64 & 63u64)) -% cs
+          map = IRW_GVN -% IRW_BCBLK +% level *% 256u64
+          level = level +% 1u64
+          vb = locals
+          base = vb +% nl
+          height = curH
+          cursor = 0u64
+          ret = irNewBlock(w, ir)
+          if (ir.failed != 0u64) { return false }
+          rb = ir.nVars -% cr
+          irSetBlockStart(w, ret, ir.nVars)
+          irSetBlockPos(w, ret, rb)
+        } else {
+          val summary = jSummary(x)
+          for (k in 0u64 until 4u64) {
+            var bits = 0xFFFF_FFFF_FFFF_FFFFu64
+            if (!indirect && jwRead(w, summary) != 0u64) {
+              val off = summary +% 1u64 +% k *% 2u64
+              bits = jwRead(w, off) | (jwRead(w, off +% 1u64) << (32u64 & 63u64))
+            }
+            ir.globalWritten[k & 3u64] = ir.globalWritten[k & 3u64] | bits
+          }
+          val at = irReserveArgs(ir, cp)
+          if (at == IR_NONE) { return false }
+          for (k in 0u64 until JIT_MAX_PARAMS) {
+            if (k >= cp) { break }
+            irSetArg(w, at +% k, stack[(d +% k) & 511u64])
+          }
+          val canon = if (indirect) { x & 511u64 } else { irCanon(vm, x) }
+          val info = x | (cr << (16u64 & 63u64)) | ((curH -% st.nLocals) << (20u64 & 63u64)) | (level << (30u64 & 63u64))
+          val ty = if (cr == 0u64) { IR_TY_VOID } else { irResType(w, canon, 0u64) }
+          val call = irEmit(w, ir, b, if (indirect) { IR_CALL_IND } else { IR_CALL }, ty, IR_CALL_FLAG | IR_TRAP,
+                            if (indirect) { top } else { IR_NONE }, IR_NONE, cp, at | (info << (32u64 & 63u64)))
+          ir.hasCalls = 1u64
+          for (k in 0u64 until JIT_MAX_ARGS) {
+            if (k >= cr) { break }
+            var res = call
+            if (k != 0u64) {
+              res = irEmit(w, ir, b, IR_CALL_RES, irResType(w, canon, k), 0u64, call, IR_NONE, k, 0u64)
+            }
+            stack[d & 511u64] = res
+            d = d +% 1u64
+          }
+        }
+      } else if (op == 0x1Au64) { d = d -% 1u64 }
+      else if (op == 0x1Bu64) {
+        d = d -% 3u64
+        push = irEmit(w, ir, b, IR_SELECT, IR_TY_VOID, IR_PURE, stack[d & 511u64], left, top, 0u64)
+      } else if (op >= 0x20u64 && op <= 0x22u64) {
+        val v = vb +% x
+        val old = locVal[v & 511u64].toU64()
+        if (old == IR_NONE) {
+          touched[nTouched & 511u64] = v.truncU16()
+          nTouched = nTouched +% 1u64
+        }
+        if (op == 0x20u64) {
+          push = old
+          if (old == IR_NONE) {
+            push = irEmit(w, ir, b, IR_VGET, ir.varTy[v & 511u64].toU64(), 0u64, IR_NONE, IR_NONE, v, 0u64)
+            locVal[v & 511u64] = push.truncU16()
+          }
+        } else {
+          locVal[v & 511u64] = top.truncU16()
+          locDirty[v & 511u64] = 1u8
+          if (op == 0x21u64) { d = d -% 1u64 }
+        }
+      } else if (op == 0x23u64) {
+        push = irEmit(w, ir, b, IR_GGET, IR_TY_VOID, IR_MEM_READ, IR_NONE, IR_NONE, IR_NONE, x)
+      } else if (op == 0x24u64) {
+        d = d -% 1u64
+        if (x < 256u64) {
+          val k = (x >> (6u64 & 63u64)) & 3u64
+          ir.globalWritten[k & 3u64] = ir.globalWritten[k & 3u64] | (1u64 << (x & 63u64))
+        }
+        irEmit(w, ir, b, IR_GSET, IR_TY_VOID, IR_MEM_WRITE, top, IR_NONE, IR_NONE, x)
+      } else if (op <= 0x35u64) {
+        d = d -% 1u64
+        push = irEmit(w, ir, b, IR_LOAD, irResultType(op), IR_MEM_READ | IR_TRAP, top, 0u64, op, x)
+      } else if (op <= 0x3Eu64) {
+        d = d -% 2u64
+        irEmit(w, ir, b, IR_STORE, IR_TY_VOID, IR_MEM_WRITE | IR_TRAP, left, top, op, x)
+      } else if (op == 0x3Fu64) {
+        push = irEmit(w, ir, b, IR_MEM_SIZE, IR_TY_I32, IR_MEM_READ, IR_NONE, IR_NONE, IR_NONE, 0u64)
+      } else if (op == 0x40u64 || op == 0xF2u64 || op == 0xF3u64) {
+        ir.hasCalls = 1u64
+        val flags = IR_CALL_FLAG | IR_MEM_WRITE | IR_TRAP
+        if (op == 0x40u64) {
+          d = d -% 1u64
+          push = irEmit(w, ir, b, IR_MEM_GROW, IR_TY_I32, flags, top, IR_NONE, IR_NONE, 0u64)
+        } else {
+          d = d -% 3u64
+          irEmit(w, ir, b, if (op == 0xF2u64) { IR_MEM_COPY } else { IR_MEM_FILL },
+                 IR_TY_VOID, flags, stack[d & 511u64], left, top, 0u64)
+        }
+      } else if (op <= 0x44u64) {
+        val bits = if (op == 0x41u64 || op == 0x43u64) { x & 0xFFFF_FFFFu64 } else { x }
+        push = irEmit(w, ir, b, IR_CONST, irResultType(op), IR_PURE, IR_NONE, IR_NONE, IR_NONE, bits)
+      } else if (irUnary(op)) {
+        d = d -% 1u64
+        val trap = (op >= 0xA8u64 && op <= 0xABu64) || (op >= 0xAEu64 && op <= 0xB1u64)
+        push = irEmit(w, ir, b, IR_UNOP, irResultType(op), if (trap) { IR_TRAP } else { IR_PURE }, top, IR_NONE, op, 0u64)
+      } else {
+        d = d -% 2u64
+        val trap = (op >= 0x6Du64 && op <= 0x70u64) || (op >= 0x7Fu64 && op <= 0x82u64)
+        push = irEmit(w, ir, b, if (op <= 0x66u64) { IR_CMP } else { IR_BINOP }, irResultType(op),
+                      if (trap) { IR_TRAP } else { IR_PURE }, left, top, op, 0u64)
+      }
+      if (cursor != 0u64) {
+        if (push != IR_NONE) { stack[d & 511u64] = push; d = d +% 1u64 }
+        if (ir.failed != 0u64 || d > IR_MAX_VARS) { return false }
+        if (!irIsTerm(op) && (i +% 1u64 >= len || irBcBlk(w, map +% i +% 1u64) == IR_NO_BLK)) { return false }
+        if (!irIsTerm(op) && irIsStart(w, map +% i +% 1u64) != 0u64) {
+          nTouched = irFlushLocals(w, ir, b, locVal, locDirty, touched, nTouched)
+          irFlush(w, ir, b, stack, base, 0u64, d)
+          irJump(w, ir, b, irBcBlk(w, map +% i +% 1u64))
+        }
+      }
+    }
+  }
+  false
+}
+
+// Explicit DFS. Scratch holds rank, reverse postorder, node stack and
+// successor cursor, each in a separate 1024-word range.
+fun irOrderReachable(w: &mut Slice<U32>, ir: &IrState, layout: Bool): U64 {
+  for (b in 0u64 until IR_MAX_BLOCKS) {
+    if (b >= ir.nBlocks) { break }
+    irSetBFlags(w, b, 0u64)
+    // Layout is read-only with respect to the final dominator tree.
+    // Conditional latch coalescing still needs it after numbering.
+    if (!layout) {
+      jwWrite(w, IRW_BDOM +% b, 0xFFFF_FFFFu64)
+      irSetDomSibling(w, b, IR_NO_BLK)
+    }
+  }
+  irSetBFlags(w, 0u64, 4u64)
+  irSetScratch(w, 2048u64, 0u64)
+  irSetScratch(w, 3072u64, 0u64)
+  var sp = 1u64
+  var rank = ir.nBlocks
+  // Includes duplicate table targets, bounded by total argument pool.
+  for (step in 0u64 until 35840u64) {
+    if (sp == 0u64) { break }
+    val at = 2048u64 +% sp -% 1u64
+    val b = irScratch(w, at)
+    val k = irScratch(w, at +% 1024u64)
+    if (k < irSuccCount(w, b)) {
+      irSetScratch(w, at +% 1024u64, k +% 1u64)
+      // The last DFS successor comes first in reverse postorder. Keep
+      // loop continuations together and otherwise prefer bytecode order.
+      var index = k
+      if (layout && irTermKind(w, b) == TERM_BR_IF) {
+        val x = irSucc0(w, b)
+        val y = irSucc1(w, b)
+        val dx = irLoopDepth(w, x)
+        val dy = irLoopDepth(w, y)
+        if (dx > dy || (dx == dy && x < y)) { index = k ^ 1u64 }
+      }
+      val s = irSucc(w, b, index)
+      if (irBFlags(w, s) == 0u64) {
+        irSetBFlags(w, s, 4u64)
+        irSetScratch(w, at +% 1u64, s)
+        irSetScratch(w, at +% 1025u64, 0u64)
+        sp = sp +% 1u64
+      }
+    } else {
+      rank = rank -% 1u64
+      irSetScratch(w, b, rank)
+      irSetScratch(w, 1024u64 +% rank, b)
+      sp = sp -% 1u64
+    }
+  }
+  rank
+}
+
+private fun irIntersect(w: &Slice<U32>, x: U64, y: U64): U64 {
+  var a = x
+  var b = y
+  for (step in 0u64 until IR_MAX_BLOCKS) {
+    if (a == b) { return a }
+    if (irScratch(w, a) > irScratch(w, b)) { a = irIdom(w, a) } else { b = irIdom(w, b) }
+  }
+  IR_NO_BLK
+}
+
+fun irDominators(w: &mut Slice<U32>, ir: &IrState): Bool {
+  val start = irOrderReachable(w, ir, false)
+  irSetIdom(w, 0u64, 0u64)
+  for (round in 0u64 until 32u64) {
+    var changed = false
+    for (k in 0u64 until IR_MAX_BLOCKS) {
+      val r = start +% 1u64 +% k
+      if (r >= ir.nBlocks) { break }
+      val b = irScratch(w, 1024u64 +% r)
+      var e = irPredHead(w, b)
+      var parent = IR_NO_BLK
+      for (j in 0u64 until IR_MAX_BLOCKS) {
+        if (e == IR_NONE) { break }
+        val p = irPredBlk(w, e)
+        if (irIdom(w, p) != IR_NO_BLK) {
+          parent = if (parent == IR_NO_BLK) { p } else { irIntersect(w, parent, p) }
+        }
+        e = irNextEdge(w, e)
+      }
+      if (parent == IR_NO_BLK) { return false }
+      if (parent != irIdom(w, b)) { irSetIdom(w, b, parent); changed = true }
+    }
+    if (!changed) { break }
+    if (round == 31u64) { return false }
+  }
+  for (b in 0u64 until IR_MAX_BLOCKS) {
+    if (b >= ir.nBlocks) { break }
+    val p = irIdom(w, b)
+    if (b != 0u64 && p != IR_NO_BLK) {
+      irSetDomSibling(w, b, irDomChild(w, p))
+      irSetDomChild(w, p, b)
+    }
+  }
+  true
+}
+
+fun irDominates(w: &Slice<U32>, ir: &IrState, a: U64, b: U64): Bool {
+  var x = b
+  for (k in 0u64 until IR_MAX_BLOCKS) {
+    if (x >= ir.nBlocks || irIdom(w, x) == IR_NO_BLK) { break }
+    if (x == a) { return true }
+    if (x == 0u64) { break }
+    x = irIdom(w, x)
+  }
+  false
+}
+
+// Dense frontier bitsets occupy scratch [0,32768). Each definition
+// visits its row once per variable, including newly placed definitions.
+private fun irFrontiers(w: &mut Slice<U32>, ir: &IrState) {
+  for (j in 0u64 until 32768u64) {
+    if (j >= ir.nBlocks *% 32u64) { break }
+    irSetScratch(w, j, 0u64)
+  }
+  for (b in 0u64 until IR_MAX_BLOCKS) {
+    if (b >= ir.nBlocks) { break }
+    var e = irPredHead(w, b)
+    var count = 0u64
+    for (j in 0u64 until IR_MAX_BLOCKS) {
+      if (e == IR_NONE) { break }
+      count = count +% 1u64
+      var runner = irPredBlk(w, e)
+      for (k in 0u64 until IR_MAX_BLOCKS) {
+        if (runner == irIdom(w, b)) { break }
+        val at = runner *% 32u64 +% (b >> (5u64 & 63u64))
+        val bit = 1u64 << ((b & 31u64) & 63u64)
+        if ((irScratch(w, at) & bit) != 0u64) { break }
+        irSetScratch(w, at, irScratch(w, at) | bit)
+        runner = irIdom(w, runner)
+      }
+      e = irNextEdge(w, e)
+    }
+    irSetBlockEnd(w, b, count)
+  }
+}
+
+private fun irPlace(w: &mut Slice<U32>, ir: &mut IrState): Bool {
+  irFrontiers(w, ir)
+  var queued: Array<U16, 1024> = [65535u16; 1024]
+  var placed: Array<U16, 1024> = [65535u16; 1024]
+  var queue: Array<U16, 1024> = [0u16; 1024]
+  // Index definitions once. Reverse insertion keeps the old instruction
+  // order, without rescanning every inlined body for every variable.
+  var reads: Array<U16, 512> = [65535u16; 512]
+  var live: Array<U16, 1024> = [65535u16; 1024]
+  var pending: Array<U16, 1024> = [0u16; 1024]
+  var defs: Array<U16, 512> = [65535u16; 512]
+  for (j in 0u64 until IR_MAX_INSTS) {
+    if (j >= ir.nInsts) { break }
+    val i = ir.nInsts -% j -% 1u64
+    if (irOp(w, i) == IR_VSET) {
+      val v = irC(w, i)
+      jwWrite(w, IRW_UNDO +% i, defs[v & 511u64].toU64())
+      defs[v & 511u64] = i.truncU16()
+    } else if (irOp(w, i) == IR_VGET) {
+      val v = irC(w, i)
+      jwWrite(w, IRW_UNDO +% i, reads[v & 511u64].toU64())
+      reads[v & 511u64] = i.truncU16()
+    }
+  }
+  for (v in 0u64 until IR_MAX_VARS) {
+    if (v >= ir.nVars) { break }
+    var tail = 0u64
+    var def = defs[v & 511u64].toU64()
+    for (j in 0u64 until IR_MAX_INSTS) {
+      if (def == IR_NONE) { break }
+      val b = irBlock(w, def)
+      if (queued[b & 1023u64].toU64() != v) {
+        queued[b & 1023u64] = v.truncU16()
+        queue[tail & 1023u64] = b.truncU16()
+        tail = tail +% 1u64
+      }
+      def = jwRead(w, IRW_UNDO +% def)
+    }
+    // Pruned SSA. A read seeds live-in, and a definition stops backward
+    // propagation. Reads after a definition only overestimate liveness.
+    var n = 0u64
+    var read = reads[v & 511u64].toU64()
+    for (j in 0u64 until IR_MAX_INSTS) {
+      if (read == IR_NONE) { break }
+      val b = irBlock(w, read)
+      if (live[b & 1023u64].toU64() != v) {
+        live[b & 1023u64] = v.truncU16()
+        pending[n & 1023u64] = b.truncU16()
+        n = n +% 1u64
+      }
+      read = jwRead(w, IRW_UNDO +% read)
+    }
+    for (j in 0u64 until IR_MAX_BLOCKS) {
+      if (j >= n) { break }
+      var edge = irPredHead(w, pending[j & 1023u64].toU64())
+      for (k in 0u64 until IR_MAX_BLOCKS) {
+        if (edge == IR_NONE) { break }
+        val p = irPredBlk(w, edge)
+        if (queued[p & 1023u64].toU64() != v && live[p & 1023u64].toU64() != v) {
+          live[p & 1023u64] = v.truncU16()
+          pending[n & 1023u64] = p.truncU16()
+          n = n +% 1u64
+        }
+        edge = irNextEdge(w, edge)
+      }
+    }
+    for (head in 0u64 until IR_MAX_BLOCKS) {
+      if (head >= tail) { break }
+      val row = queue[head & 1023u64].toU64() *% 32u64
+      for (j in 0u64 until 32u64) {
+        if (j *% 32u64 >= ir.nBlocks) { break }
+        var bits = irScratch(w, row +% j)
+        for (k in 0u64 until 32u64) {
+          if (bits == 0u64) { break }
+          val b = j *% 32u64 +% i64Ctz(bits)
+          bits = bits & (bits -% 1u64)
+          // A discarded stack suffix is undefined on some incoming edges.
+          if (live[b & 1023u64].toU64() == v && placed[b & 1023u64].toU64() != v &&
+              v >= irBlockPos(w, b) && v < irBlockStart(w, b)) {
+            placed[b & 1023u64] = v.truncU16()
+            val at = irReserveArgs(ir, irBlockEnd(w, b))
+            val phi = irEmit(w, ir, b, IR_PHI, ir.varTy[v & 511u64].toU64(), 0u64, IR_NONE, IR_NONE, v, at)
+            if (ir.failed != 0u64) { return false }
+            irUnlinkInst(w, phi)
+            irInsertBefore(w, b, irFirst(w, b), phi)
+            if (queued[b & 1023u64].toU64() != v) {
+              queued[b & 1023u64] = v.truncU16()
+              queue[tail & 1023u64] = b.truncU16()
+              tail = tail +% 1u64
+            }
+          }
+        }
+      }
+    }
+  }
+  true
+}
+
+// During renaming blockPos counts filled phi slots. One stamp per
+// successor suppresses repeated targets in the same branch table.
+private fun irRename(w: &mut Slice<U32>, ir: &IrState): Bool {
+  // Block positions held the lower bound of each frame's live variables.
+  for (b in 0u64 until IR_MAX_BLOCKS) {
+    if (b >= ir.nBlocks) { break }
+    irSetBlockPos(w, b, 0u64)
+  }
+  var curVal: Array<U16, 512> = [65535u16; 512]
+  var seen: Array<U16, 1024> = [65535u16; 1024]
+  var nodes: Array<U16, 1024> = [0u16; 1024]
+  var marks: Array<U16, 1024> = [0u16; 1024]
+  var sp = 0u64
+  var undo = 0u64
+  var b = 0u64
+  for (step in 0u64 until 2048u64) {
+    if (b != IR_NO_BLK) {
+      nodes[sp & 1023u64] = b.truncU16()
+      marks[sp & 1023u64] = undo.truncU16()
+      sp = sp +% 1u64
+      var i = irFirst(w, b)
+      for (j in 0u64 until IR_MAX_INSTS) {
+        if (i == IR_NONE) { break }
+        val next = irNext(w, i)
+        val op = irOp(w, i)
+        val v = irC(w, i)
+        if (op == IR_PHI || op == IR_VSET) {
+          val value = if (op == IR_PHI) { i } else { irResolve(w, irA(w, i)) }
+          if (value == IR_NONE || v >= ir.nVars || undo >= IR_MAX_ARGS) { return false }
+          jwWrite(w, IRW_UNDO +% undo, irPair(curVal[v & 511u64].toU64(), v))
+          undo = undo +% 1u64
+          curVal[v & 511u64] = value.truncU16()
+          if (op == IR_VSET) { irReplace(w, i, value) }
+        } else if (op == IR_VGET) {
+          val value = curVal[v & 511u64].toU64()
+          if (value == IR_NONE) { return false }
+          irReplace(w, i, value)
+        }
+        i = next
+      }
+      for (k in 0u64 until 2049u64) {
+        if (k >= irSuccCount(w, b)) { break }
+        val s = irSucc(w, b, k)
+        if (seen[s & 1023u64].toU64() != b) {
+          seen[s & 1023u64] = b.truncU16()
+          val slot = irBlockPos(w, s)
+          if (slot >= irBlockEnd(w, s)) { return false }
+          irSetBlockPos(w, s, slot +% 1u64)
+          var p = irFirst(w, s)
+          for (j in 0u64 until IR_MAX_VARS) {
+            if (p == IR_NONE || irOp(w, p) != IR_PHI) { break }
+            val value = curVal[irC(w, p) & 511u64].toU64()
+            if (value == IR_NONE) { return false }
+            irSetArg(w, irImmLo(w, p) +% slot, irPair(value, b))
+            p = irNext(w, p)
+          }
+        }
+      }
+      b = irDomChild(w, b)
+    } else {
+      if (sp == 0u64) { break }
+      sp = sp -% 1u64
+      val mark = marks[sp & 1023u64].toU64()
+      for (k in 0u64 until IR_MAX_INSTS) {
+        if (undo == mark) { break }
+        undo = undo -% 1u64
+        curVal[irUndoVar(w, undo) & 511u64] = irOldVal(w, undo).truncU16()
+      }
+      b = irDomSibling(w, nodes[sp & 1023u64].toU64())
+    }
+  }
+  for (block in 0u64 until IR_MAX_BLOCKS) {
+    if (block >= ir.nBlocks) { break }
+    val count = irBlockPos(w, block)
+    if (count != irBlockEnd(w, block)) { return false }
+    var i = irFirst(w, block)
+    for (j in 0u64 until IR_MAX_VARS) {
+      if (i == IR_NONE || irOp(w, i) != IR_PHI) { break }
+      irSetC(w, i, count)
+      i = irNext(w, i)
+    }
+    irSetBlockPos(w, block, 0u64)
+    jwWrite(w, IRW_BRANGE +% block, 0u64)
+  }
+  true
+}
+
+// Type equality across copies, selects, globals and cyclic phis. Scratch
+// holds disjoint sets with path halving. This makes two sweeps sufficient
+// even for a long chain whose only constraint is its last user.
+private fun irRoot(w: &mut Slice<U32>, value: U64): U64 {
+  var x = value
+  for (k in 0u64 until IR_MAX_INSTS) {
+    val p = irScratch(w, x)
+    if (p == x) { break }
+    val grand = irScratch(w, p)
+    irSetScratch(w, x, grand)
+    x = grand
+  }
+  x
+}
+
+private fun irConstrain(w: &mut Slice<U32>, v: U64, ty: U64) {
+  if (v < IR_MAX_INSTS && ty != IR_TY_VOID) {
+    val root = irRoot(w, v)
+    if (irTy(w, root) == IR_TY_VOID) { irSetTy(w, root, ty) }
+  }
+}
+
+private fun irEquate(w: &mut Slice<U32>, x: U64, y: U64) {
+  val a = irRoot(w, x)
+  val b = irRoot(w, y)
+  if (a != b) {
+    if (irTy(w, a) == IR_TY_VOID) { irSetScratch(w, a, b) } else { irSetScratch(w, b, a) }
+  }
+}
+
+// All exits and calls sharing a canonical signature agree on each result.
+// Scratch [12288,12800) indexes globals, [12800,16896) indexes results.
+private fun irResultConstraint(w: &mut Slice<U32>, canon: U64, k: U64, value: U64) {
+  val at = 12800u64 +% canon *% 8u64 +% k
+  val old = irScratch(w, at)
+  if (old == IR_NONE) { irSetScratch(w, at, value) } else { irEquate(w, old, value) }
+}
+
+private fun irInfer(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut IrState) {
+  for (g in 0u64 until 4608u64) { irSetScratch(w, IR_MAX_INSTS +% g, IR_NONE) }
+  for (i in 0u64 until IR_MAX_INSTS) {
+    if (i >= ir.nInsts) { break }
+    irSetScratch(w, i, i)
+  }
+  val fnCanon = irCanon(vm, st.curFn)
+  for (b in 0u64 until IR_MAX_BLOCKS) {
+    if (b >= ir.nBlocks) { break }
+    irConstrain(w, irCondVal(w, b), IR_TY_I32)
+    if (irTermKind(w, b) == TERM_RET) {
+      for (k in 0u64 until JIT_MAX_ARGS) {
+        if (k >= st.nResults) { break }
+        val value = irArg(w, irSucc0(w, b) +% k)
+        irConstrain(w, value, irResType(w, fnCanon, k))
+        irResultConstraint(w, fnCanon, k, value)
+      }
+    }
+  }
+  for (i in 0u64 until IR_MAX_INSTS) {
+    if (i >= ir.nInsts) { break }
+    val op = irOp(w, i)
+    val a = irA(w, i)
+    val c = irC(w, i)
+    if (op == IR_PHI) {
+      for (k in 0u64 until IR_MAX_BLOCKS) {
+        if (k >= c) { break }
+        irEquate(w, i, irArg(w, irImmLo(w, i) +% k) & IR_NONE)
+      }
+    } else if (op == IR_SELECT || op == IR_COPY) {
+      irEquate(w, i, a)
+      if (op == IR_SELECT) { irEquate(w, i, irB(w, i)); irConstrain(w, c, IR_TY_I32) }
+    } else if (op == IR_VSET && c < st.nLocals) {
+      irConstrain(w, a, ir.varTy[c & 511u64].toU64())
+    } else if (op == IR_GGET || op == IR_GSET) {
+      val at = IR_MAX_INSTS +% (irImmLo(w, i) & 511u64)
+      val x = if (op == IR_GGET) { i } else { a }
+      if (irScratch(w, at) == IR_NONE) { irSetScratch(w, at, x) } else { irEquate(w, x, irScratch(w, at)) }
+    } else if (op == IR_MEM_GROW || irBulk(op)) {
+      irConstrain(w, a, IR_TY_I32)
+      if (irBulk(op)) { irConstrain(w, irB(w, i), IR_TY_I32); irConstrain(w, c, IR_TY_I32) }
+    } else if (op == IR_LOAD || op == IR_STORE) {
+      irConstrain(w, a, IR_TY_I32)
+      if (op == IR_STORE) { irConstrain(w, irB(w, i), irInputType(c)) }
+    } else if (op == IR_BINOP || op == IR_CMP || op == IR_UNOP) {
+      irConstrain(w, a, irInputType(c))
+      if (op != IR_UNOP) { irConstrain(w, irB(w, i), irInputType(c)) }
+    } else if (op == IR_CALL || op == IR_CALL_IND) {
+      if (op == IR_CALL_IND) { irConstrain(w, a, IR_TY_I32) }
+      val x = irImmHi(w, i) & IR_NONE
+      val canon = if (op == IR_CALL) { irCanon(vm, x) } else { x & 511u64 }
+      val results = (irImmHi(w, i) >> (16u64 & 63u64)) & 15u64
+      // Lowering allocates the call and its additional results consecutively.
+      for (k in 0u64 until JIT_MAX_ARGS) {
+        if (k >= results) { break }
+        irResultConstraint(w, canon, k, i +% k)
+      }
+      val mask = vmGet(vm, OFF_TYPES +% canon) >> (24u64 & 63u64)
+      for (k in 0u64 until JIT_MAX_PARAMS) {
+        if (k >= c) { break }
+        irConstrain(w, irArg(w, irImmLo(w, i) +% k), irParamType(w, canon, mask, k))
+      }
+    }
+  }
+  for (i in 0u64 until IR_MAX_INSTS) {
+    if (i >= ir.nInsts) { break }
+    val op = irOp(w, i)
+    if (op == IR_PHI || op == IR_GGET || op == IR_COPY || op == IR_SELECT || op == IR_CALL_RES ||
+        ((op == IR_CALL || op == IR_CALL_IND) && (irImmHi(w, i) & 0xF_0000u64) != 0u64)) {
+      val root = irRoot(w, i)
+      val ty = irTy(w, root)
+      irSetTy(w, i, if (ty == IR_TY_VOID) { IR_TY_I64 } else { ty })
+    }
+  }
+  for (i in 0u64 until IR_MAX_INSTS) {
+    if (i >= ir.nInsts) { break }
+    if (irOp(w, i) == IR_VSET && irC(w, i) >= st.nLocals) {
+      ir.varTy[irC(w, i) & 511u64] = irTy(w, irA(w, i)).truncU8()
+    }
+  }
+}
+
+@noabort(strict)
+fun irBuildFunc(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &JitState, ir: &mut IrState): Bool {
+  ir.inlined = 0u64
+  ir.inlineDepth = 0u64
+  ir.maxH = st.maxH
+  ir.inlineBudget = 900u64
+  for (k in 0u64 until 4u64) { ir.globalWritten[k & 3u64] = 0u64 }
+  ir.nInsts = 0u64
+  ir.nBlocks = 0u64
+  ir.nArgs = 0u64
+  ir.nEdges = 0u64
+  ir.nVars = 0u64
+  ir.failed = 0u64
+  ir.hasLoops = 0u64
+  ir.hasCalls = 0u64
+  ir.nSpills = 0u64
+  ir.nGprSaved = 0u64
+  ir.nFprSaved = 0u64
+  ir.usedCallerGpr = 0u64
+  ir.usedCallerFpr = 0u64
+  ir.usedCalleeGpr = 0u64
+  ir.maxCalleeFpr = 0u64
+  ir.gvnStamp = 0u64
+  ir.nPatches = 0u64
+  ir.nTotalOrd = 0u64
+  if (work.len < JW_WORDS || st.codeLen == 0u64 || st.codeLen > IR_MAX_BC ||
+      st.nLocals > IR_MAX_VARS || st.maxDepth > IR_MAX_VARS -% st.nLocals ||
+      st.nParams > st.nLocals || st.nParams > JIT_MAX_PARAMS || st.nResults > JIT_MAX_ARGS) {
+    ir.failed = 1u64
+    return false
+  }
+  ir.nVars = st.nLocals +% st.maxDepth
+  if (!irDiscover(vmBuf, work, st, ir) || !irLower(vmBuf, work, st, ir) || !irDominators(work, ir) ||
+      !irExpandLoops(work, ir) || !irPlace(work, ir) || !irRename(work, ir)) {
+    ir.failed = 1u64
+    return false
+  }
+  irFlatten(work, ir)
+  irInfer(vmBuf, work, st, ir)
+  true
+}
