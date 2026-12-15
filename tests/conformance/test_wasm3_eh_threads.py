@@ -610,6 +610,25 @@ EH_CORE = r"""
 )
 """
 
+JIT_ROOT_TMPL = r"""(module
+  (tag $e (param i32))
+  (func $helper (param i32) (result i32)
+    (block $h %s
+      (try_table (%s) (throw $e (local.get 0)))
+      (unreachable))
+    %s)
+  (func (export "native_loop") (param i32) (result i32)
+    (local $i i32) (local $acc i32)
+    (block $done
+      (loop $l
+        (br_if $done (i32.ge_u (local.get $i) (local.get 0)))
+        (local.set $acc (i32.add (local.get $acc) (call $helper (local.get $i))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $l)))
+    (local.get $acc))
+  (func (export "one") (param i32) (result i32) (call $helper (local.get 0))))
+"""
+
 EH_NOREF = r"""
 (module
   (tag $e (param i32))
@@ -1050,7 +1069,7 @@ def main():
         if not args.no_jit and os.path.exists(jit_test):
             sys.path.insert(0, HERE)
             import run_jit_diff
-            jit_calls = [(e, a, None) for e, a, _, _ in core if e not in ("gc_stress",)]
+            jit_calls = [(e, a, None) for e, a, _, _ in core]
             jit_calls += [(e, a, None) for e, a, _, _ in noref[-2:]] + [("hold", [200], None)]
             def jit_check(path, calls):
                 # run_batch -> (export, args, expect, ok, kv, line); require an explicit match=1
@@ -1064,6 +1083,23 @@ def main():
             jit_check(p_store, jit_calls[-1:])
             seq = [(e, a, None) for e, a, _, _ in atomics_calls(AtomicModel(True, 0), None) if e != "poke"]
             jit_check(atomic_paths[0], seq)
+
+            # A loop that the JIT could compile natively calls an interpreted thrower 300-1000 times.
+            # With catch_ref the module must stay fully interpreted (so the exception store can be
+            # collected exactly as in the interpreter); without it the root must stay native and
+            # free-on-catch must keep the store empty.
+            for name, clause, ref in (("jitroot_ref", "catch_ref $e $h", True), ("jitroot_noref", "catch $e $h", False)):
+                res = "(result i32 exnref)" if ref else "(result i32)"
+                tail = "(drop)" if ref else ""
+                p_root = tools.wat(JIT_ROOT_TMPL % (res, clause, tail))
+                calls = [("native_loop", [300], None), ("native_loop", [1000], None), ("one", [5], None)]
+                rows = run_jit_diff.run_batch(jit_test, p_root, calls, False)
+                for e, a, _, ok, kv, line in rows:
+                    good = ok and kv.get("match") == "1" and kv.get("status") == "0"
+                    rep.check("jit", f"{name}:{e}{a}", good, f"JIT vs interpreter: {line}")
+                native = rows[0][4].get("native") if rows else None
+                rep.check("jit", f"{name}:native_root", native == ("0" if ref else "1"),
+                          f"native={native}: ref-catch modules must stay interpreted, others native")
 
     total = sum(s["checks"] for s in rep.suites.values())
     passed = sum(s["pass"] for s in rep.suites.values())

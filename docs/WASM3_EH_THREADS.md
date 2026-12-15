@@ -57,10 +57,17 @@ sites (`--require-noabort`). The legacy `try`/`catch`/`rethrow`/`delegate` encod
 **JITs and AOT.** The new bytecode ops (`OP_ATOMIC`, `OP_THROW`, `OP_THROW_REF`, `OP_TRY_MARK`) are
 not accepted by `jitAnalyze`, so any function using them runs in the verified interpreter through the
 JITs' exact per-call fallback; a trap code such as `TRAP_UNCAUGHT_EXN` propagates through native
-frames unchanged (no native function can contain a handler). The AOT-to-C emitter refuses
+frames unchanged (no native function can contain a handler). A module containing `catch_ref` or
+`catch_all_ref` is not compiled natively at all: a native frame could hold an `exnref` in a
+register where the exception store's collector cannot see it, so a native loop calling a
+ref-catching helper would exhaust the store where the interpreter collects. With every frame
+interpreted, a root-level fallback may collect exactly as the interpreter API does (tested by
+`jitroot_ref`; `jitroot_noref` checks that ref-free modules keep their native root). The AOT-to-C emitter refuses
 `throw`/`throw_ref`/`try_table`/`0xFE` bodies with `ERR_UNSUPPORTED_RUNTIME`.
 
 ## Receipts
+
+Logs: [`docs/receipts/wasm3-eh-threads/`](receipts/wasm3-eh-threads/); certificates: `src/wasm3_eh_threads_laws.proofs.json`, `proofs/clever_wasm.proofs.json`.
 
 Toolchain: CleverLang 0.3.1 (`cleverlang-031-flow-switch`), wabt 1.0.42, Node v24.14.1
 (`--experimental-wasm-exnref`), Apple Silicon macOS.
@@ -71,7 +78,7 @@ Toolchain: CleverLang 0.3.1 (`cleverlang-031-flow-switch`), wabt 1.0.42, Node v2
 | `clever c src/jit_api.clvr --require-noabort` | ok, **0 trap sites** (`clever checks`: 0 sites) |
 | `clever test src/wasm3_eh_threads_laws.clvr` | 36 laws: 36 ok, 0 failed |
 | `tools/prove_jit_laws.sh` (empty cache, `CLEVER_TV=strict`) | `wasm3_eh_threads_laws.clvr` **36/36 proven (bv 36), 0 vacuous**; `laws.clvr` 128/128; `jit_laws.clvr` 117/117 |
-| `tests/conformance/test_wasm3_eh_threads.py` | **16,035/16,035**: validation 52 (wabt 51, V8 51), EH 351 (V8 350), atomics 7,101 (V8 7,099), AOT 4, loader 1, ARM64 JIT-vs-interpreter 975 (254 with a native root) |
+| `tests/conformance/test_wasm3_eh_threads.py` | **16,046/16,046**: validation 52 (wabt 51, V8 51), EH 351 (V8 350), atomics 7,101 (V8 7,099), AOT 4, loader 1, ARM64 JIT-vs-interpreter 986 (253 with a native root) |
 | `tests/conformance/run_jit_diff.py --fuzz 100 --seed 21` | 57,790/57,790 agree, 0 disagreements (unchanged) |
 | `tests/conformance/run_conformance.py` | output identical to `HEAD` (357/359 wabt, 357/357 V8) |
 | `unsafe` / heap allocation in `src/*.clvr` | 0 / 0 |
@@ -82,6 +89,9 @@ has no 256-exception limit) and `TRAP_WAIT_DEADLOCK` (V8 on the main thread reje
 **Mutation check** — each seeded bug was killed by the suite: handler search outer-first,
 free-on-catch in a module with `catch_ref`, catch labels resolved inside the try_table,
 `cmpxchg` without wrapping `expected`, no atomic alignment trap, `align <= natural` accepted.
+The JIT-root check (`jitroot_ref`) was added after it caught a real divergence: a native loop
+calling a `catch_ref` helper trapped with `TRAP_EXN_STORE_FULL` where the interpreter returned
+44850. Fixed by keeping ref-catching modules out of the JITs.
 
 **Known pre-existing issue, untouched:** `src/jit_x86_64_api.clvr` does not type-check at `HEAD`
 (`JitState` has no field `fpCallerEnd`, referenced from `x86_64_avx2.clvr`); this change does not
