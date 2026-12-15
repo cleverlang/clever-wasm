@@ -22,11 +22,11 @@ extern "C" {
 #endif
 
 #define CW_JIT_CTX_WORDS 64u
-#define CW_JIT_META_WORDS 1032u
+#define CW_JIT_META_WORDS 4104u
 #define CW_JIT_WORK_WORDS 262144u
-#define CW_JIT_DEFAULT_VM_WORDS 131072u
+#define CW_JIT_DEFAULT_VM_WORDS 1048576u
 #define CW_JIT_DEFAULT_MEM_BYTES (4u * 1024u * 1024u)
-#define CW_JIT_DEFAULT_CODE_BYTES (4u * 1024u * 1024u) /* 4 MiB of x86_64 code */
+#define CW_JIT_DEFAULT_CODE_BYTES (16u * 1024u * 1024u) /* 16 MiB of x86_64 code */
 
 /* meta[] layout written by clever_wasm_jit_x86_64_compile */
 #define CW_META_STATUS 0u
@@ -36,8 +36,14 @@ extern "C" {
 #define CW_META_TRAMPOLINE 4u
 #define CW_META_FUNCTAB 5u
 #define CW_META_ENTRY(f) (8u + (f))
-#define CW_META_FLAGS(f) (520u + (f))
+#define CW_META_FLAGS(f) (2056u + (f))
 #define CW_FLAG_NATIVE 1u
+
+#define CW_HAS_HOST_CALL 1
+/* Dispatch by function import ordinal. Return zero on success or a Wasm error/trap.
+ * Arguments and results use the JIT's canonical representation (zero-extended i32). */
+typedef uint32_t (*CwHostFn)(void *ud, uint32_t func_idx, const uint64_t *args, uint32_t nargs,
+                             uint64_t *results, uint32_t nresults);
 
 typedef struct CwJitCtx {
     uint8_t *mem;         /*   0  linear memory base (r15)                         */
@@ -51,11 +57,15 @@ typedef struct CwJitCtx {
     uint64_t args[8];     /*  64  */
     uint64_t results[8];  /* 128  */
     uint64_t vm_words;    /* 192  interpreter vmBuf length (words)                  */
-    uint64_t depth;       /* 200  interpreter call depth csp (exact 256-frame cap)  */
-    uint64_t vfp;         /* 208  interpreter value-stack base fp (exact 4096 cap)  */
-    uint64_t reserved[37];
+    uint64_t depth;       /* 200  interpreter call depth csp (exact 1024-frame cap)  */
+    uint64_t vfp;         /* 208  interpreter value-stack base fp (exact 16384 cap)  */
+    uint64_t reserved[35];
+    CwHostFn h_host_call;
+    void *host_ud;
 } CwJitCtx;
 
+_Static_assert(offsetof(CwJitCtx, h_host_call) == 496, "host callback");
+_Static_assert(offsetof(CwJitCtx, host_ud) == 504, "host data");
 _Static_assert(sizeof(CwJitCtx) == CW_JIT_CTX_WORDS * 8u, "vmBuf must start at ctx + 512");
 _Static_assert(__builtin_offsetof(CwJitCtx, mem) == 0, "JCTX_MEM");
 _Static_assert(__builtin_offsetof(CwJitCtx, memlim) == 8, "JCTX_MEMLIM");
@@ -96,6 +106,7 @@ int cw_jit_init(CwJit *j, uint64_t vm_words, uint64_t mem_len);
 uint32_t cw_jit_load(CwJit *j, const uint8_t *wasm, size_t len);
 uint32_t cw_jit_compile(CwJit *j, const uint8_t *wasm, size_t len);
 void cw_jit_free(CwJit *j);
+void cw_jit_set_host_fn(CwJit *j, CwHostFn fn, void *ud);
 void cw_jit_reset(CwJit *j);
 
 uint32_t cw_jit_call(CwJit *j, uint32_t func, const uint64_t *args, uint32_t nargs,
