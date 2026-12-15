@@ -5,7 +5,8 @@ const IR_REG_REMAT: U64 = 254u64
 const IR_GCALLER: U64 = 0x7FFFu64
 const IR_GSAVE_CALLER: U64 = 0x7FF0u64
 const IR_FSAVE_CALLER: U64 = 0xFFFF_0000u64
-const IR_GSAVED: U64 = 0x07F8_0000u64
+// x19..x26 and x29. jFrame preserves every used one through savedRegs.
+const IR_GSAVED: U64 = 0x27F8_0000u64
 const IR_FCALLER: U64 = 0xFFFF_007Fu64
 const IR_FSAVED: U64 = 0xFF00u64
 
@@ -141,9 +142,6 @@ private fun irClaimChains(w: &mut Slice<U32>, b: U64) {
 private inline fun irCallCostAt(w: &Slice<U32>, ord: U64): U64 =
   jwRead(w, IRW_BCBLK +% IR_MAX_BLOCKS +% ord)
 
-private inline fun irWeight(depth: U64): U64 =
-  1u64 << ((if (depth > 4u64) { 4u64 } else { depth }) & 63u64)
-
 private fun irNumber(w: &mut Slice<U32>, ir: &mut IrState) {
   var ord = 0u64
   var calls = 0u64
@@ -188,7 +186,7 @@ private fun irNumber(w: &mut Slice<U32>, ir: &mut IrState) {
       // SSA rename undo storage is dead. Record calls local to this trap path.
       jwWrite(w, IRW_UNDO +% ord, coldCall)
       if ((irFlags(w, i) & IR_CALL_FLAG) != 0u64) {
-        if (cold) { coldCall = ord } else { calls = calls +% 2u64 *% irWeight(irLoopDepth(w, b)) }
+        if (cold) { coldCall = ord } else { calls = calls +% 2u64 *% irMemWeight(irLoopDepth(w, b)) }
       }
       jwWrite(w, IRW_BCBLK +% IR_MAX_BLOCKS +% ord, calls)
       irSetOrd(w, i, ord)
@@ -209,6 +207,10 @@ private fun irNumber(w: &mut Slice<U32>, ir: &mut IrState) {
   ir.nTotalOrd = ord
 }
 
+// Tier 1's locality weight: 4^depth, saturating like jitAnalyze's.
+inline fun irMemWeight(depth: U64): U64 =
+  1u64 << (if (depth > 6u64) { 12u64 } else { (depth *% 2u64) & 63u64 })
+
 private inline fun irExtend(w: &mut Slice<U32>, v: U64, at: U64) {
   if (v < IR_MAX_INSTS && irEndOrd(w, v) < at) { irSetEndOrd(w, v, at) }
 }
@@ -220,7 +222,7 @@ private inline fun irUseDepth(w: &Slice<U32>, v: U64): U64 =
 private fun irLiveUse(w: &mut Slice<U32>, v: U64, at: U64, depth: U64) {
   if (v >= IR_MAX_INSTS) { return }
   irExtend(w, v, at)
-  val weight = jwRead(w, IRW_GVN +% v) +% irWeight(depth)
+  val weight = jwRead(w, IRW_GVN +% v) +% irMemWeight(depth)
   jwWrite(w, IRW_GVN +% v, if (weight > 0x3FFF_FFFFu64) { 0x3FFF_FFFFu64 } else { weight })
   if (depth > irUseDepth(w, v)) {
     irSetScratch(w, 32768u64 +% v, irPair(irScratch(w, 32768u64 +% v), depth))
@@ -433,11 +435,13 @@ private fun irScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U16, 5
     var extra = if (fp) { IR_FSAVE_CALLER } else { IR_GSAVE_CALLER }
     var keep = 0u64
     var victim = IR_NONE
-    var far = irEndOrd(w, i)
     val useW = jwRead(w, IRW_GVN +% i)
-    var minDepth = irUseDepth(w, i)
     val alias = irSafeAlias(w, i)
     val start = irStartOrd(w, i)
+    // Evict the lowest spill density: 4^depth-weighted uses per remaining
+    // ordinal (cross-multiplied). Long, rarely used values yield to hot ones.
+    var bestW = useW
+    var bestL = irEndOrd(w, i) -% start +% 1u64
     for (j in 0u64 until 32u64) {
       if (j >= n) { break }
       val v = active[j & 31u64].toU64()
@@ -447,11 +451,12 @@ private fun irScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U16, 5
         extra = extra & (bit ^ 0xFFFF_FFFFu64)
         free = free & (bit ^ 0xFFFF_FFFFu64)
         active[keep & 31u64] = v.truncU16()
-        val depth = irUseDepth(w, v)
-        if ((pool & bit) != 0u64 && (depth < minDepth || (depth == minDepth && end > far))) {
+        val vw = jwRead(w, IRW_GVN +% v)
+        val vl = end -% start +% 1u64
+        if ((pool & bit) != 0u64 && vw *% bestL < bestW *% vl) {
           victim = keep
-          far = end
-          minDepth = depth
+          bestW = vw
+          bestL = vl
         }
         keep = keep +% 1u64
       }
