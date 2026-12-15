@@ -447,7 +447,7 @@ private fun jScanSelfTailCall(work: &Slice<U32>, vmBuf: &Slice<U64>, st: &JitSta
 
 // Keep operand slots at SP. Split large frames only when the signed
 // pair displacement would overflow (or the SP adjustment needs two adds).
-private fun jFrame(code: &mut Slice<U32>, st: &mut JitState, pop: Bool) {
+fun jFrame(code: &mut Slice<U32>, st: &mut JitState, pop: Bool) {
   val ns = jSavedCount(st)
   val saves = ((ns +% 1u64) >> 1u64) +% st.fpPairs +% st.hasTailCall +% (1u64 -% st.leaf)
   val fb = jFrameBytes(st)
@@ -1303,7 +1303,7 @@ private fun jEmitBody(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slic
 }
 
 // Epilogue, out-of-line stubs, and local patch resolution.
-private fun jEmitTail(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState) {
+fun jEmitTail(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState) {
   // Table words initially hold their table base. The code arena is
   // bounded to 256 MiB, so every signed byte delta fits in 32 bits.
   for (k in 0u64 until JW_PATCH_CAP) {
@@ -1456,7 +1456,7 @@ private fun jEmitFallbackStub(code: &mut Slice<U32>, st: &mut JitState, f: U64) 
 
 // Only native leaves publish a summary. Bit zero distinguishes a known
 // empty caller pool from an unknown (indirect, recursive or C) target.
-private fun jPublishLeaf(code: &Slice<U32>, work: &mut Slice<U32>, st: &JitState, entry: U64, f: U64) {
+fun jPublishLeaf(code: &Slice<U32>, work: &mut Slice<U32>, st: &JitState, entry: U64, f: U64) {
   if (work.len <= JW_COLD +% 2u64 || st.leaf == 0u64) { return }
   val at = jSummary(f)
   var mask = st.callerRegMask | 1u64
@@ -1514,6 +1514,18 @@ private fun jGlobalEffects(work: &Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitSt
   for (k in 0u64 until 4u64) { st.globalWritten[k] = written[k] }
 }
 
+private fun jTier2Size(vm: &Slice<U64>, st: &JitState): Bool {
+  if (st.codeLen >= 24u64) { return true }
+  for (i in 0u64 until 24u64) {
+    if (i >= st.codeLen) { break }
+    val pc = st.codeStart +% i
+    val op = jInsnW0(vm, pc) & 255u64
+    // A self-call is also a back edge, including recursive tail loops.
+    if ((op == 0x10u64 && jInsnW1(vm, pc) == st.curFn) || irBackTarget(vm, pc, op) <= pc) { return true }
+  }
+  false
+}
+
 private fun jCompileFunction(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState, f: U64, wave: U64) {
   val startPos = st.pos
   val startCalls = st.nCallPatches
@@ -1523,7 +1535,34 @@ private fun jCompileFunction(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf
   if (ok && wave == 0u64 && st.leaf == 0u64) { return }
   if (ok) {
     jGlobalEffects(work, vmBuf, st)
-    ok = jAssignLocals(st)
+    // The SIMD matcher needs actual register homes. Keep them for Tier 1
+    // if the IR compiler declines the function or rolls back emission.
+    val assigned = jAssignLocals(st)
+    val tre = st.nParams == 1u64 && st.nLocals == 1u64 && st.nResults == 1u64 && st.codeLen <= 16u64
+    if (st.codeLen <= IR_MAX_BC && !tre && !(assigned && jHasSimdLoop(work, vmBuf, st)) && st.nLocals +% st.maxDepth <= IR_MAX_VARS &&
+        jTier2Size(vmBuf, st)) {
+      val saved = st.savedRegs
+      val pairs = st.fpPairs
+      val slots = st.nSlots
+      val tail = st.hasTailCall
+      val leaf = st.leaf
+      val calls = st.hasCalls
+      if (irCompileFnArm64(code, work, vmBuf, st, f)) {
+        st.funcEntry[f & 2047u64] = startPos
+        st.funcNative[f & 2047u64] = 1u8
+        return
+      }
+      st.pos = startPos
+      st.nCallPatches = startCalls
+      st.fnFailed = 0u64
+      st.savedRegs = saved
+      st.fpPairs = pairs
+      st.nSlots = slots
+      st.hasTailCall = tail
+      st.leaf = leaf
+      st.hasCalls = calls
+    }
+    ok = assigned
   }
   if (ok) {
     jwWrite(work, JW_COLD, 0u64)

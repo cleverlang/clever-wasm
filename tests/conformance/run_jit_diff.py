@@ -774,12 +774,261 @@ def adv_fastpaths():
             + "\n".join(fs) + ")"), calls
 
 
+def adv_ir():
+    # Keep the producer live across a call and exercise both signed and
+    # unsigned extraction, including Wasm shift counts larger than the width.
+    wat = """(module (memory 1 2)
+      (func $inc (param i32) (result i32) local.get 0 i32.const 1 i32.add)
+      (func (export "map") (param i32 i32) (result i32)
+        loop $again
+          local.get 0 local.get 0 f32.load f32.const 1.5 f32.mul f32.const 2 f32.add f32.store
+          local.get 0 i32.const 4 i32.add local.tee 0 local.get 1 i32.lt_u br_if $again
+        end i32.const 0 i32.load)
+      (func $sum (export "sum") (param i32) (result i32)
+        local.get 0 i32.const 2 i32.lt_u if local.get 0 return end
+        local.get 0 local.get 0 i32.const 1 i32.sub call $sum i32.add)
+      (func (export "combine") (param i32 i32 i32) (result i32)
+        local.get 0 local.get 1 i32.mul local.get 2 call $inc i32.add
+        local.get 0 i32.const 35 i32.shr_u i32.const 255 i32.and i32.xor
+        local.get 1 i32.const 7 i32.shl i32.const 15 i32.shr_s i32.add
+        local.get 2 i32.const -1 i32.xor i32.and
+        local.get 1 i32.const 21 i32.rotl i32.or)
+      (func (export "products") (param i32 i32 i32) (result i64)
+        local.get 0 i64.extend_i32_s local.get 1 i64.extend_i32_s i64.mul
+        local.get 1 i64.extend_i32_u local.get 2 i64.extend_i32_u i64.mul
+        i64.xor local.get 2 i64.extend_i32_s i64.add)
+      (func (export "extract") (param i32 i32 i32) (result i32)
+        local.get 2 local.get 0 local.get 1 i32.mul i32.sub
+        i32.const 7 i32.shl i32.const 15 i32.shr_s
+        i32.const 0x12345678 i32.mul)
+      (func (export "latches") (param i32 i32 i32) (result i32)
+        block $end loop $again
+          local.get 2 i32.eqz br_if $end
+          local.get 2 i32.const -1 i32.add local.tee 2 i32.const 1 i32.and
+          if
+            local.get 0 local.set 1
+            local.get 0 i32.const 4 i32.add local.set 0
+            br $again
+          end
+          local.get 1 i32.const 3 i32.add local.set 1
+          local.get 0 i32.const 4 i32.add local.set 0
+          br $again
+        end end
+        local.get 0 local.get 1 i32.xor)
+      (func (export "branches") (param i32 i32 i32) (result i32)
+        local.get 0 local.get 1 i32.lt_u
+        if (result i32)
+          local.get 0 local.get 1 i32.lt_u
+          if (result i32) local.get 2 else unreachable end
+        else
+          local.get 0 local.get 1 i32.lt_u
+          if (result i32) unreachable else local.get 1 end
+        end)
+      (func (export "bulk") (param i32 i32 i32) (result i32)
+        i32.const 1 memory.grow
+        local.get 1 i32.const 42 i32.store
+        local.get 1 local.get 0 local.get 2 memory.fill
+        local.get 0 local.get 1 local.get 2 memory.copy
+        local.get 1 i32.load i32.add)
+      (func (export "cold") (param i32 i32 i32) (result i32)
+        local.get 0 i32.const 128 i32.and
+        if
+          local.get 2 call $inc drop
+          i32.const 0 local.get 1 i32.store
+          unreachable
+        end
+        local.get 1 local.get 2 i32.add))"""
+    vectors = ([0, M32, 7], [M32, 0, M32], [128, 65535, 1], [57, 57, 4],
+               [1 << 31, 1 << 30, 0x12345678])
+    calls = [(name, args, "ok") for name in ("combine", "products", "branches", "extract") for args in vectors]
+    calls.extend(("map", [0, n], "ok") for n in (4, 16, 64, 68))
+    calls.extend(("sum", [n], "ok") for n in (0, 1, 100))
+    calls.extend(("latches", [M32 - 5, 43, n], "ok") for n in range(12))
+    calls.extend(("cold", args, "trap" if args[0] & 128 else "ok") for args in vectors)
+    calls.extend(("bulk", args, status) for args, status in
+                 (([6, 8, 8], "ok"), ([65536, 2, 4], "ok"), ([131070, 2, 4], 4), ([0, 131068, 5], 4)))
+    return wat, calls
+
+
+def adv_ir_frames():
+    wat = """(module
+      (memory 1)
+      (global $g (mut i32) (i32.const 0))
+      (type $unary (func (param i32) (result i32)))
+      (table 2 funcref)
+      (elem (i32.const 0) $change)
+      (func $change (type $unary)
+        local.get 0 global.set $g local.get 0 i32.const 9 i32.add)
+      (func $helpers (param i32 i32) (result i32)
+        i32.const 1 memory.grow
+        i32.const 0 local.get 1 i32.const 8 memory.fill
+        i32.const 65536 i32.const 0 i32.const 8 memory.copy
+        i32.const 65536 i32.load local.get 0 call_indirect (type $unary) i32.xor)
+      (func (export "helpers") (param i32 i32) (result i32)
+        global.get $g local.get 0 local.get 1 call $helpers i32.add global.get $g i32.xor)
+      (func $inner (param i32) (result i32 i32) (local i32)
+        local.get 0 i32.eqz if i32.const 13 i32.const 7 return end
+        block $exit loop $head
+          local.get 0 i32.eqz br_if $exit
+          local.get 1 local.get 0 i32.add local.set 1
+          local.get 0 i32.const 1 i32.sub local.set 0
+          br $head
+        end end
+        local.get 1 global.set $g
+        local.get 1 i32.const 3)
+      (func $middle (param i32) (result i32)
+        i32.const 11 local.get 0 call $inner i32.mul i32.add)
+      (func $outer (param i32) (result i32)
+        i32.const 27 local.get 0 call $middle i32.xor)
+      (func (export "frames") (param i32) (result i32) (local i32)
+        global.get $g local.set 1 local.get 1 local.get 0 call $outer i32.add global.get $g i32.add)
+      (func $recur (export "recur") (param i32 i32) (result i32)
+        local.get 0 i32.eqz if local.get 1 return end
+        local.get 0 i32.const 1 i32.sub local.get 1 i32.const 3 i32.add call $recur)
+      (func (export "shuffle") (param i32 f64 f64) (result f64 f64) (local f64)
+        loop $head
+          local.get 1 local.set 3 local.get 2 local.set 1 local.get 3 local.set 2
+          local.get 0 i32.const 1 i32.sub local.tee 0 br_if $head
+        end local.get 1 local.get 2)
+      (func (export "pair") (param i32 i32 i32) (result i32)
+        local.get 0 local.get 1 i32.store
+        local.get 0 local.get 2 i32.store offset=4
+        local.get 0 i32.load offset=4 local.get 0 i32.load i32.sub)
+      (func (export "loadpair") (param i32 i32 i32) (result i32)
+        i32.const 0 local.get 1 i32.store i32.const 4 local.get 2 i32.store
+        local.get 0 i32.load offset=4 local.get 0 i32.load i32.sub
+        local.get 0 i32.load offset=8 i32.add)
+      (func (export "rotate") (param i32 i32) (result i32)
+        block $out loop $again
+          local.get 0 i32.eqz br_if $out
+          local.get 1 i32.const 3 i32.mul local.get 0 i32.add local.set 1
+          local.get 0 i32.const 1 i32.sub local.set 0 br $again
+        end end local.get 1)
+      (func $switch (param i32) (result i32)
+        block block block block block block
+          local.get 0 br_table 0 1 2 3 4 5
+        end i32.const 11 return end i32.const 22 return end i32.const 33 return
+        end i32.const 44 return end i32.const 55 return end i32.const 66)
+      (func (export "tables") (param i32) (result i32) (local i32)
+        local.get 0 call $switch local.tee 1
+        block block block block
+          local.get 0 br_table 0 1 2 3
+        end i32.const 10 return end i32.const 20 return end i32.const 30 return end
+        i32.const 40 i32.add))"""
+    calls = [("frames", [n], "ok") for n in range(18)]
+    calls.extend(("helpers", [i, x], "ok" if i == 0 else "trap") for i in (0, 1, 2, M32) for x in (1, 255))
+    calls.extend(("tables", [n], "ok") for n in (*range(8), M32))
+    calls.extend(("recur", [n, 5], None) for n in (0, 1, 1022, 1023, 1024, 1025))
+    calls.extend(("shuffle", [n, 0x8000000000000000, 0x7ff8000000000001], "ok") for n in range(1, 10))
+    calls.extend(("rotate", [n, M32], "ok") for n in range(13))
+    calls.extend(("loadpair", [n, 11, 19], "ok" if n <= 65524 else "trap") for n in (0, 3, 65524, 65525, 65529))
+    calls.extend(("pair", [n, 11, 19], "ok" if n <= 65528 else "trap") for n in (0, 3, 65528, 65529))
+    return wat, calls
+
+
+def adv_ir_pressure():
+    # Keep more than both callee-save pools live across ABI moves and helpers.
+    n = 22
+    init = []
+    consume = []
+    for k in range(n):
+        init.append(f"local.get 1 i64.const {k+1} i64.add local.set {2+k}")
+        init.append(f"local.get {2+k} f64.reinterpret_i64 local.set {2+n+k}")
+        consume.append(f"i32.const {128+8*k} local.get {2+n+k} f64.store")
+        consume.append(f"local.get {2+k} i64.add i64.const 7 i64.rotl")
+        consume.append(f"local.get {2+n+k} i64.reinterpret_f64 i64.xor")
+    wat = f"""(module
+      (memory 2)
+      (type $t (func (param i64 i64 i64 i64 i64 i64 i64 i64) (result i64 i64)))
+      (table 1 funcref) (elem (i32.const 0) $f)
+      (func $f (type $t) local.get 7 local.get 4 i64.xor local.get 5)
+      (func $direct (type $t)
+        {'local.get 0 drop '*115}
+        local.get 6 local.get 3 i64.add local.get 2)
+      (func (export "pressure") (param i32 i64) (result i64)
+        (local {'i64 '*n} {'f64 '*n})
+        {' '.join(init)}
+        loop $head
+          i32.const 32 i32.const 1 i32.const 16 memory.fill
+          i32.const 64 i32.const 32 i32.const 16 memory.copy
+          i32.const 0 memory.grow drop
+          {' '.join(f'local.get {k}' for k in range(9,1,-1))}
+          i32.const 0 call_indirect (type $t) drop
+          {' '.join(f'local.get {k}' for k in range(16, 8, -1))}
+          call $direct drop i64.add
+          {' '.join(consume)} local.set 1
+          local.get 0 i32.const 1 i32.sub local.tee 0 br_if $head
+        end local.get 1)
+      (func (export "indexed") (param i32 i64) (result i64) (local i32 i32 i32)
+        i32.const 3 local.set 2
+        loop $l
+          local.get 3 local.get 4 local.set 3 local.set 4
+          local.get 0 local.get 1 i64.store offset=65537
+          local.get 0 local.get 0 f64.load offset=65537 f64.store offset=13
+          local.get 2 i32.const 1 i32.sub local.tee 2 br_if $l
+        end local.get 0 i64.load offset=13)
+      (func (export "bounds") (param i32) (result i32 i32 i32)
+        local.get 0 i32.const 0 i32.lt_s local.get 0 i32.const 31 i32.ge_s i32.or
+        local.get 0 i32.const 0 i32.lt_s
+        if (result i32) i32.const 1 else local.get 0 i32.const 31 i32.ge_s end
+        local.get 0 i32.const 0 i32.lt_s local.get 0 i32.const -1 i32.ge_s i32.or))"""
+    calls = [("pressure", [k, x], "ok") for k in (1, 3) for x in (0, M64, 0x7ff8000000000001)]
+    calls.extend(("indexed", [i, 0x8000000000000000], "ok" if i <= 65527 else "trap")
+                 for i in (0, 1, 65527, 65528, M32))
+    calls.extend(("bounds", [i], "ok") for i in (0, 1, 30, 31, 32, M32, 1 << 31))
+    return wat, calls
+
+
+def adv_ir_edges():
+    # The old counter survives on a sibling exit and on the latch exit.
+    # A local read before a tee must also survive a nested inline call.
+    wat = """(module
+      (func $mix (param i32) (result i32)
+        local.get 0 local.get 0 i32.const 5 i32.add local.tee 0 i32.xor)
+      (func (export "old") (param i32 i32) (result i32) (local i32)
+        block $out
+          loop $again
+            local.get 0 local.set 2
+            local.get 0 local.get 1 i32.eq br_if $out
+            local.get 0 i32.const 1 i32.sub local.tee 0 i32.const 2 i32.ne br_if $again
+            local.get 2 i32.const 7 i32.mul local.set 2
+          end
+        end local.get 2)
+      (func (export "join") (param i32 i32) (result i32) (local i32)
+        loop $again
+          local.get 1 local.get 1 i32.const 3 i32.add local.tee 1 call $mix i32.xor local.set 2
+          local.get 0 i32.const 1 i32.and
+          if
+            local.get 2 i32.const 11 i32.add local.set 1
+          else
+            local.get 2 i32.const 23 i32.xor local.set 1
+          end
+          local.get 0 i32.const 1 i32.sub local.tee 0 br_if $again
+        end local.get 1)
+      (func (export "table") (param i32 i32) (result i32)
+        block $done
+          block $join
+            block $other
+              local.get 1 i32.const 13 i32.add local.set 1
+              local.get 0 br_table $join $other $join $other
+            end
+            local.get 1 i32.const 17 i32.mul local.set 1
+          end
+          br $done
+        end local.get 1))"""
+    calls = [(name, [n, x], "ok") for name in ("old", "join", "table")
+             for n in (3, 4, 9, 23) for x in (0, 3, 5, M32)]
+    return wat, calls
+
+
 def suite_adversarial(td, jit_test, tally):
     for name, fn, native in (("memory", adv_memory, True), ("bigmem", adv_bigmem, True), ("div", adv_div, True),
                              ("control", adv_control, True), ("calls", adv_calls, False),
                              ("upper_bits", adv_upper_bits, False), ("leafregs", adv_leafregs, True),
                              ("ifconv", adv_ifconv, True), ("notfuse", adv_notfuse, True),
-                             ("fastpaths", adv_fastpaths, True)):
+                             ("fastpaths", adv_fastpaths, True), ("ir", adv_ir, True),
+                             ("ir_edges", adv_ir_edges, True),
+                             ("ir_frames", adv_ir_frames, True), ("ir_pressure", adv_ir_pressure, True)):
         wat, calls = fn()
         p = wat2wasm(wat, td, f"adv_{name}")
         tally.add("adversarial", run_batch(jit_test, p, calls, require_native=native), group=name)

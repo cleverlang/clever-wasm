@@ -85,12 +85,28 @@ private fun jSimAddr(vm: &Slice<U64>, st: &JitState, pc: U64, end: U64,
   (p, base)
 }
 
-// At a depth-zero join x0..x3 and v0..v7 have no live operands. Reserve
-// x15 for remaining bytes and x16/x17 for guard temporaries. No local home
-// is changed until all guards have succeeded.
-fun jTryEmitSimdLoop(code: &mut Slice<U32>, work: &mut Slice<U32>, vm: &Slice<U64>,
-                     st: &mut JitState, i: U64): Bool {
-  if (st.depth != 0u64 || st.inInline != 0u64 || i +% 8u64 >= st.codeLen) { return false }
+data JSimPlan(
+  val exit: U64, val ri: U64, val rb: U64,
+  val bound: U64, val step: U64, val store: U64,
+  val scale: U64, val pointers: U64, val streams: U64,
+  val n: U64, val acc: U64, val width: U64,
+  val result: U64, val literal: Bool, val countdown: Bool,
+  val wide: Bool, val reduce: Bool, val zero: Bool,
+  val copy: Bool, val fp: Bool, val bases: Array<U64, 4>,
+  val offsets: Array<U64, 4>, val body: Array<U64, 16>, val scalar: Array<U64, 16>,
+  val inv: Array<U64, 8>
+)
+
+private fun jEmptySimPlan(): JSimPlan = JSimPlan(
+  0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+  0u64, 0u64, 0u64, 0u64, 0u64, 0u64, false,
+  false, false, false, false, false, false, [0u64; 4],
+  [0u64; 4], [0u64; 16], [0u64; 16], [0u64; 8]
+)
+
+// Recognition reads only analysis results and assigned local homes.
+private fun jMatchSimdLoop(work: &Slice<U32>, vm: &Slice<U64>, st: &JitState, i: U64, plan: &mut JSimPlan): Bool {
+  if (i +% 8u64 >= st.codeLen) { return false }
   val pc = st.codeStart +% i
   if (jSimOp(vm, pc) != 0x20u64) { return false }
   var back = 0u64
@@ -249,24 +265,71 @@ fun jTryEmitSimdLoop(code: &mut Slice<U32>, work: &mut Slice<U32>, vm: &Slice<U6
   if (width < 4u64 && !zero && !copy) { return false }
 
   val fp = (store == 0x38u64 || store == 0x39u64) && !copy && !zero
+  plan.exit = exit
+  plan.ri = ri
+  plan.rb = rb
+  plan.bound = bound
+  plan.step = step
+  plan.store = store
+  plan.scale = scale
+  plan.pointers = pointers
+  plan.streams = streams
+  plan.n = n
+  plan.acc = acc
+  plan.width = width
+  plan.literal = literal
+  plan.countdown = countdown
+  plan.wide = wide
+  plan.reduce = reduce
+  plan.zero = zero
+  plan.copy = copy
+  plan.fp = fp
+  plan.bases = bases
+  plan.offsets = offsets
+  plan.body = body
+  plan.scalar = scalar
+  plan.inv = inv
+  plan.result = stack[0u64]
+  true
+}
+
+fun jHasSimdLoop(work: &Slice<U32>, vm: &Slice<U64>, st: &JitState): Bool {
+  var plan = jEmptySimPlan()
+  for (i in 0u64 until IR_MAX_BC) {
+    if (i >= st.codeLen) { break }
+    val info = jwRead(work, JW_INFO +% i)
+    if ((info & (JI_JOIN | JI_REACHED | JI_HMASK)) == (JI_JOIN | JI_REACHED | st.nLocals) &&
+        jMatchSimdLoop(work, vm, st, i, plan)) { return true }
+  }
+  false
+}
+
+// At a depth-zero join x0..x3 and v0..v7 have no live operands. Reserve
+// x15 for remaining bytes and x16/x17 for guard temporaries. No local home
+// is changed until all guards have succeeded.
+fun jTryEmitSimdLoop(code: &mut Slice<U32>, work: &mut Slice<U32>, vm: &Slice<U64>,
+                     st: &mut JitState, i: U64): Bool {
+  if (st.depth != 0u64 || st.inInline != 0u64) { return false }
+  var plan = jEmptySimPlan()
+  if (!jMatchSimdLoop(work, vm, st, i, plan)) { return false }
   var slow = [0u64; 32]
   var ns = 0u64
-  if (literal) { jMovImm(code, st, rb, bound & 0xFFFF_FFFFu64) }
-  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_S2, if (countdown) { ri } else { rb }, if (countdown) { rb } else { ri }, 0u64, 0u64))
+  if (plan.literal) { jMovImm(code, st, plan.rb, plan.bound & 0xFFFF_FFFFu64) }
+  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_S2, if (plan.countdown) { plan.ri } else { plan.rb }, if (plan.countdown) { plan.rb } else { plan.ri }, 0u64, 0u64))
   slow[0u64] = st.pos
   jEmit(code, st, jitEncBcond(JC_LS))
   ns = 1u64
-  if (step > 1u64) {
+  if (plan.step > 1u64) {
     // A byte counter must reach the bound exactly, even for a != latch.
-    jEmit(code, st, jitEncBitfield(JO_UBFM, false, JR_S0, JR_S2, 0u64, jitStoreShift(store) -% 1u64))
+    jEmit(code, st, jitEncBitfield(JO_UBFM, false, JR_S0, JR_S2, 0u64, jitStoreShift(plan.store) -% 1u64))
     slow[ns & 31u64] = st.pos
     ns = ns +% 1u64
     jEmit(code, st, jitEncCbz(true, false, JR_S0))
   }
-  if (scale != 0u64) {
-    jEmit(code, st, jitEncBitfield(JO_UBFM, true, JR_S2, JR_S2, jitLslImmr(scale, 64u64), jitLslImms(scale, 64u64)))
+  if (plan.scale != 0u64) {
+    jEmit(code, st, jitEncBitfield(JO_UBFM, true, JR_S2, JR_S2, jitLslImmr(plan.scale, 64u64), jitLslImms(plan.scale, 64u64)))
   }
-  if (!fp) {
+  if (!plan.fp) {
     jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_S2, 16u64, false))
     slow[ns & 31u64] = st.pos
     ns = ns +% 1u64
@@ -275,14 +338,14 @@ fun jTryEmitSimdLoop(code: &mut Slice<U32>, work: &mut Slice<U32>, vm: &Slice<U6
   jLdrCtx(code, st, JR_S1, JCTX_MEMLIM)
   jAddImm(code, st, false, true, JR_S1, JR_S1, 8u64)
   for (r in 0u64 until 4u64) {
-    if (r >= streams) { break }
-    val base = bases[r]
+    if (r >= plan.streams) { break }
+    val base = plan.bases[r & 3u64]
     // Zero-extend both i32 inputs before scaling and adding. A widened
     // exclusive end must fit both u32 and the current linear memory.
     jEmit(code, st, jitEncBitfield(JO_UBFM, false, r, base, 0u64, 31u64))
-    if (!countdown) { jEmit(code, st, jitEncAddExt(r, r, ri, 2u64, scale)) }
-    if (offsets[r] != 0u64) {
-      jMovImm(code, st, JR_S0, offsets[r])
+    if (!plan.countdown) { jEmit(code, st, jitEncAddExt(r, r, plan.ri, 2u64, plan.scale)) }
+    if (plan.offsets[r & 3u64] != 0u64) {
+      jMovImm(code, st, JR_S0, plan.offsets[r & 3u64])
       jEmit(code, st, jitEncRRR(JO_ADD_R, true, r, r, JR_S0, 0u64, 0u64))
     }
     jEmit(code, st, jitEncRRR(JO_ADD_R, true, JR_S0, r, JR_S2, 0u64, 0u64))
@@ -297,13 +360,13 @@ fun jTryEmitSimdLoop(code: &mut Slice<U32>, work: &mut Slice<U32>, vm: &Slice<U6
     jEmit(code, st, jitEncRRR(JO_ADD_R, true, r, JR_MEMBASE, r, 0u64, 0u64))
   }
   for (r in 0u64 until 7u64) {
-    if (inv[r] != 0u64 && !zero) {
-      val at = inv[r] -% 1u64
+    if (plan.inv[r & 7u64] != 0u64 && !plan.zero) {
+      val at = plan.inv[r & 7u64] -% 1u64
       val v = jInsnW1(vm, at)
       var src = jLocalHome(st, v)
       if (jSimOp(vm, at) != 0x20u64) { jMovImm(code, st, JR_S0, v); src = JR_S0 }
-      if (!jFpHome(src)) { jEmit(code, st, jitEncFmovToFp(wide, r, src)); src = r }
-      jEmit(code, st, jitBroadcast(wide, r, src))
+      if (!jFpHome(src)) { jEmit(code, st, jitEncFmovToFp(plan.wide, r, src)); src = r }
+      jEmit(code, st, jitBroadcast(plan.wide, r, src))
     }
   }
   // The interpreter canonicalizes every arithmetic NaN. Enable just
@@ -311,16 +374,16 @@ fun jTryEmitSimdLoop(code: &mut Slice<U32>, work: &mut Slice<U32>, vm: &Slice<U6
   // paths (including alias and tail) restore the incoming FPCR. Copies
   // and broadcasts preserve raw bits. Rounding and subnormal modes stay
   // unchanged.
-  if (fp) {
+  if (plan.fp) {
     jEmit(code, st, JS_READ_FPCR)
     jEmit(code, st, JS_SET_DN)
     jEmit(code, st, JS_WRITE_DN)
   }
   val aliasStart = ns
   for (r in 1u64 until 4u64) {
-    if (r >= streams) { break }
-    val base = bases[r]
-    if (!reduce && (base != bases[0u64] || offsets[r] != offsets[0u64])) {
+    if (r >= plan.streams) { break }
+    val base = plan.bases[r & 3u64]
+    if (!plan.reduce && (base != plan.bases[0u64] || plan.offsets[r & 3u64] != plan.offsets[0u64])) {
       // Either unsigned distance below the length implies overlap.
       for (side in 0u64 until 2u64) {
         val a = if (side == 0u64) { r } else { 0u64 }
@@ -332,19 +395,19 @@ fun jTryEmitSimdLoop(code: &mut Slice<U32>, work: &mut Slice<U32>, vm: &Slice<U6
       }
     }
   }
-  if (copy || zero) {
+  if (plan.copy || plan.zero) {
     val top = st.pos
     jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_S2, 32u64, false))
     val small = st.pos
     jEmit(code, st, jitEncBcond(JC_LO))
-    if (zero) {
+    if (plan.zero) {
       jEmit(code, st, jitZeroPost(0u64))
       jEmit(code, st, jitZeroPost(0u64))
     } else {
       jEmit(code, st, jitQPairPost(true, 0u64, 1u64, 1u64))
       jEmit(code, st, jitQPairPost(false, 0u64, 1u64, 0u64))
     }
-    jSimAdvance(code, st, ri, pointers, scale, 32u64)
+    jSimAdvance(code, st, plan.ri, plan.pointers, plan.scale, 32u64)
     jAddImm(code, st, true, true, JR_S2, JR_S2, 32u64)
     jEmit(code, st, jitPatchField(JO_B, top -% st.pos))
     jPatchAt(code, st, small, st.pos)
@@ -354,53 +417,53 @@ fun jTryEmitSimdLoop(code: &mut Slice<U32>, work: &mut Slice<U32>, vm: &Slice<U6
   val tail = st.pos
   jEmit(code, st, jitEncBcond(JC_LO))
   for (k in 0u64 until 16u64) {
-    if (k >= n) { break }
-    jEmit(code, st, body[k])
+    if (k >= plan.n) { break }
+    jEmit(code, st, plan.body[k & 15u64])
   }
-  if (reduce) {
+  if (plan.reduce) {
     // Scalar adds consume the original accumulator and lanes in Wasm order.
     for (lane in 0u64 until 4u64) {
-      if (wide && lane >= 2u64) { break }
-      if (lane != 0u64) { jEmit(code, st, jitScalarLane(wide, 7u64, stack[0u64], lane)) }
-      val src = if (lane == 0u64) { stack[0u64] } else { 7u64 }
-      jEmit(code, st, jitEncFpBin(0x1E20_2800u64, wide, acc, acc, src))
+      if (plan.wide && lane >= 2u64) { break }
+      if (lane != 0u64) { jEmit(code, st, jitScalarLane(plan.wide, 7u64, plan.result, lane)) }
+      val src = if (lane == 0u64) { plan.result } else { 7u64 }
+      jEmit(code, st, jitEncFpBin(0x1E20_2800u64, plan.wide, plan.acc, plan.acc, src))
     }
-  } else if (zero) { jEmit(code, st, jitZeroPost(0u64)) }
-  else { jEmit(code, st, jitQPost(false, stack[0u64], 0u64)) }
-  jSimAdvance(code, st, ri, pointers, scale, 16u64)
+  } else if (plan.zero) { jEmit(code, st, jitZeroPost(0u64)) }
+  else { jEmit(code, st, jitQPost(false, plan.result, 0u64)) }
+  jSimAdvance(code, st, plan.ri, plan.pointers, plan.scale, 16u64)
   jAddImm(code, st, true, true, JR_S2, JR_S2, 16u64)
   jEmit(code, st, jitPatchField(JO_B, top -% st.pos))
   jPatchAt(code, st, tail, st.pos)
-  jwWrite(work, JW_INFO +% exit, jwRead(work, JW_INFO +% exit) | JI_JOIN)
-  if (fp) {
+  jwWrite(work, JW_INFO +% plan.exit, jwRead(work, JW_INFO +% plan.exit) | JI_JOIN)
+  if (plan.fp) {
     // Overlapping arrays execute the same expression one element at a
     // time. All pointers are valid here even for the last partial vector.
     for (k in 0u64 until 32u64) {
       if (k >= ns) { break }
-      if (k >= aliasStart) { jPatchAt(code, st, slow[k], st.pos) }
+      if (k >= aliasStart) { jPatchAt(code, st, slow[k & 31u64], st.pos) }
     }
     ns = aliasStart
     val done = st.pos
     jEmit(code, st, jitEncCbz(false, true, JR_S2))
     val one = st.pos
     for (k in 0u64 until 16u64) {
-      if (k >= n) { break }
-      jEmit(code, st, scalar[k])
+      if (k >= plan.n) { break }
+      jEmit(code, st, plan.scalar[k & 15u64])
     }
-    if (reduce) { jEmit(code, st, jitEncFpBin(0x1E20_2800u64, wide, acc, acc, stack[0u64])) }
-    else { jEmit(code, st, jitFpPost(false, wide, stack[0u64], 0u64)) }
-    jSimAdvance(code, st, ri, pointers, scale, width)
-    jAddImm(code, st, true, true, JR_S2, JR_S2, width)
+    if (plan.reduce) { jEmit(code, st, jitEncFpBin(0x1E20_2800u64, plan.wide, plan.acc, plan.acc, plan.result)) }
+    else { jEmit(code, st, jitFpPost(false, plan.wide, plan.result, 0u64)) }
+    jSimAdvance(code, st, plan.ri, plan.pointers, plan.scale, plan.width)
+    jAddImm(code, st, true, true, JR_S2, JR_S2, plan.width)
     jEmit(code, st, jitPatchField(jitEncCbz(true, true, JR_S2), one -% st.pos))
     jPatchAt(code, st, done, st.pos)
     jEmit(code, st, JS_RESTORE_FPCR)
-    jEmitBranch(code, work, st, JO_B, JP_LABEL, exit)
+    jEmitBranch(code, work, st, JO_B, JP_LABEL, plan.exit)
   } else {
-    jEmitBranch(code, work, st, jitEncCbz(false, true, JR_S2), JP_LABEL, exit)
+    jEmitBranch(code, work, st, jitEncCbz(false, true, JR_S2), JP_LABEL, plan.exit)
   }
   for (k in 0u64 until 32u64) {
     if (k >= ns) { break }
-    jPatchAt(code, st, slow[k], st.pos)
+    jPatchAt(code, st, slow[k & 31u64], st.pos)
   }
   true
 }
