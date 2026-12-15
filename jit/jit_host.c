@@ -1,12 +1,33 @@
-/* clever-wasm ARM64 JIT host runtime: W^X MAP_JIT image, entry, and exact runtime thunks. */
+/* clever-wasm ARM64 JIT host runtime: W^X image, entry, and exact runtime thunks.
+ *
+ * Hosts:
+ *   Apple Silicon macOS     MAP_JIT image toggled per thread with pthread_jit_write_protect_np,
+ *                           mach_vm_remap interpreter alias, SIGSEGV/SIGBUS guard traps.
+ *   Linux / Android AArch64 strict W^X image (PROT_READ|PROT_WRITE while compiling, then
+ *                           PROT_READ|PROT_EXEC; no RWX page ever exists), memfd-backed linear
+ *                           memory with a second writable interpreter view, SIGSEGV guard traps
+ *                           chained to any previously installed handler (debuggerd on Android). */
+#if defined(__APPLE__)
 #define _DARWIN_C_SOURCE
+#elif !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "arm64_jit.h"
 #include "cw_interp.h" /* clever header src/api.clvr     (verified interpreter) */
 #include "cw_jit.h"    /* clever header src/jit_api.clvr (verified ARM64 JIT)  */
 
+#if defined(__APPLE__) && defined(__aarch64__)
+#define CW_HOST_DARWIN 1
 #include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#elif defined(__linux__) && defined(__aarch64__) /* glibc, musl and Android Bionic */
+#define CW_HOST_LINUX 1
+#include <sys/syscall.h>
+#else
+#error "The clever-wasm ARM64 JIT host requires Apple Silicon macOS or Linux/Android AArch64"
+#endif
+
 #include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -15,8 +36,10 @@
 #include <sys/mman.h>
 #include <sys/ucontext.h>
 
-#if !defined(__APPLE__) || !defined(__aarch64__)
-#error "The clever-wasm ARM64 JIT host requires Apple Silicon macOS"
+#if defined(__clang__)
+#define CW_UNROLL_FULL _Pragma("clang loop unroll(full)")
+#else
+#define CW_UNROLL_FULL
 #endif
 
 #define WASM_PAGE 65536u
@@ -39,18 +62,40 @@ typedef struct {
 static _Thread_local CwTrapFrame cw_tls_trap;
 static pthread_once_t cw_trap_once = PTHREAD_ONCE_INIT;
 
+/* Faulting PC and x0 in the signal frame (x28 = CwJitCtx, x27 = linear memory base). */
+#if CW_HOST_DARWIN
+#define CW_UC_PC(uc) ((uc)->uc_mcontext->__ss.__pc)
+#define CW_UC_X(uc, n) ((uc)->uc_mcontext->__ss.__x[n])
+#else
+#define CW_UC_PC(uc) ((uc)->uc_mcontext.pc)
+#define CW_UC_X(uc, n) ((uc)->uc_mcontext.regs[n])
+static struct sigaction cw_prev_segv;
+#endif
+
 static void cw_segv_handler(int sig, siginfo_t *si, void *uctx) {
     if (cw_tls_trap.active) {
         ucontext_t *uc = (ucontext_t *)uctx;
-        uintptr_t pc = (uintptr_t)uc->uc_mcontext->__ss.__pc;
+        uintptr_t pc = (uintptr_t)CW_UC_PC(uc);
         uintptr_t addr = (uintptr_t)si->si_addr;
         if (pc >= cw_tls_trap.code_lo && pc < cw_tls_trap.code_hi &&
             addr >= cw_tls_trap.mem_lo && addr < cw_tls_trap.mem_hi) {
-            uc->uc_mcontext->__ss.__x[0] = 4ull; /* TRAP_MEM_OOB */
-            uc->uc_mcontext->__ss.__pc = cw_tls_trap.trap_exit;
+            CW_UC_X(uc, 0) = 4ull; /* TRAP_MEM_OOB */
+            CW_UC_PC(uc) = cw_tls_trap.trap_exit;
             return;
         }
     }
+#if CW_HOST_LINUX
+    /* Not a JIT guard fault: hand it to whoever owned SIGSEGV before us. */
+    if (cw_prev_segv.sa_flags & SA_SIGINFO) {
+        if (cw_prev_segv.sa_sigaction) {
+            cw_prev_segv.sa_sigaction(sig, si, uctx);
+            return;
+        }
+    } else if (cw_prev_segv.sa_handler != SIG_DFL && cw_prev_segv.sa_handler != SIG_IGN) {
+        cw_prev_segv.sa_handler(sig);
+        return;
+    }
+#endif
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = SIG_DFL;
@@ -62,10 +107,17 @@ static void cw_install_trap_handler_impl(void) {
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = cw_segv_handler;
-    sa.sa_flags = SA_SIGINFO;
     sigemptyset(&sa.sa_mask);
+#if CW_HOST_DARWIN
+    sa.sa_flags = SA_SIGINFO;
     sigaction(SIGSEGV, &sa, NULL);
     sigaction(SIGBUS, &sa, NULL);
+#else
+    /* PROT_NONE guard pages raise SIGSEGV (SEGV_ACCERR) on Linux. SA_ONSTACK lets a host
+     * that runs JIT code on small fiber stacks provide a sigaltstack. */
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigaction(SIGSEGV, &sa, &cw_prev_segv);
+#endif
 }
 
 static void cw_install_trap_handler(void) {
@@ -86,6 +138,9 @@ static void refresh_memlim(CwJitCtx *ctx) {
  * intact even if an import reenters native code. */
 static uint8_t *interp_memory(CwJitCtx *ctx) {
     if (ctx->reserved[0] >= ctx->mem_len) return ctx->mem;
+#if CW_HOST_LINUX
+    return ctx->interp_mem; /* second MAP_SHARED view of the memfd, mapped by cw_jit_init */
+#else
     if (!ctx->interp_mem) {
         mach_vm_address_t addr = 0;
         vm_prot_t cur, max;
@@ -100,6 +155,7 @@ static uint8_t *interp_memory(CwJitCtx *ctx) {
         ctx->interp_mem = (uint8_t *)addr;
     }
     return ctx->interp_mem;
+#endif
 }
 
 static uint32_t publish_growth(CwJitCtx *ctx, uint32_t rc) {
@@ -238,10 +294,51 @@ static void fp_types(const uint8_t *wasm, size_t len, uint32_t *types) {
     }
 }
 
+/* W^X code buffer. Darwin: one MAP_JIT mapping whose write permission is a per-thread
+ * toggle. Linux/Android: a plain RW mapping that becomes R-X exactly once, after the verified
+ * compiler has finished writing it; the mapping is never writable and executable at once. */
+static void *code_map(size_t bytes) {
+#if CW_HOST_DARWIN
+    return mmap(NULL, bytes, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+#else
+    void *map = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+#ifdef MADV_NOHUGEPAGE
+    if (map != MAP_FAILED) (void)madvise(map, bytes, MADV_NOHUGEPAGE);
+#endif
+    return map;
+#endif
+}
+
+static void code_write_begin(void) {
+#if CW_HOST_DARWIN
+    pthread_jit_write_protect_np(0);
+#endif
+}
+
+static void code_write_end(void) {
+#if CW_HOST_DARWIN
+    pthread_jit_write_protect_np(1);
+#endif
+}
+
+/* Publish `used` bytes of freshly written code for execution. Returns 0 on success. */
+static int code_publish(void *map, size_t bytes, size_t used) {
+#if CW_HOST_DARWIN
+    (void)bytes;
+    sys_icache_invalidate(map, used);
+    return 0;
+#else
+    if (mprotect(map, bytes, PROT_READ | PROT_EXEC)) return -1;
+    /* DC CVAU + IC IVAU over the written range (readable, so no fault) plus ISB. */
+    __builtin___clear_cache((char *)map, (char *)map + used);
+    return 0;
+#endif
+}
+
 int cw_jit_image_build(CwJitImage *img, const uint8_t *wasm, size_t len, const uint64_t *vm, uint64_t vm_words) {
     size_t words = (len >= (1u << 20)) ? (1u << 25) : CW_JIT_DEFAULT_CODE_WORDS;
     size_t bytes = words * 4u;
-    void *map = mmap(NULL, bytes, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+    void *map = code_map(bytes);
     if (map == MAP_FAILED) {
         img->status = 22u;
         return -1;
@@ -254,10 +351,10 @@ int cw_jit_image_build(CwJitImage *img, const uint8_t *wasm, size_t len, const u
         return -1;
     }
     fp_types(wasm, len, work + CW_JIT_TYPE_BASE);
-    pthread_jit_write_protect_np(0);
+    code_write_begin();
     uint32_t rc = clever_wasm_jit_compile(wasm, len, vm, vm_words, (uint32_t *)map, words, img->meta,
                                           CW_JIT_META_WORDS, work, CW_JIT_WORK_WORDS);
-    pthread_jit_write_protect_np(1);
+    code_write_end();
     if (!rc) {
         for (uint32_t f = 0; f < img->meta[CW_META_NFUNCS] && f < CW_JIT_MAX_FUNCS; ++f) {
             unsigned canon = vm[OFF_FUNCS + 2 * f + 1] & 511u;
@@ -273,7 +370,12 @@ int cw_jit_image_build(CwJitImage *img, const uint8_t *wasm, size_t len, const u
         munmap(map, bytes);
         return -1;
     }
-    sys_icache_invalidate(map, (size_t)img->meta[CW_META_WORDS] * 4u);
+    size_t used = (size_t)img->meta[CW_META_WORDS] * 4u;
+    if (used > bytes || code_publish(map, bytes, used)) {
+        munmap(map, bytes);
+        img->status = 22u;
+        return -1;
+    }
     img->code = (uint32_t *)map;
     img->code_bytes = bytes;
     return 0;
@@ -286,6 +388,41 @@ void cw_jit_image_free(CwJitImage *img) {
 
 /* ---- instances ---- */
 
+#if CW_HOST_LINUX
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 1u
+#endif
+/* Linear memory: an 8 GiB + 64 KiB PROT_NONE reservation (every 32-bit address plus offset
+ * stays inside it) whose first mem_len bytes are a MAP_SHARED view of a sparse memfd. Pages
+ * become PROT_READ|PROT_WRITE as Wasm memory grows, so out-of-bounds native accesses fault
+ * exactly like on Darwin. A second, fully writable view of the same memfd is the interpreter
+ * alias (the Darwin host builds it lazily with mach_vm_remap). Nothing is committed until a
+ * page is touched; transparent huge pages are disabled to keep RSS tight. */
+static void *linux_linear_memory(uint64_t mem_len, uint8_t **alias_out) {
+    uint8_t *mem = mmap(NULL, (size_t)CW_JIT_GUARD_BYTES, PROT_NONE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    *alias_out = NULL;
+    if (mem == MAP_FAILED || mem_len == 0) return mem;
+    /* syscall(): available on glibc, musl and Bionic regardless of API level (kernel >= 3.17). */
+    int fd = (int)syscall(SYS_memfd_create, "clever-wasm-memory", (unsigned)MFD_CLOEXEC);
+    uint8_t *alias = MAP_FAILED;
+    if (fd < 0 || ftruncate(fd, (off_t)mem_len) ||
+        mmap(mem, (size_t)mem_len, PROT_NONE, MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED ||
+        (alias = mmap(NULL, (size_t)mem_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)) == MAP_FAILED) {
+        if (fd >= 0) close(fd);
+        munmap(mem, (size_t)CW_JIT_GUARD_BYTES);
+        return MAP_FAILED;
+    }
+    close(fd); /* the two mappings keep the memfd alive */
+#ifdef MADV_NOHUGEPAGE
+    (void)madvise(mem, (size_t)CW_JIT_GUARD_BYTES, MADV_NOHUGEPAGE);
+    (void)madvise(alias, (size_t)mem_len, MADV_NOHUGEPAGE);
+#endif
+    *alias_out = alias;
+    return mem;
+}
+#endif
+
 int cw_jit_init(CwJit *j, uint64_t vm_words, uint64_t mem_len) {
     memset(j, 0, sizeof *j);
     cw_install_trap_handler();
@@ -294,11 +431,20 @@ int cw_jit_init(CwJit *j, uint64_t vm_words, uint64_t mem_len) {
     size_t block_bytes = (CW_JIT_CTX_WORDS + vm_words) * sizeof(uint64_t);
     void *block = mmap(NULL, block_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (block == MAP_FAILED) return -1;
+#if CW_HOST_DARWIN
     void *mem = mmap(NULL, (size_t)CW_JIT_GUARD_BYTES, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (mem == MAP_FAILED) {
         munmap(block, block_bytes);
         return -1;
     }
+#else
+    uint8_t *interp_mem = NULL;
+    void *mem = linux_linear_memory(mem_len, &interp_mem);
+    if (mem == MAP_FAILED) {
+        munmap(block, block_bytes);
+        return -1;
+    }
+#endif
     j->block = block;
     j->block_bytes = block_bytes;
     j->fresh = 1;
@@ -315,6 +461,9 @@ int cw_jit_init(CwJit *j, uint64_t vm_words, uint64_t mem_len) {
     j->ctx->h_copy = (void *)h_copy;
     j->ctx->h_fill = (void *)h_fill;
     j->ctx->reserved[0] = 0; /* active PROT_READ|PROT_WRITE bytes */
+#if CW_HOST_LINUX
+    j->ctx->interp_mem = interp_mem;
+#endif
     return 0;
 }
 
@@ -456,7 +605,11 @@ uint32_t cw_jit_compile(CwJit *j, const uint8_t *wasm, size_t len) {
 
 void cw_jit_free(CwJit *j) {
     if (j->image) cw_jit_cache_release(j->image);
+#if CW_HOST_DARWIN
     if (j->ctx && j->ctx->interp_mem) mach_vm_deallocate(mach_task_self(), (uintptr_t)j->ctx->interp_mem, j->mem_len);
+#else
+    if (j->ctx && j->ctx->interp_mem) munmap(j->ctx->interp_mem, (size_t)j->mem_len);
+#endif
     if (j->block) munmap(j->block, j->block_bytes);
     if (j->mem) munmap(j->mem, (size_t)CW_JIT_GUARD_BYTES);
     memset(j, 0, sizeof *j);
@@ -469,7 +622,11 @@ void cw_jit_reset(CwJit *j) {
     uint64_t active = ctx->reserved[0];
     if (active > j->mem_len) active = j->mem_len;
     if (active > 0) {
-        memset(j->mem, 0, (size_t)active);
+#if CW_HOST_LINUX
+        /* Release the memfd pages (they read back as zero) instead of dirtying them. */
+        if (madvise(j->mem, (size_t)active, MADV_REMOVE))
+#endif
+            memset(j->mem, 0, (size_t)active);
         mprotect(j->mem, (size_t)active, PROT_NONE);
     }
     ctx->reserved[0] = 0;
@@ -557,7 +714,7 @@ static inline void arm_trap(CwTrapFrame *t, const CwJitImage *img, CwJitCtx *ctx
 }
 
 static inline void copy_values(uint64_t *dst, const uint64_t *src, uint32_t n) {
-#pragma clang loop unroll(full)
+    CW_UNROLL_FULL
     for (unsigned i = 0; i < 8; ++i) {
         if (i >= n) break;
         dst[i] = src[i];
