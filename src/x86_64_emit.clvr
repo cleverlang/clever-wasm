@@ -1,7 +1,7 @@
 package clever_wasm
 
 // ---------------------------------------------------------------------------------------------
-// 5. Virtual operand stack (6 canonical regs: rax, rdi, rsi, rdx, rcx, r8; rest in frame slots)
+// 5. Virtual operand stack (up to 6 canonical regs: rax, rdi, rsi, rdx, rcx, r8; rest in frame slots)
 // ---------------------------------------------------------------------------------------------
 
 inline fun xOpSlot(st: &JitState, p: U64): U64 = st.opSlotBase +% (p -% st.nCanon)
@@ -93,6 +93,14 @@ private fun xCseRecord(st: &mut JitState, key: U64, imm: U64, dst: U64) {
   st.cacheNext = (idx +% 1u64) & 7u64
 }
 
+private fun xConstHome(st: &JitState, v: U64): U64 {
+  for (c in 0u64 until 4u64) {
+    if (c >= st.nConstRegs) { break }
+    if (st.constVal[c] == v) { return st.constReg[c].toU64() }
+  }
+  16u64
+}
+
 // Copy entry `p` into register `d` (never touches XR_S0 or XR_S1!).
 fun xLoadTo(code: &mut Slice<U8>, st: &mut JitState, p: U64, d: U64) {
   val pi = p & 255u64
@@ -117,7 +125,8 @@ fun xLoadTo(code: &mut Slice<U8>, st: &mut JitState, p: U64, d: U64) {
       }
     }
   } else if (k == K_CONST) {
-    xMovImm(code, st, d, st.vv[pi])
+    val r = xConstHome(st, st.vv[pi])
+    if (r < 16u64) { xMov64(code, st, d, r) } else { xMovImm(code, st, d, st.vv[pi]) }
   } else {
     if (p < st.spillRegs) { xMov64(code, st, d, xjitSavedReg(st.spillReg +% p)) }
     else { xLdSp(code, st, d, p -% st.spillRegs) }
@@ -129,6 +138,12 @@ fun xSrc(code: &mut Slice<U8>, st: &mut JitState, p: U64, scratch: U64): U64 {
   val pi = p & 255u64
   val k = st.vk[pi]
   if (k == K_GLOBAL) { return st.vv[pi] }
+  if (k == K_CONST) {
+    val r = xConstHome(st, st.vv[pi])
+    if (r < 16u64) { return r }
+    xMovImm(code, st, scratch, st.vv[pi])
+    return scratch
+  }
   if (k == K_HOME && p < st.nCanon) { return xjitOpReg(p) }
   if (k == K_SPILL && p < st.spillRegs) { return xjitSavedReg(st.spillReg +% p) }
   if (k == K_LOCAL) {
@@ -1329,6 +1344,12 @@ private fun xEmitBinop(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slic
     val pVar = if (kbConst) { pa } else { pb }
     val cRaw = if (kbConst) { st.vv[pb & 255u64] } else { st.vv[pa & 255u64] }
     val c = cRaw & mask
+    if (is64 && kind == 7u64 && c == 0xFFFF_FFFFu64) {
+      val ra = xSrc(code, st, pVar, XR_S0)
+      xMov32(code, st, d, ra)
+      xFinish(code, st, pa, d, fuse, tee)
+      return if (fuse != JNOLOCAL) { 1u64 } else { 0u64 }
+    }
     val immFits = !is64 || xjitDisp32Fits(c)
     if (kind == 0u64 && immFits) { // add (with 8-entry intra-BB CSE!)
       val ra = xSrc(code, st, pVar, XR_S0)
@@ -1971,7 +1992,27 @@ private fun xConvertAbi(code: &mut Slice<U8>, st: &mut JitState, n: U64, sig: U6
 
 // Split argument/result copy. Break only actual XMM source conflicts before
 // overwriting a register. This also covers duplicate and reinterpreted inputs.
+// Canonical sources move down in order. A local or invariant can instead
+// occupy any destination, so stage the GPR prefix when the masks overlap.
+private fun xAbiOverlap(st: &JitState, count: U64): Bool {
+  for (k in 0u64 until XJIT_NCANON) {
+    if (k >= count) { break }
+    if (((st.callerRegMask >> (xjitOpReg(k) & 15u64)) & 1u64) != 0u64) { return true }
+  }
+  false
+}
+
+private fun xReloadAbi(code: &mut Slice<U8>, st: &mut JitState, count: U64, base: U64) {
+  for (k in 0u64 until XJIT_NCANON) {
+    if (k >= count) { break }
+    xLdCtx(code, st, xjitOpReg(k), base +% k *% 8u64)
+  }
+}
+
 private fun xSendTyped(code: &mut Slice<U8>, st: &mut JitState, p0: U64, n: U64, sig: U64, results: Bool) {
+  val base = if (results) { JCTX_RESULTS } else { JCTX_ARGS }
+  val count = n -% xFpCount(sig, n)
+  val stage = n > 1u64 && xAbiOverlap(st, count)
   var fp = 0u64
   for (k in 0u64 until 8u64) {
     if (k >= n) { break }
@@ -1994,13 +2035,15 @@ private fun xSendTyped(code: &mut Slice<U8>, st: &mut JitState, p0: U64, n: U64,
       val r = xFpRead(code, st, p, wide, fp)
       xFpCopy(code, st, wide, fp, r)
       fp = fp +% 1u64
-    } else if (gp < XJIT_NCANON) {
+    } else if (gp < XJIT_NCANON && !stage) {
       xLoadTo(code, st, p, xjitOpReg(gp))
     } else {
       val r = xSrc(code, st, p, XR_S0)
-      xStCtx(code, st, (if (results) { JCTX_RESULTS } else { JCTX_ARGS }) +% k *% 8u64, r)
+      val slot = if (gp < XJIT_NCANON) { gp } else { k }
+      xStCtx(code, st, base +% slot *% 8u64, r)
     }
   }
+  if (stage) { xReloadAbi(code, st, count, base) }
 }
 
 private fun xReceiveTyped(code: &mut Slice<U8>, st: &mut JitState, p0: U64, n: U64, sig: U64) {
@@ -2055,18 +2098,24 @@ private fun xTypedFallback(code: &mut Slice<U8>, st: &mut JitState, sig: U64) {
   }
 }
 
-fun xLoadCallArgs(code: &mut Slice<U8>, st: &mut JitState, p0: U64, cp: U64) {
-  // Ascending order: safe because p0+k >= k and the ABI argument prefix is reserved.
-  // Use XR_S1 as scratch for args 6..31 so XR_S0 can hold an indirect call target!
+private fun xSendCanonical(code: &mut Slice<U8>, st: &mut JitState, p0: U64, n: U64, results: Bool) {
+  val stage = n > 1u64 && xAbiOverlap(st, n)
   for (k in 0u64 until JIT_MAX_PARAMS) {
-    if (k >= cp) { break }
-    if (k < XJIT_NCANON) {
+    if (k >= n) { break }
+    if (k < XJIT_NCANON && !stage) {
       xLoadTo(code, st, p0 +% k, xjitOpReg(k))
     } else {
+      // Keep XR_S0 intact for indirect calls.
       val r = xSrc(code, st, p0 +% k, XR_S1)
-      xStCtx(code, st, xArgOff(k), r)
+      val off = if (results) { JCTX_RESULTS +% k *% 8u64 } else { xArgOff(k) }
+      xStCtx(code, st, off, r)
     }
   }
+  if (stage) { xReloadAbi(code, st, n, if (results) { JCTX_RESULTS } else { JCTX_ARGS }) }
+}
+
+fun xLoadCallArgs(code: &mut Slice<U8>, st: &mut JitState, p0: U64, cp: U64) {
+  xSendCanonical(code, st, p0, cp, false)
 }
 
 // Selective XMM save/restore: only touch xmm4..9 that are BOTH live at `callIdx` AND clobbered by callee!
@@ -2120,11 +2169,20 @@ private fun xCallerGprSave(code: &mut Slice<U8>, st: &mut JitState, callIdx: U64
 const XI_CALL: U64 = 262144u64
 const XI_GROW: U64 = 524288u64
 const XI_PLANNED: U64 = 0x10_0000u64
+const XI_COLD_TRAP: U64 = 0x20_0000u64
 
 private fun xColdPanic(vm: &Slice<U64>, pc: U64, end: U64): Bool {
   if (pc +% 1u64 >= end) { return false }
   val next = xInsnW0(vm, pc +% 1u64) & 255u64
   next == 0u64 || (next == 0x1Au64 && pc +% 2u64 < end && (xInsnW0(vm, pc +% 2u64) & 255u64) == 0u64)
+}
+
+private fun xIsColdTrapCall(work: &Slice<U32>, vmBuf: &Slice<U64>, st: &JitState, i: U64): Bool {
+  val pc = st.codeStart +% i
+  if (!xColdPanic(vmBuf, pc, st.codeStart +% st.codeLen) ||
+      (jwRead(work, JW_INFO +% i +% 1u64) & JI_JOIN) != 0u64) { return false }
+  (xInsnW0(vmBuf, pc +% 1u64) & 255u64) != 0x1Au64 ||
+    (jwRead(work, JW_INFO +% i +% 2u64) & JI_JOIN) == 0u64
 }
 
 // Record relative heights plus one (zero denotes unreachable). Back edges
@@ -2629,13 +2687,22 @@ private fun xRunInline(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slic
 private fun xInlineSave(code: &mut Slice<U8>, st: &mut JitState, restore: Bool) {
   val mask = st.fpCallerEnd & 0x3F0u64
   if (!restore) {
-    xAluRI(code, st, true, 5u64, XR_RSP, 112u64)
+    xAluRI(code, st, true, 5u64, XR_RSP, 144u64)
     xStSp(code, st, XR_R9, 12u64)
+  }
+  // An aliased inline argument can outlive the outer local's last get.
+  // Save every assigned volatile home, including those outside preserveMask.
+  for (p in 1u64 until XJIT_NCANON) {
+    val r = xjitOpReg(p)
+    if (((st.callerRegMask >> (r & 15u64)) & 1u64) != 0u64) {
+      if (restore) { xLdSp(code, st, r, 12u64 +% p) }
+      else { xStSp(code, st, r, 12u64 +% p) }
+    }
   }
   xSaveXmm(code, st, restore, mask, 0u64)
   if (restore) {
     xLdSp(code, st, XR_R9, 12u64)
-    xAluRI(code, st, true, 0u64, XR_RSP, 112u64)
+    xAluRI(code, st, true, 0u64, XR_RSP, 144u64)
   }
 }
 
@@ -2701,19 +2768,27 @@ private fun xEmitCall(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice
   val p0 = st.depth -% cp
   val clobberGpr = if (clobber == 0u64) { 0xFFFFu64 } else { clobber & 0xFFFFu64 }
   val clobberXmm = if (clobber == 0u64) { 0xFFFFu64 } else { (clobber >> 16u64) & 0xFFFFu64 }
-  xSpillBelow(code, st, p0)
-  xCallerGprSave(code, st, i, false, clobberGpr)
+  val cold = (jwRead(work, JW_INFO +% i) & XI_COLD_TRAP) != 0u64
+  if (!cold) {
+    xSpillBelow(code, st, p0)
+    xCallerGprSave(code, st, i, false, clobberGpr)
+  }
   val sig = xSignature(work, vmBuf, callee)
   val inFp = xFpCount(sig, cp)
   val outFp = xFpCount(sig >> 8u64, cr)
   val maxFp = if (inFp > outFp) { inFp } else { outFp }
   val mask = clobberXmm | ((1u64 << (maxFp & 15u64)) -% 1u64)
-  xFpSaveSelective(code, st, i, false, mask)
+  if (!cold) { xFpSaveSelective(code, st, i, false, mask) }
   if (sig != 0u64) { xSendTyped(code, st, p0, cp, sig, false) }
   else { xLoadCallArgs(code, st, p0, cp) }
   xAdjustOperands(code, st, p0, true)
   val site = xCallRel(code, st)
   xCallPatch(work, st, site, if (sig != 0u64) { callee | 32768u64 } else { callee })
+  if (cold) {
+    xTrapJmp(code, work, st, 1u64)
+    st.live = 0u64
+    return
+  }
   if (sig != 0u64) { xReceiveTyped(code, st, p0, cr, sig >> 8u64) }
   else { xTakeResults(code, st, p0, cr) }
   xFpSaveSelective(code, st, i, true, mask)
@@ -2779,10 +2854,10 @@ private fun xEmitCallIndirect(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf
   xFpSaveSelective(code, st, i, false, 0xFFFFu64)
   xAdjustOperands(code, st, p0, true)
   xCallReg(code, st, XR_S0)
+  xTakeResults(code, st, p0, cr)
   xFpSaveSelective(code, st, i, true, 0xFFFFu64)
   xCallerGprSave(code, st, i, true, 0xFFFFu64)
   xAdjustOperands(code, st, p0, false)
-  xTakeResults(code, st, p0, cr)
   xClearAll(st)
 }
 
@@ -2797,13 +2872,13 @@ private fun xEmitHelperCall(code: &mut Slice<U8>, work: &Slice<U32>, st: &mut Ji
     val r = xSrc(code, st, p0 +% k, XR_S0)
     xStCtx(code, st, xArgOff(k), r)
   }
+  if (st.inInline != 0u64) { xInlineSave(code, st, false) }
   if (nArgs >= 1u64) { xLdCtx(code, st, XR_RDI, JCTX_ARGS) }
   if (nArgs >= 2u64) { xLdCtx(code, st, XR_RSI, JCTX_ARGS +% 8u64) }
   if (nArgs >= 3u64) { xLdCtx(code, st, XR_RDX, JCTX_ARGS +% 16u64) }
   if (nArgs == 1u64) { xMov64(code, st, XR_RSI, XR_CTX) }
   else { xMov64(code, st, XR_RCX, XR_CTX) }
-  if (st.inInline != 0u64) { xInlineSave(code, st, false) }
-  else { xFpSaveSelective(code, st, i, false, 0xFFFFu64) }
+  if (st.inInline == 0u64) { xFpSaveSelective(code, st, i, false, 0xFFFFu64) }
   // SysV may destroy even untouched registers inherited from an outer Wasm caller.
   if (jwRead(work, X_MOD_FP) != 0u64) {
     xAluRI(code, st, true, 5u64, XR_RSP, 96u64)
@@ -2910,15 +2985,7 @@ private fun xResultsToRegs(code: &mut Slice<U8>, st: &mut JitState, sig: U64) {
   val n = st.nResults
   val src = st.depth -% n
   if ((sig & 255u64) != 0u64) { xSendTyped(code, st, src, n, sig, true); return }
-  for (j in 0u64 until JIT_MAX_ARGS) {
-    if (j >= n) { break }
-    if (j < XJIT_NCANON) {
-      xLoadTo(code, st, src +% j, xjitOpReg(j))
-    } else {
-      val r = xSrc(code, st, src +% j, XR_S0)
-      xStCtx(code, st, JCTX_RESULTS +% (j *% 8u64), r)
-    }
-  }
+  xSendCanonical(code, st, src, n, true)
 }
 
 // Straight-line leaf instruction emitter (acyclic: called by xEvalPureSlice & xTryInlineLeafCall).
@@ -3167,6 +3234,10 @@ private fun xEmitInsnCore(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &S
   }
   if (op == 0x10u64) {
     xEmitCall(code, work, vmBuf, st, i, w1, a1, a2, tailTop, clobber)
+    if ((jwRead(work, JW_INFO +% i) & XI_COLD_TRAP) != 0u64) {
+      // Both consumed instructions were checked for joins during planning.
+      return if ((xInsnW0(vmBuf, pc +% 1u64) & 255u64) == 0x1Au64) { 2u64 } else { 1u64 }
+    }
     // Tail lowering consumed the following return/jump unless another
     // predecessor still needs its label.
     if (st.live == 0u64 && (jwRead(work, JW_INFO +% i +% 1u64) & JI_JOIN) == 0u64) { return 1u64 }
@@ -3330,10 +3401,9 @@ private fun xAssignLocals(work: &Slice<U32>, vm: &Slice<U64>, st: &mut JitState,
       }
     }
   }
-  // 2. Build GPR pools: caller-saved (r9 + unused opRegs) and callee-saved (rbx, rbp, r12, r13).
+  // 2. Build GPR pools: caller-saved (r9 + opRegs freed above per-local operand peak) and callee-saved (rbx, rbp, r12, r13).
   val effDepth = if (st.inlineDepth > st.maxDepth) { st.inlineDepth } else { st.maxDepth }
-  val io = if (st.nParams > st.nResults) { st.nParams } else { st.nResults }
-  val abi = if (io > maxCallArgs) { io } else { maxCallArgs }
+  val _ = maxCallArgs
   st.nCanon = XJIT_NCANON
   var first: Array<U64, 6> = [JNOLOCAL; 6]
   var last: Array<U64, 6> = [0u64; 6]
@@ -3351,8 +3421,7 @@ private fun xAssignLocals(work: &Slice<U32>, vm: &Slice<U64>, st: &mut JitState,
   callerPool[0] = XR_R9.truncU8()
   nCaller = 1u64
   for (opIdx in 0u64 until XJIT_NCANON) {
-    val p = XJIT_NCANON -% 1u64 -% opIdx // 5 down to ABI floor
-    if (p < abi) { break }
+    val p = XJIT_NCANON -% 1u64 -% opIdx // r8, rcx, rdx, rsi, rdi, rax (safe via xAbiOverlap staging!)
     callerPool[nCaller & 7u64] = xjitOpReg(p).truncU8()
     nCaller = nCaller +% 1u64
   }
@@ -3373,7 +3442,8 @@ private fun xAssignLocals(work: &Slice<U32>, vm: &Slice<U64>, st: &mut JitState,
     var chosen = 16u64
     var isSavedIdx = 4u64
     val callSafe = st.leaf != 0u64 || st.localCallSafe[bi] != 0u8
-    val limit = xLocalOpLimit(work, vm, st, bi, first, last)
+    val peak = xLocalOpLimit(work, vm, st, bi, first, last)
+    val limit = if (peak < st.nCanon) { peak } else { st.nCanon }
     // 3a. Call-safe / leaf locals try caller-saved pool first (zero push/pop, zero save/restore!).
     if (callSafe) {
       for (ci in 0u64 until 8u64) {
@@ -3393,11 +3463,11 @@ private fun xAssignLocals(work: &Slice<U32>, vm: &Slice<U64>, st: &mut JitState,
     // 3c. Hot call-crossing local when callee-saved regs are full -> spill-saved callerPool!
     // Compare loop-weighted accesses `bw` against exact loop-weighted real calls `spanW` inside [f, l].
     val spanW = st.localCalls[bi].toU64()
-    val r9Need = if (st.inlineDepth != 0u64) { 8u64 *% spanW } else { 5u64 *% spanW }
-    if (chosen >= 16u64 && !callSafe && spanW != 0u64 && bw > r9Need) {
+    val saveCost = if (st.inlineDepth != 0u64) { 4u64 *% spanW } else { 3u64 *% spanW }
+    if (chosen >= 16u64 && !callSafe && spanW != 0u64 && bw > saveCost) {
       for (ci in 0u64 until 8u64) {
         if (ci >= nCaller) { break }
-        if (ci != 0u64 && (bw <= 8u64 *% spanW || XJIT_NCANON -% ci < limit)) { break }
+        if (ci != 0u64 && XJIT_NCANON -% ci < limit) { break }
         val r = callerPool[ci].toU64()
         if (!xRegConflicts(st, owners, counts, r, best)) { chosen = r; break }
       }
@@ -3434,6 +3504,7 @@ private fun xAssignLocals(work: &Slice<U32>, vm: &Slice<U64>, st: &mut JitState,
     regUsedMask = regUsedMask | (1u64 << (xjitSavedReg(sIdx) & 15u64))
     st.spillRegs = q +% 1u64
   }
+  val opLimit = if (effDepth < st.nCanon) { effDepth } else { st.nCanon }
   // 5. Read-only global LICM into completely unused registers!
   if (st.nGlobals != 0u64) {
     for (step in 0u64 until 5u64) {
@@ -3453,7 +3524,7 @@ private fun xAssignLocals(work: &Slice<U32>, vm: &Slice<U64>, st: &mut JitState,
       if (st.leaf != 0u64) {
         for (ci in 0u64 until 8u64) {
           if (ci >= nCaller) { break }
-          if (ci != 0u64 && XJIT_NCANON -% ci < effDepth) { break }
+          if (ci != 0u64 && XJIT_NCANON -% ci < opLimit) { break }
           val r = callerPool[ci].toU64() & 15u64
           if (((regUsedMask >> r) & 1u64) == 0u64) { gr = r; break }
         }
@@ -3477,6 +3548,51 @@ private fun xAssignLocals(work: &Slice<U32>, vm: &Slice<U64>, st: &mut JitState,
         if (st.leaf == 0u64 && gr == XR_R9) { st.preserveMask = st.preserveMask | (1u64 << XR_R9) }
       }
     }
+  }
+  // 5b. Compact the highest-weight movabs candidates into the lookup prefix.
+  // Only leaves use volatile homes, so no constant needs a call-save slot.
+  for (c in 0u64 until 4u64) {
+    var best = 8u64
+    var weight = 3u64
+    for (k in 0u64 until 8u64) {
+      val v = st.constVal[k]
+      if (k >= c && st.constW[k].toU64() > weight && (v >> 32u64) != 0u64 && !xjitDisp32Fits(v)) {
+        best = k
+        weight = st.constW[k].toU64()
+      }
+    }
+    if (best >= 8u64) { break }
+    var reg = 16u64
+    if (st.leaf != 0u64) {
+      for (ci in 0u64 until 8u64) {
+        if (ci >= nCaller || (ci != 0u64 && XJIT_NCANON -% ci < opLimit)) { break }
+        val r = callerPool[ci].toU64() & 15u64
+        if (((regUsedMask >> r) & 1u64) == 0u64) {
+          reg = r
+          st.callerRegMask = st.callerRegMask | (1u64 << r)
+          break
+        }
+      }
+    }
+    if (reg >= 16u64 && weight >= 8u64) {
+      for (idx in 0u64 until 4u64) {
+        val r = xjitSavedReg(idx) & 15u64
+        if (((regUsedMask >> r) & 1u64) == 0u64) {
+          reg = r
+          st.savedRegs = st.savedRegs | (1u64 << idx)
+          break
+        }
+      }
+    }
+    if (reg >= 16u64) { break }
+    regUsedMask = regUsedMask | (1u64 << (reg & 15u64))
+    val v = st.constVal[best & 7u64]
+    st.constVal[best & 7u64] = st.constVal[c]
+    st.constW[best & 7u64] = st.constW[c]
+    st.constVal[c] = v
+    st.constW[c] = weight.truncU32()
+    st.constReg[c] = reg.truncU8()
+    st.nConstRegs = c +% 1u64
   }
   // 6. Frame slot layout: [call-live op spills] [preserveMask save slots] [mem locals + fp call saves] [inline slots] [op slots] [tail slots]
   st.callerSlot = live -% st.spillRegs
@@ -3532,8 +3648,10 @@ private fun xEmitPrologue(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &S
   xAluMI(code, st, true, 7u64, XR_CTX, XCTX_VFP, lim)
   xEmitJccPatch(code, work, st, XC_A, JP_FALLBACK, 0u64)
   val sig = xSignature(work, vmBuf, st.curFn)
-  val prefix = if (sig == 0u64) { xEarlyReturn(code, work, vmBuf, st) } else { 0u64 }
-  xTryAssocTre(code, work, vmBuf, st, prefix)
+  val stage = xAbiOverlap(st, st.nParams -% xFpCount(sig, st.nParams))
+  val fastEntry = st.nCanon == XJIT_NCANON && !stage
+  val prefix = if (fastEntry && sig == 0u64) { xEarlyReturn(code, work, vmBuf, st) } else { 0u64 }
+  if (fastEntry && st.nConstRegs == 0u64) { xTryAssocTre(code, work, vmBuf, st, prefix) }
   for (idx in 0u64 until 4u64) {
     if (((st.savedRegs >> idx) & 1u64) != 0u64) { xPush(code, st, xjitSavedReg(idx)) }
   }
@@ -3555,6 +3673,12 @@ private fun xEmitPrologue(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &S
     xDepthAdjust(code, st, st.nLocals, true)
   }
   val tailTop = if (hasTail) { st.pos } else { 0u64 }
+  if (stage) {
+    for (k in 0u64 until XJIT_NCANON) {
+      if (k >= st.nParams -% xFpCount(sig, st.nParams)) { break }
+      xStCtx(code, st, xArgOff(k), xjitOpReg(k))
+    }
+  }
   for (x in 0u64 until JIT_MAX_PARAMS) {
     if (x >= st.nParams) { break }
     val h = xLocalHome(st, x)
@@ -3567,8 +3691,8 @@ private fun xEmitPrologue(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &S
         else if (h < 16u64) { xVmovGpr(code, st, wide, false, fp, h) }
         else { xFpSpStore(code, st, fp, xLocalSlot(st, x)) }
       } else {
-        val pr = if (gp < XJIT_NCANON) { xjitOpReg(gp) } else { XR_S0 }
-        if (gp >= XJIT_NCANON) { xLdCtx(code, st, pr, xArgOff(x)) }
+        val pr = if (!stage && gp < XJIT_NCANON) { xjitOpReg(gp) } else { XR_S0 }
+        if (pr == XR_S0) { xLdCtx(code, st, pr, xArgOff(if (gp < XJIT_NCANON) { gp } else { x })) }
         if (xFpHome(h)) { xVmovGpr(code, st, st.localFp[x & 1023u64] == LF_F64, true, h & 15u64, pr) }
         else if (h < 16u64) { xMov64(code, st, h, pr) }
         else { xStLocalSp(code, st, pr, x, 0u64) }
@@ -3590,6 +3714,10 @@ private fun xEmitPrologue(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &S
     if (g >= st.nGlobals) { break }
     val gr = st.globalReg[g].toU64()
     if (gr < 16u64) { xLdCtx(code, st, gr, xVmOff(OFF_GLOBALS +% g)) }
+  }
+  for (c in 0u64 until 4u64) {
+    if (c >= st.nConstRegs) { break }
+    xMovImm(code, st, st.constReg[c].toU64(), st.constVal[c])
   }
   (if (hasTail) { 0u64 } else { prefix }, tailTop)
 }
@@ -3784,9 +3912,10 @@ private fun xEmitImport(code: &mut Slice<U8>, work: &Slice<U32>, st: &mut JitSta
 private fun xPublishLeaf(st: &JitState, leafClobber: &mut Array<U64, 2048>, f: U64) {
   if (st.leaf == 0u64) { return }
   var mask = 1u64 | (st.callerRegMask & 0xFFFFu64)
-  // Always include operand/arg/result GPRs in bits 0..15 conservatively
+  // r9 is outside the ABI prefix. Its uses are recorded in callerRegMask,
+  // and commonFb preserves it even on a stack-limit fallback.
   mask = mask | (1u64 << XR_RAX) | (1u64 << XR_RDI) | (1u64 << XR_RSI) |
-    (1u64 << XR_RDX) | (1u64 << XR_RCX) | (1u64 << XR_R8) | (1u64 << XR_R9) | (1u64 << XR_S0) | (1u64 << XR_S1)
+    (1u64 << XR_RDX) | (1u64 << XR_RCX) | (1u64 << XR_R8) | (1u64 << XR_S0) | (1u64 << XR_S1)
   // XMM clobber bits (bits 16..31): xmm0..3 if FP present, plus exact xmm4..15 written (locals, constants, dynamic XMM pool, AVX2)!
   var xmmMask = (if (st.fpSpillBase != JNOLOCAL) { 0xFu64 } else { 0u64 }) | (st.fpPairs & 0xFFFFu64)
   for (x in 0u64 until JIT_MAX_LOCALS) {
@@ -3881,12 +4010,18 @@ private fun xAnalyzeExtras(work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut J
       } else if (op == 0x10u64) {
         val cp = (w0 >> 8u64) & 65535u64
         val cr = (w0 >> 24u64) & 65535u64
-        if (cp > maxCallArgs) { maxCallArgs = cp }
-        if (cr > maxCallArgs) { maxCallArgs = cr }
         val base = (inf & JI_HMASK) -% cp
         val p0 = base -% st.nLocals
         val (cost, slots, depth, height, fl) = xCheckInlineLeaf(vmBuf, st, w1, cp, cr, p0, 640u64 -% inlineBudget)
-        if (!tail && cost != 0u64) {
+        val planned = !tail && cost != 0u64
+        val cold = !planned && xIsColdTrapCall(work, vmBuf, st, i)
+        if (!cold) {
+          if (cp > maxCallArgs) { maxCallArgs = cp }
+          if (cr > maxCallArgs) { maxCallArgs = cr }
+        }
+        if (cold) {
+          jwWrite(work, JW_INFO +% i, inf | XI_COLD_TRAP)
+        } else if (planned) {
           jwWrite(work, JW_INFO +% i, inf | XI_PLANNED)
           inlineBudget = inlineBudget +% cost
           if (inlined == 0u64) { inlined = 1u64 }
