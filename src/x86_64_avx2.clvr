@@ -1925,6 +1925,8 @@ private fun xArxTransfer(code: &mut Slice<U8>, st: &mut JitState, locals: &Array
 }
 
 fun xTryArxSlp(code: &mut Slice<U8>, work: &Slice<U32>, vm: &Slice<U64>, st: &mut JitState, i: U64): U64 {
+  val loop = xTryDagSlpLoop(code, work, vm, st, i)
+  if (loop != 0u64) { return loop }
   if (st.depth != 0u64 || st.nLocals < 16u64 || i +% 132u64 > st.codeLen ||
       st.inInline != 0u64 || st.fuseLimit != 0u64 || st.guardedKind != 0u64 ||
       jwRead(work, JW_WORDS +% 512u64) != 1u64) { return 0u64 }
@@ -1959,4 +1961,840 @@ fun xTryArxSlp(code: &mut Slice<U8>, work: &Slice<U32>, vm: &Slice<U64>, st: &mu
   xArxTransfer(code, st, locals, wide, false)
   xVzeroupper(code, st)
   count -% 1u64
+}
+
+// ---- Order-agnostic four-lane DAG SLP for straight-line integer loop bodies ----
+//
+// A do-while loop whose body only combines integer locals with add, sub, mul, and, or, xor
+// and constant shifts or rotates is executed symbolically into a DAG. Colour refinement
+// over operands, users and loop-carried locals partitions the nodes into classes. Each
+// class must then hold exactly four nodes with one operation and immediate whose
+// operands come from one class per position, so it is one vector instruction over four
+// lanes. Lanes follow an operand that already has one. A mismatched operand is
+// permuted with vpshufd / vpermq. The partition only decides whether to vectorize:
+// every structural property the emitted code relies on is checked afterwards.
+//
+// Registers are zmm16..zmm31 through a 32-register EVEX.512 encoder, so floating point
+// locals in xmm4..xmm15 are never touched. Only the low 128 (i32) or 256 (i64) bits
+// carry values, and every operation used acts lane-wise within them.
+
+const XDS_NONE: U64 = 0xFFFFu64
+
+// Normalized operations. Wasm i32 (base 0x6A) and i64 (base 0x7C) use the same offsets.
+const XDS_ADD: U64 = 0u64
+const XDS_SUB: U64 = 1u64
+const XDS_MUL: U64 = 2u64
+const XDS_AND: U64 = 7u64
+const XDS_OR: U64 = 8u64
+const XDS_XOR: U64 = 9u64
+const XDS_SHL: U64 = 10u64
+const XDS_SHRS: U64 = 11u64
+const XDS_SHRU: U64 = 12u64
+const XDS_ROTL: U64 = 13u64
+const XDS_ROTR: U64 = 14u64
+
+// EVEX.512 prefix payload for 32 vector registers: P0 = R X B R' 0 mmm (inverted
+// register bits 3 and 4), P1 = W vvvv 1 pp, P2 = z L'L b V' aaa with L'L = 10.
+inline fun xdsEvexP0(r: U64, b: U64, mmm: U64): U64 =
+  ((((r >> 3u64) ^ 1u64) & 1u64) << 7u64) | ((((b >> 4u64) ^ 1u64) & 1u64) << 6u64) |
+    ((((b >> 3u64) ^ 1u64) & 1u64) << 5u64) | ((((r >> 4u64) ^ 1u64) & 1u64) << 4u64) | (mmm & 7u64)
+
+inline fun xdsEvexP1(w: Bool, v: U64, pp: U64): U64 =
+  (if (w) { 0x80u64 } else { 0u64 }) | (((v ^ 15u64) & 15u64) << 3u64) | 4u64 | (pp & 3u64)
+
+inline fun xdsEvexP2(v: U64): U64 = 0x40u64 | ((((v >> 4u64) ^ 1u64) & 1u64) << 3u64)
+
+// vpshufd / vpermq immediate selecting source lane perm[l] for destination lane l.
+inline fun xdsPermImm(p0: U64, p1: U64, p2: U64, p3: U64): U64 =
+  (p0 & 3u64) | ((p1 & 3u64) << 2u64) | ((p2 & 3u64) << 4u64) | ((p3 & 3u64) << 6u64)
+
+inline fun xdsCommutes(op: U64): Bool =
+  op == XDS_ADD || op == XDS_MUL || op == XDS_AND || op == XDS_OR || op == XDS_XOR
+
+inline fun xdsIsShift(op: U64): Bool = op >= XDS_SHL && op <= XDS_ROTR
+
+// Opcode, ModRM.reg extension and W for an immediate shift or rotate.
+inline fun xdsShiftEnc(op: U64, wide: Bool): (U64, U64) =
+  if (op == XDS_ROTL) { (0x72u64, 1u64) } else if (op == XDS_ROTR) { (0x72u64, 0u64) }
+  else if (op == XDS_SHRS) { (0x72u64, 4u64) }
+  else if (op == XDS_SHL) { (if (wide) { 0x73u64 } else { 0x72u64 }, 6u64) }
+  else { (if (wide) { 0x73u64 } else { 0x72u64 }, 2u64) }
+
+// Opcode in map 0F (66 prefix) of a lane-wise binary operation. MUL is 0F38 40 (i32 only).
+inline fun xdsBinOpcode(op: U64, wide: Bool): U64 =
+  if (op == XDS_ADD) { if (wide) { 0xD4u64 } else { 0xFEu64 } }
+  else if (op == XDS_SUB) { if (wide) { 0xFBu64 } else { 0xFAu64 } }
+  else if (op == XDS_AND) { 0xDBu64 } else if (op == XDS_OR) { 0xEBu64 }
+  else if (op == XDS_MUL) { 0x40u64 } else { 0xEFu64 }
+
+inline fun xdsMix(h: U64, x: U64): U64 {
+  val m = (h ^ x) *% 0x9E37_79B9_7F4A_7C15u64
+  m ^ (m >> 29u64)
+}
+
+private fun xDsRR(code: &mut Slice<U8>, st: &mut JitState, w: Bool, mmm: U64, pp: U64,
+                  op: U64, reg: U64, v: U64, rm: U64) {
+  xB(code, st, 0x62u64)
+  xB(code, st, xdsEvexP0(reg, rm, mmm))
+  xB(code, st, xdsEvexP1(w, v, pp))
+  xB(code, st, xdsEvexP2(v))
+  xB(code, st, op)
+  xB(code, st, xjitModRM(3u64, reg, rm))
+}
+
+// vmovdqa64 zmm(dst), zmm(src)
+private fun xDsMov(code: &mut Slice<U8>, st: &mut JitState, dst: U64, src: U64) {
+  if (dst != src) { xDsRR(code, st, true, 1u64, 1u64, 0x6Fu64, dst, 0u64, src) }
+}
+
+private fun xDsPerm(code: &mut Slice<U8>, st: &mut JitState, wide: Bool, dst: U64, src: U64, imm: U64) {
+  if (imm == 0xE4u64) { xDsMov(code, st, dst, src); return }
+  if (wide) { xDsRR(code, st, true, 3u64, 1u64, 0x00u64, dst, 0u64, src) }  // vpermq
+  else { xDsRR(code, st, false, 1u64, 1u64, 0x70u64, dst, 0u64, src) }    // vpshufd
+  xB(code, st, imm & 255u64)
+}
+
+private fun xDsBin(code: &mut Slice<U8>, st: &mut JitState, wide: Bool, op: U64, dst: U64, a: U64, b: U64) {
+  val map = if (op == XDS_MUL) { 2u64 } else { 1u64 }
+  xDsRR(code, st, wide, map, 1u64, xdsBinOpcode(op, wide), dst, a, b)
+}
+
+private fun xDsShift(code: &mut Slice<U8>, st: &mut JitState, wide: Bool, op: U64, dst: U64, a: U64, imm: U64) {
+  val (opc, ext) = xdsShiftEnc(op, wide)
+  xDsRR(code, st, wide, 1u64, 1u64, opc, ext, dst, a)
+  xB(code, st, imm & (if (wide) { 63u64 } else { 31u64 }))
+}
+
+data XDs(
+  val n: U64,
+  val kind: Array<U64, 256>,   // 0 input local, 1 constant, 2 binary, 3 shift/rotate by imm
+  val op: Array<U64, 256>,
+  val a: Array<U64, 256>,
+  val b: Array<U64, 256>,
+  val imm: Array<U64, 256>,    // local (input), value (constant) or count
+  val color: Array<U64, 256>,
+  val cls: Array<U64, 256>,
+  val lane: Array<U64, 256>,
+  val nl: U64,
+  val loc: Array<U64, 64>,     // tracked locals
+  val cur: Array<U64, 64>,     // current value node
+  val inp: Array<U64, 64>,     // input node or XDS_NONE
+  val wrote: Array<U64, 64>,
+  val nc: U64,
+  val mem: Array<U64, 256>,    // class * 4 + lane -> node
+  val creg: Array<U64, 128>,   // register of each virtual vector
+  val def: Array<U64, 128>,
+  val last: Array<U64, 128>
+)
+
+private fun xDsLocal(s: &mut XDs, x: U64): U64 {
+  for (k in 0u64 until 64u64) {
+    if (k >= s.nl) { break }
+    if (s.loc[k] == x) { return k }
+  }
+  if (s.nl >= 64u64) { return XDS_NONE }
+  val k = s.nl
+  s.loc[k & 63u64] = x
+  s.cur[k & 63u64] = XDS_NONE
+  s.inp[k & 63u64] = XDS_NONE
+  s.wrote[k & 63u64] = 0u64
+  s.nl = k +% 1u64
+  k
+}
+
+private fun xDsNode(s: &mut XDs, kind: U64, op: U64, a: U64, b: U64, imm: U64): U64 {
+  if (s.n >= 255u64) { return XDS_NONE }
+  val v = s.n
+  s.kind[v & 255u64] = kind
+  s.op[v & 255u64] = op
+  s.a[v & 255u64] = a
+  s.b[v & 255u64] = b
+  s.imm[v & 255u64] = imm
+  s.n = v +% 1u64
+  v
+}
+
+// Symbolic execution of the body [i, end). Returns false on anything outside the subset.
+private fun xDsBuild(vm: &Slice<U64>, st: &JitState, i: U64, end: U64, counter: U64, wide: Bool,
+                     s: &mut XDs): Bool {
+  var stk: Array<U64, 32> = [0u64; 32]
+  var depth = 0u64
+  val base = if (wide) { 0x7Cu64 } else { 0x6Au64 }
+  val con = if (wide) { 0x42u64 } else { 0x41u64 }
+  for (k in 0u64 until 512u64) {
+    val j = i +% k
+    if (j >= end) { break }
+    val pc = st.codeStart +% j
+    val op = xAvxOp(vm, pc)
+    val w1 = xInsnW1(vm, pc)
+    if (op == 0x20u64) {
+      if (w1 == counter || depth >= 32u64) { return false }
+      val l = xDsLocal(s, w1)
+      if (l == XDS_NONE) { return false }
+      if (s.cur[l & 63u64] == XDS_NONE) {
+        val v = xDsNode(s, 0u64, 0u64, 0u64, 0u64, w1)
+        if (v == XDS_NONE) { return false }
+        s.cur[l & 63u64] = v
+        s.inp[l & 63u64] = v
+      }
+      stk[depth & 31u64] = s.cur[l & 63u64]
+      depth = depth +% 1u64
+    } else if (op == 0x21u64 || op == 0x22u64) {
+      if (w1 == counter || depth == 0u64) { return false }
+      val l = xDsLocal(s, w1)
+      if (l == XDS_NONE) { return false }
+      s.cur[l & 63u64] = stk[(depth -% 1u64) & 31u64]
+      s.wrote[l & 63u64] = 1u64
+      if (op == 0x21u64) { depth = depth -% 1u64 }
+    } else if (op == con) {
+      if (depth >= 32u64) { return false }
+      val v = xDsNode(s, 1u64, 0u64, 0u64, 0u64, if (wide) { w1 } else { w1 & 0xFFFF_FFFFu64 })
+      if (v == XDS_NONE) { return false }
+      stk[depth & 31u64] = v
+      depth = depth +% 1u64
+    } else if (op >= base && op <= base +% 14u64) {
+      val code = op -% base
+      if (depth < 2u64 || (code >= 3u64 && code <= 6u64) || (wide && code == XDS_MUL)) { return false }
+      val y = stk[(depth -% 1u64) & 31u64]
+      val x = stk[(depth -% 2u64) & 31u64]
+      depth = depth -% 2u64
+      var v = XDS_NONE
+      if (xdsIsShift(code)) {
+        // The count must be the constant pushed immediately before, and nothing else may hold it.
+        if (y +% 1u64 != s.n || s.kind[y & 255u64] != 1u64) { return false }
+        for (t in 0u64 until 64u64) {
+          if (t >= s.nl) { break }
+          if (s.cur[t] == y) { return false }
+        }
+        val count = s.imm[y & 255u64] & (if (wide) { 63u64 } else { 31u64 })
+        s.n = y
+        v = xDsNode(s, 3u64, code, x, 0u64, count)
+      } else {
+        v = xDsNode(s, 2u64, code, x, y, 0u64)
+      }
+      if (v == XDS_NONE) { return false }
+      stk[depth & 31u64] = v
+      depth = depth +% 1u64
+    } else {
+      return false
+    }
+  }
+  depth == 0u64
+}
+
+// Colour refinement until the number of classes is stable, then group into classes of four.
+private fun xDsClassify(s: &mut XDs): Bool {
+  val n = s.n
+  var uStart: Array<U64, 257> = [0u64; 257]
+  var uList: Array<U64, 512> = [0u64; 512]
+  for (v in 0u64 until 256u64) {
+    if (v >= n) { break }
+    val k = s.kind[v]
+    if (k >= 2u64) { uStart[(s.a[v] +% 1u64) & 255u64] = uStart[(s.a[v] +% 1u64) & 255u64] +% 1u64 }
+    if (k == 2u64) { uStart[(s.b[v] +% 1u64) & 255u64] = uStart[(s.b[v] +% 1u64) & 255u64] +% 1u64 }
+  }
+  for (v in 1u64 until 257u64) { uStart[v] = uStart[v] +% uStart[v -% 1u64] }
+  var fill: Array<U64, 256> = [0u64; 256]
+  for (v in 0u64 until 256u64) {
+    if (v >= n) { break }
+    val k = s.kind[v]
+    if (k >= 2u64) {
+      val pos = if (k == 2u64 && xdsCommutes(s.op[v])) { 2u64 } else { 0u64 }
+      val x = s.a[v] & 255u64
+      uList[(uStart[x] +% fill[x]) & 511u64] = (v << 2u64) | pos
+      fill[x] = fill[x] +% 1u64
+      if (k == 2u64) {
+        val y = s.b[v] & 255u64
+        uList[(uStart[y] +% fill[y]) & 511u64] = (v << 2u64) | (if (pos == 2u64) { 2u64 } else { 1u64 })
+        fill[y] = fill[y] +% 1u64
+      }
+    }
+  }
+  for (v in 0u64 until 256u64) {
+    if (v >= n) { break }
+    val k = s.kind[v]
+    s.color[v] = if (k == 0u64) { 1u64 } else if (k == 1u64) { xdsMix(2u64, s.imm[v]) }
+                 else if (k == 2u64) { xdsMix(3u64, s.op[v]) } else { xdsMix(xdsMix(4u64, s.op[v]), s.imm[v]) }
+  }
+  var count = 0u64
+  var table: Array<U64, 256> = [0u64; 256]
+  var next: Array<U64, 256> = [0u64; 256]
+  for (round in 0u64 until 24u64) {
+    var nt = 0u64
+    for (v in 0u64 until 256u64) {
+      if (v >= n) { break }
+      var h = xdsMix(0x51u64, s.color[v])
+      val k = s.kind[v]
+      if (k >= 2u64) {
+        val ca = s.color[s.a[v] & 255u64]
+        val cb = if (k == 2u64) { s.color[s.b[v] & 255u64] } else { 0u64 }
+        val swap = k == 2u64 && xdsCommutes(s.op[v]) && ca > cb
+        h = xdsMix(xdsMix(h, if (swap) { cb } else { ca }), if (swap) { ca } else { cb })
+      }
+      var tok: Array<U64, 16> = [0u64; 16]
+      var nTok = 0u64
+      val u0 = uStart[v]
+      val u1 = uStart[(v +% 1u64) & 255u64]
+      for (e in 0u64 until 16u64) {
+        if (u0 +% e >= u1) { break }
+        val ue = uList[(u0 +% e) & 511u64]
+        tok[e] = xdsMix(s.color[(ue >> 2u64) & 255u64], 0x100u64 | (ue & 3u64))
+        nTok = e +% 1u64
+      }
+      if (u1 -% u0 > 12u64) { return false }
+      // Loop-carried links: an input is tied to its local's final value and back.
+      for (t in 0u64 until 64u64) {
+        if (t >= s.nl) { break }
+        if (nTok >= 16u64) { return false }
+        val written = s.wrote[t] != 0u64
+        val hasIn = s.inp[t] != XDS_NONE
+        if (hasIn && s.inp[t] == v) {
+          tok[nTok & 15u64] = xdsMix(0x200u64, if (written) { s.color[s.cur[t] & 255u64] } else { 7u64 })
+          nTok = nTok +% 1u64
+        }
+        // Temporaries are excluded: compilers reuse them irregularly across lanes.
+        if (written && hasIn && s.cur[t] == v && nTok < 16u64) {
+          tok[nTok & 15u64] = xdsMix(0x300u64, s.color[s.inp[t] & 255u64])
+          nTok = nTok +% 1u64
+        }
+      }
+      for (p in 1u64 until 16u64) {
+        if (p >= nTok) { break }
+        var q = p
+        for (r in 0u64 until 16u64) {
+          if (q == 0u64 || tok[(q -% 1u64) & 15u64] <= tok[q & 15u64]) { break }
+          val tmp = tok[q & 15u64]
+          tok[q & 15u64] = tok[(q -% 1u64) & 15u64]
+          tok[(q -% 1u64) & 15u64] = tmp
+          q = q -% 1u64
+        }
+      }
+      for (p in 0u64 until 16u64) {
+        if (p >= nTok) { break }
+        h = xdsMix(h, tok[p])
+      }
+      var id = nt
+      for (t in 0u64 until 256u64) {
+        if (t >= nt) { break }
+        if (table[t] == h) { id = t; break }
+      }
+      if (id == nt) { table[nt & 255u64] = h; nt = nt +% 1u64 }
+      next[v] = id
+    }
+    for (v in 0u64 until 256u64) {
+      if (v >= n) { break }
+      s.color[v] = next[v]
+    }
+    if (nt == count) { break }
+    count = nt
+  }
+  // Classes in order of first member, so operand classes always precede their users.
+  var map: Array<U64, 256> = [XDS_NONE; 256]
+  var size: Array<U64, 64> = [0u64; 64]
+  s.nc = 0u64
+  for (v in 0u64 until 256u64) {
+    if (v >= n) { break }
+    val c0 = s.color[v] & 255u64
+    if (map[c0] == XDS_NONE) {
+      if (s.nc >= 64u64) { return false }
+      map[c0] = s.nc
+      s.nc = s.nc +% 1u64
+    }
+    val c = map[c0] & 63u64
+    if (size[c] >= 4u64) { return false }
+    s.mem[(c *% 4u64 +% size[c]) & 255u64] = v
+    size[c] = size[c] +% 1u64
+    s.cls[v] = c
+  }
+  for (c in 0u64 until 64u64) {
+    if (c >= s.nc) { break }
+    if (size[c] != 4u64) { return false }
+  }
+  true
+}
+
+// Assign lanes and check that every class is one lane-wise vector operation. On
+// success s.mem holds class * 4 + lane -> node.
+private fun xDsLanes(s: &mut XDs): U64 {
+  for (v in 0u64 until 256u64) { s.lane[v] = 4u64 }
+  var byLane: Array<U64, 256> = [XDS_NONE; 256]
+  for (c in 0u64 until 64u64) {
+    if (c >= s.nc) { break }
+    val m0 = s.mem[(c *% 4u64) & 255u64] & 255u64
+    val k = s.kind[m0]
+    if (k >= 2u64) {
+      var clsA = XDS_NONE
+      var clsB = XDS_NONE
+      var used = 0u64
+      for (t in 0u64 until 4u64) {
+        val m = s.mem[(c *% 4u64 +% t) & 255u64] & 255u64
+        if (s.kind[m] != k || s.op[m] != s.op[m0] || s.imm[m] != s.imm[m0]) { return 1u64 }
+        var x = s.a[m] & 255u64
+        var y = if (k == 2u64) { s.b[m] & 255u64 } else { x }
+        if (k == 2u64 && xdsCommutes(s.op[m])) {
+          // Equal classes keep their order: each position still reads one class, and
+          // a permute may map several destination lanes to one source lane.
+          if (s.cls[x & 255u64] > s.cls[y & 255u64]) { val tmp = x; x = y; y = tmp }
+          s.a[m] = x
+          s.b[m] = y
+        }
+        if (t == 0u64) { clsA = s.cls[x & 255u64]; clsB = s.cls[y & 255u64] }
+        else if (s.cls[x & 255u64] != clsA || s.cls[y & 255u64] != clsB) { return 2u64 }
+        val la = s.lane[x & 255u64]
+        val lb = if (k == 2u64) { s.lane[y & 255u64] } else { 4u64 }
+        val l = if (la < 4u64) { la } else { lb }
+        if (l < 4u64) {
+          if (((used >> (l & 3u64)) & 1u64) != 0u64) { return 3u64 }
+          used = used | (1u64 << (l & 3u64))
+          s.lane[m] = l
+        }
+      }
+      for (t in 0u64 until 4u64) {
+        val m = s.mem[(c *% 4u64 +% t) & 255u64] & 255u64
+        if (s.lane[m] >= 4u64) {
+          var l = 0u64
+          for (q in 0u64 until 4u64) {
+            if (((used >> q) & 1u64) == 0u64) { l = q; break }
+          }
+          used = used | (1u64 << (l & 3u64))
+          s.lane[m] = l
+        }
+        // Leaf operands take the lane of their first user.
+        val x = s.a[m] & 255u64
+        if (s.kind[x] == 0u64 && s.lane[x] >= 4u64) { s.lane[x] = s.lane[m] }
+        if (k == 2u64) {
+          val y = s.b[m] & 255u64
+          if (s.kind[y] == 0u64 && s.lane[y] >= 4u64) { s.lane[y] = s.lane[m] }
+        }
+      }
+      if (used != 15u64) { return 4u64 }
+    } else if (k == 1u64) {
+      for (t in 0u64 until 4u64) {
+        val m = s.mem[(c *% 4u64 +% t) & 255u64] & 255u64
+        if (s.kind[m] != 1u64 || s.imm[m] != s.imm[m0]) { return 5u64 }
+        s.lane[m] = t
+      }
+    }
+  }
+  // Inputs that no operation reads (plain copies) may take any free lane.
+  for (c in 0u64 until 64u64) {
+    if (c >= s.nc) { break }
+    if (s.kind[s.mem[(c *% 4u64) & 255u64] & 255u64] == 0u64) {
+      var used = 0u64
+      for (t in 0u64 until 4u64) {
+        val l = s.lane[s.mem[(c *% 4u64 +% t) & 255u64] & 255u64]
+        if (l < 4u64) { used = used | (1u64 << (l & 3u64)) }
+      }
+      for (t in 0u64 until 4u64) {
+        val m = s.mem[(c *% 4u64 +% t) & 255u64] & 255u64
+        if (s.lane[m] >= 4u64) {
+          var l = 0u64
+          for (q in 0u64 until 4u64) {
+            if (((used >> q) & 1u64) == 0u64) { l = q; break }
+          }
+          used = used | (1u64 << (l & 3u64))
+          s.lane[m] = l
+        }
+      }
+    }
+  }
+  // Every class, including the inputs, must now be a bijection onto the four lanes.
+  for (c in 0u64 until 64u64) {
+    if (c >= s.nc) { break }
+    var used = 0u64
+    for (t in 0u64 until 4u64) {
+      val m = s.mem[(c *% 4u64 +% t) & 255u64] & 255u64
+      val l = s.lane[m] & 255u64
+      if (l >= 4u64 || ((used >> (l & 3u64)) & 1u64) != 0u64) { return 6u64 }
+      used = used | (1u64 << (l & 3u64))
+      byLane[(c *% 4u64 +% l) & 255u64] = m
+    }
+  }
+  for (t in 0u64 until 256u64) { s.mem[t] = byLane[t] }
+  0u64
+}
+
+// Source lane of operand `pos` for each destination lane of class c.
+private fun xDsOperandPerm(s: &XDs, c: U64, pos: U64): U64 {
+  var imm = 0u64
+  for (l in 0u64 until 4u64) {
+    val m = s.mem[(c *% 4u64 +% l) & 255u64] & 255u64
+    val x = if (pos == 0u64) { s.a[m] } else { s.b[m] }
+    imm = imm | ((s.lane[x & 255u64] & 3u64) << ((l << 1u64) & 7u64))
+  }
+  imm
+}
+
+private fun xDsHomeOk(st: &JitState, x: U64): Bool {
+  val h = xLocalHome(st, x)
+  h == LH_MEM.toU64() || (h < 16u64 && h != XR_RSP && h != XR_S0 && h != XR_S1 &&
+                          h != XR_MEMBASE && h != XR_CTX)
+}
+
+private fun xDsSameHome(st: &JitState, x: U64, y: U64): Bool {
+  val hx = xLocalHome(st, x)
+  val hy = xLocalHome(st, y)
+  hx == hy && (hx != LH_MEM.toU64() || xLocalSlot(st, x) == xLocalSlot(st, y))
+}
+
+// Debug builds mark each rejected candidate loop with `nop dword [rax + 0xD5_rr_nnnn]`.
+const XDS_DEBUG: Bool = false
+
+private fun xDsWhy(code: &mut Slice<U8>, st: &mut JitState, why: U64, n: U64): U64 {
+  if (XDS_DEBUG) {
+    xB(code, st, 0x0Fu64); xB(code, st, 0x1Fu64); xB(code, st, 0x80u64)
+    xU32(code, st, 0xD500_0000u64 | ((why & 255u64) << 16u64) | (n & 0xFFFFu64))
+  }
+  0u64
+}
+
+private fun xDsPack(code: &mut Slice<U8>, st: &mut JitState, wide: Bool, x: U64, lane: U64) {
+  val h = xLocalHome(st, x)
+  val g = if (h < 16u64) { h } else { XR_S0 }
+  if (h >= 16u64) { xLdLocalSp(code, st, g, x, 0u64) }
+  val v = if (wide && lane >= 2u64) { 1u64 } else { 0u64 }
+  val idx = if (wide) { lane & 1u64 } else { lane }
+  if (idx == 0u64) { xVmovGpr(code, st, wide, true, v, g) }
+  else {
+    xVexRR(code, st, wide, 3u64, 1u64, 0x22u64, v, v, g) // vpinsrd / vpinsrq
+    xB(code, st, idx)
+  }
+}
+
+private fun xDsUnpack(code: &mut Slice<U8>, st: &mut JitState, wide: Bool, x: U64, lane: U64) {
+  val h = xLocalHome(st, x)
+  val g = if (h < 16u64) { h } else { XR_S0 }
+  val v = if (wide && lane >= 2u64) { 1u64 } else { 0u64 }
+  val idx = if (wide) { lane & 1u64 } else { lane }
+  if (idx == 0u64) { xVmovGpr(code, st, wide, false, v, g) }
+  else {
+    xVexRR(code, st, wide, 3u64, 1u64, 0x16u64, v, 0u64, g) // vpextrd / vpextrq
+    xB(code, st, idx)
+  }
+  if (h >= 16u64) { xStLocalSp(code, st, g, x, 0u64) }
+  xForgetGuard(st, x)
+}
+
+// Vectorize a straight-line do-while loop headed at i (a join). Returns the number
+// of instructions consumed after i, or 0.
+fun xTryDagSlpLoop(code: &mut Slice<U8>, work: &Slice<U32>, vm: &Slice<U64>, st: &mut JitState, i: U64): U64 {
+  if (st.depth != 0u64 || st.inInline != 0u64 || st.fuseLimit != 0u64 || st.guardedKind != 0u64 ||
+      jwRead(work, JW_WORDS +% 512u64) != 1u64 || (jwRead(work, JW_INFO +% i) & JI_JOIN) == 0u64) { return 0u64 }
+  val pc = st.codeStart +% i
+  var back = 0u64
+  var wide = false
+  var sawOp = false
+  for (k in 1u64 until 600u64) {
+    val j = i +% k
+    if (j >= st.codeLen) { return 0u64 }
+    if ((jwRead(work, JW_INFO +% j) & (JI_JOIN | JI_REACHED)) != JI_REACHED) { return 0u64 }
+    val op = xAvxOp(vm, st.codeStart +% j)
+    if (op == 0x0Du64 && xInsnW1(vm, st.codeStart +% j) == pc) { back = j; break }
+    // Straight-line integer code only: any other opcode is rejected while building.
+    if (op < 0x20u64 || op > 0x8Au64) { return 0u64 }
+    if (!sawOp && op >= 0x6Au64) { wide = op >= 0x7Cu64; sawOp = true }
+  }
+  if (back < i +% 24u64) { return 0u64 }
+  // Latch: local.get c, i32.const k, i32.add | i32.sub, local.tee c, br_if.
+  val bpc = st.codeStart +% back
+  val counter = xInsnW1(vm, bpc -% 1u64)
+  val upd = xAvxOp(vm, bpc -% 2u64)
+  if (xAvxOp(vm, bpc -% 1u64) != 0x22u64 || (upd != 0x6Au64 && upd != 0x6Bu64) ||
+      xAvxOp(vm, bpc -% 3u64) != 0x41u64 || xAvxOp(vm, bpc -% 4u64) != 0x20u64 ||
+      xInsnW1(vm, bpc -% 4u64) != counter || !xDsHomeOk(st, counter)) { return 0u64 }
+  val step = xInsnW1(vm, bpc -% 3u64) & 0xFFFF_FFFFu64
+  var s = XDs(0u64, [0u64; 256], [0u64; 256], [0u64; 256], [0u64; 256], [0u64; 256], [0u64; 256],
+              [0u64; 256], [0u64; 256], 0u64, [0u64; 64], [0u64; 64], [0u64; 64], [0u64; 64],
+              0u64, [0u64; 256], [0u64; 128], [0u64; 128], [0u64; 128])
+  if (!xDsBuild(vm, st, i, back -% 4u64, counter, wide, s)) { return xDsWhy(code, st, 1u64, s.n) }
+  if (!xDsClassify(s)) { return xDsWhy(code, st, 2u64, (s.n << 8u64) | s.nc) }
+  val lanesWhy = xDsLanes(s)
+  if (lanesWhy != 0u64) { return xDsWhy(code, st, 3u64, lanesWhy) }
+  // Locals: homes must be usable and distinct. Written locals that are neither inputs
+  // nor read after the loop are not stored back.
+  var live: Array<U64, 64> = [0u64; 64]
+  for (t in 0u64 until 64u64) {
+    if (t >= s.nl) { break }
+    val x = s.loc[t]
+    val needed = s.inp[t] != XDS_NONE || xAvxDeadAfter(vm, st, x, i, back +% 1u64) == false
+    if (needed) {
+      if (!xDsHomeOk(st, x) || xDsSameHome(st, x, counter)) { return xDsWhy(code, st, 11u64, 0u64) }
+      live[t] = 1u64
+    }
+  }
+  for (t in 0u64 until 64u64) {
+    if (t >= s.nl) { break }
+    for (u in 0u64 until 64u64) {
+      if (u >= t) { break }
+      if (live[t] != 0u64 && live[u] != 0u64 && xDsSameHome(st, s.loc[t], s.loc[u])) { return xDsWhy(code, st, 12u64, 0u64) }
+    }
+  }
+  // Carried inputs: the final values of one input class's locals must be one class.
+  var carrySrc: Array<U64, 64> = [XDS_NONE; 64]
+  var carryImm: Array<U64, 64> = [0u64; 64]
+  var nOps = 0u64
+  for (c in 0u64 until 64u64) {
+    if (c >= s.nc) { break }
+    val m0 = s.mem[(c *% 4u64) & 255u64] & 255u64
+    if (s.kind[m0] >= 2u64) { nOps = nOps +% 1u64 }
+    if (s.kind[m0] == 0u64) {
+      var written = 0u64
+      var src = XDS_NONE
+      var imm = 0u64
+      for (l in 0u64 until 4u64) {
+        val m = s.mem[(c *% 4u64 +% l) & 255u64] & 255u64
+        var t = XDS_NONE
+        for (q in 0u64 until 64u64) {
+          if (q >= s.nl) { break }
+          if (s.inp[q] == m) { t = q }
+        }
+        if (t == XDS_NONE) { return xDsWhy(code, st, 13u64, 0u64) }
+        if (s.wrote[t & 63u64] != 0u64) {
+          val f = s.cur[t & 63u64] & 255u64
+          if (written == 0u64) { src = s.cls[f] }
+          else if (s.cls[f] != src) { return xDsWhy(code, st, 14u64, 0u64) }
+          written = written +% 1u64
+          imm = imm | ((s.lane[f] & 3u64) << ((l << 1u64) & 7u64))
+        }
+      }
+      if (written != 0u64 && written != 4u64) { return xDsWhy(code, st, 15u64, 0u64) }
+      if (written == 4u64) {
+        carrySrc[c] = src
+        carryImm[c] = imm
+      }
+    }
+  }
+  if (nOps < 6u64) { return xDsWhy(code, st, 17u64, 0u64) }
+
+  // ---- Vector program: virtual vectors 0..nc-1 are classes, nc.. are permuted copies ----
+  var insDst: Array<U64, 256> = [0u64; 256]
+  var insA: Array<U64, 256> = [0u64; 256]
+  var insB: Array<U64, 256> = [0u64; 256]
+  var insOp: Array<U64, 256> = [0u64; 256]  // class op, or 32 + permute imm
+  var nIns = 0u64
+  var nv = s.nc
+  var shufSrc: Array<U64, 64> = [0u64; 64]
+  var shufImm: Array<U64, 64> = [0u64; 64]
+  var nShuf = 0u64
+  for (c in 0u64 until 64u64) {
+    if (c >= s.nc) { break }
+    val m0 = s.mem[(c *% 4u64) & 255u64] & 255u64
+    if (s.kind[m0] >= 2u64) {
+      var src: Array<U64, 2> = [0u64; 2]
+      for (p in 0u64 until 2u64) {
+        if (p == 1u64 && s.kind[m0] != 2u64) { break }
+        val opCls = s.cls[(if (p == 0u64) { s.a[m0] } else { s.b[m0] }) & 255u64]
+        val imm = xDsOperandPerm(s, c, p)
+        // Constants are lane-uniform broadcasts and never need a permutation.
+        val isConst = s.kind[s.mem[(opCls *% 4u64) & 255u64] & 255u64] == 1u64
+        if (imm == 0xE4u64 || isConst) { src[p] = opCls }
+        else {
+          var found = XDS_NONE
+          for (q in 0u64 until 64u64) {
+            if (q >= nShuf) { break }
+            if (shufSrc[q] == opCls && shufImm[q] == imm) { found = s.nc +% q }
+          }
+          if (found == XDS_NONE) {
+            if (nShuf >= 64u64 || nIns >= 255u64 || nv >= 120u64) { return xDsWhy(code, st, 18u64, 0u64) }
+            shufSrc[nShuf & 63u64] = opCls
+            shufImm[nShuf & 63u64] = imm
+            found = nv
+            insDst[nIns & 255u64] = nv
+            insA[nIns & 255u64] = opCls
+            insOp[nIns & 255u64] = 32u64 +% imm
+            nIns = nIns +% 1u64
+            nShuf = nShuf +% 1u64
+            nv = nv +% 1u64
+          }
+          src[p] = found
+        }
+      }
+      if (nIns >= 255u64) { return xDsWhy(code, st, 19u64, 0u64) }
+      insDst[nIns & 255u64] = c
+      insA[nIns & 255u64] = src[0]
+      insB[nIns & 255u64] = src[1]
+      insOp[nIns & 255u64] = s.op[m0]
+      nIns = nIns +% 1u64
+    }
+  }
+  val bodyEnd = nIns
+  // Liveness. Inputs and constants are pinned for the whole loop. A carried class that
+  // already has the input's lane order may take the input's register once the input
+  // is dead. The others go through a temporary copy at the end of the iteration.
+  for (v in 0u64 until 128u64) { s.def[v] = XDS_NONE; s.last[v] = 0u64 }
+  for (t in 0u64 until 256u64) {
+    if (t >= nIns) { break }
+    s.def[insDst[t] & 127u64] = t
+    s.last[insA[t] & 127u64] = t
+    if (insOp[t] < 32u64 && s.kind[s.mem[(insDst[t] *% 4u64) & 255u64] & 255u64] == 2u64) {
+      s.last[insB[t] & 127u64] = t
+    }
+  }
+  val end = 0xFFFFu64
+  for (t in 0u64 until 64u64) {
+    if (t >= s.nl) { break }
+    if (s.wrote[t] != 0u64 && live[t] != 0u64) { s.last[s.cls[s.cur[t] & 255u64] & 127u64] = end }
+  }
+  // An input read by another input's carry copy must survive until that copy.
+  for (c in 0u64 until 64u64) {
+    if (c >= s.nc) { break }
+    val src = carrySrc[c]
+    if (src != XDS_NONE && s.kind[s.mem[(src *% 4u64) & 255u64] & 255u64] == 0u64) { s.last[src & 127u64] = end }
+  }
+  // A live temporary must not end on an input that the carry copies overwrite.
+  for (t in 0u64 until 64u64) {
+    if (t >= s.nl) { break }
+    if (s.wrote[t] != 0u64 && live[t] != 0u64 && s.inp[t] == XDS_NONE) {
+      val f = s.cur[t] & 255u64
+      if (s.kind[f] == 0u64 && carrySrc[s.cls[f] & 63u64] != XDS_NONE) { return xDsWhy(code, st, 20u64, 0u64) }
+    }
+  }
+  var hinted: Array<U64, 64> = [0u64; 64]
+  var carryTmp: Array<U64, 64> = [XDS_NONE; 64]
+  for (c in 0u64 until 64u64) {
+    if (c >= s.nc) { break }
+    val src = carrySrc[c]
+    if (src != XDS_NONE) {
+      var shared = false
+      for (d in 0u64 until 64u64) {
+        if (d >= s.nc) { break }
+        if (d != c && carrySrc[d] == src) { shared = true }
+      }
+      val srcKind = s.kind[s.mem[(src *% 4u64) & 255u64] & 255u64]
+      if (carryImm[c] == 0xE4u64 && !shared && srcKind >= 2u64 && s.last[c] <= s.def[src & 127u64] &&
+          hinted[src & 63u64] == 0u64) {
+        hinted[src & 63u64] = c +% 1u64
+      } else {
+        if (nIns >= 255u64 || nv >= 120u64) { return xDsWhy(code, st, 21u64, 0u64) }
+        insDst[nIns & 255u64] = nv
+        insA[nIns & 255u64] = src
+        insOp[nIns & 255u64] = 32u64 +% carryImm[c]
+        s.def[nv & 127u64] = nIns
+        s.last[nv & 127u64] = end
+        if (s.last[src & 127u64] < nIns) { s.last[src & 127u64] = nIns }
+        carryTmp[c] = nv
+        nIns = nIns +% 1u64
+        nv = nv +% 1u64
+      }
+    }
+  }
+  // Register assignment over zmm16..zmm31.
+  var busy = 0u64
+  for (v in 0u64 until 128u64) { s.creg[v] = XDS_NONE }
+  for (c in 0u64 until 64u64) {
+    if (c >= s.nc) { break }
+    if (s.kind[s.mem[(c *% 4u64) & 255u64] & 255u64] <= 1u64) {
+      var r = XDS_NONE
+      for (q in 0u64 until 16u64) {
+        if (((busy >> q) & 1u64) == 0u64) { r = q; break }
+      }
+      if (r == XDS_NONE) { return xDsWhy(code, st, 22u64, 0u64) }
+      busy = busy | (1u64 << (r & 15u64))
+      s.creg[c] = 16u64 +% r
+    }
+  }
+  val pinned = busy
+  // A register is released exactly once, when its vector dies: it may hold a newer
+  // vector afterwards.
+  var freed: Array<U64, 128> = [0u64; 128]
+  for (t in 0u64 until 256u64) {
+    if (t >= nIns) { break }
+    for (v in 0u64 until 128u64) {
+      if (v >= nv) { break }
+      val r = s.creg[v]
+      if (r != XDS_NONE && freed[v] == 0u64 && s.last[v] != end && s.last[v] < t && s.def[v] != XDS_NONE) {
+        freed[v] = 1u64
+        val bit = 1u64 << ((r -% 16u64) & 15u64)
+        if ((pinned & bit) == 0u64) { busy = busy & (bit ^ 0xFFFFu64) }
+      }
+    }
+    // An instruction may overwrite a source that dies at it.
+    var freeNow = busy
+    for (v in 0u64 until 128u64) {
+      if (v >= nv) { break }
+      val r = s.creg[v]
+      if (r != XDS_NONE && freed[v] == 0u64 && s.last[v] == t && s.def[v] != XDS_NONE) {
+        freed[v] = 1u64
+        val bit = 1u64 << ((r -% 16u64) & 15u64)
+        if ((pinned & bit) == 0u64) { freeNow = freeNow & (bit ^ 0xFFFFu64) }
+      }
+    }
+    val d = insDst[t] & 127u64
+    if (d < 64u64 && hinted[d] != 0u64) {
+      s.creg[d] = s.creg[(hinted[d] -% 1u64) & 127u64]
+      busy = freeNow
+    } else {
+      var r = XDS_NONE
+      for (q in 0u64 until 16u64) {
+        if (((freeNow >> q) & 1u64) == 0u64) { r = q; break }
+      }
+      if (r == XDS_NONE) { return xDsWhy(code, st, 23u64, 0u64) }
+      busy = freeNow | (1u64 << (r & 15u64))
+      s.creg[d] = 16u64 +% r
+    }
+  }
+
+  // ---- Emission ----
+  xClearAll(st)
+  st.fpPairs = st.fpPairs | 3u64
+  for (c in 0u64 until 64u64) {
+    if (c >= s.nc) { break }
+    val m0 = s.mem[(c *% 4u64) & 255u64] & 255u64
+    if (s.kind[m0] == 1u64) {
+      xMovImm(code, st, XR_S0, s.imm[m0])
+      xDsRR(code, st, wide, 2u64, 1u64, 0x7Cu64, s.creg[c], 0u64, XR_S0) // vpbroadcastd/q zmm, r
+    } else if (s.kind[m0] == 0u64) {
+      for (l in 0u64 until 4u64) { xDsPack(code, st, wide, s.imm[s.mem[(c *% 4u64 +% l) & 255u64] & 255u64], l) }
+      if (wide) {
+        xAvxRR(code, st, true, 3u64, 1u64, 0x38u64, 0u64, 0u64, 1u64) // vinserti128 ymm0, ymm0, xmm1, 1
+        xB(code, st, 1u64)
+      }
+      xDsMov(code, st, s.creg[c], 0u64)
+    }
+  }
+  val top = st.pos
+  for (t in 0u64 until 256u64) {
+    if (t >= nIns) { break }
+    val d = s.creg[insDst[t] & 127u64]
+    val x = s.creg[insA[t] & 127u64]
+    val o = insOp[t]
+    if (o >= 32u64) { xDsPerm(code, st, wide, d, x, o -% 32u64) }
+    else if (xdsIsShift(o)) {
+      xDsShift(code, st, wide, o, d, x, s.imm[s.mem[(insDst[t] *% 4u64) & 255u64] & 255u64])
+    } else { xDsBin(code, st, wide, o, d, x, s.creg[insB[t] & 127u64]) }
+  }
+  for (c in 0u64 until 64u64) {
+    if (c >= s.nc) { break }
+    if (carryTmp[c] != XDS_NONE) { xDsMov(code, st, s.creg[c], s.creg[carryTmp[c] & 127u64]) }
+  }
+  val hc = xLocalHome(st, counter)
+  val ext = if (upd == 0x6Bu64) { 5u64 } else { 0u64 }
+  if (hc < 16u64) { xAluRI(code, st, false, ext, hc, step) }
+  else {
+    xLdLocalSp(code, st, XR_S0, counter, 0u64)
+    xAluRI(code, st, false, ext, XR_S0, step)
+    xStLocalSp(code, st, XR_S0, counter, 0u64)
+  }
+  val loopBack = xJccRel(code, st, XC_NE)
+  xPatchRel32(code, st, loopBack, top)
+  // Store back carried locals from their input registers and live temporaries from
+  // the class holding their final value.
+  for (t in 0u64 until 64u64) {
+    if (t >= s.nl) { break }
+    if (s.wrote[t] != 0u64 && live[t] != 0u64) {
+      val node = if (s.inp[t] != XDS_NONE) { s.inp[t] } else { s.cur[t] }
+      val c = s.cls[node & 255u64]
+      val r = if (s.inp[t] != XDS_NONE && carryTmp[c & 63u64] == XDS_NONE) { s.creg[carrySrc[c & 63u64] & 127u64] }
+              else { s.creg[c & 127u64] }
+      xDsMov(code, st, 0u64, r)
+      if (wide) {
+        xAvxRR(code, st, true, 3u64, 1u64, 0x39u64, 0u64, 0u64, 1u64) // vextracti128 xmm1, ymm0, 1
+        xB(code, st, 1u64)
+      }
+      xDsUnpack(code, st, wide, s.loc[t], s.lane[node & 255u64])
+    }
+  }
+  xVzeroupper(code, st)
+  xClearAll(st)
+  back -% i
 }
