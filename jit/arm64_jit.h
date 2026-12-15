@@ -23,7 +23,7 @@ extern "C" {
 
 #define CW_JIT_CTX_WORDS 64u
 #define CW_JIT_META_WORDS 4104u
-#define CW_JIT_WORK_WORDS 262144u
+#define CW_JIT_WORK_WORDS 655360u
 #define CW_JIT_DEFAULT_VM_WORDS 1048576u
 #define CW_JIT_DEFAULT_MEM_BYTES (4u * 1024u * 1024u)
 #define CW_JIT_DEFAULT_CODE_WORDS (1u << 22) /* 16 MiB of ARM64 code */
