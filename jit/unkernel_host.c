@@ -1035,7 +1035,9 @@ static uint8_t *slurp_file(const char *path, size_t *out_len) {
 
 #if defined(__x86_64__)
 /* The x86_64 host has no cw_jit_set_mem_pages: expose `target_pages` of zero-filled guest RAM
- * the same way its memory.grow does (reserved[0] = active bytes, memlim = bytes - 8). */
+ * the same way its memory.grow does (reserved[0] = active bytes, memlim = bytes - 8).
+ * ctx->padding[0] (the host's "may be dirty" high-water mark) is deliberately left alone:
+ * newly exposed pages are untouched zero pages, so nothing above the mark became dirty. */
 static int cw_jit_set_mem_pages(CwJit *j, uint32_t target_pages) {
     if (!j || !j->vm || !j->ctx) return -1;
     uint64_t cur_pages = j->vm[5u]; /* HDR_MEM_PAGES */

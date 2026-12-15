@@ -44,6 +44,12 @@ for source in jit_host jit_cache; do
   "$cc" "${flags[@]}" -Wall -Wextra -Werror -c "jit/$source.c" -o "$o/jit/$source.o"
 done
 objects=("$o/jit/cw_interp.o" "$o/jit/cw_jit.o" "$o/jit/jit_host.o" "$o/jit/jit_cache.o")
-"$cc" "${flags[@]}" -Wall -Wextra -Werror jit/jit_test.c "${objects[@]}" ${link_libs[@]+"${link_libs[@]}"} -o "$o/jit_test"
-"$cc" "${flags[@]}" -Wall -Wextra -Werror jit/jit_bench.c "${objects[@]}" ${link_libs[@]+"${link_libs[@]}"} -o "$o/jit_bench"
+# Bionic (Android, Termux) marks strtok() deprecated; the test drivers use it single-threaded.
+# Keep the diagnostic visible but non-fatal there; the host runtime above stays -Werror clean.
+drv=(-Wall -Wextra -Werror)
+if "$cc" -dM -E -x c /dev/null 2>/dev/null | grep -q '__ANDROID__'; then
+  drv+=(-Wno-error=deprecated-declarations)
+fi
+"$cc" "${flags[@]}" "${drv[@]}" jit/jit_test.c "${objects[@]}" ${link_libs[@]+"${link_libs[@]}"} -o "$o/jit_test"
+"$cc" "${flags[@]}" "${drv[@]}" jit/jit_bench.c "${objects[@]}" ${link_libs[@]+"${link_libs[@]}"} -o "$o/jit_bench"
 echo "build_jit_bin: ok ($host)"
