@@ -411,21 +411,51 @@ fun readUtf8Name(buf: &Slice<U8>, pos: U64, end: U64): (U64, U64, U64, U32) {
 fun readLimits(buf: &Slice<U8>, pos: U64, end: U64, isMem: Bool): (Bool, U32, U32, U64, U32) {
   if (pos >= end || pos >= buf.len) { return (false, 0u32, 0u32, pos, ERR_TRUNCATED) }
   val flags = buf[pos]
-  if (flags != 0x00u8 && flags != 0x01u8) { return (false, 0u32, 0u32, pos, ERR_BAD_LIMITS) }
+  // custom-page-sizes: memories may set flag bit 3 and append the page size's log2.
+  val custom = isMem && (flags == 0x08u8 || flags == 0x09u8)
+  if (flags != 0x00u8 && flags != 0x01u8 && !custom) { return (false, 0u32, 0u32, pos, ERR_BAD_LIMITS) }
   val (minV, p1, ok1) = decodeU32(buf, pos +% 1u64, end)
   if (!ok1) { return (false, 0u32, 0u32, pos, ERR_BAD_LEB128) }
   var maxV = 0u32
   var p2 = p1
-  val hasMax = flags == 0x01u8
+  val hasMax = (flags & 0x01u8) != 0u8
   if (hasMax) {
     val (mv, pm, ok2) = decodeU32(buf, p1, end)
     if (!ok2) { return (false, 0u32, 0u32, pos, ERR_BAD_LEB128) }
     maxV = mv
     p2 = pm
   }
-  val okLim = if (isMem) { checkMemLimits(hasMax, minV, maxV) } else { checkTableLimits(hasMax, minV, maxV) }
+  var small = false
+  if (custom) {
+    val (lg, pl, ok3) = decodeU32(buf, p2, end)
+    if (!ok3) { return (false, 0u32, 0u32, pos, ERR_BAD_LEB128) }
+    // Only 1-byte and 64 KiB pages exist.
+    if (lg != 0u32 && lg != 16u32) { return (false, 0u32, 0u32, pos, ERR_BAD_LIMITS) }
+    small = lg == 0u32
+    p2 = pl
+  }
+  // With 1-byte pages every u32 page count addresses at most 2^32 bytes.
+  val okLim = if (small) { !hasMax || minV <= maxV }
+              else if (isMem) { checkMemLimits(hasMax, minV, maxV) } else { checkTableLimits(hasMax, minV, maxV) }
   if (!okLim) { return (false, 0u32, 0u32, pos, ERR_BAD_LIMITS) }
   (hasMax, minV, maxV, p2, WASM_OK)
+}
+
+// custom-page-sizes: log2 of the page size declared by the memory limits at `pos` (16 unless
+// flag bit 3 is set and the log2 is 0). Call only on limits `readLimits` accepted.
+@noabort(strict)
+fun memLimitsPageLog2(buf: &Slice<U8>, pos: U64, end: U64): U64 {
+  if (pos >= end || pos >= buf.len) { return 16u64 }
+  val flags = buf[pos]
+  if ((flags & 0x08u8) == 0u8) { return 16u64 }
+  val (_, p1, _) = decodeU32(buf, pos +% 1u64, end)
+  var p2 = p1
+  if ((flags & 0x01u8) != 0u8) {
+    val (_, pm, _) = decodeU32(buf, p1, end)
+    p2 = pm
+  }
+  val (lg, _, ok) = decodeU32(buf, p2, end)
+  if (ok && lg == 0u32) { 0u64 } else { 16u64 }
 }
 
 // Validate a Wasm 2.0 constant expression expecting `expectType`, ending with `0x0B`.
@@ -1772,4 +1802,71 @@ fun validateModule(buf: &Slice<U8>): U32 {
   if (st.hasDataCount && !st.hasDataSec && st.dataCount > 0u32) { return ERR_DATACOUNT_MISMATCH }
 
   WASM_OK
+}
+
+// custom-page-sizes: the implicit maximum page count (2^32 bytes) of a memory without a max.
+@noabort(strict)
+fun memDefaultMaxPages(pageLog2: U64): U64 =
+  if (pageLog2 == 0u64) { 0xFFFF_FFFFu64 } else { WASM_MAX_MEM_PAGES.toU64() }
+
+// ---------------------------------------------------------------------------------------------
+// branch-hinting: the `metadata.code.branch_hint` custom section
+// ---------------------------------------------------------------------------------------------
+// content := vec(funcidx:u32 vec(hint)), hint := offset:u32 size:u32 (= 1) value:byte (0 | 1)
+// Function indices and, per function, byte offsets (relative to the function body, locals
+// included) strictly increase. A custom section never affects validity: a malformed hint section
+// is ignored as a whole.
+
+// Little-endian compare of `n` (<= 8) bytes at `p` with the packed word `w`.
+@noabort(strict)
+private fun bhBytesEq(buf: &Slice<U8>, p: U64, w: U64, n: U64): Bool {
+  for (k in 0u64 until 8u64) {
+    if (k >= n) { break }
+    val at = p +% k
+    if (at >= buf.len || buf[at].toU64() != ((w >> (k *% 8u64)) & 255u64)) { return false }
+  }
+  true
+}
+
+// Content start of a branch-hint custom section whose payload is [start, end), or 0.
+@noabort(strict)
+fun branchHintContent(buf: &Slice<U8>, start: U64, end: U64): U64 {
+  val (nlen, p, ok) = decodeU32(buf, start, end)
+  if (!ok || nlen != 25u32 || p +% 25u64 > end || p +% 25u64 < p) { return 0u64 }
+  // "metadata" ".code.br" "anch_hin" "t"
+  if (!bhBytesEq(buf, p, 0x617461646174656Du64, 8u64) || !bhBytesEq(buf, p +% 8u64, 0x72622E65646F632Eu64, 8u64) ||
+      !bhBytesEq(buf, p +% 16u64, 0x6E69685F68636E61u64, 8u64) || !bhBytesEq(buf, p +% 24u64, 0x74u64, 1u64)) {
+    return 0u64
+  }
+  p +% 25u64
+}
+
+// Does [p, end) hold well-formed branch-hint content?
+@noabort(strict)
+fun branchHintsWellFormed(buf: &Slice<U8>, pos: U64, end: U64): Bool {
+  if (end > buf.len || pos > end) { return false }
+  val (nf, p0, ok0) = decodeU32(buf, pos, end)
+  if (!ok0) { return false }
+  var p = p0
+  var lastF = 0u64
+  for (i in 0u64 until buf.len) {
+    if (i >= nf.toU64()) { break }
+    val (fi, p1, ok1) = decodeU32(buf, p, end)
+    if (!ok1 || (i > 0u64 && fi.toU64() <= lastF)) { return false }
+    lastF = fi.toU64()
+    val (nh, p2, ok2) = decodeU32(buf, p1, end)
+    if (!ok2) { return false }
+    p = p2
+    var lastOff = 0u64
+    for (j in 0u64 until buf.len) {
+      if (j >= nh.toU64()) { break }
+      val (off, p3, ok3) = decodeU32(buf, p, end)
+      if (!ok3 || (j > 0u64 && off.toU64() <= lastOff)) { return false }
+      lastOff = off.toU64()
+      val (sz, p4, ok4) = decodeU32(buf, p3, end)
+      if (!ok4 || sz != 1u32 || p4 >= end || buf[p4] > 1u8) { return false }
+      p = p4 +% 1u64
+    }
+  }
+  p == end
 }

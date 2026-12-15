@@ -178,8 +178,14 @@ def run_aot(td, wasm, name, sigs, calls, mem_bytes=1 << 22):
 
 
 def check_module(tally, suite, td, name, wat, sigs, calls, oracle, args, *, native=True, aot=True):
-    """calls: [(export, [args])]; oracle(export, args) -> (trap_bool, [results]) or None (no oracle)."""
-    wasm = wat2wasm(wat, td, name)
+    """wat: module text, or the binary itself (bytes). calls: [(export, [args])];
+    oracle(export, args) -> (trap_bool, [results]) or None (no oracle)."""
+    if isinstance(wat, bytes):
+        wasm = os.path.join(td, f"{name}.wasm")
+        with open(wasm, "wb") as f:
+            f.write(wat)
+    else:
+        wasm = wat2wasm(wat, td, name)
     jr = run_jit(args.jit_test, wasm, calls, False)
     ar = None
     if aot and not args.no_aot:
@@ -515,8 +521,369 @@ def suite_wide(td, args, tally, rng):
 
 
 # ---------------------------------------------------------------------------------------------
+# 2. custom-page-sizes (memory limits flag 0x08 + page-size log2)
+# ---------------------------------------------------------------------------------------------
 
-SUITES = {"wide": suite_wide}
+def wasm_interp_oracle(wasm, types):
+    """Independent oracle: wabt's wasm-interp (--enable-custom-page-sizes), one fresh instance per
+    call. types: {export: ([param types], [result types])}."""
+    def oracle(exp, cargs):
+        pts, rts = types[exp]
+        cmd = ["wasm-interp", "--enable-all", wasm, "-r", exp]
+        for t, v in zip(pts, cargs):
+            bits = 32 if t == "i32" else 64
+            v &= (1 << bits) - 1
+            cmd += ["-a", f"{t}:{v}"]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        out = (r.stdout + r.stderr).strip().splitlines()
+        line = next((l for l in out if l.startswith(exp + "(")), out[-1] if out else "")
+        if line.startswith("error initializing module"):
+            return True, []  # instantiation trap (e.g. an out-of-bounds data segment)
+        if "=>" not in line:
+            raise RuntimeError(f"wasm-interp gave no result for {exp}{cargs}: {out}")
+        if "=> error" in line:
+            return True, []
+        vals = line.split("=>", 1)[1].strip() if "=>" in line else ""
+        res = []
+        for tok in [x.strip() for x in vals.split(",") if x.strip()]:
+            t, v = tok.split(":")
+            res.append(int(v) & (M32 if t == "i32" else M64))
+        return False, res
+    return oracle
+
+
+PAGES_SMALL = """(module
+  (memory 3 10 (pagesize 1))
+  (data (i32.const 0) "abc")
+  (func (export "size") (result i32) memory.size)
+  (func (export "ld") (param i32) (result i32) local.get 0 i32.load8_u)
+  (func (export "ld32") (param i32) (result i32) local.get 0 i32.load)
+  (func (export "ld64") (param i32) (result i64) local.get 0 i64.load offset=1)
+  (func (export "st") (param i32 i32) (result i32)
+    local.get 0 local.get 1 i32.store8 local.get 0 i32.load8_u)
+  (func (export "gl") (param i32 i32) (result i32 i32)
+    local.get 0 memory.grow local.get 1 i32.load8_u)
+  (func (export "grow2") (param i32 i32) (result i32 i32 i32)
+    local.get 0 memory.grow local.get 1 memory.grow memory.size)
+  (func (export "fill") (param i32 i32 i32) (result i32)
+    local.get 0 local.get 1 local.get 2 memory.fill local.get 0 i32.load8_u)
+  (func (export "copy") (param i32 i32 i32) (result i32)
+    local.get 0 local.get 1 local.get 2 memory.copy local.get 0 i32.load8_u)
+  (func (export "grow_st") (param i32 i32) (result i32)
+    ;; grow, then write the last byte of the new memory and read it back
+    local.get 0 memory.grow drop
+    local.get 1 i32.const 90 i32.store8 local.get 1 i32.load8_u))"""
+
+PAGES_NOMAX = """(module
+  (memory 0 (pagesize 1))
+  (func (export "size") (result i32) memory.size)
+  (func (export "ld") (param i32) (result i32) local.get 0 i32.load8_u)
+  (func (export "grow") (param i32) (result i32 i32) local.get 0 memory.grow memory.size)
+  (func (export "grow_ld16") (param i32 i32) (result i32)
+    local.get 0 memory.grow drop local.get 1 i32.load16_u))"""
+
+# Explicit 64 KiB page size: flag 0x08 with log2 16 must behave exactly like Wasm 2.0 limits
+# and stays native in the JIT.
+PAGES_BIG = """(module
+  (memory 1 3 (pagesize 65536))
+  (func (export "size") (result i32) memory.size)
+  (func (export "ld") (param i32) (result i32) local.get 0 i32.load8_u)
+  (func (export "gl") (param i32 i32) (result i32 i32)
+    local.get 0 memory.grow local.get 1 i32.load8_u))"""
+
+PAGES_DATA_OOB = """(module
+  (memory 2 (pagesize 1))
+  (data (i32.const 1) "ab")
+  (func (export "size") (result i32) memory.size))"""
+
+
+def gen_pages_fuzz(rng, fid):
+    """A straight-line function over 1-byte pages: grows, loads, stores, fills and copies near
+    the moving bound, folded into an i32 checksum (traps are part of the observable result)."""
+    lines = [f'  (func (export "f{fid}") (param $a i32) (result i32) (local $acc i32)']
+    def acc(expr):
+        lines.append(f"    (local.set $acc (i32.add (i32.mul (local.get $acc) (i32.const 31)) {expr}))")
+    def addr():
+        return f"(i32.add (local.get $a) (i32.const {rng.choice([0, 1, 2, 3, 5, 7, 8, 15, 16, 31, 64])}))"
+    for _ in range(rng.randrange(3, 10)):
+        k = rng.randrange(8)
+        if k == 0:
+            acc(f"(memory.grow (i32.const {rng.choice([0, 1, 2, 3, 7, 16, 100, 1000])}))")
+        elif k == 1:
+            acc("(memory.size)")
+        elif k == 2:
+            lines.append(f"    (i32.store8 {addr()} (i32.const {rng.randrange(256)}))")
+        elif k == 3:
+            acc(f"(i32.load8_u {addr()})")
+        elif k == 4:
+            acc(f"(i32.load {addr()})")
+        elif k == 5:
+            acc(f"(i32.wrap_i64 (i64.load offset={rng.choice([0, 1, 4])} {addr()}))")
+        elif k == 6:
+            lines.append(f"    (memory.fill {addr()} (i32.const {rng.randrange(256)}) (i32.const {rng.randrange(0, 9)}))")
+        else:
+            lines.append(f"    (memory.copy {addr()} {addr()} (i32.const {rng.randrange(0, 9)}))")
+    lines.append("    (local.get $acc))")
+    return "\n".join(lines) + "\n"
+
+
+def binary_module(sections):
+    return b"\x00asm\x01\x00\x00\x00" + b"".join(bytes([sid]) + leb(len(body)) + body for sid, body in sections)
+
+
+def leb(n):
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        out.append(b | (0x80 if n else 0))
+        if not n:
+            return bytes(out)
+
+
+def pages_validation_cases():
+    mem = lambda lim: [(5, b"\x01" + lim)]
+    cases = {
+        "mem_flag8_log0": mem(b"\x08\x01\x00"),
+        "mem_flag8_log16": mem(b"\x08\x01\x10"),
+        "mem_flag9_log0": mem(b"\x09\x02\x05\x00"),
+        "mem_flag9_log16_max_gt": mem(b"\x09\x01\x80\x80\x04\x10"),   # max 65537 x 64 KiB
+        "mem_flag9_log0_max_big": mem(b"\x09\x00\xff\xff\xff\xff\x0f\x00"),  # max 2^32-1 bytes
+        "mem_flag8_log0_min_big": mem(b"\x08\x80\x80\x04\x00"),  # 65537 one-byte pages
+        "mem_flag8_log16_min_big": mem(b"\x08\x80\x80\x04\x10"),
+        "mem_flag8_log1": mem(b"\x08\x01\x01"),
+        "mem_flag8_log2": mem(b"\x08\x01\x02"),
+        "mem_flag8_log15": mem(b"\x08\x01\x0f"),
+        "mem_flag8_log17": mem(b"\x08\x01\x11"),
+        "mem_flag8_log_overlong": mem(b"\x08\x01\x80\x00"),
+        "mem_flag8_log_truncated": mem(b"\x08\x01"),
+        "mem_flag9_min_gt_max": mem(b"\x09\x05\x02\x00"),
+        "mem_flag10": mem(b"\x0a\x01\x00"),
+        "mem_flag0c_memory64": mem(b"\x0c\x01\x00"),  # memory64 + custom page size
+        "table_flag8": [(4, b"\x01\x70\x08\x01\x00")],
+        "import_mem_flag8_log0": [(2, b"\x01\x01m\x01m\x02\x08\x01\x00")],
+        "import_mem_flag8_log3": [(2, b"\x01\x01m\x01m\x02\x08\x01\x03")],
+    }
+    return [(k, binary_module(v)) for k, v in cases.items()]
+
+
+def suite_pages(td, args, tally, rng):
+    # Validation verdicts against wabt's wasm-validate --enable-custom-page-sizes.
+    emit = build_aot_emit(td)
+    for name, data in pages_validation_cases():
+        path = os.path.join(td, f"pv_{name}.wasm")
+        with open(path, "wb") as f:
+            f.write(data)
+        ref = subprocess.run(["wasm-validate", "--enable-custom-page-sizes", path], capture_output=True).returncode == 0
+        r = subprocess.run([emit, "--validate", path], capture_output=True, text=True)
+        ours = r.stdout.strip() == "status=0"
+        if name.endswith("_memory64"):
+            # wabt 1.0.42 enables memory64 by default; this engine does not implement memory64 and
+            # must reject the module (a known, intended divergence).
+            tally.add("pages", not ours, f"validate {name}: memory64 rejected (clever_wasm={ours}, wabt={ref})")
+            continue
+        tally.add("pages", ref == ours, f"validate {name}: wabt={ref} clever_wasm={ours} ({r.stdout.strip()})")
+
+    def run_types(wat, name, types, calls, native):
+        wasm = wat2wasm(wat, td, name)
+        sigs = {e: (len(p), len(r)) for e, (p, r) in types.items()}
+        check_module(tally, "pages", td, name, wat, sigs, calls, wasm_interp_oracle(wasm, types), args, native=native)
+
+    I = "i32"
+    types = {"size": ([], [I]), "ld": ([I], [I]), "ld32": ([I], [I]), "ld64": ([I], ["i64"]),
+             "st": ([I, I], [I]), "gl": ([I, I], [I, I]), "grow2": ([I, I], [I, I, I]),
+             "fill": ([I, I, I], [I]), "copy": ([I, I, I], [I]), "grow_st": ([I, I], [I])}
+    calls = [("size", [])]
+    for a in [0, 1, 2, 3, 4, 9, 10, M32]:
+        calls += [("ld", [a]), ("ld32", [a]), ("ld64", [a]), ("st", [a, 0xA5])]
+    for d in [0, 1, 2, 6, 7, 8, M32]:
+        for a in [2, 3, 4, 8, 9, 10]:
+            calls.append(("gl", [d, a]))
+        for d2 in [0, 1, 4, 7]:
+            calls.append(("grow2", [d, d2]))
+        calls.append(("grow_st", [d, (2 + d) & M32]))
+        calls.append(("grow_st", [d, (3 + d) & M32]))
+    for a in [0, 1, 2, 3]:
+        for n in [0, 1, 2, 3, 4]:
+            calls += [("fill", [a, 0x5A, n]), ("copy", [a, 0, n]), ("copy", [0, a, n])]
+    # Small-page modules run in the interpreter on every JIT backend (per-function fallback).
+    run_types(PAGES_SMALL, "pages_small", types, calls, native=False)
+
+    types = {"size": ([], [I]), "ld": ([I], [I]), "grow": ([I], [I, I]), "grow_ld16": ([I, I], [I])}
+    calls = [("size", []), ("ld", [0])]
+    for d in [0, 1, 2, 100, 65535, 65536, 65537, 262144]:
+        calls += [("grow", [d]), ("grow_ld16", [d, max(0, d - 2)]), ("grow_ld16", [d, max(0, d - 1)])]
+    run_types(PAGES_NOMAX, "pages_nomax", types, calls, native=False)
+
+    types = {"size": ([], [I]), "ld": ([I], [I]), "gl": ([I, I], [I, I])}
+    calls = [("size", []), ("ld", [65535]), ("ld", [65536])]
+    for d in [0, 1, 2, 3]:
+        for a in [65535, 65536, 131071, 131072, 196608]:
+            calls.append(("gl", [d, a]))
+    run_types(PAGES_BIG, "pages_big", types, calls, native=True)
+
+    run_types(PAGES_DATA_OOB, "pages_data_oob", {"size": ([], [I])}, [("size", [])], native=False)
+
+    nf = max(1, args.fuzz)
+    funcs = [gen_pages_fuzz(rng, k) for k in range(nf)]
+    lo = rng.randrange(0, 48)
+    hdr = f"(memory {lo} {lo + rng.randrange(0, 64)} (pagesize 1))" if rng.random() < 0.5 else f"(memory {lo} (pagesize 1))"
+    wat = "(module\n  " + hdr + '\n  (data (i32.const 0) "\\01\\02\\03\\04\\05\\06\\07")\n' + "".join(funcs) + ")" if lo >= 7 else \
+          "(module\n  " + hdr + "\n" + "".join(funcs) + ")"
+    types = {f"f{k}": ([I], [I]) for k in range(nf)}
+    calls = []
+    for k in range(nf):
+        for a in rng.sample([0, 1, 2, 3, 4, 6, 8, 16, 40, 100, 1000, M32 - 3], 2):
+            calls.append((f"f{k}", [a]))
+    run_types(wat, "pages_fuzz", types, calls, native=False)
+
+
+# ---------------------------------------------------------------------------------------------
+# 3. branch-hinting (metadata.code.branch_hint custom section)
+# ---------------------------------------------------------------------------------------------
+
+def gen_hint_fuzz(rng, fid, nhints):
+    """Structured control flow over an i32 parameter with branch hints on if / br_if. Returns the
+    function text; nhints[0] counts the hints emitted."""
+    out = []
+    def hint():
+        if rng.random() < 0.7:
+            nhints[0] += 1
+            return f'(@metadata.code.branch_hint "\\{rng.randrange(2):02x}") '
+        return ""
+    def expr(depth):
+        k = rng.randrange(5 if depth < 3 else 2)
+        if k == 0:
+            return f"(i32.const {rng.randrange(-50, 50)})"
+        if k == 1:
+            return f"(i32.{rng.choice(['add', 'xor', 'mul', 'sub'])} (local.get $x) (i32.const {rng.randrange(1, 9)}))"
+        if k == 2:
+            cond = f"(i32.{rng.choice(['lt_s', 'gt_u', 'eq', 'ne'])} (local.get $x) (i32.const {rng.randrange(-4, 12)}))"
+            return f"{cond} {hint()}if (result i32) {expr(depth + 1)} else {expr(depth + 1)} end"
+        if k == 3:
+            cond = f"(i32.and (local.get $x) (i32.const {1 << rng.randrange(4)}))"
+            return f"(block (result i32) {expr(depth + 1)} {cond} {hint()}br_if 0 drop {expr(depth + 1)})"
+        return (f"(loop $l (result i32) (local.set $x (i32.add (local.get $x) (i32.const 1))) "
+                f"(i32.lt_u (i32.and (local.get $x) (i32.const 7)) (i32.const 5)) {hint()}br_if $l {expr(depth + 1)})")
+    out.append(f'  (func (export "f{fid}") (param $x i32) (result i32)\n    {expr(0)})\n')
+    return "".join(out)
+
+
+def strip_custom(data, name):
+    """Split a module into sections; return (bytes without the named custom section, its payload
+    span in the original bytes or None)."""
+    def uleb_at(b, p):
+        r = s = 0
+        while True:
+            x = b[p]; p += 1
+            r |= (x & 0x7F) << s; s += 7
+            if not x & 0x80:
+                return r, p
+    out, p, span = bytearray(data[:8]), 8, None
+    while p < len(data):
+        sid = data[p]
+        size, body = uleb_at(data, p + 1)
+        end = body + size
+        if sid == 0:
+            nl, np_ = uleb_at(data, body)
+            if data[np_:np_ + nl] == name.encode():
+                span = (np_ + nl, end)
+                p = end
+                continue
+        out += data[p:end]
+        p = end
+    return bytes(out), span
+
+
+def with_custom(data, name, content):
+    """Insert a custom section `name` with `content` right before the code section (id 10)."""
+    payload = leb(len(name)) + name.encode() + content
+    sec = b"\x00" + leb(len(payload)) + payload
+    p = 8
+    def uleb_at(b, q):
+        r = s = 0
+        while True:
+            x = b[q]; q += 1
+            r |= (x & 0x7F) << s; s += 7
+            if not x & 0x80:
+                return r, q
+    while p < len(data):
+        if data[p] == 10:
+            return data[:p] + sec + data[p:]
+        size, body = uleb_at(data, p + 1)
+        p = body + size
+    return data + sec
+
+
+def suite_hints(td, args, tally, rng):
+    BH = "metadata.code.branch_hint"
+    nf = max(4, args.fuzz)
+    nh = [0]
+    funcs = [gen_hint_fuzz(rng, k, nh) for k in range(nf)]
+    wat = "(module\n" + "".join(funcs) + ")"
+    wasm = wat2wasm(wat, td, "hints_fuzz")
+    data = open(wasm, "rb").read()
+    plain, span = strip_custom(data, BH)
+    tally.add("hints", span is not None and nh[0] > 0, f"hints_fuzz carries a {BH} section ({nh[0]} hints)")
+    types = {f"f{k}": (["i32"], ["i32"]) for k in range(nf)}
+    sigs = {e: (1, 1) for e in types}
+    calls = [(f"f{k}", [a & M32]) for k in range(nf) for a in rng.sample([0, 1, 2, 3, 4, 5, 7, 8, 11, -1, -3, 100], 3)]
+    oracle = wasm_interp_oracle(wasm, types)
+    check_module(tally, "hints", td, "hints_fuzz", data, sigs, calls, oracle, args)
+    # Honored in AOT-C: one __builtin_expect per hinted if / br_if (generated code has no dead code).
+    if not args.no_aot:
+        c = open(os.path.join(td, "aot_hints_fuzz.c")).read()
+        n = c.count("if(__builtin_expect((uint32_t)")
+        tally.add("hints", n == nh[0], f"hints_fuzz AOT-C: {n} __builtin_expect for {nh[0]} hints")
+    # Identical observable behaviour without the section.
+    check_module(tally, "hints", td, "hints_plain", plain, sigs, calls, oracle, args)
+
+    # Polarity on a fixed module: "\00" on an if (then-branch unlikely) and "\01" on a br_if.
+    pol = """(module (func (export "f") (param i32) (result i32)
+  local.get 0 (@metadata.code.branch_hint "\\00") if (result i32) i32.const 1 else
+  block (result i32) i32.const 7 local.get 0 (@metadata.code.branch_hint "\\01") br_if 0 drop i32.const 9 end end))"""
+    check_module(tally, "hints", td, "hints_polarity", pol, {"f": (1, 1)}, [("f", [0]), ("f", [1]), ("f", [2])],
+                 lambda e, a: (False, [1 if a[0] else 9]), args)
+    if not args.no_aot:
+        c = open(os.path.join(td, "aot_hints_polarity.c")).read()
+        ok = "if(__builtin_expect((uint32_t)s0==0,1))goto " in c and "if(__builtin_expect((uint32_t)s1!=0,1)){" in c
+        tally.add("hints", ok, "hints_polarity: if \\00 -> expect(cond==0, 1); br_if \\01 -> expect(cond!=0, 1)")
+
+    # Malformed hint sections are ignored (a custom section never affects validity or semantics).
+    content = data[span[0]:span[1]]
+    bad = {
+        "value2": content[:-1] + b"\x02",
+        "size2": None,
+        "trailing": content + b"\x00",
+        "truncated": content[:-2],
+        "empty": b"",
+        "func_order": leb(2) + leb(1) + leb(0) + leb(0) + leb(0),
+        "dup_offset": leb(1) + leb(0) + leb(2) + leb(5) + b"\x01\x01" + leb(5) + b"\x01\x00",
+        "offset_past_end": leb(1) + leb(0) + leb(1) + leb(100000) + b"\x01\x01",
+        "func_oob": leb(1) + leb(nf + 5) + leb(1) + leb(1) + b"\x01\x01",
+    }
+    emit = build_aot_emit(td)
+    for name, cont in bad.items():
+        if cont is None:
+            continue
+        mod = with_custom(plain, BH, cont)
+        path = os.path.join(td, f"hb_{name}.wasm")
+        with open(path, "wb") as f:
+            f.write(mod)
+        ref = subprocess.run(["wasm-validate", path], capture_output=True).returncode == 0
+        r = subprocess.run([emit, "--validate", path], capture_output=True, text=True)
+        ours = r.stdout.strip() == "status=0"
+        tally.add("hints", ours and ref == ours, f"validate hints/{name}: wabt={ref} clever_wasm={ours}")
+        few = calls[: 3 * min(nf, 6)]
+        check_module(tally, "hints", td, f"hb_{name}", mod, sigs, few, oracle, args)
+        if not args.no_aot and name not in ("func_oob", "offset_past_end"):
+            n = open(os.path.join(td, f"aot_hb_{name}.c")).read().count("__builtin_expect((uint32_t)")
+            tally.add("hints", n == 0, f"hints/{name}: malformed section ignored by AOT-C ({n} hints applied)")
+
+
+# ---------------------------------------------------------------------------------------------
+
+SUITES = {"wide": suite_wide, "pages": suite_pages, "hints": suite_hints}
 
 
 def main():
