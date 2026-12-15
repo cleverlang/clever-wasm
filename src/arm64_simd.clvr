@@ -25,6 +25,25 @@ const JS_SET_DN: U64 = 0xB267_0230u64     // orr x16, x17, #1<<25
 const JS_WRITE_DN: U64 = 0xD51B_4410u64   // msr fpcr, x16
 const JS_RESTORE_FPCR: U64 = 0xD51B_4411u64
 
+// A module with any FP arithmetic (needsDN) runs all JIT code with FPCR.DN
+// already set: the trampoline sets it on entry, and every host callback and
+// interpreter fallback restores the caller's FPCR and sets DN again on return.
+// Rewriting FPCR serializes the FP pipeline (~90 cycles on Apple cores), so a
+// vector region toggles DN only in modules without that invariant.
+inline fun jSimdToggleDN(needsDN: U64): Bool = needsDN == 0u64
+
+fun jSimdEnterDN(code: &mut Slice<U32>, st: &mut JitState) {
+  if (jSimdToggleDN(st.needsDN)) {
+    jEmit(code, st, JS_READ_FPCR)
+    jEmit(code, st, JS_SET_DN)
+    jEmit(code, st, JS_WRITE_DN)
+  }
+}
+
+fun jSimdLeaveDN(code: &mut Slice<U32>, st: &mut JitState) {
+  if (jSimdToggleDN(st.needsDN)) { jEmit(code, st, JS_RESTORE_FPCR) }
+}
+
 // One Wasm operation per instruction. In particular multiply and add have
 // independent rounding points, even when their results have a single use.
 inline fun jitMapOp(op: U64): U64 =
@@ -326,11 +345,7 @@ private fun jSimpleLoop(code: &mut Slice<U32>, work: &mut Slice<U32>, vm: &Slice
   // paths (including alias and tail) restore the incoming FPCR. Copies
   // and broadcasts preserve raw bits. Rounding and subnormal modes stay
   // unchanged.
-  if (fp) {
-    jEmit(code, st, JS_READ_FPCR)
-    jEmit(code, st, JS_SET_DN)
-    jEmit(code, st, JS_WRITE_DN)
-  }
+  if (fp) { jSimdEnterDN(code, st) }
   val aliasStart = ns
   for (r in 1u64 until 4u64) {
     if (r >= streams) { break }
@@ -408,7 +423,7 @@ private fun jSimpleLoop(code: &mut Slice<U32>, work: &mut Slice<U32>, vm: &Slice
     jAddImm(code, st, true, true, JR_S2, JR_S2, width)
     jEmit(code, st, jitPatchField(jitEncCbz(true, true, JR_S2), one -% st.pos))
     jPatchAt(code, st, done, st.pos)
-    jEmit(code, st, JS_RESTORE_FPCR)
+    jSimdLeaveDN(code, st)
     jEmitBranch(code, work, st, JO_B, JP_LABEL, exit)
   } else {
     jEmitBranch(code, work, st, jitEncCbz(false, true, JR_S2), JP_LABEL, exit)
@@ -761,7 +776,8 @@ private fun jMultiLoop(code: &mut Slice<U32>, work: &mut Slice<U32>, vm: &Slice<
         written[x] = 2u8
       } else {
         if (written[x] == 2u8 || readFirst[x] != 0u8) { return false }
-        if (st.localLast[x].toU64() >= back -% st.codeStart) { tail = true }
+        if (st.localLast[x].toU64() >= back -% st.codeStart &&
+            !jSimDeadAt(vm, st, v, back +% 1u64)) { tail = true }
       }
       version[x] = a.truncU8()
       if (op == 0x21u64) { depth = depth -% 1u64 }
@@ -1019,11 +1035,7 @@ private fun jMultiLoop(code: &mut Slice<U32>, work: &mut Slice<U32>, vm: &Slice<
     val r = s.ptr[k]
     if (s.stride[k] != 0u64) { jEmit(code, st, jitEncRRR(JO_ADD_R, true, r, JR_MEMBASE, r, 0u64, 0u64)) }
   }
-  if (fp) {
-    jEmit(code, st, JS_READ_FPCR)
-    jEmit(code, st, JS_SET_DN)
-    jEmit(code, st, JS_WRITE_DN)
-  }
+  if (fp) { jSimdEnterDN(code, st) }
   val top = st.pos
   if (numPacked != 0u64) {
     for (lane in 0u64 until lanes) {
@@ -1114,7 +1126,7 @@ private fun jMultiLoop(code: &mut Slice<U32>, work: &mut Slice<U32>, vm: &Slice<
   jAddImm(code, st, true, false, JR_S2, JR_S2, lanes)
   jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, JR_S2, minimum, false))
   jEmit(code, st, jitPatchField(jitEncBcond(JC_HS), top -% st.pos))
-  if (fp) { jEmit(code, st, JS_RESTORE_FPCR) }
+  if (fp) { jSimdLeaveDN(code, st) }
   if (!tail) {
     val exit = back -% st.codeStart +% 1u64
     jwWrite(work, JW_INFO +% exit, jwRead(work, JW_INFO +% exit) | JI_JOIN)
@@ -1126,6 +1138,36 @@ private fun jMultiLoop(code: &mut Slice<U32>, work: &mut Slice<U32>, vm: &Slice<
   }
   jClearLastSt(st)
   true
+}
+
+// Is local x dead on entry to pc? Follow the only control path from pc:
+// straight-line code and unconditional forward jumps. The value is dead if
+// x is overwritten, the function returns or traps before any read. Every
+// conditional, indirect or backward edge, and every unknown opcode, is
+// conservatively live. Calls cannot observe the caller's locals.
+inline fun jSimStraight(op: U64): Bool =
+  op == 0x1Au64 || op == 0x1Bu64 || (op >= 0x20u64 && op <= 0x24u64) ||
+    (op >= 0x28u64 && op <= 0xC4u64) || op == 0x10u64 || op == 0x11u64 ||
+    op == 0xF2u64 || op == 0xF3u64 || (op >= 0xF5u64 && op <= 0xFCu64)
+
+fun jSimDeadAt(vm: &Slice<U64>, st: &JitState, x: U64, from: U64): Bool {
+  val stop = st.codeStart +% st.codeLen
+  var p = from
+  for (k in 0u64 until 1024u64) {
+    if (p < st.codeStart || p >= stop) { return false }
+    val op = jSimOp(vm, p)
+    val v = jInsnW1(vm, p)
+    if (op == 0x20u64 && v == x) { return false }
+    if ((op == 0x21u64 || op == 0x22u64) && v == x) { return true }
+    if (op == 0x0Fu64 || op == 0xF4u64 || op == 0x00u64) { return true }
+    if (op == 0x0Cu64 || op == 0xF0u64) {
+      if (v <= p) { return false }
+      p = v
+    } else if (jSimStraight(op)) {
+      p = p +% 1u64
+    } else { return false }
+  }
+  false
 }
 
 private inline fun jStationary(load: Bool, wide: Bool, d: U64, base: U64): U64 =

@@ -190,13 +190,31 @@ private fun jFpSp(code: &mut Slice<U32>, st: &mut JitState, load: Bool, wide: Bo
 }
 
 // Inverse VFPExpandImm: unbiased exponent -3..4 and four explicit fraction bits.
-private fun jFpImmediate(wide: Bool, bits: U64): Bool {
+inline fun jitFpImmOk(wide: Bool, bits: U64): Bool {
   val sh = if (wide) { 48u64 } else { 19u64 }
   val top = bits >> (sh & 63u64)
   val exp = (top >> 4u64) & (if (wide) { 2047u64 } else { 255u64 })
   val mid = if (wide) { 1024u64 } else { 128u64 }
   bits == 0u64 || (exp +% 4u64 >= mid && exp < mid +% 4u64 && (top << (sh & 63u64)) == bits)
 }
+
+private fun jFpImmediate(wide: Bool, bits: U64): Bool = jitFpImmOk(wide, bits)
+
+// FMOV (scalar, immediate): imm8 = sign : exponent<2:0> : fraction<top 4>.
+inline fun jitEncFmovImm(wide: Bool, r: U64, bits: U64): U64 {
+  val sh = if (wide) { 48u64 } else { 19u64 }
+  val sign = if (wide) { bits >> 63u64 } else { (bits >> 31u64) & 1u64 }
+  val imm = (sign << 7u64) | ((bits >> (sh & 63u64)) & 127u64)
+  (if (wide) { 0x1E60_1000u64 } else { 0x1E20_1000u64 }) | ((imm & 255u64) << 13u64) | (r & 31u64)
+}
+
+// LDR (literal, SIMD&FP) before resolution: imm19 holds the pool index.
+inline fun jitEncFpLiteral(wide: Bool, r: U64, idx: U64): U64 =
+  (if (wide) { 0x5C00_0000u64 } else { 0x1C00_0000u64 }) | ((idx & 63u64) << 5u64) | (r & 31u64)
+
+// Resolve a pool index to the word displacement of its literal.
+inline fun jitFpLiteralPatch(word: U64, delta: U64): U64 =
+  (word & 0xFF00_001Fu64) | ((delta & 0x7_FFFFu64) << 5u64)
 
 // Deduplicate exact literal bits in a bounded pool after RET. Until
 // resolution the imm19 field holds a pool index. Oversize functions
@@ -215,7 +233,7 @@ private fun jFpPoolLoad(code: &mut Slice<U32>, st: &mut JitState, wide: Bool, r:
   }
   st.literalSites[st.literalUses & 255u64] = st.pos.truncU32()
   st.literalUses = st.literalUses +% 1u64
-  jEmit(code, st, (if (wide) { 0x5C00_0000u64 } else { 0x1C00_0000u64 }) | (idx << 5u64) | r)
+  jEmit(code, st, jitEncFpLiteral(wide, r, idx))
   true
 }
 
@@ -235,23 +253,29 @@ fun jFpPool(code: &mut Slice<U32>, st: &mut JitState) {
     val word = code[at].toU64()
     val delta = base +% (((word >> 5u64) & 63u64) *% 2u64) -% at
     if (!jitDispFits(delta, 19u64)) { st.fnFailed = 1u64; return }
-    code[at] = ((word & 0xFF00_001Fu64) | (delta << 5u64)).truncU32()
+    code[at] = jitFpLiteralPatch(word, delta).truncU32()
+  }
+}
+
+// Materialize exact FP bits in v<r>: FMOV from XZR for +0.0, FMOV
+// (immediate) when VFPExpandImm reproduces the bits, otherwise one LDR
+// (literal) from the deduplicated function pool flushed by jEmitTail. Only
+// oversize functions or a full pool fall back to MOVZ/MOVK and FMOV.
+// Shared by Tier 1 and the Tier-2 IR emitter. r is an FP register 0..31.
+fun jFpMaterialize(code: &mut Slice<U32>, st: &mut JitState, wide: Bool, r: U64, bits: U64) {
+  val v = if (wide) { bits } else { bits & 0xFFFF_FFFFu64 }
+  if (v == 0u64) {
+    jEmit(code, st, jitEncFmovToFp(wide, r, JR_ZR))
+  } else if (jitFpImmOk(wide, v)) {
+    jEmit(code, st, jitEncFmovImm(wide, r, v))
+  } else if (!jFpPoolLoad(code, st, wide, r & 31u64, v)) {
+    jMovImm(code, st, JR_S1, v)
+    jEmit(code, st, jitEncFmovToFp(wide, r, JR_S1))
   }
 }
 
 private fun jFpLiteral(code: &mut Slice<U32>, st: &mut JitState, wide: Bool, r: U64, bits: U64) {
-  val sh = if (wide) { 48u64 } else { 19u64 }
-  val top = bits >> (sh & 63u64)
-  if (bits == 0u64) {
-    jEmit(code, st, jitEncFmovToFp(wide, r, JR_ZR))
-  } else if (jFpImmediate(wide, bits)) {
-    val sign = if (wide) { bits >> 63u64 } else { bits >> 31u64 }
-    val imm = (sign << 7u64) | (top & 127u64)
-    jEmit(code, st, (if (wide) { 0x1E60_1000u64 } else { 0x1E20_1000u64 }) | (imm << 13u64) | r)
-  } else if (!jFpPoolLoad(code, st, wide, r, bits)) {
-    jMovImm(code, st, JR_S1, bits)
-    jEmit(code, st, jitEncFmovToFp(wide, r, JR_S1))
-  }
+  jFpMaterialize(code, st, wide, r, bits)
 }
 
 fun jFpConstants(code: &mut Slice<U32>, st: &mut JitState, restore: Bool, mask: U64) {
