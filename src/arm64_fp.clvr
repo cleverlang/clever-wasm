@@ -103,7 +103,8 @@ fun jAssignFp(st: &mut JitState) {
     tried[b] = 1u8
     val safe = st.localCallSafe[b] != 0u8
     for (j in 0u64 until 24u64) {
-      val r = if (!safe) { 8u64 +% j } else if (j < 16u64) { 16u64 +% j } else { j -% 8u64 }
+      val ordinal = if (!safe) { 8u64 +% j } else if (j < 16u64) { 16u64 +% j } else { j -% 8u64 }
+      val r = if (st.leaf == 0u64 && ordinal >= 16u64) { 47u64 -% ordinal } else { ordinal }
       if (!safe && r >= 16u64 && (weight <= 4u64 *% st.localCalls[b].toU64() || st.fpCallCount >= 16u64)) { break }
       if (!jRegConflicts(st, owners, counts, r, b)) {
         val n = counts[r & 31u64].toU64()
@@ -113,7 +114,7 @@ fun jAssignFp(st: &mut JitState) {
         if (r < 16u64) {
           if (r >= saved) { saved = r +% 1u64 }
         } else {
-          if (r >= caller) { caller = r +% 1u64 }
+          if (ordinal >= caller) { caller = ordinal +% 1u64 }
           if (!safe) {
             st.fpCallLocal[st.fpCallCount & 15u64] = b.truncU16()
             st.fpCallCount = st.fpCallCount +% 1u64
@@ -143,7 +144,7 @@ fun jAssignFp(st: &mut JitState) {
       saved = saved +% 1u64
     } else if (caller < 32u64 && (st.leaf != 0u64 ||
                (w > 4u64 *% st.fpCalls[k].toU64() && !jFpImmediate(st.fpConstWide[k] == LF_F64, st.fpConstBits[k])))) {
-      st.fpConstReg[k] = caller.truncU8()
+      st.fpConstReg[k] = (if (st.leaf == 0u64) { 47u64 -% caller } else { caller }).truncU8()
       caller = caller +% 1u64
     } else { st.fpConstW[k] = 0u64 }
   }
@@ -231,25 +232,27 @@ private fun jFpLiteral(code: &mut Slice<U32>, st: &mut JitState, wide: Bool, r: 
   }
 }
 
-fun jFpConstants(code: &mut Slice<U32>, st: &mut JitState, restore: Bool) {
+fun jFpConstants(code: &mut Slice<U32>, st: &mut JitState, restore: Bool, mask: U64) {
   for (k in 0u64 until 8u64) {
     val r = st.fpConstReg[k].toU64()
-    if (r < 32u64 && (!restore || (r >= 16u64 && st.callIndex < st.fpLast[k].toU64()))) { jFpLiteral(code, st, st.fpConstWide[k] == LF_F64, r, st.fpConstBits[k]) }
+    if (r < 32u64 && (!restore || (r >= 16u64 && jFpBit(mask, r) && st.callIndex < st.fpLast[k].toU64()))) {
+      jFpLiteral(code, st, st.fpConstWide[k] == LF_F64, r, st.fpConstBits[k])
+    }
   }
 }
 
-fun jFpCall(code: &mut Slice<U32>, st: &mut JitState, i: U64, restore: Bool) {
+fun jFpCall(code: &mut Slice<U32>, st: &mut JitState, i: U64, restore: Bool, mask: U64) {
   st.callIndex = i
   // jCanonPrefix materializes lazy operands (including reads past
   // localLast) before placing arguments. Save only persistent FP homes.
   for (k in 0u64 until 16u64) {
     if (k >= st.fpCallCount) { break }
     val x = st.fpCallLocal[k].toU64() & 1023u64
-    if (st.localFirst[x].toU64() <= i && i < st.localLast[x].toU64()) {
+    if (jFpBit(mask, jLocalHome(st, x)) && st.localFirst[x].toU64() <= i && i < st.localLast[x].toU64()) {
       jFpSp(code, st, restore, true, jLocalHome(st, x), jLocalSlot(st, x))
     }
   }
-  if (restore) { jFpConstants(code, st, true) }
+  if (restore) { jFpConstants(code, st, true, mask) }
 }
 
 // Rebuild the eight-bit mask from live entries so drops, fused instructions and
@@ -634,4 +637,89 @@ fun jEmitFpConv(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>
   }
   jFinish(code, st, p, d, fuse, tee)
   if (fuse != JNOLOCAL) { 1u64 } else { 0u64 }
+}
+
+// Optional host extension to the scratch arena. Each canonical type has
+// eight parameter and eight result bits, with matching f64 bits above.
+const JW_SUMMARY: U64 = JW_WORDS +% 512u64
+// Queue length and two leaf fallback addresses precede three-word cold records.
+const JW_COLD: U64 = JW_SUMMARY +% 20480u64
+inline fun jSummary(f: U64): U64 = JW_SUMMARY +% (f & 2047u64) *% 10u64
+inline fun jSignature(work: &Slice<U32>, vmBuf: &Slice<U64>, f: U64): U64 =
+  jwRead(work, JW_WORDS +% (vmGet(vmBuf, OFF_FUNCS +% 2u64 *% f +% 1u64) & 511u64))
+
+inline fun jFpBit(sig: U64, k: U64): Bool = ((sig >> (k & 31u64)) & 1u64) != 0u64
+
+fun jFpCtx(code: &mut Slice<U32>, st: &mut JitState, load: Bool, off: U64, mask: U64) {
+  for (k in 0u64 until 8u64) {
+    if (jFpBit(mask, k)) {
+      jEmit(code, st, jitEncLdStImm(if (load) { 0xFD40_0000u64 } else { 0xFD00_0000u64 }, k, JR_CTX, (off >> 3u64) +% k))
+    }
+  }
+}
+
+// Remove native FP sources from the GP parallel copy. Remaining entries
+// (including the indirect selector) are canonicalized before overwriting
+// any v0..v7 temporaries. A cycle needs only one temporary in x15.
+fun jPrepareArgs(code: &mut Slice<U32>, st: &mut JitState, p0: U64, n: U64, sig: U64, keep: U64) {
+  var src: Array<U8, 8> = [255u8; 8]
+  for (k in 0u64 until 8u64) {
+    if (k >= n) { break }
+    if (jFpBit(sig, k)) {
+      val p = (p0 +% k) & 255u64
+      val kind = st.vk[p]
+      val v = st.vv[p]
+      if (kind == K_FREG32 || kind == K_FREG64) {
+        src[k] = (v & 31u64).truncU8()
+        st.vk[p] = K_HOME
+      } else if (kind == K_LOCAL && jFpHome(jLocalHome(st, v))) {
+        src[k] = (jLocalHome(st, v) & 31u64).truncU8()
+        st.vk[p] = K_HOME
+      }
+    }
+  }
+  jCanonPrefix(code, st, st.depth, keep)
+  for (k in 0u64 until 8u64) {
+    val r = src[k].toU64()
+    if (r < 8u64 && r != k) {
+      var displaced = false
+      for (q in 0u64 until 8u64) {
+        if (q > k && src[q].toU64() == k) {
+          jEmit(code, st, jitEncFmovFromFp(true, JR_S2, k))
+          src[q] = src[k]
+          displaced = true
+        }
+      }
+      jEmit(code, st, jitEncFpUn(0x1E20_4000u64, jFpBit(sig, k +% 16u64), k, r))
+      if (displaced) { jEmit(code, st, jitEncFmovToFp(true, r, JR_S2)) }
+    }
+  }
+  for (k in 0u64 until 8u64) {
+    if (k >= n) { break }
+    val r = src[k].toU64()
+    if (r >= 8u64 && jFpBit(sig, k)) {
+      val wide = jFpBit(sig, k +% 16u64)
+      if (r < 32u64) { jEmit(code, st, jitEncFpUn(0x1E20_4000u64, wide, k, r)) }
+      else {
+        jLoadTo(code, st, p0 +% k, JR_S1)
+        jEmit(code, st, jitEncFmovToFp(wide, k, JR_S1))
+      }
+    }
+  }
+}
+
+fun jReceive(code: &mut Slice<U32>, st: &mut JitState, p0: U64, n: U64, sig: U64) {
+  for (i in 0u64 until 8u64) {
+    if (i >= n) { break }
+    val k = n -% i -% 1u64
+    val p = p0 +% k
+    if (jFpBit(sig, k)) {
+      st.vk[p & 255u64] = if (jFpBit(sig, k +% 16u64)) { K_FREG64 } else { K_FREG32 }
+      st.vv[p & 255u64] = k
+    } else {
+      if (p < st.nCanon) { jMov(code, st, p, k) } else { jStrSp(code, st, k, jOpSlot(st, p)) }
+      st.vk[p & 255u64] = K_HOME
+    }
+  }
+  st.depth = p0 +% n
 }

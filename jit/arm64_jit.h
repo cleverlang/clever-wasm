@@ -23,7 +23,8 @@ extern "C" {
 
 #define CW_JIT_CTX_WORDS 64u
 #define CW_JIT_META_WORDS 4104u
-#define CW_JIT_WORK_WORDS 655360u
+#define CW_JIT_TYPE_BASE 655360u
+#define CW_JIT_WORK_WORDS (CW_JIT_TYPE_BASE + 512u + 2048u * 10u + 4096u)
 #define CW_JIT_DEFAULT_VM_WORDS 1048576u
 #define CW_JIT_DEFAULT_MEM_BYTES (4u * 1024u * 1024u)
 #define CW_JIT_DEFAULT_CODE_WORDS (1u << 22) /* 16 MiB of ARM64 code */
@@ -85,6 +86,7 @@ typedef struct CwJitImage {
     uint32_t *code;       /* MAP_JIT mapping (R-X except while compiling) */
     size_t code_bytes;
     uint32_t meta[CW_JIT_META_WORDS];
+    uint8_t fp_results[2048], f32_params[2048];
     uint32_t status;      /* WASM_OK or the compile error */
     uint64_t hash;
     size_t wasm_len;
@@ -94,6 +96,9 @@ typedef struct CwJitImage {
 
 typedef struct CwJit {
     uint64_t *block;      /* CwJitCtx followed by the interpreter vmBuf */
+    size_t block_bytes;
+    uint64_t init_begin, init_end; /* linear-memory snapshot range immediately after load */
+    int fresh;
     CwJitCtx *ctx;
     uint64_t *vm;
     uint64_t vm_words;
@@ -115,7 +120,7 @@ void cw_jit_set_host_fn(CwJit *j, CwHostFn fn, void *ud);
 void cw_jit_reset(CwJit *j);
 
 /* Call function `func`. Native when compiled and the arguments are in the JIT's canonical
- * form (i32 arguments zero-extended); otherwise the verified interpreter runs the call.
+ * form (i32 and f32 arguments zero-extended); otherwise the verified interpreter runs the call.
  * Fuel metering is an interpreter-only mode: fuel != 0 always uses the interpreter.
  * Returns WASM_OK or the exact interpreter trap / error code. */
 uint32_t cw_jit_call(CwJit *j, uint32_t func, const uint64_t *args, uint32_t nargs,
@@ -126,7 +131,7 @@ int cw_jit_native(const CwJit *j, uint32_t func);
  * handle unchanged and use it only with the same instance until reset,
  * reload, recompilation or free. Wide signatures use the interpreter. */
 typedef struct {
-    uint32_t func, nparams, nresults, i32_mask, native;
+    uint32_t func, nparams, nresults, i32_mask, native, fp_results;
     void *entry; /* NULL when there is no callable JIT entry */
 } CwJitFn;
 
