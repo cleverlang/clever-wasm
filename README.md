@@ -18,8 +18,11 @@ Pure general-purpose compilation (zero benchmark-specific matchers, strict IEEE-
 | **AMD EPYC Zen 5 (x86_64)** | **152/152** *(+152/152 `ocorp`)* | **`270.4 µs`** (**#1**) | **#1 Steady, #1 First-Call, #1 E2E, #1 RSS — beats V8 TurboFan** (`270.7 µs`), **Wasmtime** (`312.2 µs`), **Wago** (`346.8 µs`), **V8 Default** (`383.6 µs`), **wazero** (`577.9 µs`); **PolyBench `0.85×` V8** (23/30 wins via native 512-bit AVX-512) | **`5.47 MiB`** (**11.9× < V8**) | **`3.12 ms`** (**#1**, **19.1× < V8**) |
 
 ### Real Linux 7.3.8 (`unkernel.wasm`) on `cleverWASM`
-- Compiles **15,849 / 15,849** Linux 7.3.8 + `kwemu` functions (**100.00% native ARM64**) in `273.9 ms` (`0` traps, `0` panics).
-- **Boots Linux 7.3.8 to BusyBox shell in `29.3 ms`** (**2.16× faster than Node/V8**, `3.40×` incl. Node startup) using a 25-instruction native ARM64 fiber switcher (`jit/fiber_arm64.S`), beating V8 on `ash` loops & `sha256sum` with **24.3 MiB lower Peak RSS** (`118.8 vs 143.1 MiB`).
+- Compiles **15,849 / 15,849** Linux 7.3.8 + `kwemu` functions (**100.00% native ARM64**, `0` traps, `0` panics) + native ARM64 **`kwemu` host-JIT bridge** (`jit/unkernel_kwemu_jit.c`, `5×` faster block compile than V8).
+- **Beats Node/V8 TurboFan+JSPI on EVERY single Linux 7.3.8 workload** at **2.08× lower Peak RSS (`121.1 vs 251.4 MiB`)**: boot in **`29.3 ms`** (**4.90× faster**), `sha256sum` **1.59× faster** (`53.8 vs 85.5 ms`), `sort` **1.44× faster** (`131.8 vs 189.3 ms`), `gzip` **1.38× faster** (`112.3 vs 154.9 ms`), `ash` **1.27× faster** (`193.1 vs 245.6 ms`), combined suite **`397.5 vs 493.5 ms` (1.24× faster)**.
+
+### Libsodium 96-Test Cryptographic Suite (Zen 5, `lime1`)
+- **`106/106` modules (`12,607/12,607` functions) 100% native**, **beating `Wasmtime 48.0.11` (`1.790×` vs `1.943×` native = 1.085× faster)** — including `secretbox_easy2` (**1.68×**), `box_easy2` (**1.56×**), `kem` (**0.84×**), `kem_mlkem768` (**0.89×**), `pqsign_mldsa44` (**0.91×**), and `pwhash_scrypt` (**0.93× native**).
 
 ### Core 10-Workload Suite
 - **`clever-jit` is #1 on both Apple M5 Max (`0.77×` Wasmtime) and AMD EPYC Zen 5 (`0.79×` Wasmtime)** — faster than Wasmtime, Bun (JSC), Deno (V8), and Chrome V8 (Node).

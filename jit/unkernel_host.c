@@ -6,6 +6,7 @@
  */
 #define _DARWIN_C_SOURCE
 #include "arm64_jit.h"
+#include "unkernel_kwemu_jit.h"
 #include "cw_interp.h"
 
 #include <errno.h>
@@ -68,6 +69,9 @@ typedef struct {
 /* ---- Import dispatch table (parsed dynamically from Wasm Import section) ---- */
 typedef enum {
     IMP_UNKNOWN = 0,
+    IMP_KW_CAPS,
+    IMP_KW_COMPILE,
+    IMP_KW_FREE,
     IMP_SWITCH_TO,
     IMP_SNAPSHOT_POINT,
     IMP_DUMP_STACKTRACE,
@@ -86,14 +90,13 @@ typedef enum {
     IMP_FD_CLOSE,
     IMP_FD_FILESTAT_GET,
     IMP_RET_ZERO,
-    IMP_RET_VOID,
     IMP_RET_ENODEV_I32,
     IMP_RET_ENODEV_I64,
-    IMP_RET_NEG1_I32,
 } ImpKind;
 
 typedef struct UnkernelHost {
     CwJit *jit;
+    KwJit *kw;
     CwJitFn fn_start;
     CwJitFn fn_ret_from_fork;
 
@@ -348,7 +351,6 @@ static int stdin_is_ready(UnkernelHost *h, int timeout_ms) {
 /* ---- Host import dispatcher ---- */
 static uint32_t unkernel_host_call(void *ud, uint32_t func_idx, const uint64_t *args,
                                    uint32_t nargs, uint64_t *results, uint32_t nresults) {
-    (void)nargs;
     UnkernelHost *h = (UnkernelHost *)ud;
     CwJit *j = h->jit;
     uint8_t *mem = j->mem;
@@ -359,6 +361,18 @@ static uint32_t unkernel_host_call(void *ud, uint32_t func_idx, const uint64_t *
 
     ImpKind kind = (func_idx < h->num_imports) ? h->imports[func_idx] : IMP_UNKNOWN;
     switch (kind) {
+    case IMP_KW_CAPS:
+        if (nargs || nresults != 1) return 21;
+        results[0] = kw_host_jit_caps(h->kw);
+        return 0;
+    case IMP_KW_COMPILE:
+        if (nargs != 4 || nresults != 1) return 21;
+        results[0] = (uint32_t)kw_host_jit_compile(h->kw, args[0], args[1], args[2], args[3]);
+        return 0;
+    case IMP_KW_FREE:
+        if (nargs != 1 || nresults) return 21;
+        kw_host_jit_free(h->kw, args[0]);
+        return 0;
     case IMP_SWITCH_TO: {
         uint64_t prev = args[0];
         uint64_t next = args[1];
@@ -754,7 +768,6 @@ static uint32_t unkernel_host_call(void *ud, uint32_t func_idx, const uint64_t *
         return 0;
 
     case IMP_DUMP_STACKTRACE:
-    case IMP_RET_VOID:
         return 0;
 
     case IMP_RET_ZERO:
@@ -767,10 +780,6 @@ static uint32_t unkernel_host_call(void *ud, uint32_t func_idx, const uint64_t *
 
     case IMP_RET_ENODEV_I64:
         results[0] = (uint64_t)(int64_t)(-ENODEV_VAL);
-        return 0;
-
-    case IMP_RET_NEG1_I32:
-        results[0] = (uint64_t)(uint32_t)(-1);
         return 0;
 
     default:
@@ -813,9 +822,9 @@ static ImpKind classify_import(const char *mod, size_t mlen, const char *name, s
         if (EQ(name, nlen, "wasm_switch_to")) return IMP_SWITCH_TO;
         if (EQ(name, nlen, "wasm_snapshot_point")) return IMP_SNAPSHOT_POINT;
         if (EQ(name, nlen, "wasm_dump_stacktrace")) return IMP_DUMP_STACKTRACE;
-        if (EQ(name, nlen, "kw_host_jit_compile")) return IMP_RET_NEG1_I32;
-        if (EQ(name, nlen, "kw_host_jit_caps")) return IMP_RET_ZERO;
-        if (EQ(name, nlen, "kw_host_jit_free")) return IMP_RET_VOID;
+        if (EQ(name, nlen, "kw_host_jit_compile")) return IMP_KW_COMPILE;
+        if (EQ(name, nlen, "kw_host_jit_caps")) return IMP_KW_CAPS;
+        if (EQ(name, nlen, "kw_host_jit_free")) return IMP_KW_FREE;
         /* i64 -ENODEV drivers */
         if (EQ(name, nlen, "wasm_driver_fb_init") ||
             EQ(name, nlen, "wasm_driver_net_init") ||
@@ -938,7 +947,7 @@ int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr,
             "Usage: %s <unkernel.wasm> [--mem MiB] [--cmdline STR] [--initrd PATH] "
-            "[--cmd STR] [--prompt STR] [--timeout SEC]\n", argv[0]);
+            "[--cmd STR] [--prompt STR] [--timeout SEC] [--no-kwemu-jit]\n", argv[0]);
         return 2;
     }
 
@@ -948,6 +957,7 @@ int main(int argc, char **argv) {
     const char *override_initrd = NULL;
     char *script_cmd = NULL;
     const char *prompt_match = " # ";
+    int no_kwemu_jit = 0;
     double timeout_sec = 0.0;
 
     for (int i = 2; i < argc; i++) {
@@ -956,6 +966,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--initrd") == 0 && i + 1 < argc) override_initrd = argv[++i];
         else if (strcmp(argv[i], "--cmd") == 0 && i + 1 < argc) script_cmd = argv[++i];
         else if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) prompt_match = argv[++i];
+        else if (strcmp(argv[i], "--no-kwemu-jit") == 0) no_kwemu_jit = 1;
         else if (strcmp(argv[i], "--timeout") == 0 && i + 1 < argc) timeout_sec = strtod(argv[++i], NULL);
         else {
             fprintf(stderr, "Unknown option: %s\n", argv[i]);
@@ -1048,6 +1059,7 @@ int main(int argc, char **argv) {
         if (cw_jit_native(&jit, f)) def_native++;
     }
     uint32_t code_words = jit.image->meta[CW_META_WORDS];
+    host.kw = kw_jit_create(&jit, no_kwemu_jit);
 
     if (host.use_stdin) {
         int fl = fcntl(STDIN_FILENO, F_GETFL, 0);
@@ -1099,6 +1111,7 @@ int main(int argc, char **argv) {
         host.trap_msg[0] ? host.trap_msg : "");
     if (host.trap_msg[0]) fprintf(stderr, ")\n");
 
+    kw_jit_destroy(host.kw);
     cw_jit_free(&jit);
     free(ext_initrd);
     free(wasm);
