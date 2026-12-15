@@ -235,7 +235,7 @@ static void fp_types(const uint8_t *wasm, size_t len, uint32_t *types) {
 }
 
 int cw_jit_image_build(CwJitImage *img, const uint8_t *wasm, size_t len, const uint64_t *vm, uint64_t vm_words) {
-    size_t words = CW_JIT_DEFAULT_CODE_WORDS;
+    size_t words = (len >= (1u << 20)) ? (1u << 25) : CW_JIT_DEFAULT_CODE_WORDS;
     size_t bytes = words * 4u;
     void *map = mmap(NULL, bytes, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
     if (map == MAP_FAILED) {
@@ -255,7 +255,7 @@ int cw_jit_image_build(CwJitImage *img, const uint8_t *wasm, size_t len, const u
                                           CW_JIT_META_WORDS, work, CW_JIT_WORK_WORDS);
     pthread_jit_write_protect_np(1);
     if (!rc) {
-        for (uint32_t f = 0; f < img->meta[CW_META_NFUNCS]; ++f) {
+        for (uint32_t f = 0; f < img->meta[CW_META_NFUNCS] && f < CW_JIT_MAX_FUNCS; ++f) {
             unsigned canon = vm[OFF_FUNCS + 2 * f + 1] & 511u;
             uint32_t sig = work[CW_JIT_TYPE_BASE + canon];
             img->fp_results[f] = sig >> 8;
@@ -413,6 +413,24 @@ uint32_t cw_jit_load(CwJit *j, const uint8_t *wasm, size_t len) {
     if (!sparse) { j->init_begin = 0; j->init_end = active; }
     refresh_memlim(j->ctx);
     return rc;
+}
+
+int cw_jit_set_mem_pages(CwJit *j, uint32_t target_pages) {
+    if (!j || !j->vm || !j->ctx) return -1;
+    uint64_t cur_pages = j->vm[HDR_MEM_PAGES];
+    uint64_t max_pages = j->vm[6u]; /* HDR_MEM_MAX_PAGES */
+    if (target_pages < cur_pages || target_pages > max_pages) return -1;
+    uint64_t new_bytes = (uint64_t)target_pages * WASM_PAGE;
+    if (new_bytes > j->mem_len) return -1;
+    uint64_t old_bytes = j->ctx->reserved[0];
+    if (new_bytes > old_bytes) {
+        if (mprotect(j->mem + old_bytes, (size_t)(new_bytes - old_bytes), PROT_READ | PROT_WRITE))
+            return -1;
+        j->ctx->reserved[0] = new_bytes;
+    }
+    j->vm[HDR_MEM_PAGES] = target_pages;
+    refresh_memlim(j->ctx);
+    return 0;
 }
 
 uint32_t cw_jit_compile(CwJit *j, const uint8_t *wasm, size_t len) {

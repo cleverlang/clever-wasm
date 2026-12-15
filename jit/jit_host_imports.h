@@ -5,8 +5,8 @@
 #define HDR_NUM_IMPORTED_FUNCS 15u
 #define HDR_HOST_FUNC 16u
 #define HDR_HOST_BASE 17u
-#define OFF_FUNCS 2592u
-#define OFF_VSTACK 8224u
+#define OFF_FUNCS 16928u
+#define OFF_VSTACK 84000u
 #define VM_VSTACK_CAP 16384u
 
 void cw_jit_set_host_fn(CwJit *j, CwHostFn fn, void *ud) {
@@ -40,7 +40,7 @@ static uint32_t finish_imports(CwJitCtx *ctx, uint64_t *vm, uint32_t rc, uint64_
     while (rc == 24u && ctx->h_host_call && ctx->vm_words >= OFF_VSTACK + VM_VSTACK_CAP &&
            vm[HDR_HOST_FUNC] != 0) {
         uint64_t f = vm[HDR_HOST_FUNC] - 1u, base = vm[HDR_HOST_BASE];
-        if (f >= vm[HDR_NUM_IMPORTED_FUNCS] || f >= 2048u) return 24u;
+        if (f >= vm[HDR_NUM_IMPORTED_FUNCS] || f >= 32768u) return 24u;
         uint64_t sig = vm[OFF_FUNCS + 2u * f + 1u];
         uint32_t np = (sig >> 16) & 0xffffu, nr = sig >> 48;
         if (base > VM_VSTACK_CAP || np > VM_VSTACK_CAP - base || nr > VM_VSTACK_CAP - base) return 7u;
