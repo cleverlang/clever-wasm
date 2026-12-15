@@ -58,8 +58,9 @@ data ValState(
   val tableRefType: Array<U8, 64>,
   val numTables: U32,
 
-  // Memories (max 1 in Wasm 2.0)
+  // Memories (Wasm 3.0 multi-memory: up to VAL_MAX_MEMS; bit 0 = i64 address type)
   val numMems: U32,
+  val memIs64: Array<U8, 256>,
 
   // Exports (offsets into input module bytes for duplicate detection)
   val expNameOff: Array<U32, 512>,
@@ -101,7 +102,7 @@ fun initValState(): ValState = ValState(
   [0u16; 32768], [0u8; 32768], 0u32, 0u32,
   [0u8; 512], [0u8; 512], 0u32, 0u32,
   [0u8; 64], 0u32,
-  0u32,
+  0u32, [0u8; 256],
   [0u32; 512], [0u32; 512], 0u32,
   [0u8; 512], 0u32,
   false, 0u32, false, false,
@@ -616,10 +617,10 @@ fun validateImportSection(st: &mut ValState, buf: &Slice<U8>, pos: U64, end: U64
       p = p3
     } else if (kind == 0x02u8) {
       // memory import
-      val (_, _, _, p3, eLim) = readLimits(buf, p, end, true)
+      val (is64, _, _, _, p3, eLim) = readMemLimits(buf, p, end)
       if (eLim != WASM_OK) { return eLim }
-      if (st.numMems >= 1u32) { return ERR_TOO_MANY_MEMORIES }
-      st.numMems = st.numMems +% 1u32
+      val eAdd = vAddMem(st, is64)
+      if (eAdd != WASM_OK) { return eAdd }
       p = p3
     } else if (kind == 0x03u8) {
       // global import
@@ -698,13 +699,14 @@ fun validateTableSection(st: &mut ValState, buf: &Slice<U8>, pos: U64, end: U64)
 fun validateMemorySection(st: &mut ValState, buf: &Slice<U8>, pos: U64, end: U64): U32 {
   val (cnt, p0, ok) = decodeU32(buf, pos, end)
   if (!ok) { return ERR_BAD_LEB128 }
-  if (cnt > 1u32 || st.numMems +% cnt > 1u32) { return ERR_TOO_MANY_MEMORIES }
+  if (cnt > VAL_MAX_MEMS || st.numMems > VAL_MAX_MEMS -% cnt) { return ERR_TOO_MANY_MEMORIES }
   var p = p0
   var i = 0u32
   while (i < cnt) decreases (cnt - i) {
-    val (_, _, _, p1, eLim) = readLimits(buf, p, end, true)
+    val (is64, _, _, _, p1, eLim) = readMemLimits(buf, p, end)
     if (eLim != WASM_OK) { return eLim }
-    st.numMems = st.numMems +% 1u32
+    val eAdd = vAddMem(st, is64)
+    if (eAdd != WASM_OK) { return eAdd }
     p = p1
     i = i +% 1u32
   }
@@ -926,7 +928,7 @@ fun validateDataSection(st: &mut ValState, buf: &Slice<U8>, pos: U64, end: U64):
     if (flags == 0u32) {
       // active, mem 0
       if (st.numMems == 0u32) { return ERR_MEM_INDEX_OOB }
-      val (po, errO) = validateConstExpr(st, buf, p, end, VAL_I32)
+      val (po, errO) = validateConstExpr(st, buf, p, end, vMemAddrType(st, 0u32))
       if (errO != WASM_OK) { return errO }
       p = po
     } else if (flags == 1u32) {
@@ -936,7 +938,7 @@ fun validateDataSection(st: &mut ValState, buf: &Slice<U8>, pos: U64, end: U64):
       val (mIdx, pm, okM) = decodeU32(buf, p, end)
       if (!okM) { return ERR_BAD_LEB128 }
       if (mIdx >= st.numMems) { return ERR_MEM_INDEX_OOB }
-      val (po, errO) = validateConstExpr(st, buf, pm, end, VAL_I32)
+      val (po, errO) = validateConstExpr(st, buf, pm, end, vMemAddrType(st, mIdx))
       if (errO != WASM_OK) { return errO }
       p = po
     } else {
@@ -954,16 +956,46 @@ fun validateDataSection(st: &mut ValState, buf: &Slice<U8>, pos: U64, end: U64):
 
 // ---- Instruction & Function Body Validator ----
 
-// Validate memory immediate `(align: u32, offset: u32)` with strict `2^align <= widthBytes`.
+// Register one more memory (import or definition) with its address type.
 @noabort(strict)
-fun readMemArg(st: &ValState, buf: &Slice<U8>, pos: U64, end: U64, widthBytes: U32): (U64, U32) {
-  if (st.numMems == 0u32) { return (pos, ERR_MEM_INDEX_OOB) }
-  val (align, p1, ok1) = decodeU32(buf, pos, end)
-  if (!ok1) { return (pos, ERR_BAD_LEB128) }
-  val (_, p2, ok2) = decodeU32(buf, p1, end)
-  if (!ok2) { return (pos, ERR_BAD_LEB128) }
-  if (!checkAlign(align, widthBytes)) { return (pos, ERR_BAD_ALIGNMENT) }
-  (p2, WASM_OK)
+fun vAddMem(st: &mut ValState, is64: Bool): U32 {
+  if (st.numMems >= VAL_MAX_MEMS) { return ERR_TOO_MANY_MEMORIES }
+  val mi = st.numMems.toU64()
+  st.memIs64[mi & 255u64] = if (is64) { 1u8 } else { 0u8 }
+  st.numMems = st.numMems +% 1u32
+  WASM_OK
+}
+
+@noabort(strict)
+fun vMemIs64(st: &ValState, idx: U32): Bool =
+  idx < st.numMems && idx < VAL_MAX_MEMS && st.memIs64[idx.toU64() & 255u64] != 0u8
+
+// Address type of memory `idx`: i64 for a memory64 memory, else i32.
+@noabort(strict)
+fun vMemAddrType(st: &ValState, idx: U32): U8 =
+  if (vMemIs64(st, idx)) { VAL_I64 } else { VAL_I32 }
+
+// Validate a Wasm 3.0 memarg (optional memidx, u64 offset) with strict `2^align <= widthBytes`
+// and `offset < 2^32` for i32 memories. Returns (nextPos, err, address type of the memory).
+@noabort(strict)
+fun readMemArg(st: &ValState, buf: &Slice<U8>, pos: U64, end: U64, widthBytes: U32): (U64, U32, U8) {
+  if (st.numMems == 0u32) { return (pos, ERR_MEM_INDEX_OOB, VAL_I32) }
+  val (idx, align, off, p1, ok) = decodeMemArg(buf, pos, end)
+  if (!ok) { return (pos, ERR_BAD_LEB128, VAL_I32) }
+  if (idx >= st.numMems) { return (pos, ERR_MEM_INDEX_OOB, VAL_I32) }
+  if (!checkAlign(align, widthBytes)) { return (pos, ERR_BAD_ALIGNMENT, VAL_I32) }
+  val is64 = vMemIs64(st, idx)
+  if (!memargOffsetOk(off, is64)) { return (pos, ERR_BAD_LEB128, VAL_I32) }
+  (p1, WASM_OK, vMemAddrType(st, idx))
+}
+
+// Decode a `memidx` immediate (u32 LEB128) and check it. Returns (memidx, nextPos, err).
+@noabort(strict)
+fun readMemIdx(st: &ValState, buf: &Slice<U8>, pos: U64, end: U64): (U32, U64, U32) {
+  val (idx, p1, ok) = decodeU32(buf, pos, end)
+  if (!ok) { return (0u32, pos, ERR_BAD_LEB128) }
+  if (idx >= st.numMems) { return (0u32, pos, ERR_MEM_INDEX_OOB) }
+  (idx, p1, WASM_OK)
 }
 
 // Read blocktype (`0x40`, valtype, or non-negative `s33` type index).
@@ -1378,10 +1410,10 @@ fun validateFunctionBody(st: &mut ValState, buf: &Slice<U8>, bodyStart: U64, bod
         else if (op == 0x29u8 || (op >= 0x30u8 && op <= 0x35u8)) { VAL_I64 }
         else if (op == 0x2Au8) { VAL_F32 }
         else { VAL_F64 }
-      val (p1, errM) = readMemArg(st, buf, p, bodyEnd, width)
+      val (p1, errM, addrT) = readMemArg(st, buf, p, bodyEnd, width)
       if (errM != WASM_OK) { return errM }
       p = p1
-      val eOp = vUnOp(st, VAL_I32, resT)
+      val eOp = vUnOp(st, addrT, resT)
       if (eOp != WASM_OK) { return eOp }
     } else if (op >= 0x36u8 && op <= 0x3Eu8) {
       // Memory stores
@@ -1395,28 +1427,27 @@ fun validateFunctionBody(st: &mut ValState, buf: &Slice<U8>, bodyStart: U64, bod
         else if (op == 0x37u8 || op == 0x3Cu8 || op == 0x3Du8 || op == 0x3Eu8) { VAL_I64 }
         else if (op == 0x38u8) { VAL_F32 }
         else { VAL_F64 }
-      val (p1, errM) = readMemArg(st, buf, p, bodyEnd, width)
+      val (p1, errM, addrT) = readMemArg(st, buf, p, bodyEnd, width)
       if (errM != WASM_OK) { return errM }
       p = p1
       val (_, e1) = vPopValExpect(st, valT)
       if (e1 != WASM_OK) { return e1 }
-      val (_, e2) = vPopValExpect(st, VAL_I32)
+      val (_, e2) = vPopValExpect(st, addrT)
       if (e2 != WASM_OK) { return e2 }
     } else if (op == 0x3Fu8) {
-      // memory.size 0x00
-      if (st.numMems == 0u32) { return ERR_MEM_INDEX_OOB }
-      if (p >= bodyEnd || p >= buf.len) { return ERR_TRUNCATED }
-      if (buf[p] != 0x00u8) { return ERR_BAD_RESERVED_BYTE }
-      p = p +% 1u64
-      val eP = vPushVal(st, VAL_I32)
+      // memory.size memidx
+      val (mIdx, p1, eM) = readMemIdx(st, buf, p, bodyEnd)
+      if (eM != WASM_OK) { return eM }
+      p = p1
+      val eP = vPushVal(st, vMemAddrType(st, mIdx))
       if (eP != WASM_OK) { return eP }
     } else if (op == 0x40u8) {
-      // memory.grow 0x00
-      if (st.numMems == 0u32) { return ERR_MEM_INDEX_OOB }
-      if (p >= bodyEnd || p >= buf.len) { return ERR_TRUNCATED }
-      if (buf[p] != 0x00u8) { return ERR_BAD_RESERVED_BYTE }
-      p = p +% 1u64
-      val eOp = vUnOp(st, VAL_I32, VAL_I32)
+      // memory.grow memidx
+      val (mIdx, p1, eM) = readMemIdx(st, buf, p, bodyEnd)
+      if (eM != WASM_OK) { return eM }
+      p = p1
+      val at = vMemAddrType(st, mIdx)
+      val eOp = vUnOp(st, at, at)
       if (eOp != WASM_OK) { return eOp }
     } else if (op == 0x41u8) {
       // i32.const
@@ -1538,18 +1569,18 @@ fun validateFunctionBody(st: &mut ValState, buf: &Slice<U8>, bodyStart: U64, bod
       } else if (sub == 6u32 || sub == 7u32) {
         val e = vUnOp(st, VAL_F64, VAL_I64); if (e != WASM_OK) { return e }
       } else if (sub == 8u32) {
-        // memory.init dataidx 0x00
+        // memory.init dataidx memidx : [at i32 i32] -> []
         if (!st.hasDataCount) { return ERR_MISSING_DATACOUNT }
         if (st.numMems == 0u32) { return ERR_MEM_INDEX_OOB }
         val (dIdx, p2, okD) = decodeU32(buf, p, bodyEnd)
         if (!okD) { return ERR_BAD_LEB128 }
         if (dIdx >= st.dataCount) { return ERR_DATA_INDEX_OOB }
-        if (p2 >= bodyEnd || p2 >= buf.len) { return ERR_TRUNCATED }
-        if (buf[p2] != 0x00u8) { return ERR_BAD_RESERVED_BYTE }
-        p = p2 +% 1u64
+        val (mIdx, p3, eM) = readMemIdx(st, buf, p2, bodyEnd)
+        if (eM != WASM_OK) { return eM }
+        p = p3
         val (_, e1) = vPopValExpect(st, VAL_I32); if (e1 != WASM_OK) { return e1 }
         val (_, e2) = vPopValExpect(st, VAL_I32); if (e2 != WASM_OK) { return e2 }
-        val (_, e3) = vPopValExpect(st, VAL_I32); if (e3 != WASM_OK) { return e3 }
+        val (_, e3) = vPopValExpect(st, vMemAddrType(st, mIdx)); if (e3 != WASM_OK) { return e3 }
       } else if (sub == 9u32) {
         // data.drop dataidx
         if (!st.hasDataCount) { return ERR_MISSING_DATACOUNT }
@@ -1558,24 +1589,27 @@ fun validateFunctionBody(st: &mut ValState, buf: &Slice<U8>, bodyStart: U64, bod
         if (dIdx >= st.dataCount) { return ERR_DATA_INDEX_OOB }
         p = p2
       } else if (sub == 10u32) {
-        // memory.copy 0x00 0x00
-        if (st.numMems == 0u32) { return ERR_MEM_INDEX_OOB }
-        if (!checkRangeBounds(p, 2u64, bodyEnd)) { return ERR_TRUNCATED }
-        if (p >= buf.len || p +% 1u64 >= buf.len) { return ERR_TRUNCATED }
-        if (buf[p] != 0x00u8 || buf[p +% 1u64] != 0x00u8) { return ERR_BAD_RESERVED_BYTE }
-        p = p +% 2u64
-        val (_, e1) = vPopValExpect(st, VAL_I32); if (e1 != WASM_OK) { return e1 }
-        val (_, e2) = vPopValExpect(st, VAL_I32); if (e2 != WASM_OK) { return e2 }
-        val (_, e3) = vPopValExpect(st, VAL_I32); if (e3 != WASM_OK) { return e3 }
+        // memory.copy dst src : [at_d at_s min(at_d, at_s)] -> []
+        val (dIdx, p2, eD) = readMemIdx(st, buf, p, bodyEnd)
+        if (eD != WASM_OK) { return eD }
+        val (sIdx, p3, eS) = readMemIdx(st, buf, p2, bodyEnd)
+        if (eS != WASM_OK) { return eS }
+        p = p3
+        val d64 = vMemIs64(st, dIdx)
+        val s64 = vMemIs64(st, sIdx)
+        val nT = if (mxCopyLen64(d64, s64)) { VAL_I64 } else { VAL_I32 }
+        val (_, e1) = vPopValExpect(st, nT); if (e1 != WASM_OK) { return e1 }
+        val (_, e2) = vPopValExpect(st, vMemAddrType(st, sIdx)); if (e2 != WASM_OK) { return e2 }
+        val (_, e3) = vPopValExpect(st, vMemAddrType(st, dIdx)); if (e3 != WASM_OK) { return e3 }
       } else if (sub == 11u32) {
-        // memory.fill 0x00
-        if (st.numMems == 0u32) { return ERR_MEM_INDEX_OOB }
-        if (p >= bodyEnd || p >= buf.len) { return ERR_TRUNCATED }
-        if (buf[p] != 0x00u8) { return ERR_BAD_RESERVED_BYTE }
-        p = p +% 1u64
-        val (_, e1) = vPopValExpect(st, VAL_I32); if (e1 != WASM_OK) { return e1 }
+        // memory.fill memidx : [at i32 at] -> []
+        val (mIdx, p2, eM) = readMemIdx(st, buf, p, bodyEnd)
+        if (eM != WASM_OK) { return eM }
+        p = p2
+        val at = vMemAddrType(st, mIdx)
+        val (_, e1) = vPopValExpect(st, at); if (e1 != WASM_OK) { return e1 }
         val (_, e2) = vPopValExpect(st, VAL_I32); if (e2 != WASM_OK) { return e2 }
-        val (_, e3) = vPopValExpect(st, VAL_I32); if (e3 != WASM_OK) { return e3 }
+        val (_, e3) = vPopValExpect(st, at); if (e3 != WASM_OK) { return e3 }
       } else if (sub == 12u32) {
         // table.init elemidx tableidx
         val (eIdx, p2, okE) = decodeU32(buf, p, bodyEnd)

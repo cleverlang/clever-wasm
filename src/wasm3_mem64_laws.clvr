@@ -1,0 +1,143 @@
+package clever_wasm
+
+// Machine-checked laws (`proof by bv`) for Wasm 3.0 `multi-memory` + `memory64`.
+//
+// Every law is stated over the SHIPPED helpers of `src/wasm3_mem.clvr` -- the exact functions the
+// validator (`readMemArg`, `readMemLimits`), the loader (`vmMemScan`, `vmMemLayout`) and the
+// interpreter (`vmMemX`, `mxRangeOk`) call -- against an independent model: unbounded (U128)
+// arithmetic for addresses, raw bit positions for flag bytes.
+//
+//   1. memarg flag decoding exactness (bit 6 = memidx, bits 0..5 = align, >= 2^7 malformed)
+//   2. 64-bit effective address: exact over U128, carry always rejected, never wraps,
+//      and identical to the legacy 32-bit fast-path check on i32 memories
+//   3. multi-memory isolation: an in-bounds access to one slot never reaches the next slot;
+//      memory indices select disjoint descriptor words inside the fixed table
+//   4. memory.grow / limits / address-type exactness for i32 and i64 memories
+//
+// Each guarded law is written `!guard || claim`; `clever laws --vacuity` checks every guard can be
+// both true and false.
+
+// ==== 1. memarg flags ==========================================================================
+
+// For every well-formed flags value, the split into (explicit-memidx bit, alignment) is lossless.
+law w3_memarg_flags_split_exact(flags: U32):
+  !memargFlagsOk(flags) ||
+    memargAlign(flags) +% (if (memargHasIdx(flags)) { 64u32 } else { 0u32 }) == flags
+  proof by bv
+
+// Flags are malformed exactly when some bit at or above bit 7 is set.
+law w3_memarg_flags_malformed_exact(flags: U32):
+  memargFlagsOk(flags) == ((flags >> 7u32) == 0u32)
+  proof by bv
+
+// Wasm 1.0/2.0 memargs (flags < 2^6) decode exactly as before: memory 0, align = flags.
+law w3_memarg_legacy_compat(flags: U32, x: U32):
+  flags >= 64u32 ||
+    (!memargHasIdx(flags) && memargAlign(flags) == flags && memargIdx(flags, x) == 0u32)
+  proof by bv
+
+// The memory index is the explicit immediate iff bit 6 is set, else memory 0.
+law w3_memarg_idx_select(flags: U32, x: U32):
+  memargIdx(flags, x) == (if (((flags >> 6u32) & 1u32) == 1u32) { x } else { 0u32 })
+  proof by bv
+
+// An i32 memory accepts exactly the offsets below 2^32; an i64 memory accepts every u64.
+law w3_memarg_offset_range_exact(off: U64):
+  memargOffsetOk(off, false) == (off.toU128() < 0x1_0000_0000u128) && memargOffsetOk(off, true)
+  proof by bv
+
+// ==== 2. 64-bit effective address ===============================================================
+
+// The interpreter's U64 check is exactly `addr + offset + width <= curBytes` over unbounded integers.
+law w3_mx_ea_exact_u128(addr: U64, off: U64, width: U64, curBytes: U64):
+  mxEaOk(addr, off, width, curBytes) ==
+    (addr.toU128() + off.toU128() + width.toU128() <= curBytes.toU128())
+  proof by bv
+
+// An effective address that carries out of 64 bits is ALWAYS rejected, whatever the memory size.
+law w3_mx_ea_carry_rejected(addr: U64, off: U64, width: U64, curBytes: U64):
+  addr.toU128() + off.toU128() <= 0xFFFF_FFFF_FFFF_FFFFu128 || !mxEaOk(addr, off, width, curBytes)
+  proof by bv
+
+// Whenever the check passes, the computed U64 effective address is the true (unwrapped) sum and
+// the whole access [ea, ea + width) lies in [0, curBytes).
+law w3_mx_ea_no_wrap(addr: U64, off: U64, width: U64, curBytes: U64):
+  !mxEaOk(addr, off, width, curBytes) ||
+    (mxEa(addr, off).toU128() == addr.toU128() + off.toU128() &&
+     mxEa(addr, off).toU128() + width.toU128() <= curBytes.toU128())
+  proof by bv
+
+// On i32 memories (32-bit address and offset) the memory64 check is the legacy fast-path check.
+law w3_mx_ea_i32_legacy_equiv(base: U32, off: U32, width: U64, curBytes: U64):
+  mxEaOk(mxAddr(base.toU64(), false), off.toU64(), width, curBytes) == checkMemBounds(base, off, width, curBytes)
+  proof by bv
+
+// i32 address operands are zero-extended (upper stack bits ignored); i64 operands pass unchanged.
+law w3_mx_addr_type_exact(v: U64):
+  mxAddr(v, false) == (v & 0xFFFF_FFFFu64) && mxAddr(v, false).toU128() < 0x1_0000_0000u128 &&
+    mxAddr(v, true) == v
+  proof by bv
+
+// ==== 3. Multi-memory isolation ===================================================================
+
+// Memory slots are laid out back to back: slot k = [base, base + cap) with base + cap <= next base.
+// Any access [ea, ea + width) inside the slot capacity (which `w3_mx_ea_no_wrap` guarantees for
+// every admitted access, since `mxCurBytes` never exceeds the slot capacity) lands at or above its
+// own base and entirely below the next memory's base: memories can never alias.
+law w3_mx_slot_isolation(base: U64, cap: U64, nextBase: U64, ea: U64, width: U64):
+  !(base.toU128() + cap.toU128() <= nextBase.toU128() && ea.toU128() + width.toU128() <= cap.toU128()) ||
+    (mxPhys(base, ea).toU128() == base.toU128() + ea.toU128() &&
+     mxPhys(base, ea) >= base &&
+     mxPhys(base, ea).toU128() + width.toU128() <= nextBase.toU128())
+  proof by bv
+
+// A memory index passes the runtime check exactly when it is declared and fits the fixed table.
+law w3_mx_idx_bound_exact(idx: U32, numMems: U32):
+  mxIdxOk(idx, numMems) == (idx < numMems && idx < 16u32)
+  proof by bv
+
+// Descriptor words of an admitted memory index stay inside the 128-word table at `meta`.
+law w3_mx_meta_in_table(meta: U64, idx: U32, numMems: U32, field: U64):
+  !(mxIdxOk(idx, numMems) && field < MX_WORDS && meta < 0x8000_0000_0000_0000u64) ||
+    (mxMetaWord(meta, idx, field) >= meta &&
+     mxMetaWord(meta, idx, field) < meta +% 128u64 &&
+     mxMetaWord(meta, idx, field) == meta +% idx.toU64() *% 8u64 +% field)
+  proof by bv
+
+// Distinct admitted memories never share a descriptor word (state of memory i is isolated from j).
+law w3_mx_meta_disjoint(meta: U64, i: U32, j: U32, numMems: U32, fi: U64, fj: U64):
+  !(mxIdxOk(i, numMems) && mxIdxOk(j, numMems) && i != j && fi < MX_WORDS && fj < MX_WORDS) ||
+    mxMetaWord(meta, i, fi) != mxMetaWord(meta, j, fj)
+  proof by bv
+
+// ==== 4. memory.grow, limits, address types =======================================================
+
+// Growth is admitted exactly when the new size fits both the maximum and the slot (no overflow).
+law w3_mx_grow_exact(pages: U64, delta: U64, maxPages: U64, capPages: U64):
+  mxGrowOk(pages, delta, maxPages, capPages) ==
+    (pages.toU128() + delta.toU128() <= maxPages.toU128() &&
+     pages.toU128() + delta.toU128() <= capPages.toU128())
+  proof by bv
+
+// memory.grow failure is -1 in the memory's address type (i32: 0xFFFF_FFFF, i64: all ones).
+law w3_mx_grow_fail_value(is64: Bool):
+  mxGrowFail(is64) == (if (is64) { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0xFFFF_FFFFu64 }) &&
+    (mxGrowFail(is64) & 0xFFFF_FFFFu64) == 0xFFFF_FFFFu64
+  proof by bv
+
+// Limits flag byte: exactly bits 0 (max present) and 2 (i64 address type) may be set.
+law w3_mem_limits_flag_exact(flags: U8):
+  memLimitsFlagOk(flags) == ((flags & 0xFAu8) == 0u8) &&
+    memLimitsFlagIs64(flags) == (((flags >> 2u8) & 1u8) == 1u8) &&
+    memLimitsFlagHasMax(flags) == ((flags & 1u8) == 1u8)
+  proof by bv
+
+// On i32 memories the Wasm 3.0 limits check is exactly the Wasm 2.0 check.
+law w3_mem_limits_i32_legacy_equiv(hasMax: Bool, minP: U32, maxP: U32):
+  memLimitsOk(false, hasMax, minP.toU64(), maxP.toU64()) == checkMemLimits(hasMax, minP, maxP)
+  proof by bv
+
+// memory64 page limit is 2^48 = 2^(64 - 16): the largest admitted size is exactly 2^64 bytes.
+law w3_mem64_limit_exact(minP: U64):
+  memLimitsOk(true, false, minP, 0u64) == (minP.toU128() * 65536u128 <= 0x1_0000_0000_0000_0000u128)
+  proof by bv

@@ -1,0 +1,171 @@
+package clever_wasm
+
+// WebAssembly 3.0 `multi-memory` + `memory64`: pure word-level helpers and binary decoders.
+// Zero `unsafe`, zero heap allocation, 100% `@noabort(strict)`.
+//
+// Every predicate below is the one the validator (`src/validator.clvr`), the loader
+// (`src/vm_compile.clvr`) and the interpreter (`src/vm_mem.clvr`) actually call, and each is
+// machine-checked against an exact U128 / bit-level model in `src/wasm3_mem64_laws.clvr`.
+//
+// Binary format (Wasm 3.0, §5.3 / §5.2):
+//   memarg ::= n:u32 m:u64              => (memidx 0, align n, offset m)          if n < 2^6
+//            | n:u32 x:memidx m:u64     => (memidx x, align n - 2^6, offset m)  if 2^6 <= n < 2^7
+//   limits ::= 0x00 n:u64 | 0x01 n:u64 m:u64          (i32 address type)
+//            | 0x04 n:u64 | 0x05 n:u64 m:u64          (i64 address type, `memory64`)
+// Validation: offset < 2^32 for i32 memories; page limits <= 2^16 (i32) / 2^48 (i64).
+
+// Runtime capacity: memories per instance kept in the fixed `vmBuf` memory table.
+const VM_MAX_MEMS: U32        = 16u32
+// Validator capacity: memories per module (imports + definitions).
+const VAL_MAX_MEMS: U32       = 256u32
+const WASM_MAX_MEM64_PAGES: U64 = 0x1_0000_0000_0000u64   // 2^48 = 2^(64 - 16)
+
+// ---- memarg flags (bit 6 = explicit memidx follows, bits 0..5 = log2 alignment) ----
+
+@noabort(strict)
+fun memargFlagsOk(flags: U32): Bool = flags < 0x80u32
+
+@noabort(strict)
+fun memargHasIdx(flags: U32): Bool = (flags & 0x40u32) != 0u32
+
+@noabort(strict)
+fun memargAlign(flags: U32): U32 = flags & 0x3Fu32
+
+// The memory index of a memarg: the explicit one when bit 6 is set, else memory 0.
+@noabort(strict)
+fun memargIdx(flags: U32, explicitIdx: U32): U32 =
+  if (memargHasIdx(flags)) { explicitIdx } else { 0u32 }
+
+// memarg offset range: < 2^32 for an i32 memory, any u64 for an i64 memory.
+@noabort(strict)
+fun memargOffsetOk(offset: U64, is64: Bool): Bool =
+  is64 || offset <= 0xFFFF_FFFFu64
+
+// ---- Memory types ----
+
+@noabort(strict)
+fun memPageLimit(is64: Bool): U64 =
+  if (is64) { WASM_MAX_MEM64_PAGES } else { WASM_MAX_MEM_PAGES.toU64() }
+
+// Limits_ok at k = 2^(size(at) - 16): min <= k, and min <= max <= k when a max is present.
+@noabort(strict)
+fun memLimitsOk(is64: Bool, hasMax: Bool, minP: U64, maxP: U64): Bool {
+  val k = memPageLimit(is64)
+  minP <= k && (!hasMax || (maxP <= k && minP <= maxP))
+}
+
+// Limits flag byte: bit 0 = max present, bit 2 = i64 address type; everything else malformed
+// (0x02/0x03 shared memories need `threads`, not supported).
+@noabort(strict)
+fun memLimitsFlagOk(flags: U8): Bool =
+  flags == 0x00u8 || flags == 0x01u8 || flags == 0x04u8 || flags == 0x05u8
+
+@noabort(strict)
+fun memLimitsFlagIs64(flags: U8): Bool = (flags & 0x04u8) != 0u8
+
+@noabort(strict)
+fun memLimitsFlagHasMax(flags: U8): Bool = (flags & 0x01u8) != 0u8
+
+// ---- Address types ----
+
+// The address operand as the memory's address type sees it (i32 operands are zero-extended).
+@noabort(strict)
+fun mxAddr(v: U64, is64: Bool): U64 =
+  if (is64) { v } else { v & 0xFFFF_FFFFu64 }
+
+// `memory.copy` length type is min(at_1, at_2): i64 only when both memories are i64.
+@noabort(strict)
+fun mxCopyLen64(dst64: Bool, src64: Bool): Bool = dst64 && src64
+
+// `memory.grow` failure result: -1 in the memory's address type.
+@noabort(strict)
+fun mxGrowFail(is64: Bool): U64 =
+  if (is64) { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0xFFFF_FFFFu64 }
+
+// ---- Overflow-safe 64-bit effective address (memory64) ----
+
+// `addr + offset` does not carry out of 64 bits.
+@noabort(strict)
+fun mxNoCarry(addr: U64, offset: U64): Bool =
+  addr <= 0xFFFF_FFFF_FFFF_FFFFu64 -% offset
+
+@noabort(strict)
+fun mxEa(addr: U64, offset: U64): U64 = addr +% offset
+
+// Exact access check `addr + offset + width <= curBytes` over unbounded integers, computed
+// in U64 with an explicit carry check: a wrapped effective address is always rejected.
+@noabort(strict)
+fun mxEaOk(addr: U64, offset: U64, width: U64, curBytes: U64): Bool =
+  mxNoCarry(addr, offset) && width <= curBytes && mxEa(addr, offset) <= curBytes -% width
+
+// Physical byte offset of an in-bounds effective address inside memory slot `base`.
+@noabort(strict)
+fun mxPhys(base: U64, ea: U64): U64 = base +% ea
+
+// ---- memory.grow ----
+
+// Growing `pages` by `delta` stays within both the declared maximum and the slot capacity.
+@noabort(strict)
+fun mxGrowOk(pages: U64, delta: U64, maxPages: U64, capPages: U64): Bool =
+  delta <= maxPages && pages <= maxPages -% delta && delta <= capPages && pages <= capPages -% delta
+
+// ---- Memory index & per-memory metadata table ----
+
+const MX_WORDS: U64       = 8u64     // words per memory descriptor
+const MX_BASE: U64        = 0u64     // byte offset of the memory inside the caller's `mem`
+const MX_PAGES: U64       = 1u64     // current pages (memory 0 lives in HDR_MEM_PAGES)
+const MX_MAX: U64         = 2u64     // effective maximum pages
+const MX_CAP: U64         = 3u64     // slot capacity in pages
+const MX_FLAGS: U64       = 4u64     // bit 0: i64 address type, bit 1: declared max
+const MX_MIN: U64         = 5u64     // declared minimum pages
+
+@noabort(strict)
+fun mxIdxOk(idx: U32, numMems: U32): Bool = idx < numMems && idx < VM_MAX_MEMS
+
+// Word index of field `field` (< MX_WORDS) of memory `idx` in the table at `meta`.
+@noabort(strict)
+fun mxMetaWord(meta: U64, idx: U32, field: U64): U64 =
+  meta +% (idx.toU64() & 15u64) *% MX_WORDS +% (field & 7u64)
+
+// ---- Binary decoders (shared by validator, loader and AOT) ----
+
+// Decode a Wasm 3.0 memarg. Returns (memidx, align, offset, nextPos, ok); `ok` is false for
+// malformed LEB128 or flags >= 2^7. Index / alignment / offset-range checks are the caller's.
+@noabort(strict)
+fun decodeMemArg(buf: &Slice<U8>, pos: U64, end: U64): (U32, U32, U64, U64, Bool) {
+  val (flags, p1, ok1) = decodeU32(buf, pos, end)
+  if (!ok1 || !memargFlagsOk(flags)) { return (0u32, 0u32, 0u64, pos, false) }
+  var idx = 0u32
+  var p2 = p1
+  if (memargHasIdx(flags)) {
+    val (x, px, okX) = decodeU32(buf, p1, end)
+    if (!okX) { return (0u32, 0u32, 0u64, pos, false) }
+    idx = x
+    p2 = px
+  }
+  val (off, p3, ok3) = decodeU64(buf, p2, end)
+  if (!ok3) { return (0u32, 0u32, 0u64, pos, false) }
+  (memargIdx(flags, idx), memargAlign(flags), off, p3, true)
+}
+
+// Decode memory limits. Returns (is64, hasMax, min, max, nextPos, err).
+@noabort(strict)
+fun readMemLimits(buf: &Slice<U8>, pos: U64, end: U64): (Bool, Bool, U64, U64, U64, U32) {
+  if (pos >= end || pos >= buf.len) { return (false, false, 0u64, 0u64, pos, ERR_TRUNCATED) }
+  val flags = buf[pos]
+  if (!memLimitsFlagOk(flags)) { return (false, false, 0u64, 0u64, pos, ERR_BAD_LIMITS) }
+  val is64 = memLimitsFlagIs64(flags)
+  val hasMax = memLimitsFlagHasMax(flags)
+  val (minV, p1, ok1) = decodeU64(buf, pos +% 1u64, end)
+  if (!ok1) { return (false, false, 0u64, 0u64, pos, ERR_BAD_LEB128) }
+  var maxV = 0u64
+  var p2 = p1
+  if (hasMax) {
+    val (mv, pm, ok2) = decodeU64(buf, p1, end)
+    if (!ok2) { return (false, false, 0u64, 0u64, pos, ERR_BAD_LEB128) }
+    maxV = mv
+    p2 = pm
+  }
+  if (!memLimitsOk(is64, hasMax, minV, maxV)) { return (false, false, 0u64, 0u64, pos, ERR_BAD_LIMITS) }
+  (is64, hasMax, minV, maxV, p2, WASM_OK)
+}
