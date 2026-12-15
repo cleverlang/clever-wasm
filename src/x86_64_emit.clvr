@@ -454,7 +454,24 @@ private fun xEmitBranchOrSelectFromFlags(code: &mut Slice<U8>, work: &mut Slice<
       xTrapJcc(code, work, st, cc, 1u64)
       return skipBase +% 2u64
     }
-    xEmitJccPatch(code, work, st, xjitInvertCond(cc), JP_LABEL, xTargetIdx(st, dest))
+    var target = xTargetIdx(st, dest)
+    if (target +% 2u64 < st.codeLen && (xInsnW0(vmBuf, dest) & 255u64) == 0x41u64 &&
+        (jwRead(work, JW_INFO +% target +% 1u64) & JI_HMASK) == st.nLocals +% pa +% 1u64) {
+      val zero = (xInsnW1(vmBuf, dest) & 0xFFFF_FFFFu64) == 0u64
+      val w = xInsnW0(vmBuf, dest +% 1u64)
+      if ((zero && (w & 255u64) == 0xF1u64) || (!zero && (w & 0xFF_FFFFu64) == 0x0Du64)) {
+        val outer = xTargetIdx(st, xInsnW1(vmBuf, dest +% 1u64))
+        if (outer < st.codeLen) {
+          val inf = jwRead(work, JW_INFO +% outer)
+          if ((inf & (JI_HMASK | JI_JOIN)) == (st.nLocals +% pa | JI_JOIN)) {
+            target = outer
+            // Keep the new edge visible to subsequent trap folding.
+            jwWrite(work, JW_INFO +% outer, inf | JI_MULTI_PRED)
+          }
+        }
+      }
+    }
+    xEmitJccPatch(code, work, st, xjitInvertCond(cc), JP_LABEL, target)
   } else {
     val w = xInsnW0(vmBuf, pc)
     xEmitBrIfCc(code, work, st, cc, (w >> 8u64) & 0xFFFFu64, (w >> 24u64) & 0xFFFFu64, dest)
@@ -1791,7 +1808,11 @@ private fun xEmitLoad(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice
       }
       // 2b. `lhs, addr; load; cmp [+ eqz] + br_if/if` -> single `cmp ra, [r14 + idx + disp]; jcc`!
       val isCmp = if (!is64) { next >= 0x46u64 && next <= 0x4Fu64 } else { next >= 0x51u64 && next <= 0x5Au64 }
-      if (isCmp) {
+      // Let the two-branch guard consume a loaded inclusive upper bound.
+      val signedGuard = next == 0x4Cu64 && st.inInline == 0u64 && st.fuseLimit == 0u64 &&
+        st.vk[(p -% 1u64) & 255u64] == K_LOCAL &&
+        xSignedGuardShape(work, vmBuf, st, i +% 1u64, st.vv[(p -% 1u64) & 255u64])
+      if (isCmp && !signedGuard) {
         var cmpEnd = i +% 1u64
         var cc = xjitCondFor(next)
         var brOp = xPeekNext(work, vmBuf, st, cmpEnd)
@@ -2550,6 +2571,7 @@ private fun xRunInline(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slic
   val cStart = st.codeStart; val cLen = st.codeLen; val cLocals = st.nLocals
   val p0 = fr.base; val cr = fr.results; val hasCfg = fr.cfg
   var live = true
+  var limit = 0u64
   var j = fr.next
   for (step in 0u64 until 96u64) {
     if (j >= cLen || st.fnFailed != 0u64) { break }
@@ -2639,7 +2661,23 @@ private fun xRunInline(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slic
       xPushV(st, K_CONST, fr.constVal[w1])
       j = j +% 1u64
     } else {
-      if (hasCfg) { st.fuseLimit = j +% 1u64 }
+      if (hasCfg && j >= limit) {
+        // Branches here use fr.labels, never the caller's JW_LABEL table.
+        limit = cLen -% 1u64
+        for (delta in 1u64 until 96u64) {
+          val k = j +% delta
+          if (k >= cLen) { break }
+          if (k < 96u64) {
+            val n = xInsnW0(vmBuf, cStart +% k) & 255u64
+            if (fr.joins[k] != 0u16 || n == 0u64 || (n >= 0x0Cu64 && n <= 0x11u64) ||
+                n == 0x40u64 || n == 0xF0u64 || n == 0xF1u64 || n == 0xF4u64) {
+              limit = k
+              break
+            }
+          }
+        }
+      }
+      if (hasCfg) { st.fuseLimit = limit }
       val used = xEmitInlineOp(code, work, vmBuf, st, j, op, w1)
       j = j +% used +% 1u64
     }
@@ -3060,6 +3098,74 @@ fun xEmitInsn(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, s
   xEmitInsnCore(code, work, vmBuf, st, i, tailTop, 0u64)
 }
 
+// The inner false edge lands on JMP, the outer false edge on unreachable.
+// Neither target can be shared when both blocks disappear.
+fun xSignedGuardShape(work: &Slice<U32>, vm: &Slice<U64>, st: &JitState, i: U64, x: U64): Bool {
+  if (i +% 9u64 >= st.codeLen) { return false }
+  val pc = st.codeStart +% i
+  if (xPeekNext(work, vm, st, i) != 0xF1u64 || xInsnW1(vm, pc +% 1u64) != pc +% 8u64 ||
+      xPeekNext(work, vm, st, i +% 1u64) != 0x20u64 || xInsnW1(vm, pc +% 2u64) != x ||
+      xPeekNext(work, vm, st, i +% 2u64) != 0x41u64 || xInsnW1(vm, pc +% 3u64) != 0u64 ||
+      xPeekNext(work, vm, st, i +% 3u64) != 0x48u64 ||
+      xPeekNext(work, vm, st, i +% 4u64) != 0xF1u64 || xInsnW1(vm, pc +% 5u64) != pc +% 7u64 ||
+      xPeekNext(work, vm, st, i +% 5u64) != 0u64 ||
+      (xInsnW0(vm, pc +% 7u64) & 255u64) != 0xF0u64 || xInsnW1(vm, pc +% 7u64) != pc +% 9u64 ||
+      (xInsnW0(vm, pc +% 8u64) & 255u64) != 0u64) { return false }
+  val mask = JI_JOIN | JI_MULTI_PRED
+  (jwRead(work, JW_INFO +% i +% 7u64) & mask) == JI_JOIN &&
+    (jwRead(work, JW_INFO +% i +% 8u64) & mask) == JI_JOIN
+}
+
+private fun xFoldSignedGuard(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64>,
+                            st: &mut JitState, i: U64, lhs: U64, rhs: U64): U64 {
+  val x = st.vv[lhs & 255u64]
+  val kHi = st.vk[rhs & 255u64]
+  if ((kHi != K_LOCAL && kHi != K_HOME && kHi != K_CONST) || !xSignedGuardShape(work, vm, st, i, x)) { return 0u64 }
+  val at = JW_INFO +% i +% 9u64
+  val inf = jwRead(work, at)
+  if ((inf & (JI_JOIN | JI_MULTI_PRED)) == JI_JOIN) { jwWrite(work, at, inf ^ JI_JOIN) }
+  st.depth = st.depth -% 2u64
+  val hi = st.vv[rhs & 255u64] & 0xFFFF_FFFFu64
+  if (kHi == K_CONST && hi >= 0x8000_0000u64) {
+    xTrapJmp(code, work, st, 1u64)
+    return 8u64
+  }
+  var slot = st.immValue & 3u64
+  var nonnegative = false
+  for (k in 0u64 until 4u64) {
+    val age = st.baseAge[k]
+    if (age == 0u64) { slot = k }
+    if (kHi == K_LOCAL) {
+      if (age == 2u64 || age == 4u64) {
+        if (st.baseHi[k] == hi && st.baseLocal[k] == x) { return 8u64 }
+        if (st.baseHi[k] == hi || st.baseLocal[k] == hi) { nonnegative = true }
+      }
+      if (age == 1u64 && st.baseLocal[k] == hi && st.baseHi[k] <= 0x8000_0000u64) { nonnegative = true }
+    }
+    if (kHi == K_CONST && age == 1u64 && st.baseLocal[k] == x && st.baseHi[k] <= hi +% 1u64) { return 8u64 }
+  }
+  if (kHi == K_CONST) {
+    val cc = xEmitCmp(code, st, lhs, rhs, false, XC_A)
+    xTrapJcc(code, work, st, cc, 1u64)
+  } else {
+    val r = xSrc(code, st, rhs, XR_S1)
+    if (!nonnegative) {
+      xTestRR(code, st, false, r, r)
+      xTrapJcc(code, work, st, 8u64, 1u64)
+    }
+    val rx = xSrc(code, st, lhs, XR_S0)
+    xAluRR(code, st, false, 0x39u64, rx, r)
+    xTrapJcc(code, work, st, XC_A, 1u64)
+  }
+  if (kHi != K_HOME) {
+    st.baseLocal[slot & 3u64] = x
+    st.baseHi[slot & 3u64] = if (kHi == K_CONST) { hi +% 1u64 } else { hi }
+    st.baseAge[slot & 3u64] = if (kHi == K_CONST) { 1u64 } else { 4u64 }
+    st.immValue = (slot +% 1u64) & 3u64
+  }
+  8u64
+}
+
 // Match at the first comparison while both operands are still deferred.
 // Only consume a branch whose taken path is exactly unreachable.
 private fun xTryRangeGuard(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64>,
@@ -3068,11 +3174,12 @@ private fun xTryRangeGuard(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Sli
   val p = st.depth -% 2u64
   val a = p & 255u64
   val b = (p +% 1u64) & 255u64
-  val rev = op == 0x4Au64
+  val rev = op == 0x4Au64 || op == 0x4Eu64
   val lhs = if (rev) { b } else { a }
   val rhs = if (rev) { a } else { b }
   if (st.vk[lhs] != K_LOCAL) { return 0u64 }
   val x = st.vv[lhs]
+  if (op == 0x4Cu64 || op == 0x4Eu64) { return xFoldSignedGuard(code, work, vm, st, i, lhs, rhs) }
   var bound = st.vv[rhs]
   var kind = 1u64
   var end = i
@@ -3106,7 +3213,7 @@ private fun xTryRangeGuard(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Sli
   var slot = st.immValue & 3u64
   for (k in 0u64 until 4u64) {
     if (st.baseAge[k] == 0u64) { slot = k }
-    if (st.baseAge[k] == 2u64 && (st.baseHi[k] == bound || st.baseLocal[k] == bound)) { nonnegative = true }
+    if ((st.baseAge[k] == 2u64 || st.baseAge[k] == 4u64) && (st.baseHi[k] == bound || st.baseLocal[k] == bound)) { nonnegative = true }
     if (st.baseAge[k] == 1u64 && st.baseLocal[k] == bound && st.baseHi[k] <= 0x8000_0000u64) { nonnegative = true }
     if (st.baseLocal[k] == x && st.baseAge[k] == kind) {
       if (st.baseHi[k] == bound || (kind == 1u64 && st.baseHi[k] < bound)) { return skip }
@@ -3156,7 +3263,7 @@ private fun xEmitInsnCore(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &S
     if ((op & 1u64) == 0u64) { return xEmitUnary(code, work, vmBuf, st, i, 0xA7u64) }
     return 0u64
   }
-  if (op == 0x48u64 || op == 0x4Au64 || op == 0x4Fu64) {
+  if (op == 0x48u64 || op == 0x4Au64 || op == 0x4Cu64 || op == 0x4Eu64 || op == 0x4Fu64) {
     val used = xTryRangeGuard(code, work, vmBuf, st, i, op)
     if (used != 0u64) { return used }
   }
@@ -3403,7 +3510,8 @@ private fun xAssignLocals(work: &Slice<U32>, vm: &Slice<U64>, st: &mut JitState,
   }
   // 2. Build GPR pools: caller-saved (r9 + opRegs freed above per-local operand peak) and callee-saved (rbx, rbp, r12, r13).
   val effDepth = if (st.inlineDepth > st.maxDepth) { st.inlineDepth } else { st.maxDepth }
-  val _ = maxCallArgs
+  val io = if (st.nParams > st.nResults) { st.nParams } else { st.nResults }
+  val abi = if (io > maxCallArgs) { io } else { maxCallArgs }
   st.nCanon = XJIT_NCANON
   var first: Array<U64, 6> = [JNOLOCAL; 6]
   var last: Array<U64, 6> = [0u64; 6]
@@ -3422,6 +3530,7 @@ private fun xAssignLocals(work: &Slice<U32>, vm: &Slice<U64>, st: &mut JitState,
   nCaller = 1u64
   for (opIdx in 0u64 until XJIT_NCANON) {
     val p = XJIT_NCANON -% 1u64 -% opIdx // r8, rcx, rdx, rsi, rdi, rax (safe via xAbiOverlap staging!)
+    if (st.leaf == 0u64 && st.callW > 16u64 && p < abi) { break }
     callerPool[nCaller & 7u64] = xjitOpReg(p).truncU8()
     nCaller = nCaller +% 1u64
   }
@@ -3740,6 +3849,36 @@ private fun xEmitEpilogue(code: &mut Slice<U8>, st: &mut JitState, hasTail: Bool
   xRet(code, st)
 }
 
+fun xBindBlock(code: &mut Slice<U8>, work: &mut Slice<U32>, st: &mut JitState, i: U64, inf: U64) {
+  val h = inf & JI_HMASK
+  if ((inf & JI_JOIN) != 0u64) {
+    if (st.live != 0u64) { xCanon(code, st, st.depth) }
+    st.depth = h -% st.nLocals
+    for (p in 0u64 until JIT_MAX_DEPTH) {
+      if (p >= st.depth) { break }
+      st.vk[p & 255u64] = K_HOME
+    }
+    jwWrite(work, JW_LABEL +% i, st.pos)
+    st.live = 1u64
+    xClearAll(st)
+  }
+  if (st.live == 0u64 || st.depth +% st.nLocals != h || st.depth > JIT_MAX_DEPTH) {
+    st.fnFailed = 1u64
+  }
+}
+
+fun xEmitBodyOp(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState,
+                i: U64, tailTop: U64, leafClobber: &Array<U64, 2048>): U64 {
+  val pc = st.codeStart +% i
+  val op = xInsnW0(vmBuf, pc) & 255u64
+  val clob = if (op == 0x10u64 || op == 0x11u64) {
+    val v = xInsnW1(vmBuf, pc)
+    val cf = if (op == 0x10u64) { v } else { xUniqueTarget(work, v & 65535u64) & 65535u64 }
+    if (cf < 2048u64) { leafClobber[cf & 2047u64] } else { 0u64 }
+  } else { 0u64 }
+  xEmitInsnCore(code, work, vmBuf, st, i, tailTop, clob)
+}
+
 private fun xEmitBody(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState,
                       prefix: U64, tailTop: U64, leafClobber: &Array<U64, 2048>) {
   val len = st.codeLen
@@ -3751,32 +3890,18 @@ private fun xEmitBody(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice
     } else {
       val inf = jwRead(work, JW_INFO +% i)
       if ((inf & JI_REACHED) != 0u64) {
-        val h = inf & JI_HMASK
-        if ((inf & JI_JOIN) != 0u64) {
-          if (st.live != 0u64) { xCanon(code, st, st.depth) }
-          st.depth = h -% st.nLocals
-          for (p in 0u64 until JIT_MAX_DEPTH) {
-            if (p >= st.depth) { break }
-            st.vk[p & 255u64] = K_HOME
-          }
-          jwWrite(work, JW_LABEL +% i, st.pos)
-          st.live = 1u64
-          xClearAll(st)
-        }
-        if (st.live == 0u64 || st.depth +% st.nLocals != h || st.depth > JIT_MAX_DEPTH) {
-          st.fnFailed = 1u64
-        } else {
+        xBindBlock(code, work, st, i, inf)
+        if (st.fnFailed == 0u64) {
+          var rotated = 0u64
           if ((inf & JI_JOIN) != 0u64) {
-            if (!xTryEmitAvx2Loop(code, work, vmBuf, st, i)) { xEmitFastLoop(code, work, vmBuf, st, i) }
+            val before = st.pos
+            if (!xTryEmitAvx2Loop(code, work, vmBuf, st, i)) {
+              xEmitFastLoop(code, work, vmBuf, st, i)
+              if (st.pos == before) { rotated = xRotateTopLoop(code, work, vmBuf, st, i, tailTop, leafClobber) }
+            }
           }
-          val pc = st.codeStart +% i
-          val op = xInsnW0(vmBuf, pc) & 255u64
-          val clob = if (op == 0x10u64 || op == 0x11u64) {
-            val v = xInsnW1(vmBuf, pc)
-            val cf = if (op == 0x10u64) { v } else { xUniqueTarget(work, v & 65535u64) & 65535u64 }
-            if (cf < 2048u64) { leafClobber[cf & 2047u64] } else { 0u64 }
-          } else { 0u64 }
-          skip = xEmitInsnCore(code, work, vmBuf, st, i, tailTop, clob)
+          if (rotated != 0u64) { skip = rotated -% 1u64 }
+          else if (st.fnFailed == 0u64) { skip = xEmitBodyOp(code, work, vmBuf, st, i, tailTop, leafClobber) }
         }
       }
     }
@@ -3802,6 +3927,19 @@ private fun xThreadLabel(work: &Slice<U32>, vmBuf: &Slice<U64>, st: &JitState, t
   0u64
 }
 
+fun xPatchTableEntry(code: &mut Slice<U8>, st: &mut JitState, site: U64, label: U64) {
+  val s1 = site +% 1u64
+  val s2 = site +% 2u64
+  val s3 = site +% 3u64
+  if (label == 0u64 || site >= code.len || s1 >= code.len || s2 >= code.len || s3 >= code.len) {
+    st.fnFailed = 1u64
+    return
+  }
+  val tab = code[site].toU64() | (code[s1].toU64() << 8u64) |
+    (code[s2].toU64() << 16u64) | (code[s3].toU64() << 24u64)
+  xPatchU32(code, st, site, label -% tab)
+}
+
 private fun xEmitTail(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState, hasTail: Bool) {
   st.epiOff = st.pos
   xEmitEpilogue(code, st, hasTail)
@@ -3823,13 +3961,7 @@ private fun xEmitTail(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice
     val tgt = jitPatchTarget(kt)
     if (kind == JP_TAB32) {
       val label = xThreadLabel(work, vmBuf, st, tgt)
-      if (label == 0u64 || site +% 3u64 >= code.len) {
-        st.fnFailed = 1u64
-      } else {
-        val tab = code[site].toU64() | (code[site +% 1u64].toU64() << 8u64) |
-          (code[site +% 2u64].toU64() << 16u64) | (code[site +% 3u64].toU64() << 24u64)
-        xPatchU32(code, st, site, label -% tab)
-      }
+      xPatchTableEntry(code, st, site, label)
     } else if (kind != JP_DONE) {
       var target = 0u64
       if (kind == JP_LABEL) {
@@ -3942,6 +4074,14 @@ private fun xPublishLeaf(st: &JitState, leafClobber: &mut Array<U64, 2048>, f: U
 //  - `inlined` (Bool), updated `st.maxH`, `st.inlineDepth`, `st.inlineRegs`
 //  - `maxCallArgs` (for non-leaf free opReg floor)
 //  - refined `st.globalWritten` using Wave-0 leaf summaries + inlined callees!
+// Reserve the high ten JW_INFO bits for incoming bytecode branch counts.
+// Saturation disqualifies that target from the interior of a rotated loop.
+private fun xCountIncoming(work: &mut Slice<U32>, st: &JitState, target: U64) {
+  val at = JW_INFO +% xTargetIdx(st, target)
+  val inf = jwRead(work, at)
+  if ((inf >> 22u64) < 1023u64) { jwWrite(work, at, inf +% 0x40_0000u64) }
+}
+
 private fun xAnalyzeExtras(work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState,
                            leafClobber: &Array<U64, 2048>): (U64, U64) {
   st.inlineDepth = 0u64
@@ -3962,7 +4102,16 @@ private fun xAnalyzeExtras(work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut J
     if (i >= st.codeLen) { break }
     if ((jwRead(work, JW_INFO +% i) & JI_REACHED) != 0u64) {
       val pc = st.codeStart +% i
-      val op = xInsnW0(vmBuf, pc) & 255u64
+      val w = xInsnW0(vmBuf, pc)
+      val op = w & 255u64
+      if (op == 0x0Cu64 || op == 0x0Du64 || op == 0xF0u64 || op == 0xF1u64) {
+        xCountIncoming(work, st, xInsnW1(vmBuf, pc))
+      } else if (op == 0x0Eu64) {
+        for (k in 0u64 until 2049u64) {
+          if (k > ((w >> 24u64) & 65535u64)) { break }
+          xCountIncoming(work, st, vmGet(vmBuf, OFF_BRTAB +% (w >> 40u64) +% k) & 0xFFFF_FFFFu64)
+        }
+      }
       if (op == 0x0Cu64 || op == 0x0Du64) {
         val tgt = xInsnW1(vmBuf, pc)
         if (tgt >= st.codeStart && tgt <= pc) {
