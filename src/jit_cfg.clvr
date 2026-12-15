@@ -56,6 +56,20 @@ private fun jcTarget(work: &mut Slice<U32>, st: &mut JitState, i: U64, t: U64, h
   true
 }
 
+private fun jImmInsnCount(v: U64): U64 {
+  if ((v >> 32u64) == 0u64) {
+    return if (jitMovImm32Second(0u64, v) != 0u64) { 2u64 } else { 1u64 }
+  }
+  var nz = 0u64
+  var nff = 0u64
+  for (k in 0u64 until 4u64) {
+    val part = (v >> ((k *% 16u64) & 63u64)) & 65535u64
+    if (part != 0u64) { nz = nz +% 1u64 }
+    if (part != 65535u64) { nff = nff +% 1u64 }
+  }
+  if (nz < nff) { nz } else { nff }
+}
+
 // Analyze function `f`. On success fills JW_INFO for the function and st.{codeStart, codeLen,
 // nParams, nLocals, nResults, leaf, maxH, maxDepth, localW}; JW_LABEL is left zeroed.
 fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: U64): Bool {
@@ -232,9 +246,11 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
   }
   for (c in 0u64 until 8u64) {
     st.fpConstW[c] = 0u64
+    st.constReg[c] = LH_NONE
+  }
+  for (c in 0u64 until 12u64) {
     st.constVal[c] = 0u64
     st.constW[c] = 0u32
-    st.constReg[c] = LH_NONE
   }
   st.nConstRegs = 0u64
   var d = 0u64
@@ -251,6 +267,8 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
   var forward = 0u64
   var loopStart = 0u64
   st.inlineDepth = 0u64
+  var inlineBudget = 360u64
+  st.hasTailCall = if (st.nCanon == JIT_NCANON && st.hasCalls != 0u64) { jScanSelfTailCall(work, vmBuf, st) } else { 0u64 }
   // A prefix maximum gives the outermost latch covering each instruction.
   // Reuse each consumed header word for the join prefix.
   for (i in 0u64 until JIT_MAX_FN_INSNS) {
@@ -275,8 +293,12 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
         val cp = (word >> 8u64) & 65535u64
         val cr = (word >> 24u64) & 65535u64
         val (ok, start, size, lm, written) = jCheckInlineLeaf(vmBuf, st, w1, cp, cr, (inf & JI_HMASK) -% base -% cp)
-        if (ok) {
-          real = false
+        val needBudget = (written & (131072u64 | 524288u64)) != 0u64 || (written >= 65536u64 && size > 65u64)
+        val hotOrTiny = d > 0u64 || (nLocals <= 6u64 && (lm >> 16u64) <= 5u64)
+        if (ok && (!needBudget || (hotOrTiny && size <= inlineBudget))) {
+          if (needBudget) { inlineBudget = inlineBudget -% size }
+          jwWrite(work, JW_INFO +% i, inf | JI_INLINE)
+          real = (written & 131072u64) != 0u64
           val md = (lm & 65535u64) -% (lm >> 16u64) +% (inf & JI_HMASK) -% base -% cp
           if (md > st.inlineDepth) { st.inlineDepth = md }
           if ((lm >> 16u64) > st.inlineRegs) { st.inlineRegs = lm >> 16u64 }
@@ -323,13 +345,13 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
         if (d != 0u64) { jFpCandidate(st, w1, op == 0x44u64, d, loopStart, loopEnd) }
       } else if (op == 0x41u64 || op == 0x42u64) {
         // Multi-instruction constant candidate (>= 2 ARM64 insns to materialize)
-        val needMulti = w1 >= 65536u64 && ((w1 & 0xFFFF_FFFF_FFFF_0000u64) != 0xFFFF_FFFF_FFFF_0000u64)
-        if (needMulti) {
-          val addW = weight
+        val insns = jImmInsnCount(w1)
+        if (insns >= 2u64) {
+          val addW = weight *% (insns -% 1u64)
           var found = false
           var minSlot = 0u64
           var minW = 0xFFFF_FFFFu64
-          for (c in 0u64 until 8u64) {
+          for (c in 0u64 until 12u64) {
             val cw = st.constW[c].toU64()
             if (cw != 0u64 && st.constVal[c] == w1) {
               val nw = cw +% addW
@@ -339,9 +361,9 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
             }
             if (cw < minW) { minW = cw; minSlot = c }
           }
-          if (!found && addW > minW) {
-            st.constVal[minSlot & 7u64] = w1
-            st.constW[minSlot & 7u64] = if (addW > 0xFFFF_FFFFu64) { 0xFFFF_FFFFu32 } else { addW.truncU32() }
+          if (!found && addW > minW && minSlot < 12u64) {
+            st.constVal[minSlot] = w1
+            st.constW[minSlot] = if (addW > 0xFFFF_FFFFu64) { 0xFFFF_FFFFu32 } else { addW.truncU32() }
           }
         }
       }

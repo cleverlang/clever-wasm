@@ -58,7 +58,7 @@ private fun jAssignLocals(st: &mut JitState): Bool {
   val nCalleePool = if (st.leaf != 0u64) { 9u64 } else { 8u64 }
   // Constants use only registers left over after local and global allocation.
   var nHoisted = 0u64
-  var cUsed: Array<U8, 8> = [0u8; 8]
+  var cUsed: Array<U8, 12> = [0u8; 12]
   var hVal: Array<U64, 8> = [0u64; 8]
   var hReg: Array<U8, 8> = [LH_NONE; 8]
   // Greedily assign the hottest locals (up to 160), allowing disjoint live intervals to share physical registers.
@@ -166,14 +166,14 @@ private fun jAssignLocals(st: &mut JitState): Bool {
   }
   // Hoist hottest multi-instruction constants into completely unused registers!
   for (step in 0u64 until 8u64) {
-    var bestC = 8u64
+    var bestC = 12u64
     var bw = 0u64
-    for (c in 0u64 until 8u64) {
+    for (c in 0u64 until 12u64) {
       val w = st.constW[c].toU64()
       if (cUsed[c] == 0u8 && w > bw) { bestC = c; bw = w }
     }
-    if (bestC >= 8u64 || bw < 4u64) { break }
-    cUsed[bestC & 7u64] = 1u8
+    if (bestC >= 12u64 || bw < 4u64) { break }
+    cUsed[bestC] = 1u8
     var chosen = 31u64
     if (st.leaf != 0u64 || bw > 4u64 *% st.callW) {
       for (ci in 0u64 until 16u64) {
@@ -194,7 +194,7 @@ private fun jAssignLocals(st: &mut JitState): Bool {
     if (chosen >= 19u64) { st.savedRegs = st.savedRegs | (1u64 << (chosen & 63u64)) }
     if (chosen >= 4u64 && chosen <= 14u64) { st.callerRegMask = st.callerRegMask | (1u64 << (chosen & 63u64)) }
     if (chosen < 15u64 && st.leaf == 0u64) { st.preserveMask = st.preserveMask | (1u64 << (chosen & 31u64)) }
-    hVal[nHoisted & 7u64] = st.constVal[bestC & 7u64]
+    hVal[nHoisted & 7u64] = st.constVal[bestC]
     hReg[nHoisted & 7u64] = (chosen & 31u64).truncU8()
     nHoisted = nHoisted +% 1u64
   }
@@ -226,7 +226,7 @@ private fun jAssignLocals(st: &mut JitState): Bool {
   if (st.inlineRegs > 7u64) { slot = slot +% (st.inlineRegs -% 7u64) }
   st.opSlotBase = slot
   val needed = if (st.inlineDepth > st.maxDepth) { st.inlineDepth } else { st.maxDepth }
-  val cap = if (st.nParams > 4u64 && needed < 8u64) { 8u64 } else { needed }
+  val cap = if (st.nIntParams > 4u64 && needed < 8u64) { 8u64 } else { needed }
   if (cap > st.nCanon) { slot = slot +% (cap -% st.nCanon) }
   // Deep FP expressions may exhaust the eight scratch registers. Reserve
   // homes for low positions only if this fits the existing frame limit.
@@ -436,8 +436,8 @@ private fun jTryAssocTRE(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &S
   jPatchAt(code, st, s1, st.pos)
 }
 
-private fun jScanSelfTailCall(work: &Slice<U32>, vmBuf: &Slice<U64>, st: &JitState): U64 {
-  if (st.leaf != 0u64 || st.nParams > JIT_MAX_ARGS || st.nResults > 1u64) { return 0u64 }
+fun jScanSelfTailCall(work: &Slice<U32>, vmBuf: &Slice<U64>, st: &JitState): U64 {
+  if (st.nParams > JIT_MAX_ARGS || st.nResults > 1u64) { return 0u64 }
   for (i in 0u64 until JIT_MAX_FN_INSNS) {
     if (i +% 1u64 >= st.codeLen) { break }
     val inf = jwRead(work, JW_INFO +% i)
@@ -494,6 +494,7 @@ private fun jFrame(code: &mut Slice<U32>, st: &mut JitState, pop: Bool) {
 }
 
 private fun jEmitPrologue(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState, inlined: Bool): U64 {
+  val start = st.pos
   // Exact call-stack limit: callee depth > 1024 traps like the interpreter's `call`.
   jEmit(code, st, jitEncPair(JO_LDP_X, JR_S0, JR_S1, JR_CTX, JCTX_DEPTH >> 3u64))
   jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_S0, JIT_CSTACK_CAP, false))
@@ -502,13 +503,15 @@ private fun jEmitPrologue(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &
   jAddImm(code, st, false, true, JR_S2, JR_S1, st.maxH)
   jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_S2, JIT_VSTACK_CAP >> 12u64, true))
   jEmitBranch(code, work, st, jitEncBcond(JC_HI), JP_FALLBACK, 0u64)
-  val sig = jSignature(work, vmBuf, st.curFn)
-  val prefix = if (sig == 0u64) { jEarlyReturn(code, work, vmBuf, st) } else { 0u64 }
+  st.fastDelta = st.pos -% start
+  val sig = jParamFp(work, vmBuf, st.curFn)
+  val widths = jParamF64(work, vmBuf, st.curFn)
+  val prefix = if (sig == 0u64 && jResSig(work, vmBuf, st.curFn) == 0u64 && st.nParams <= 8u64) { jEarlyReturn(code, work, vmBuf, st) } else { 0u64 }
   val before = st.pos
   jTryAssocTRE(code, work, vmBuf, st, prefix)
   if (before != st.pos) { jEmit(code, st, jitEncPair(JO_LDP_X, JR_S0, JR_S1, JR_CTX, JCTX_DEPTH >> 3u64)) }
   jFrame(code, st, false)
-  if (st.hasCalls != 0u64) { jUpdateDepth(code, st, st.nLocals, true) }
+  if (st.hasCalls != 0u64 && st.skipDepthUpdate == 0u64) { jUpdateDepth(code, st, st.nLocals, true) }
   // Tail-call re-entry: re-check leading early-return prefix (if any) and bind updated params.
   if (st.hasTailCall != 0u64) {
     val skipPrefixCheck = st.pos
@@ -535,49 +538,30 @@ private fun jEmitPrologue(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &
     jPatchAt(code, st, skipPrefixCheck, st.pos)
   }
   // Stage incoming high arguments before allocating x4..x7 as local homes.
-  if (st.nParams > 4u64) {
-    for (x in 4u64 until 8u64) {
-      if (x >= st.nParams) { break }
-      if (!jFpBit(sig, x)) { jStrSp(code, st, x, st.opSlotBase +% x -% 4u64) }
-    }
+  for (x in 4u64 until 8u64) {
+    if (x >= st.nIntParams) { break }
+    jStrSp(code, st, x, st.opSlotBase +% x -% 4u64)
   }
   for (x in 0u64 until JIT_MAX_LOCALS) {
     if (x >= st.nLocals) { break }
     val h = jLocalHome(st, x)
-    if (x < st.nParams && x < 8u64 && jFpBit(sig, x)) {
-      val wide = jFpBit(sig, x +% 16u64)
-      if (jFpHome(h)) { jEmit(code, st, jitEncFpUn(0x1E20_4000u64, wide, h, x)) }
-      else if (h == LH_MEM.toU64()) { jEmit(code, st, jitEncLdStImm(0xFD00_0000u64, x, JR_SP, jLocalSlot(st, x))) }
-      else if (h < 31u64) { jEmit(code, st, jitEncFmovFromFp(wide, h, x)) }
+    if (x < st.nParams) {
+      val loc = jArgLoc(sig, x)
+      val wide = jFpBit(widths, x)
+      if (loc < 8u64 && jFpBit(sig, x)) {
+        if (jFpHome(h)) { jEmit(code, st, jitEncFpUn(0x1E20_4000u64, wide, h, loc)) }
+        else if (h == LH_MEM.toU64()) { jEmit(code, st, jitEncLdStImm(0xFD00_0000u64, loc, JR_SP, jLocalSlot(st, x))) }
+        else if (h < 31u64) { jEmit(code, st, jitEncFmovFromFp(wide, h, loc)) }
+      } else if (h != LH_NONE.toU64()) {
+        val arg = if (loc < 4u64) { loc } else if (h < 31u64) { h } else { JR_S0 }
+        if (loc >= 8u64) { jLdrCtx(code, st, arg, JCTX_XARGS +% (loc -% 8u64) *% 8u64) }
+        else if (loc >= 4u64) { jLdrSp(code, st, arg, st.opSlotBase +% loc -% 4u64) }
+        if (jFpHome(h)) { jEmit(code, st, jitEncFmovToFp(st.localFp[x & 1023u64] == LF_F64, h, arg)) }
+        else if (h < 31u64) { jMov(code, st, h, arg) }
+        else { jStrSp(code, st, arg, jLocalSlot(st, x)) }
+      }
     } else if (jFpHome(h)) {
-      if (x < st.nParams) {
-        val wide = st.localFp[x & 1023u64] == LF_F64
-        if (x < JIT_MAX_ARGS) {
-          val arg = if (x >= 4u64) { JR_S0 } else { x }
-          if (x >= 4u64) { jLdrSp(code, st, arg, st.opSlotBase +% x -% 4u64) }
-          jEmit(code, st, jitEncFmovToFp(wide, h, arg))
-        }
-        else {
-          jLdrCtx(code, st, JR_S0, JCTX_XARGS +% ((x -% JIT_MAX_ARGS) *% 8u64))
-          jEmit(code, st, jitEncFmovToFp(wide, h, JR_S0))
-        }
-      } else if (st.localMustZero[x & 1023u64] != 0u8) {
-        jEmit(code, st, jitEncFmovToFp(true, h, JR_ZR))
-      }
-    } else if (x < st.nParams) {
-      if (x < JIT_MAX_ARGS) {
-        val arg = if (x >= 4u64) { JR_S0 } else { x }
-        if (x >= 4u64) { jLdrSp(code, st, arg, st.opSlotBase +% x -% 4u64) }
-        if (h < 31u64) { jMov(code, st, h, arg) } else if (h == LH_MEM.toU64()) { jStrSp(code, st, arg, jLocalSlot(st, x)) }
-      } else {
-        val xOff = JCTX_XARGS +% ((x -% JIT_MAX_ARGS) *% 8u64)
-        if (h < 31u64) {
-          jLdrCtx(code, st, h, xOff)
-        } else if (h == LH_MEM.toU64()) {
-          jLdrCtx(code, st, JR_S0, xOff)
-          jStrSp(code, st, JR_S0, jLocalSlot(st, x))
-        }
-      }
+      if (st.localMustZero[x & 1023u64] != 0u8) { jEmit(code, st, jitEncFmovToFp(true, h, JR_ZR)) }
     } else if (st.localMustZero[x & 1023u64] != 0u8) {
       if (h < 31u64) { jEmit(code, st, jitEncMovWide(JO_MOVZ, true, h, 0u64, 0u64)) }
       else if (h == LH_MEM.toU64()) { jStrSp(code, st, JR_ZR, jLocalSlot(st, x)) }
@@ -601,7 +585,7 @@ private fun jEmitEpilogue(code: &mut Slice<U32>, st: &mut JitState) {
   jFrame(code, st, true)
   if (st.hasTailCall != 0u64) {
     jEmit(code, st, jitEncPair(JO_STP_X, JR_S0, JR_S1, JR_CTX, JCTX_DEPTH >> 3u64))
-  } else if (st.hasCalls != 0u64) {
+  } else if (st.hasCalls != 0u64 && st.skipDepthUpdate == 0u64) {
     jDepthAdjust(code, st, st.nLocals, false)
   }
   jEmit(code, st, JO_RET)
@@ -1365,7 +1349,7 @@ private fun jEmitTail(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slic
     jPatchAt(code, st, st.pos -% 1u64, site +% 1u64)
   }
   st.fbOff = st.pos
-  jFallbackArgs(code, st, jSignature(work, vmBuf, st.curFn))
+  jFallbackArgs(code, st, jParamFp(work, vmBuf, st.curFn), jParamF64(work, vmBuf, st.curFn))
   jEmit(code, st, jitEncMovWide(JO_MOVZ, false, JR_S1, st.curFn & 0xFFFFu64, 0u64))
   jEmit(code, st, JO_B)
   val preserve = jwRead(work, JW_COLD +% (if (st.nResults > 4u64) { 2u64 } else { 1u64 }))
@@ -1419,9 +1403,21 @@ private fun jEmitTail(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slic
 }
 
 // Interpreter fallback stub for function f (the whole call runs in the verified interpreter).
-private fun jFallbackArgs(code: &mut Slice<U32>, st: &mut JitState, sig: U64) {
-  for (k in 0u64 until 8u64) {
-    if (jFpBit(sig, k)) { jEmit(code, st, jitEncFmovFromFp(jFpBit(sig, k +% 16u64), k, k)) }
+// Expand in reverse order. Each compact source precedes or equals its
+// destination within the GP bank or the overflow area.
+private fun jFallbackArgs(code: &mut Slice<U32>, st: &mut JitState, sig: U64, widths: U64) {
+  if (sig == 0u64) { return }
+  for (i in 0u64 until JIT_MAX_PARAMS) {
+    if (i >= st.nParams) { break }
+    val k = st.nParams -% i -% 1u64
+    val loc = jArgLoc(sig, k)
+    val d = if (k < 8u64) { k } else { JR_S0 }
+    if (loc >= 8u64) {
+      jLdrCtx(code, st, d, JCTX_XARGS +% (loc -% 8u64) *% 8u64)
+    } else if (jFpBit(sig, k)) {
+      jEmit(code, st, jitEncFmovFromFp(jFpBit(widths, k), d, loc))
+    } else { jMov(code, st, d, loc) }
+    if (k >= 8u64) { jStrCtx(code, st, d, JCTX_XARGS +% (k -% 8u64) *% 8u64) }
   }
 }
 
@@ -1470,7 +1466,7 @@ private fun jPublishLeaf(code: &Slice<U32>, work: &mut Slice<U32>, st: &JitState
   var mask = st.callerRegMask | 1u64
   // Include argument placement, result registers and the interpreter bridge.
   for (k in 4u64 until 8u64) {
-    if (k < st.nParams || st.nResults > 4u64) { mask = mask | (1u64 << k) }
+    if (k < st.nIntParams || st.nResults > 4u64) { mask = mask | (1u64 << k) }
   }
   for (k in 0u64 until 7u64) {
     if (k < st.inlineRegs) { mask = mask | (256u64 << k) }
@@ -1492,6 +1488,9 @@ private fun jPublishLeaf(code: &Slice<U32>, work: &mut Slice<U32>, st: &JitState
     jwWrite(work, at +% 2u64 +% 2u64 *% k, st.globalWritten[k] >> 32u64)
   }
   jwWrite(work, at, mask)
+  if (st.hasCalls == 0u64 && st.fastDelta > 0u64 && st.fastDelta < 256u64 && st.maxH < 65536u64) {
+    jwWrite(work, at +% 9u64, (st.fastDelta << 16u64) | st.maxH)
+  }
 }
 
 // Refine the shared CFG's conservative kill-all for direct calls. A pinned
@@ -1527,10 +1526,13 @@ private fun jCompileFunction(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf
   val startCalls = st.nCallPatches
   st.curFn = f
   st.nCanon = JIT_NCANON
+  st.inInline = 0u64
+  st.fuseLimit = 0u64
   var ok = jitAnalyze(vmBuf, work, st, f)
   if (ok && wave == 0u64 && st.leaf == 0u64) { return }
   if (ok) {
     jGlobalEffects(work, vmBuf, st)
+    st.nIntParams = st.nParams -% jFpCount(jParamFp(work, vmBuf, f), st.nParams)
     ok = jAssignLocals(st)
   }
   if (ok) {
@@ -1547,26 +1549,38 @@ private fun jCompileFunction(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf
     // Guard the largest inlined frame once. Near either limit, replay the
     // whole function in the interpreter so untaken edges never trap early.
     var inlined = false
+    var realDepth = st.hasTailCall != 0u64
     if (st.hasCalls != 0u64) {
       for (i in 0u64 until JIT_MAX_FN_INSNS) {
         if (i >= st.codeLen) { break }
         val pc = st.codeStart +% i
         val w = jInsnW0(vmBuf, pc)
         val inf = jwRead(work, JW_INFO +% i)
+        if ((w & 255u64) == 0x11u64 && (inf & JI_REACHED) != 0u64) { realDepth = true }
         if ((w & 255u64) == 0x10u64 && (inf & JI_REACHED) != 0u64) {
           val cp = (w >> 8u64) & 65535u64
           val base = (inf & JI_HMASK) -% cp
-          val (can, start, len, lm, written) = jCheckInlineLeaf(vmBuf, st, jInsnW1(vmBuf, pc), cp,
-              (w >> 24u64) & 65535u64, base -% st.nLocals)
-          if (can) {
+          val target = jInsnW1(vmBuf, pc)
+          val fast = jwRead(work, jSummary(target) +% 9u64)
+          var extra = 0u64
+          if ((inf & JI_INLINE) != 0u64) {
+            val (can, start, len, lm, written) = jCheckInlineLeaf(vmBuf, st, target, cp,
+                (w >> 24u64) & 65535u64, base -% st.nLocals)
+            if (!can) { st.fnFailed = 1u64 }
+            if ((written & 0x6_0000u64) != 0u64) { realDepth = true }
+            extra = lm & 65535u64
             inlined = true
-            val need = base +% (lm & 65535u64)
-            if (need > st.maxH) { st.maxH = need }
-          }
+          } else if (fast != 0u64) {
+            inlined = true
+            extra = fast & 65535u64
+          } else { realDepth = true }
+          val need = base +% extra
+          if (need > st.maxH) { st.maxH = need }
         }
       }
     }
-    st.hasTailCall = if (inlined) { 0u64 } else { jScanSelfTailCall(work, vmBuf, st) }
+    st.guardChildren = if (inlined) { 1u64 } else { 0u64 }
+    st.skipDepthUpdate = if (!realDepth && st.hasCalls != 0u64) { 1u64 } else { 0u64 }
     for (tc in 0u64 until 16u64) { st.trapOff[tc] = 0u64 }
     val entry = st.pos
     val prefix = jEmitPrologue(code, work, vmBuf, st, inlined)
@@ -1585,7 +1599,7 @@ private fun jCompileFunction(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf
   if (!ok && st.failed == 0u64) {
     st.funcEntry[f & 32767u64] = st.pos
     st.funcNative[f & 32767u64] = 0u8
-    jFallbackArgs(code, st, jSignature(work, vmBuf, f))
+    jFallbackArgs(code, st, jParamFp(work, vmBuf, f), jParamF64(work, vmBuf, f))
     jEmitFallbackStub(code, st, f)
   }
 }
@@ -1609,7 +1623,7 @@ private fun jCtxRegs(code: &mut Slice<U32>, st: &mut JitState, load: Bool, off: 
   }
 }
 
-private fun jEmitImportStub(code: &mut Slice<U32>, st: &mut JitState, f: U64, np: U64, nr: U64, sig: U64) {
+private fun jEmitImportStub(code: &mut Slice<U32>, st: &mut JitState, f: U64, np: U64, nr: U64, sig: U64, res: U64) {
   val need = if (np > nr) { np } else { nr }
   jEmit(code, st, jitEncPair(JO_LDP_X, JR_S0, JR_S1, JR_CTX, JCTX_DEPTH >> 3u64))
   jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_S0, JIT_CSTACK_CAP, false))
@@ -1619,8 +1633,15 @@ private fun jEmitImportStub(code: &mut Slice<U32>, st: &mut JitState, f: U64, np
   jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_S1, JIT_VSTACK_CAP >> 12u64, true))
   val stackAt = st.pos
   jEmit(code, st, jitEncBcond(JC_HI))
-  jCtxRegs(code, st, false, JCTX_ARGS, np)
-  jFpCtx(code, st, false, JCTX_ARGS, sig)
+  if (sig == 0u64) {
+    jCtxRegs(code, st, false, JCTX_ARGS, np)
+  } else {
+    for (k in 0u64 until 8u64) {
+      if (k >= np) { break }
+      val op = if (jFpBit(sig, k)) { 0xFD00_0000u64 } else { JO_STR_X }
+      jEmit(code, st, jitEncLdStImm(op, jArgLoc(sig, k), JR_CTX, (JCTX_ARGS >> 3u64) +% k))
+    }
+  }
   // Adjacent callback and user data fields supply the branch target and x0.
   jEmit(code, st, jitEncPair(JO_LDP_X, JR_S0, 0u64, JR_CTX, JCTX_H_HOST_CALL >> 3u64))
   val missingAt = st.pos
@@ -1636,7 +1657,7 @@ private fun jEmitImportStub(code: &mut Slice<U32>, st: &mut JitState, f: U64, np
   jEmit(code, st, jitEncCbz(true, false, 0u64))
   jHardPatch(code, st, st.pos -% 1u64, st.trapExit)
   jCtxRegs(code, st, true, JCTX_RESULTS, nr)
-  jFpCtx(code, st, true, JCTX_RESULTS, sig >> 8u64)
+  jFpCtx(code, st, true, JCTX_RESULTS, res)
   jEmit(code, st, JO_RET)
   // The three two-word error returns are shared by the import prefix.
   jHardPatch(code, st, depthAt, st.trapExit +% 3u64)
@@ -1731,7 +1752,7 @@ private fun jEmitTrampoline(code: &mut Slice<U32>, st: &mut JitState, saved: U64
   jEmit(code, st, jitEncPair(JO_STP_X, JR_ZR, JR_ZR, JR_CTX, JCTX_DEPTH >> 3u64))
   jMov(code, st, JR_S1, 1u64)
   jCtxRegs(code, st, true, JCTX_ARGS, np)
-  jFpCtx(code, st, true, JCTX_ARGS, fp)
+  jFpCtx(code, st, true, 416u64, fp)
   jEmit(code, st, jitEncBlr(JR_S1))
   jCtxRegs(code, st, false, JCTX_RESULTS, nr)
   jFpCtx(code, st, false, 416u64, fp >> 8u64)
@@ -1777,12 +1798,20 @@ fun jitCompileModule(vmBuf: &Slice<U64>, code: &mut Slice<U32>, meta: &mut Slice
   for (wave in 0u64 until 2u64) {
     for (f in 0u64 until JIT_MAX_FUNCS) {
       if (f >= nFuncs || st.failed != 0u64) { break }
-      if (wave == 0u64) { jwWrite(work, jSummary(f), 0u64) }
+      if (wave == 0u64) {
+        jwWrite(work, jSummary(f), 0u64)
+        jwWrite(work, jSummary(f) +% 9u64, 0u64)
+      }
       if (wave == 0u64 || st.funcEntry[f & 32767u64] == 0u64) {
         val sig = vmGet(vmBuf, OFF_FUNCS +% (f *% 2u64) +% 1u64)
         val np = (sig >> 16u64) & 65535u64
         val nr = sig >> 48u64
-        fp = fp | jSignature(work, vmBuf, f)
+        if (np <= 8u64) {
+          val nfp = jFpCount(jParamFp(work, vmBuf, f), np)
+          if (nfp >= 8u64) { fp = fp | 255u64 }
+          else if (nfp > 0u64) { fp = fp | ((1u64 << (nfp & 7u64)) -% 1u64) }
+        }
+        fp = fp | ((jResSig(work, vmBuf, f) & 255u64) << 8u64)
         if (np > maxParams) { maxParams = np }
         if (nr > maxResults) { maxResults = nr }
         if (f < imports && np <= 8u64 && nr <= 8u64) {
@@ -1793,7 +1822,7 @@ fun jitCompileModule(vmBuf: &Slice<U64>, code: &mut Slice<U32>, meta: &mut Slice
           }
           st.funcEntry[f & 32767u64] = st.pos
           st.funcNative[f & 32767u64] = 1u8
-          jEmitImportStub(code, st, f, np, nr, jSignature(work, vmBuf, f))
+          jEmitImportStub(code, st, f, np, nr, jParamFp(work, vmBuf, f), jResSig(work, vmBuf, f))
         } else {
           jCompileFunction(code, work, vmBuf, st, f, wave)
           if (st.funcNative[f & 32767u64] != 0u8) {
@@ -1813,8 +1842,12 @@ fun jitCompileModule(vmBuf: &Slice<U64>, code: &mut Slice<U32>, meta: &mut Slice
   for (k in 0u64 until JW_CALLP_CAP) {
     if (k >= st.nCallPatches) { break }
     val at = jwRead(work, JW_CALLP +% (k *% 2u64))
-    val callee = jwRead(work, JW_CALLP +% (k *% 2u64) +% 1u64) & 32767u64
-    jHardPatch(code, st, at, st.funcEntry[callee])
+    val raw = jwRead(work, JW_CALLP +% (k *% 2u64) +% 1u64)
+    val callee = raw & 32767u64
+    val delta = if ((raw & 0x8000_0000u64) != 0u64) {
+      (jwRead(work, jSummary(callee) +% 9u64) >> 16u64) & 255u64
+    } else { 0u64 }
+    jHardPatch(code, st, at, st.funcEntry[callee] +% delta)
   }
   var nNative = 0u64
   for (f in 0u64 until JIT_MAX_FUNCS) {
