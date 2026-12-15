@@ -1828,7 +1828,48 @@ fun xEA(code: &mut Slice<U8>, st: &mut JitState, rb: U64, off: U64): U64 {
 // Wasm effective addresses add two unsigned 32-bit quantities without wrapping.
 // Every i32 in our x86_64 JIT is canonically zero-extended to 64 bits, so register
 // addresses with disp <= 0x7FFF_FFFF index [r14 + r + disp] directly with ZERO mov!
+// A canonical operand register that no current stack entry, register-homed local, global or
+// constant owns and no deferred K_LOCAL read relies on (registers of positions >= depth are
+// claimed only by later pushes, whose xFinish/xLoadTo kill the cache entry first) and that holds
+// no cached copy, while the spill cache has a free entry, so nothing useful is evicted; 16 when
+// none qualifies.
+private fun xFreeCacheReg(st: &JitState): U64 {
+  var busy = st.callerRegMask
+  for (q in 0u64 until JIT_MAX_DEPTH) {
+    if (q >= st.depth) { break }
+    val qi = q & 255u64
+    if (st.vk[qi] == K_LOCAL) {
+      val r = xCachedSpill(st, st.vv[qi])
+      if (r < 16u64) { busy = busy | (1u64 << (r & 15u64)) }
+    }
+  }
+  var cached = 0u64
+  var holes = 0u64
+  for (k in 0u64 until 6u64) {
+    val entry = xSpillEntry(st, k)
+    if (entry != JNOLOCAL) { cached = cached | (1u64 << ((entry >> 32u64) & 15u64)) }
+    else { holes = holes +% 1u64 }
+  }
+  if (holes == 0u64) { return 16u64 }
+  for (k in 0u64 until XJIT_NCANON) {
+    val q = XJIT_NCANON -% 1u64 -% k
+    if (q < st.depth || q >= st.nCanon) { break }
+    val r = xjitOpReg(q)
+    val bit = 1u64 << (r & 15u64)
+    if ((busy & bit) == 0u64 && (cached & bit) == 0u64) { return r }
+  }
+  16u64
+}
+
 fun xAddress(code: &mut Slice<U8>, st: &mut JitState, p: U64, off: U64): (U64, U64) {
+  val pi = p & 255u64
+  // A pointer local that lives in a frame slot is usually dereferenced several times in a row:
+  // load it once into a free operand register and record it in the spill cache.
+  if (st.vk[pi] == K_LOCAL && xLocalHome(st, st.vv[pi]) == LH_MEM.toU64() &&
+      xCachedSpill(st, st.vv[pi]) >= 16u64) {
+    val c = xFreeCacheReg(st)
+    if (c < 16u64) { xLoadTo(code, st, p, c) }
+  }
   val r = xSrc(code, st, p, XR_S0)
   if (off <= 0x7FFF_FFFFu64) { return (r, off) }
   (xEA(code, st, r, off), 0u64)
