@@ -633,8 +633,53 @@ private fun jZeroSrc(code: &mut Slice<U32>, st: &mut JitState, p: U64, scratch: 
   jSrc(code, st, p, scratch)
 }
 
+// Switch bit test (the common lowering of a small-range switch):
+//   t >u N; br_if X; i32.const 1; local.get t; shl; i32.const M; and; br_if L; X:
+// with N <= 31 becomes one not-taken branch on the common path:
+//   lsr s, M, t; cmp t, #N; csel s, s, wzr, ls; tst s, #1; b.ne L
+// For t <= N the shift amount is t itself, so bit t of M is the AND result.
+private fun jSwitchBitTest(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState,
+                           i: U64): U64 {
+  val pa = st.depth -% 2u64
+  if (st.depth < 2u64 || st.vk[(pa +% 1u64) & 255u64] != K_CONST || st.vv[(pa +% 1u64) & 255u64] > 31u64 ||
+      st.vk[pa & 255u64] != K_LOCAL) { return 0u64 }
+  val t = st.vv[pa & 255u64]
+  val cs = st.codeStart +% i
+  val b1 = jInsnW0(vmBuf, cs +% 1u64)
+  val b2 = jInsnW0(vmBuf, cs +% 7u64)
+  if (jPeekNext(work, vmBuf, st, i) != 0x0Du64 || ((b1 >> 8u64) & 0xFFFFu64) != 0u64 ||
+      jInsnW1(vmBuf, cs +% 1u64) != cs +% 8u64 ||
+      jPeekNext(work, vmBuf, st, i +% 1u64) != 0x41u64 || jInsnW1(vmBuf, cs +% 2u64) != 1u64 ||
+      jPeekNext(work, vmBuf, st, i +% 2u64) != 0x20u64 || jInsnW1(vmBuf, cs +% 3u64) != t ||
+      jPeekNext(work, vmBuf, st, i +% 3u64) != 0x74u64 ||
+      jPeekNext(work, vmBuf, st, i +% 4u64) != 0x41u64 ||
+      jPeekNext(work, vmBuf, st, i +% 5u64) != 0x71u64 ||
+      jPeekNext(work, vmBuf, st, i +% 6u64) != 0x0Du64 || ((b2 >> 8u64) & 0xFFFFu64) != 0u64) { return 0u64 }
+  val n = st.vv[(pa +% 1u64) & 255u64]
+  val m = jInsnW1(vmBuf, cs +% 5u64) & 0xFFFF_FFFFu64
+  st.depth = pa
+  val rt = jSrc(code, st, pa, JR_S0)
+  val mr = jFindConstReg(st, m)
+  if (mr < 31u64) {
+    jEmit(code, st, jitEncDp2(JO_LSRV, false, JR_S1, mr, rt))
+  } else {
+    jMovImm(code, st, JR_S1, m)
+    jEmit(code, st, jitEncDp2(JO_LSRV, false, JR_S1, JR_S1, rt))
+  }
+  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, rt, n, false))
+  jEmit(code, st, jitEncCsel(JO_CSEL, false, JR_S1, JR_S1, JR_ZR, JC_LS))
+  jEmit(code, st, 0x7200_0000u64 | jLogicalMask(1u64, 32u64) | (JR_S1 << 5u64) | JR_ZR)
+  jCanon(code, st, pa)
+  jEmitBrIfWord(code, work, st, jitEncBcond(JC_NE), 0u64, (b2 >> 24u64) & 0xFFFFu64, jInsnW1(vmBuf, cs +% 7u64))
+  7u64
+}
+
 fun jEmitCompare(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState,
                          i: U64, op: U64): U64 {
+  if (op == 0x4Bu64 && st.fuseLimit == 0u64) {
+    val used = jSwitchBitTest(code, work, vmBuf, st, i)
+    if (used != 0u64) { return used }
+  }
   if (op != 0x45u64 && op != 0x50u64) {
     val used = jCmpChain(code, work, vmBuf, st, i, op)
     if (used != 0u64) { return used }

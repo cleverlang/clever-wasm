@@ -1805,6 +1805,38 @@ def adv_tail_dup():
     return "(module (memory 1) " + data + " " + " ".join(funcs + t1) + ")", calls
 
 
+def adv_switch_bits():
+    """Switch bit tests `t >u N; br_if X; 1 << t & M; br_if L; X:` over every t class:
+    inside the range, past it, wrapped below zero, shift amounts >= 32, N = 0 / 31, masks
+    with bit 31 set, and the same functions past IR_MAX_VARS so Tier 1 compiles them."""
+    funcs, calls = [], []
+    pad = "(local " + "i64 " * 450 + ")"
+    for n, m, k in ((28, 268439553, 35), (31, 0x80000001, 0), (0, 1, 7), (31, 0xFFFFFFFF, 64), (9, 0x2A5, 48)):
+        for tier, extra in (("", ""), ("t1_", pad)):
+            name = f"{tier}bits_{n}_{m:x}"
+            funcs.append(f'''(func (export "{name}") (param i32 i32) (result i32) (local i32 i32) {extra}
+              block
+                loop
+                  block
+                    block
+                      local.get 0 local.get 2 i32.add i32.load8_u
+                      i32.const {-k} i32.add local.tee 3
+                      i32.const {n} i32.gt_u br_if 0
+                      i32.const 1 local.get 3 i32.shl i32.const {m - (1 << 32) if m >= 1 << 31 else m} i32.and br_if 1
+                    end
+                    local.get 2 i32.const 1 i32.add local.tee 2 local.get 1 i32.lt_u br_if 1
+                    i32.const -1 return
+                  end
+                  local.get 2 local.get 3 i32.const 8 i32.shl i32.or return
+                end
+              end
+              i32.const -2)''')
+            for start, length in ((0, 64), (5, 40), (60, 4), (0, 1), (100, 28)):
+                calls.append((name, [start, length], 0))
+    data = '(data (i32.const 0) "' + "".join("\\%02x" % ((i * 37 + 11) & 255) for i in range(128)) + '")'
+    return "(module (memory 1) " + data + " " + " ".join(funcs) + ")", calls
+
+
 def suite_adversarial(td, jit_test, tally):
     for name, fn, native in (("memory", adv_memory, True), ("bigmem", adv_bigmem, True), ("div", adv_div, True),
                              ("control", adv_control, True), ("calls", adv_calls, False),
@@ -1816,7 +1848,7 @@ def suite_adversarial(td, jit_test, tally):
                              ("call_pressure", adv_call_pressure, True), ("pinned", adv_pinned, True),
                              ("unique_table", adv_unique_table, True), ("changed_table", adv_changed_table, True),
                              ("ranges", adv_ranges, True), ("vectors", adv_vectors, True), ("flag_shift", adv_flag_shift, True),
-                             ("tail_dup", adv_tail_dup, True)):
+                             ("tail_dup", adv_tail_dup, True), ("switch_bits", adv_switch_bits, True)):
         wat, calls = fn()
         p = wat2wasm(wat, td, f"adv_{name}")
         tally.add("adversarial", run_batch(jit_test, p, calls, require_native=native,
