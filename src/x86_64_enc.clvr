@@ -7,12 +7,14 @@ package clever_wasm
 // and all bookkeeping lives in `work: &mut Slice<U32>` plus fixed-size `JitState` (shared with
 // `src/jit_cfg.clvr`).
 //
-// Native ABI (JIT-internal, System V AMD64 compatible; see `jit/x86_64_jit.h`):
+// Internal ABI (SysV at host boundaries, see jit/x86_64_jit.h):
 //   rax(0), rdi(7), rsi(6), rdx(2), rcx(1), r8(8)  operand stack positions 0..5 & args/results 0..5
 //                                                  (args/results 6..7 pass via ctx->args/results[6..7])
 //   [r15 + 208..399]                              extended arguments 8..31
+//   Typed direct calls compact integers into the six operand GPRs and FP values into xmm0..7.
 //   xmm0..3                                       scalar operands and temporaries
-//   xmm4..15                                      FP locals
+//   xmm4..9                                       volatile FP homes and scratch
+//   xmm10..15                                     preserved FP homes (low 128 bits)
 //   r9(9)                                          caller-saved local (leaf)
 //   r10(10), r11(11)                               scratch registers (never live across insns)
 //   rbx(3), rbp(5), r12(12), r13(13)               callee-saved locals & call-live operand spills
@@ -95,6 +97,20 @@ inline fun xjitVexB2(w: Bool, vvvv: U64, l: Bool, pp: U64): U64 =
   (if (w) { 0x80u64 } else { 0u64 }) | (((vvvv ^ 15u64) & 15u64) << 3u64) |
     (if (l) { 4u64 } else { 0u64 }) | (pp & 3u64)
 
+// EVEX for registers 0..15. R' and V' are inverted zero bits.
+inline fun xjitEvexP0(r: U64, x: U64, b: U64, mmm: U64): U64 =
+  xjitVexB1(r, x, b, 0x10u64 | (mmm & 7u64))
+
+inline fun xjitEvexP1(w: Bool, vvvv: U64, pp: U64): U64 =
+  xjitVexB2(w, vvvv, true, pp)
+
+inline fun xjitEvexP2(ll: U64): U64 = ((ll & 3u64) << 5u64) | 8u64
+
+inline fun xjitEvexDisp64Fits(d: U64): Bool =
+  (d & 63u64) == 0u64 && (d +% 8192u64) <= 16320u64
+
+inline fun xjitEvexDisp64(d: U64): U64 = (((d +% 8192u64) >> 6u64) -% 128u64) & 255u64
+
 inline fun xjitDisp8Fits(d: U64): Bool = (d +% 128u64) < 256u64
 inline fun xjitDisp32Fits(d: U64): Bool = (d +% 0x8000_0000u64) < 0x1_0000_0000u64
 
@@ -155,6 +171,25 @@ fun xVex3(code: &mut Slice<U8>, st: &mut JitState, w: Bool, r: U64, x: U64, b: U
   xB(code, st, 0xC4u64)
   xB(code, st, xjitVexB1(r, x, b, mmmmm))
   xB(code, st, xjitVexB2(w, vvvv, l, pp))
+}
+
+fun xEvex512(code: &mut Slice<U8>, st: &mut JitState, w: Bool, r: U64, x: U64, b: U64,
+             vvvv: U64, mmm: U64, pp: U64) {
+  xB(code, st, 0x62u64)
+  xB(code, st, xjitEvexP0(r, x, b, mmm))
+  xB(code, st, xjitEvexP1(w, vvvv, pp))
+  xB(code, st, xjitEvexP2(2u64))
+}
+
+// Full-vector tuple. Only mod=1 scales the displacement by 64.
+fun xEvexMemDisp64(code: &mut Slice<U8>, st: &mut JitState, reg: U64, base: U64, disp: U64) {
+  val lo = base & 7u64
+  val mode = if (disp == 0u64 && lo != 5u64) { 0u64 }
+             else if (xjitEvexDisp64Fits(disp)) { 1u64 } else { 2u64 }
+  xB(code, st, xjitModRM(mode, reg, base))
+  if (lo == 4u64) { xB(code, st, 0x24u64) }
+  if (mode == 1u64) { xB(code, st, xjitEvexDisp64(disp)) }
+  if (mode == 2u64) { xU32(code, st, disp) }
 }
 
 // ModRM + optional SIB + disp for [base + disp]
@@ -245,13 +280,44 @@ fun xCallPatch(work: &mut Slice<U32>, st: &mut JitState, site: U64, callee: U64)
   st.nCallPatches = k +% 1u64
 }
 
-fun xClearLastSt(st: &mut JitState) {
+// x86 uses the shared state's four otherwise unused address-cache slots
+// as (index local, bound, kind). Kind 0 is empty, 1 constant, 2 signed local, 3 unsigned local.
+fun xForgetGuard(st: &mut JitState, x: U64) {
+  for (k in 0u64 until 4u64) {
+    if (st.baseLocal[k] == x || (st.baseAge[k] >= 2u64 && st.baseHi[k] == x)) { st.baseAge[k] = 0u64 }
+  }
+}
+
+// The shared state provides four words. Each x86 entry holds a local
+// in the low 32 bits and its GPR in the high half.
+inline fun xSpillEntry(st: &JitState, k: U64): U64 =
+  if (k < 2u64) { st.spillKey[k & 1u64] } else { st.spillVal[k & 1u64] }
+
+fun xSetSpillEntry(st: &mut JitState, k: U64, entry: U64) {
+  if (k < 2u64) { st.spillKey[k & 1u64] = entry } else { st.spillVal[k & 1u64] = entry }
+}
+
+fun xForgetSpill(st: &mut JitState, x: U64) {
+  for (k in 0u64 until 4u64) {
+    if ((xSpillEntry(st, k) & 0xFFFF_FFFFu64) == x) { xSetSpillEntry(st, k, JNOLOCAL) }
+  }
+}
+
+fun xClearMemSt(st: &mut JitState) {
   st.lastStLocal = JNOLOCAL
+  st.guardedAddrPos = JNOLOCAL
+}
+
+fun xClearAll(st: &mut JitState) {
+  for (k in 0u64 until 4u64) { st.baseAge[k] = 0u64 }
+  xClearValues(st)
+}
+
+private fun xClearValues(st: &mut JitState) {
+  xClearMemSt(st)
   st.lastGlobIdx = JNOLOCAL
   st.guardedSubPos = JNOLOCAL
-  st.guardedAddrPos = JNOLOCAL
-  st.spillKey[0] = JNOLOCAL
-  st.spillKey[1] = JNOLOCAL
+  for (k in 0u64 until 2u64) { st.spillKey[k] = JNOLOCAL; st.spillVal[k] = JNOLOCAL }
   for (k in 0u64 until 8u64) { st.cacheKey[k] = 0u64 }
 }
 
@@ -411,6 +477,20 @@ fun xAluMI(code: &mut Slice<U8>, st: &mut JitState, is64: Bool, ext: U64, base: 
     xMemDisp(code, st, ext, base, disp)
     xU32(code, st, imm)
   }
+}
+
+fun xRotateSp(code: &mut Slice<U8>, st: &mut JitState, wide: Bool, ext: U64, disp: U64, count: U64) {
+  xRex(code, st, wide, ext, 0u64, XR_RSP, false)
+  xB(code, st, 0xC1u64)
+  xMemDisp(code, st, ext, XR_RSP, disp)
+  xB(code, st, count & (if (wide) { 63u64 } else { 31u64 }))
+}
+
+fun xMovMI32(code: &mut Slice<U8>, st: &mut JitState, base: U64, disp: U64, imm: U64) {
+  xRex(code, st, false, 0u64, 0u64, base, false)
+  xB(code, st, 0xC7u64)
+  xMemDisp(code, st, 0u64, base, disp)
+  xU32(code, st, imm)
 }
 
 fun xMovMI64(code: &mut Slice<U8>, st: &mut JitState, base: U64, disp: U64, imm: U64) {
@@ -618,8 +698,16 @@ fun xSt32Disp(code: &mut Slice<U8>, st: &mut JitState, base: U64, disp: U64, src
   xMemDisp(code, st, src, base, disp)
 }
 
+fun xLdSp32(code: &mut Slice<U8>, st: &mut JitState, dst: U64, slot: U64) {
+  xLd32Disp(code, st, dst, XR_RSP, slot *% 8u64)
+}
+
 fun xLdSp(code: &mut Slice<U8>, st: &mut JitState, dst: U64, slot: U64) {
   xLd64(code, st, dst, XR_RSP, slot *% 8u64)
+}
+
+fun xStSp32(code: &mut Slice<U8>, st: &mut JitState, src: U64, slot: U64) {
+  xSt32Disp(code, st, XR_RSP, slot *% 8u64, src)
 }
 
 fun xStSp(code: &mut Slice<U8>, st: &mut JitState, src: U64, slot: U64) {
@@ -675,13 +763,14 @@ fun xCallMem(code: &mut Slice<U8>, st: &mut JitState, base: U64, disp: U64) {
 }
 
 fun xEmitJmpPatch(code: &mut Slice<U8>, work: &mut Slice<U32>, st: &mut JitState, kind: U64, target: U64) {
-  xClearLastSt(st)
+  xClearAll(st)
   val site = xJmpRel(code, st)
   xPatchRecord(work, st, site, kind, target)
 }
 
 fun xEmitJccPatch(code: &mut Slice<U8>, work: &mut Slice<U32>, st: &mut JitState, cc: U64, kind: U64, target: U64) {
-  xClearLastSt(st)
+  // A trap edge cannot rejoin the fallthrough. Local inequalities survive.
+  if (kind == JP_TRAP) { xClearValues(st) } else { xClearAll(st) }
   val site = xJccRel(code, st, cc)
   xPatchRecord(work, st, site, kind, target)
 }
@@ -696,28 +785,20 @@ fun xTrapJmp(code: &mut Slice<U8>, work: &mut Slice<U32>, st: &mut JitState, tra
   st.trapUsed = st.trapUsed | (1u64 << (trapCode & 15u64))
 }
 
-fun xSse(code: &mut Slice<U8>, st: &mut JitState, prefix: U64, op: U64, w: Bool, r: U64, b: U64) {
-  if (prefix != 0u64) { xB(code, st, prefix) }
-  xRex(code, st, w, r, 0u64, b, false)
-  xB(code, st, 0x0Fu64)
-  if (op > 255u64) { xB(code, st, op >> 8u64) }
-  xB(code, st, op & 255u64)
-  xB(code, st, xjitModRM(3u64, r, b))
+// The internal ABI preserves full low 128-bit lanes, including across SysV helpers.
+fun xSaveXmm(code: &mut Slice<U8>, st: &mut JitState, restore: Bool, mask: U64, base: U64) {
+  var disp = base
+  for (r in 4u64 until 16u64) {
+    if (((mask >> r) & 1u64) != 0u64) {
+      xVexMemDisp(code, st, false, 1u64, 0u64, if (restore) { 0x10u64 } else { 0x11u64 },
+                  r, 0u64, XR_RSP, disp)
+      disp = disp +% 16u64
+    }
+  }
 }
 
-// Scalar SSE load/store with [base + disp] (no SIB needed for base != rsp)
-fun xFpMemDisp(code: &mut Slice<U8>, st: &mut JitState, load: Bool, wide: Bool, r: U64, base: U64, disp: U64) {
-  xB(code, st, if (wide) { 0xF2u64 } else { 0xF3u64 })
-  xRex(code, st, false, r, 0u64, base, false)
-  xB(code, st, 0x0Fu64)
-  xB(code, st, if (load) { 0x10u64 } else { 0x11u64 })
-  xMemDisp(code, st, r, base, disp)
-}
-
-// 128-bit unaligned XMM load/store with [base + disp] (for full XMM preservation in cold stubs)
-fun xMovupsDisp(code: &mut Slice<U8>, st: &mut JitState, load: Bool, r: U64, base: U64, disp: U64) {
-  xRex(code, st, false, r, 0u64, base, false)
-  xB(code, st, 0x0Fu64)
-  xB(code, st, if (load) { 0x10u64 } else { 0x11u64 })
-  xMemDisp(code, st, r, base, disp)
-}
+// Normalize i32.lt/le/gt/ge to the four 66.0F38 dword min/max opcodes.
+// Bit 0 selects unsigned lanes. Reversing the comparison swaps min and max.
+inline fun xjitMinMaxD(cmp: U64, reversed: Bool): U64 =
+  0x39u64 | ((cmp & 1u64) << 1u64) |
+    (if (((cmp & 2u64) != 0u64) != reversed) { 4u64 } else { 0u64 })

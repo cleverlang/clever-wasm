@@ -499,3 +499,98 @@ law xjit_x86_bounds_fastpath_sound(base: U32, off: U32, width: U64, curBytes: U6
     !fastPasses || (ea.toU128() +% width.toU128() <= curBytes.toU128())
   }
   proof by bv
+
+// Decode the inverted extension bits together with the low ModRM/SIB fields.
+law xjit_evex_p0_fields(r: U64, x: U64, b: U64, m: U64):
+  {
+    val p = xjitEvexP0(r, x, b, m)
+    val sib = xjitSIB(0u64, x, b)
+    val mr = xjitModRM(0u64, r, 4u64)
+    p < 256u64 && (p & 24u64) == 16u64 && (p & 7u64) == (m & 7u64) &&
+      ((((p ^ 128u64) >> 4u64) & 8u64) | (mr >> 3u64)) == (r & 15u64) &&
+      ((((p ^ 64u64) >> 3u64) & 8u64) | (sib >> 3u64)) == (x & 15u64) &&
+      ((((p ^ 32u64) >> 2u64) & 8u64) | (sib & 7u64)) == (b & 15u64)
+  }
+  proof by bv
+
+law xjit_evex_p1_fields(w: Bool, v: U64, pp: U64):
+  {
+    val p = xjitEvexP1(w, v, pp)
+    p < 256u64 && (p & 4u64) == 4u64 && ((p >= 128u64) == w) &&
+      (((p >> 3u64) ^ 15u64) & 15u64) == (v & 15u64) && (p & 3u64) == (pp & 3u64)
+  }
+  proof by bv
+
+law xjit_evex_p2_fields(ll: U64):
+  {
+    val p = xjitEvexP2(ll)
+    (p & 159u64) == 8u64 && (p >> 5u64) == (ll & 3u64) && xjitEvexP2(2u64) == 0x48u64
+  }
+  proof by bv
+
+law xjit_evex_disp64_exact(d: U64):
+  xjitEvexDisp64Fits(d) == ((i64Extend8S(xjitEvexDisp64(d)) << 6u64) == d)
+  proof by bv
+
+law xjit_evex_disp64_all_bytes(v: U64):
+  {
+    val d = i64Extend8S(v & 255u64) << 6u64
+    xjitEvexDisp64Fits(d) && xjitEvexDisp64(d) == (v & 255u64)
+  }
+  proof by bv
+
+law xjit_signed_range_check_unsigned_equiv(x: U32, n: U32):
+  n == 0u32 || n > 0x7FFF_FFFFu32 ||
+    (((i32LtS(x, 0u32) | i32GeS(x, n)) != 0u32) == (x >= n))
+  proof by bv
+
+law xjit_signed_var_range_check_equiv(x: U32, len: U32):
+  ((i32LtS(x, 0u32) | i32GeS(x, len)) != 0u32) ==
+    (i32LtS(len, 0u32) != 0u32 || x >= len)
+  proof by bv
+
+// C4 B1 B2 op /r and 62 P0 P1 48 op /r, including high register bits.
+law xjit_minmax_d_bytes(d: U64, a: U64, b: U64, cmp: U64, rev: Bool):
+  {
+    val ext = ((d & 8u64) << 4u64) | ((b & 8u64) << 2u64)
+    val src = 0x7Du64 ^ ((a & 15u64) << 3u64)
+    val c = cmp & 3u64
+    val op = if (c == 0u64) { if (rev) { 0x3Du64 } else { 0x39u64 } }
+             else if (c == 1u64) { if (rev) { 0x3Fu64 } else { 0x3Bu64 } }
+             else if (c == 2u64) { if (rev) { 0x39u64 } else { 0x3Du64 } }
+             else { if (rev) { 0x3Bu64 } else { 0x3Fu64 } }
+    xjitVexB1(d, 0u64, b, 2u64) == (0xE2u64 ^ ext) &&
+      xjitVexB2(false, a, true, 1u64) == src &&
+      xjitEvexP0(d, 0u64, b, 2u64) == (0xF2u64 ^ ext) &&
+      xjitEvexP1(false, a, 1u64) == src && xjitEvexP2(2u64) == 0x48u64 &&
+      xjitMinMaxD(cmp, rev) == op &&
+      xjitModRM(3u64, d, b) == (0xC0u64 | ((d & 7u64) << 3u64) | (b & 7u64))
+  }
+  proof by bv
+
+law xjit_split_bytes(rem: U64, split: U64, wide: Bool):
+  {
+    val w = if (wide) { 8u64 } else { 4u64 }
+    split >= rem || ((split | rem) & (w -% 1u64)) != 0u64 ||
+      (split +% w <= rem && split +% w > split &&
+       split +% w +% (rem -% split -% w) == rem)
+  }
+  proof by bv
+
+// Check the selected dword itself, including ties and signed extrema.
+law xjit_minmax_select_lane(a: U32, b: U32, cmp: U64, rev: Bool):
+  {
+    val x = if (rev) { b } else { a }
+    val y = if (rev) { a } else { b }
+    val c = 0x48u64 | (cmp & 7u64)
+    val take = if (c == 0x48u64) { i32LtS(x, y) } else if (c == 0x49u64) { i32LtU(x, y) }
+               else if (c == 0x4Au64) { i32GtS(x, y) } else if (c == 0x4Bu64) { i32GtU(x, y) }
+               else if (c == 0x4Cu64) { i32LeS(x, y) } else if (c == 0x4Du64) { i32LeU(x, y) }
+               else if (c == 0x4Eu64) { i32GeS(x, y) } else { i32GeU(x, y) }
+    val op = xjitMinMaxD(c, rev)
+    val left = if (op == 0x39u64) { i32LtS(a, b) != 0u32 }
+               else if (op == 0x3Du64) { i32GtS(a, b) != 0u32 }
+               else if (op == 0x3Bu64) { a < b } else { a > b }
+    (if (take != 0u32) { a } else { b }) == (if (left) { a } else { b })
+  }
+  proof by bv
