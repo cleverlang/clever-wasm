@@ -5,8 +5,10 @@ Every call runs on two fresh instances (interpreter / JIT) through `out/jit_test
 asserts bit-exact agreement of the status (trap code), all results, linear memory, memory size
 and globals. Suites:
 
-  conformance  the 64 execution cases of tests/conformance/run_conformance.py (expected traps
+  conformance  the 64 execution cases of tests/conformance/run_conformance.py that the JIT compiles (expected traps
                must trap, expected values must not)
+  wasm3_fallback  the multi-memory / memory64 execution cases: the JIT must refuse the module
+               (compile=24, native=0) and the host fallback must match the interpreter bit-exactly
   adversarial  hand-written trap / edge modules: OOB memory at every width and boundary, large
                offsets, grow-then-access, memory larger than the host reservation, div0 and
                INT_MIN/-1 (variable and constant divisors), br_table OOB indices, call_indirect
@@ -109,7 +111,7 @@ class Tally:
 
 
 # --------------------------------------------------------------------------------------------
-# 1. The 64 execution conformance cases
+# 1. The 64 natively compiled execution conformance cases (+30 Wasm 3.0 calls: JIT refusal + fallback)
 # --------------------------------------------------------------------------------------------
 
 def suite_conformance(td, jit_test, tally):
