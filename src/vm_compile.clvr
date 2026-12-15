@@ -28,6 +28,8 @@ fun compileFunctionBody(
     if (at < 8192u64) { localTypes[x] = cs.sigPool[at] }
   }
   val codeStart = cs.codeLen
+  // Extended (multi-memory / memory64) modules lower every memory instruction to OP_MEMX.
+  val ext = vmMemExtended(vmBuf)
   // Count locals
   val (nDeclGroups, p0, okG) = decodeU32(buf, bodyStart, bodyEnd)
   if (!okG) { return ERR_BAD_LEB128 }
@@ -280,28 +282,29 @@ fun compileFunctionBody(
       if (e != WASM_OK) { return e }
     } else if (op == 0x28u8 || op == 0x29u8 || op == 0x2Au8 || op == 0x2Bu8 || (op >= 0x2Cu8 && op <= 0x35u8)) {
       // i32/i64/f32/f64 memory loads
-      val (_, p1, ok1) = decodeU32(buf, p, bodyEnd)
-      if (!ok1) { return ERR_BAD_LEB128 }
-      val (off, p2, ok2) = decodeU32(buf, p1, bodyEnd)
-      if (!ok2) { return ERR_BAD_LEB128 }
+      val (mIdx, _, off, p2, okM) = decodeMemArg(buf, p, bodyEnd)
+      if (!okM) { return ERR_BAD_LEB128 }
       p = p2
       adjStack(cs, 1u32, 1u32)
-      val (_, e) = emitInsn(cs, vmBuf, packInsn0(op, 0u32, 0u32, 0u32), off.toU64())
+      val w0 = if (ext) { packInsn0(OP_MEMX, op.toU32(), mIdx, 0u32) } else { packInsn0(op, 0u32, 0u32, 0u32) }
+      val (_, e) = emitInsn(cs, vmBuf, w0, if (ext) { off } else { off & 0xFFFF_FFFFu64 })
       if (e != WASM_OK) { return e }
     } else if (op == 0x36u8 || op == 0x37u8 || op == 0x38u8 || op == 0x39u8 || (op >= 0x3Au8 && op <= 0x3Eu8)) {
       // i32/i64/f32/f64 memory stores
-      val (_, p1, ok1) = decodeU32(buf, p, bodyEnd)
-      if (!ok1) { return ERR_BAD_LEB128 }
-      val (off, p2, ok2) = decodeU32(buf, p1, bodyEnd)
-      if (!ok2) { return ERR_BAD_LEB128 }
+      val (mIdx, _, off, p2, okM) = decodeMemArg(buf, p, bodyEnd)
+      if (!okM) { return ERR_BAD_LEB128 }
       p = p2
       adjStack(cs, 2u32, 0u32)
-      val (_, e) = emitInsn(cs, vmBuf, packInsn0(op, 0u32, 0u32, 0u32), off.toU64())
+      val w0 = if (ext) { packInsn0(OP_MEMX, op.toU32(), mIdx, 0u32) } else { packInsn0(op, 0u32, 0u32, 0u32) }
+      val (_, e) = emitInsn(cs, vmBuf, w0, if (ext) { off } else { off & 0xFFFF_FFFFu64 })
       if (e != WASM_OK) { return e }
     } else if (op == 0x3Fu8 || op == 0x40u8) {
-      p = p +% 1u64 // reserved 0x00
+      val (mIdx, p1, okM) = decodeU32(buf, p, bodyEnd) // memidx
+      if (!okM) { return ERR_BAD_LEB128 }
+      p = p1
       if (op == 0x3Fu8) { adjStack(cs, 0u32, 1u32) } else { adjStack(cs, 1u32, 1u32) }
-      val (_, e) = emitInsn(cs, vmBuf, packInsn0(op, 0u32, 0u32, 0u32), 0u64)
+      val w0 = if (ext) { packInsn0(OP_MEMX, op.toU32(), mIdx, 0u32) } else { packInsn0(op, 0u32, 0u32, 0u32) }
+      val (_, e) = emitInsn(cs, vmBuf, w0, 0u64)
       if (e != WASM_OK) { return e }
     } else if (op == 0x41u8) {
       val (bits, p1, ok) = decodeI32Bits(buf, p, bodyEnd)
@@ -375,16 +378,32 @@ fun compileFunctionBody(
         val (_, e) = emitInsn(cs, vmBuf, packInsn0(OP_TRUNC_SAT_F32_S +% sub.truncU8(), 0u32, 0u32, 0u32), 0u64)
         if (e != WASM_OK) { return e }
       } else if (sub == 10u32) {
-        // memory.copy 0x00 0x00
-        p = p +% 2u64
+        // memory.copy dst src
+        val (dIdx, p2, okD) = decodeU32(buf, p, bodyEnd)
+        val (sIdx, p3, okS2) = decodeU32(buf, p2, bodyEnd)
+        if (!okD || !okS2) { return ERR_BAD_LEB128 }
+        p = p3
         adjStack(cs, 3u32, 0u32)
-        val (_, e) = emitInsn(cs, vmBuf, packInsn0(OP_MEM_COPY, 0u32, 0u32, 0u32), 0u64)
+        val w0 = if (ext) { packInsn0(OP_MEMX, MX_KIND_COPY, dIdx, sIdx) } else { packInsn0(OP_MEM_COPY, 0u32, 0u32, 0u32) }
+        val (_, e) = emitInsn(cs, vmBuf, w0, 0u64)
         if (e != WASM_OK) { return e }
       } else if (sub == 11u32) {
-        // memory.fill 0x00
-        p = p +% 1u64
+        // memory.fill memidx
+        val (mIdx, p2, okM) = decodeU32(buf, p, bodyEnd)
+        if (!okM) { return ERR_BAD_LEB128 }
+        p = p2
         adjStack(cs, 3u32, 0u32)
-        val (_, e) = emitInsn(cs, vmBuf, packInsn0(OP_MEM_FILL, 0u32, 0u32, 0u32), 0u64)
+        val w0 = if (ext) { packInsn0(OP_MEMX, MX_KIND_FILL, mIdx, 0u32) } else { packInsn0(OP_MEM_FILL, 0u32, 0u32, 0u32) }
+        val (_, e) = emitInsn(cs, vmBuf, w0, 0u64)
+        if (e != WASM_OK) { return e }
+      } else if (sub == 8u32 && ext) {
+        // memory.init dataidx memidx (extended layout)
+        val (dIdx, p2, okD) = decodeU32(buf, p, bodyEnd)
+        val (mIdx, p3, okM) = decodeU32(buf, p2, bodyEnd)
+        if (!okD || !okM) { return ERR_BAD_LEB128 }
+        p = p3
+        adjStack(cs, 3u32, 0u32)
+        val (_, e) = emitInsn(cs, vmBuf, packInsn0(OP_MEMX, MX_KIND_INIT, mIdx, 0u32), dIdx.toU64())
         if (e != WASM_OK) { return e }
       } else if (sub <= 17u32) {
         val (first, next, _) = decodeU32(buf, p, bodyEnd)
@@ -446,6 +465,22 @@ fun vmLoad(buf: &Slice<U8>, vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>): U32 {
   val codeCap32 = if (codeCap > 0xFFFF_FFFFu64) { 0xFFFF_FFFFu32 } else { codeCap.truncU32() }
   var cs = initCompileState(codeCap32)
   var nImp = 0u32
+
+  // Wasm 3.0 memories: a single i32 memory keeps the legacy layout; anything else is extended.
+  val (nMems, any64) = vmMemScan(buf, vmBuf, 0u64)
+  vmSet(vmBuf, HDR_NUM_MEMS, nMems.toU64())
+  val ext = nMems > 1u32 || any64
+  if (ext) {
+    if (nMems > VM_MAX_MEMS) { return ERR_CAPACITY_EXCEEDED }
+    val meta = reserveWords(cs, VM_MAX_MEMS.toU64() *% MX_WORDS)
+    if (meta == 0u64) { return ERR_WORKSPACE_TOO_SMALL }
+    for (w in 0u64 until 128u64) { vmSet(vmBuf, meta +% w, 0u64) }
+    vmSet(vmBuf, HDR_MEM_META, meta)
+    vmSet(vmBuf, HDR_MEM_EXT, 1u64)
+    val (_, _) = vmMemScan(buf, vmBuf, meta)
+    val lErr = vmMemLayout(vmBuf, mem, meta, nMems)
+    if (lErr != WASM_OK) { return lErr }
+  }
 
   var pos = 8u64
   while (pos < buf.len) decreases (buf.len - pos) {
@@ -529,18 +564,20 @@ fun vmLoad(buf: &Slice<U8>, vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>): U32 {
           p = p3
           nImp = nImp +% 1u32
         } else if (kind == 0x02u8) {
-          val (hasMax, minP, maxP, p3, _) = readLimits(buf, p2 +% 1u64, secEnd, true)
-          val initBytes = minP.toU64() *% WASM_PAGE_SIZE
-          if (initBytes > mem.len) { return ERR_MEM_BUF_TOO_SMALL }
-          var zi = 0u64
-          while (zi < initBytes) decreases (initBytes - zi) {
-            if (zi < mem.len) { mem[zi] = 0u8 }
-            zi = zi +% 1u64
+          val (_, hasMax, minP, maxP, p3, _) = readMemLimits(buf, p2 +% 1u64, secEnd)
+          if (!ext) {
+            val initBytes = minP *% WASM_PAGE_SIZE
+            if (minP > WASM_MAX_MEM_PAGES.toU64() || initBytes > mem.len) { return ERR_MEM_BUF_TOO_SMALL }
+            var zi = 0u64
+            while (zi < initBytes) decreases (initBytes - zi) {
+              if (zi < mem.len) { mem[zi] = 0u8 }
+              zi = zi +% 1u64
+            }
+            vmSet(vmBuf, HDR_HAS_MEM, 1u64)
+            vmSet(vmBuf, HDR_MEM_PAGES, minP)
+            vmSet(vmBuf, HDR_MEM_HAS_MAX, if (hasMax) { 1u64 } else { 0u64 })
+            vmSet(vmBuf, HDR_MEM_MAX_PAGES, if (hasMax) { maxP } else { WASM_MAX_MEM_PAGES.toU64() })
           }
-          vmSet(vmBuf, HDR_HAS_MEM, 1u64)
-          vmSet(vmBuf, HDR_MEM_PAGES, minP.toU64())
-          vmSet(vmBuf, HDR_MEM_HAS_MAX, if (hasMax) { 1u64 } else { 0u64 })
-          vmSet(vmBuf, HDR_MEM_MAX_PAGES, if (hasMax) { maxP.toU64() } else { WASM_MAX_MEM_PAGES.toU64() })
           p = p3
         } else {
           return ERR_UNSUPPORTED_RUNTIME
@@ -586,10 +623,10 @@ fun vmLoad(buf: &Slice<U8>, vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>): U32 {
       }
     } else if (secId == SEC_MEMORY) {
       val (cnt, p0, _) = decodeU32(buf, secStart, secEnd)
-      if (cnt == 1u32) {
-        val (hasMax, minP, maxP, _, _) = readLimits(buf, p0, secEnd, true)
-        val initBytes = minP.toU64() *% WASM_PAGE_SIZE
-        if (initBytes > mem.len) { return ERR_MEM_BUF_TOO_SMALL }
+      if (cnt == 1u32 && !ext) {
+        val (_, hasMax, minP, maxP, _, _) = readMemLimits(buf, p0, secEnd)
+        val initBytes = minP *% WASM_PAGE_SIZE
+        if (minP > WASM_MAX_MEM_PAGES.toU64() || initBytes > mem.len) { return ERR_MEM_BUF_TOO_SMALL }
         // Zero initial linear memory pages
         var zi = 0u64
         while (zi < initBytes) decreases (initBytes - zi) {
@@ -597,9 +634,9 @@ fun vmLoad(buf: &Slice<U8>, vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>): U32 {
           zi = zi +% 1u64
         }
         vmSet(vmBuf, HDR_HAS_MEM, 1u64)
-        vmSet(vmBuf, HDR_MEM_PAGES, minP.toU64())
+        vmSet(vmBuf, HDR_MEM_PAGES, minP)
         vmSet(vmBuf, HDR_MEM_HAS_MAX, if (hasMax) { 1u64 } else { 0u64 })
-        vmSet(vmBuf, HDR_MEM_MAX_PAGES, if (hasMax) { maxP.toU64() } else { WASM_MAX_MEM_PAGES.toU64() })
+        vmSet(vmBuf, HDR_MEM_MAX_PAGES, if (hasMax) { maxP } else { WASM_MAX_MEM_PAGES.toU64() })
       }
     } else if (secId == SEC_GLOBAL) {
       val (cnt, p0, _) = decodeU32(buf, secStart, secEnd)
@@ -712,24 +749,31 @@ fun vmLoad(buf: &Slice<U8>, vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>): U32 {
         vmSet(vmBuf, desc, 0u64)
         vmSet(vmBuf, desc +% 1u64, 0u64)
         if (flags == 0u32 || flags == 2u32) {
+          var dMem = 0u32
           if (flags == 2u32) {
-            val (_, pm, _) = decodeU32(buf, p, secEnd)
+            val (mIdx, pm, _) = decodeU32(buf, p, secEnd)
+            dMem = mIdx
             p = pm
           }
           val (offVal, po, errO) = evalConstExpr(buf, p, secEnd, vmBuf)
           if (errO != WASM_OK) { return errO }
           val (bLen, pb, _) = decodeU32(buf, po, secEnd)
-          val off64 = (offVal & 0xFFFF_FFFFu64)
           val len64 = bLen.toU64()
-          if (!checkRangeBounds(off64, len64, curBytes) || !checkRangeBounds(off64, len64, mem.len)) {
-            return TRAP_MEM_OOB
-          }
-          var k = 0u64
-          while (k < len64) decreases (len64 - k) {
-            val src = pb +% k
-            val dst = off64 +% k
-            if (src < buf.len && dst < mem.len) { mem[dst] = buf[src] }
-            k = k +% 1u64
+          if (ext) {
+            val tr = vmMemInitActive(buf, vmBuf, mem, dMem, offVal, pb, len64)
+            if (tr != WASM_OK) { return tr }
+          } else {
+            val off64 = (offVal & 0xFFFF_FFFFu64)
+            if (!checkRangeBounds(off64, len64, curBytes) || !checkRangeBounds(off64, len64, mem.len)) {
+              return TRAP_MEM_OOB
+            }
+            var k = 0u64
+            while (k < len64) decreases (len64 - k) {
+              val src = pb +% k
+              val dst = off64 +% k
+              if (src < buf.len && dst < mem.len) { mem[dst] = buf[src] }
+              k = k +% 1u64
+            }
           }
           p = pb +% len64
         } else {

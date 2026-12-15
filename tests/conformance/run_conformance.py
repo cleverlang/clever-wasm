@@ -392,9 +392,9 @@ def build_validation_corpus(td):
     cases.append(("i_export_table_oob", HDR + ty0 + fn0 + section(7, vec([wasm_str("a") + b"\x01\x00"])) + cd0))
     cases.append(("i_export_glob_oob", HDR + ty0 + fn0 + section(7, vec([wasm_str("a") + b"\x03\x00"])) + cd0))
 
-    # Memory limits & multi-memory
-    cases.append(("i_mem_two", HDR + section(5, vec([b"\x00\x01", b"\x00\x01"]))))
-    cases.append(("i_mem_imp_and_def", HDR + section(2, vec([wasm_str("m") + wasm_str("m") + b"\x02\x00\x01"])) + section(5, vec([b"\x00\x01"]))))
+    # Memory limits & multi-memory (Wasm 3.0: any number of memories, imported and defined)
+    cases.append(("mm_mem_two", HDR + section(5, vec([b"\x00\x01", b"\x00\x01"]))))
+    cases.append(("mm_mem_imp_and_def", HDR + section(2, vec([wasm_str("m") + wasm_str("m") + b"\x02\x00\x01"])) + section(5, vec([b"\x00\x01"]))))
     cases.append(("i_mem_min_gt_65536", HDR + section(5, vec([b"\x00" + uleb(65537)]))))
     cases.append(("i_mem_max_gt_65536", HDR + section(5, vec([b"\x01\x01" + uleb(65537)]))))
     cases.append(("i_mem_min_gt_max", HDR + section(5, vec([b"\x01\x05\x02"]))))
@@ -493,6 +493,42 @@ def build_validation_corpus(td):
     cases.append(("i_mem_copy_res_2", make_min_func_mod(b"\x41\x00\x41\x00\x41\x00\xfc\x0a\x00\x01\x0b", extra_secs=mem1)))
     cases.append(("i_mem_fill_res_1", make_min_func_mod(b"\x41\x00\x41\x00\x41\x00\xfc\x0b\x01\x0b", extra_secs=mem1)))
 
+    # Wasm 3.0 multi-memory + memory64: memarg flags / memidx, address types, limits, data offsets
+    mem2 = section(5, vec([b"\x00\x01", b"\x00\x01"]))              # two i32 memories
+    m64 = section(5, vec([b"\x04\x01"]))                              # one i64 memory
+    mix = section(5, vec([b"\x00\x01", b"\x04\x01"]))               # i32 memory 0, i64 memory 1
+    w3 = [
+        ("mm_load_memidx1", b"\x41\x00\x28\x42\x01\x00\x1a\x0b", mem2),           # i32.load flags=0x42 mem 1
+        ("mm_load_memidx0_explicit", b"\x41\x00\x28\x42\x00\x00\x1a\x0b", mem1),  # bit 6 with memidx 0
+        ("i_mm_load_memidx_oob", b"\x41\x00\x28\x42\x02\x00\x1a\x0b", mem2),
+        ("i_mm_memarg_flags_128", b"\x41\x00\x28\x80\x01\x00\x1a\x0b", mem1),     # flags >= 2^7: malformed
+        ("i_mm_memarg_align_idx", b"\x41\x00\x28\x43\x00\x00\x1a\x0b", mem1),     # align 3 > 2 for i32.load
+        ("mm_size_grow_memidx1", b"\x3f\x01\x40\x01\x1a\x0b", mem2),
+        ("i_mm_size_memidx_oob", b"\x3f\x02\x1a\x0b", mem2),
+        ("mm_copy_1_0", b"\x41\x00\x41\x00\x41\x00\xfc\x0a\x01\x00\x0b", mem2),
+        ("mm_fill_1", b"\x41\x00\x41\x00\x41\x00\xfc\x0b\x01\x0b", mem2),
+        ("i_mm_copy_src_oob", b"\x41\x00\x41\x00\x41\x00\xfc\x0a\x00\x02\x0b", mem2),
+        ("m64_load_i64_addr", b"\x42\x00\x28\x02\x00\x1a\x0b", m64),
+        ("i_m64_load_i32_addr", b"\x41\x00\x28\x02\x00\x1a\x0b", m64),
+        ("m64_load_offset_2p40", b"\x42\x00\x28\x02\x80\x80\x80\x80\x80\x20\x1a\x0b", m64),
+        ("i_m32_load_offset_2p32", b"\x41\x00\x28\x02\x80\x80\x80\x80\x10\x1a\x0b", mem1),
+        ("m64_size_grow_i64", b"\x3f\x00\x40\x00\x50\x1a\x0b", m64),
+        ("i_m64_grow_i32_delta", b"\x41\x01\x40\x00\x1a\x0b", m64),
+        ("m64_fill_i64", b"\x42\x00\x41\x00\x42\x00\xfc\x0b\x00\x0b", m64),
+        ("i_m64_fill_i32_len", b"\x42\x00\x41\x00\x41\x00\xfc\x0b\x00\x0b", m64),
+        ("mm_copy_mixed_len_i32", b"\x42\x00\x41\x00\x41\x00\xfc\x0a\x01\x00\x0b", mix),   # copy i64 <- i32, len i32
+        ("i_mm_copy_mixed_len_i64", b"\x42\x00\x41\x00\x42\x00\xfc\x0a\x01\x00\x0b", mix),
+    ]
+    for name, body, msec in w3:
+        cases.append((name, make_min_func_mod(body, extra_secs=msec)))
+    cases.append(("m64_limits_max_2p48", HDR + section(5, vec([b"\x05\x00" + uleb(1 << 48)]))))
+    cases.append(("i_m64_limits_min_gt_2p48", HDR + section(5, vec([b"\x04" + uleb((1 << 48) + 1)]))))
+    cases.append(("i_mem_bad_flag_06", HDR + section(5, vec([b"\x06\x01\x02"]))))
+    cases.append(("m64_data_i64_offset", HDR + m64 + section(11, vec([b"\x00\x42\x08\x0b\x01\x2a"]))))
+    cases.append(("i_m64_data_i32_offset", HDR + m64 + section(11, vec([b"\x00\x41\x08\x0b\x01\x2a"]))))
+    cases.append(("mm_data_memidx1", HDR + mem2 + section(11, vec([b"\x02\x01\x41\x08\x0b\x01\x2a"]))))
+    cases.append(("i_mm_data_memidx_oob", HDR + mem2 + section(11, vec([b"\x02\x02\x41\x08\x0b\x01\x2a"]))))
+
     # Immutable global set
     glob_imm = section(6, vec([b"\x7f\x00\x41\x05\x0b"]))
     cases.append(("i_set_immutable_global", make_min_func_mod(b"\x41\x01\x24\x00\x0b", extra_secs=glob_imm)))
@@ -519,6 +555,11 @@ def build_validation_corpus(td):
             cases.append((f"mut_cut_{cut}", base_bytes[:cut]))
 
     return cases
+
+
+# Execution modules that use Wasm 3.0 extended memories (more than one memory, or memory64). They run in
+# the verified interpreter by design: both JITs refuse them with ERR_UNSUPPORTED_RUNTIME (24).
+INTERP_ONLY_EXEC = {"multi_memory", "memory64"}
 
 
 def build_execution_suite(td):
@@ -634,6 +675,90 @@ def build_execution_suite(td):
         ("grow_test", [1], False),         # 1 -> 2 returns 1
         ("grow_test", [5], False),         # exceeds max 2 -> returns -1 (0xFFFFFFFF)
         ("copy_fill", [], False),
+    ], test_aot=False)
+
+    # 4b. Wasm 3.0 multi-memory: per-memory data, isolation, size/grow, cross-memory copy, init/fill
+    add("multi_memory", """(module
+      (memory $a 1 2)
+      (memory $b 1 3)
+      (memory $c 2)
+      (data (memory $b) (i32.const 8) "\\2a\\00\\00\\00")
+      (data (memory $c) (i32.const 65536) "\\07")
+      (data $p "hello")
+      (func (export "ld_b") (param i32) (result i32) (i32.load $b (local.get 0)))
+      (func (export "ld_c8") (param i32) (result i32) (i32.load8_u $c (local.get 0)))
+      (func (export "isolated") (param i32) (result i32)
+        (i32.store $a (i32.const 8) (local.get 0))
+        (i32.add (i32.load $a (i32.const 8)) (i32.load $b (i32.const 8))))
+      (func (export "sizes") (result i32)
+        (i32.add (i32.mul (memory.size $c) (i32.const 100)) (memory.size $b)))
+      (func (export "grow_b") (param i32) (result i32) (memory.grow $b (local.get 0)))
+      (func (export "grow_a_then_b") (result i32)
+        (drop (memory.grow $a (i32.const 1)))
+        (i32.add (i32.mul (memory.size $a) (i32.const 10)) (memory.size $b)))
+      (func (export "copy_b_to_c") (result i32)
+        (memory.copy $c $b (i32.const 300) (i32.const 8) (i32.const 4))
+        (i32.load $c (i32.const 300)))
+      (func (export "init_fill_a") (result i32)
+        (memory.fill $a (i32.const 100) (i32.const 0x5a) (i32.const 8))
+        (memory.init $a $p (i32.const 101) (i32.const 1) (i32.const 3))
+        (i32.load $a (i32.const 100)))
+      (func (export "oob_c") (param i32) (result i32) (i32.load $c offset=4 (local.get 0)))
+    )""", [
+        ("ld_b", [8], False),
+        ("ld_b", [65532], False),
+        ("ld_b", [65533], True),                # memory $b is 1 page
+        ("ld_c8", [65536], False),
+        ("isolated", [1000], False),            # a.store must not touch b
+        ("sizes", [], False),
+        ("grow_b", [2], False),
+        ("grow_b", [3], False),                 # exceeds max 3 -> -1
+        ("grow_a_then_b", [], False),
+        ("copy_b_to_c", [], False),
+        ("init_fill_a", [], False),
+        ("oob_c", [131068], True),              # 2-page memory: 131068 + 4 + 4 > 131072
+        ("oob_c", [131064], False),
+        ("oob_c", [0xFFFFFFFC], True),          # 32-bit wrap attempt
+    ], test_aot=False)
+
+    # 4c. Wasm 3.0 memory64: i64 addresses/offsets, carry-checked effective address, i64 grow/size/fill/copy
+    add("memory64", """(module
+      (memory $m i64 1 4)
+      (memory $n 1)
+      (data (memory $m) (i64.const 16) "\\01\\02\\03\\04\\05\\06\\07\\08")
+      (func (export "ld64") (param i64) (result i64) (i64.load (local.get 0)))
+      (func (export "ld_big_off") (param i64) (result i32) (i32.load offset=0xFFFFFFFFFFFFFFF0 (local.get 0)))
+      (func (export "ld_off32") (param i64) (result i32) (i32.load8_u offset=0x100000000 (local.get 0)))
+      (func (export "st_ld") (param i64 i64) (result i64)
+        (i64.store offset=8 (local.get 0) (local.get 1))
+        (i64.load offset=8 (local.get 0)))
+      (func (export "size") (result i64) (memory.size $m))
+      (func (export "grow") (param i64) (result i64) (memory.grow $m (local.get 0)))
+      (func (export "fill_ld") (param i64) (result i64)
+        (memory.fill $m (local.get 0) (i32.const 0xab) (i64.const 8))
+        (i64.load (local.get 0)))
+      (func (export "copy_mixed") (result i32)
+        (memory.copy $n $m (i32.const 64) (i64.const 16) (i32.const 4))
+        (i32.load $n (i32.const 64)))
+      (func (export "fill_oob") (param i64)
+        (memory.fill $m (local.get 0) (i32.const 0) (i64.const 0xFFFFFFFFFFFFFFFF)))
+    )""", [
+        ("ld64", [16], False),
+        ("ld64", [65528], False),
+        ("ld64", [65529], True),
+        ("ld64", [0xFFFFFFFFFFFFFFF8], True),
+        ("ld_big_off", [0x10], True),           # 0x10 + 0xFFFF_FFFF_FFFF_FFF0 carries out of 64 bits
+        ("ld_big_off", [0], True),
+        ("ld_off32", [0], True),
+        ("st_ld", [100, 0x0123456789ABCDEF], False),
+        ("st_ld", [65528, 1], True),
+        ("size", [], False),
+        ("grow", [2], False),
+        ("grow", [4], False),                   # 1 + 4 > max 4 -> -1 (i64)
+        ("grow", [0xFFFFFFFFFFFFFFFF], False),  # delta overflow -> -1 (i64)
+        ("fill_ld", [32], False),
+        ("copy_mixed", [], False),
+        ("fill_oob", [1], True),
     ], test_aot=False)
 
     # 5. Globals, start function, tables & call_indirect (valid, OOB, null, type mismatch)
@@ -799,8 +924,14 @@ def main():
         val_cases = build_validation_corpus(td)
         # Known wabt 1.0.34 validation bugs where Wasm 2.0 spec, V8, and wasmi all reject:
         WABT_1034_QUIRKS = {"i_datacount_no_data", "i_typed_select_arity0", "i_call_indirect_externref"}
-        # Node 22 V8 enables post-Wasm-2.0 proposals (multi-memory, WasmGC 0x71, extended-const):
-        V8_POST_WASM20 = {"i_mem_two", "i_mem_imp_and_def", "i_bad_valtype_71", "i_glob_bad_constexpr_add", "i_glob_ref_local_glob"}
+        # Wasm 3.0 rules wabt 1.0.42 does not implement yet: a global initializer may `global.get` an
+        # earlier immutable *defined* global (wabt: "can only reference an imported global").
+        WABT_1042_WASM30_GAPS = {"i_glob_ref_local_glob"}
+        # V8 accepts these post-Wasm-2.0 forms (WasmGC 0x71, extended-const, 3.0 global.get):
+        V8_POST_WASM20 = {"i_bad_valtype_71", "i_glob_bad_constexpr_add", "i_glob_ref_local_glob"}
+        # V8 caps memory64 maxima at an implementation limit of 2^18 pages; the spec limit is 2^48
+        # (wabt and the official memory64.wast agree): "larger than implementation limit (262144 pages)".
+        V8_IMPL_LIMITS = {"m64_limits_max_2p48"}
 
         val_paths = []
         for name, data in val_cases:
@@ -823,9 +954,10 @@ def main():
         val_invalid = 0
         mismatches = []
 
-        # Match the Wasm 2.0 target even when WABT enables newer proposals by default.
+        # Wasm 3.0 target (multi-memory, memory64, extended-const): wabt 1.0.42 defaults. Older wabt
+        # releases need the features turned on explicitly.
         help_text = subprocess.check_output(["wasm-validate", "--help"], text=True)
-        flags = [f for f in ("--disable-multi-memory", "--disable-extended-const") if f in help_text]
+        flags = [f for f in ("--enable-multi-memory", "--enable-memory64", "--enable-extended-const") if f in help_text]
         for (name, p), v8_valid in zip(val_paths, v8_verdicts):
             r_wabt = subprocess.run(["wasm-validate", *flags, p], capture_output=True, text=True)
             wabt_valid = (r_wabt.returncode == 0)
@@ -839,24 +971,24 @@ def main():
             else:
                 val_invalid += 1
 
-            if name not in V8_POST_WASM20:
+            if name not in V8_POST_WASM20 and name not in V8_IMPL_LIMITS:
                 v8_checked += 1
                 if v8_valid == cw_valid:
                     v8_ok += 1
                 else:
                     mismatches.append((name, "V8", v8_valid, cw_valid, cw_status, ""))
 
-            if name not in WABT_1034_QUIRKS:
+            if name not in WABT_1034_QUIRKS and name not in WABT_1042_WASM30_GAPS:
                 wabt_checked += 1
                 if wabt_valid == cw_valid:
                     wabt_ok += 1
                 else:
                     mismatches.append((name, "wabt", wabt_valid, cw_valid, cw_status, r_wabt.stderr.strip()))
 
-        print(f"=== Validation Conformance vs wabt wasm-validate & Node V8 (Wasm 2.0) ===")
+        print(f"=== Validation Conformance vs wabt wasm-validate & Node V8 (Wasm 3.0 memories) ===")
         print(f"  Total modules:         {len(val_cases)} (valid={val_valid}, invalid={val_invalid})")
-        print(f"  vs wabt wasm-validate: {wabt_ok}/{wabt_checked} ({100.0 * wabt_ok / wabt_checked:.2f}%, excl. 3 known wabt-1.0.34 quirks)")
-        print(f"  vs Node V8 (Wasm 2.0): {v8_ok}/{v8_checked} ({100.0 * v8_ok / v8_checked:.2f}%, excl. 5 post-2.0 V8 proposals)")
+        print(f"  vs wabt wasm-validate: {wabt_ok}/{wabt_checked} ({100.0 * wabt_ok / wabt_checked:.2f}%, excl. 3 known wabt-1.0.34 quirks + {len(WABT_1042_WASM30_GAPS)} wabt-1.0.42 Wasm 3.0 gap)")
+        print(f"  vs Node V8:             {v8_ok}/{v8_checked} ({100.0 * v8_ok / v8_checked:.2f}%, excl. {len(V8_POST_WASM20)} post-2.0 V8 proposals + {len(V8_IMPL_LIMITS)} V8 implementation limit)")
         if mismatches:
             for m in mismatches[:20]:
                 print(f"  [MISMATCH vs {m[1]}] {m[0]}: ref={m[2]} clever_wasm={m[3]} (status={m[4]}) err={m[5]!r}")
