@@ -22,12 +22,13 @@ extern "C" {
 #endif
 
 #define CW_JIT_CTX_WORDS 64u
-#define CW_JIT_META_WORDS 4104u
-#define CW_JIT_TYPE_BASE 655360u
-#define CW_JIT_WORK_WORDS (CW_JIT_TYPE_BASE + 512u + 2048u * 10u + 4096u)
+#define CW_JIT_MAX_FUNCS 32768u
+#define CW_JIT_META_WORDS (8u + 2u * CW_JIT_MAX_FUNCS)
+#define CW_JIT_TYPE_BASE 1114112u
+#define CW_JIT_WORK_WORDS (CW_JIT_TYPE_BASE + 512u + CW_JIT_MAX_FUNCS * 10u + 4096u)
 #define CW_JIT_DEFAULT_VM_WORDS 1048576u
 #define CW_JIT_DEFAULT_MEM_BYTES (4u * 1024u * 1024u)
-#define CW_JIT_DEFAULT_CODE_WORDS (1u << 22) /* 16 MiB of ARM64 code */
+#define CW_JIT_DEFAULT_CODE_WORDS (1u << 22) /* 16 MiB default (scales to 128 MiB for >=1 MiB modules) */
 
 /* meta[] layout written by clever_wasm_jit_compile */
 #define CW_META_STATUS 0u
@@ -39,7 +40,7 @@ extern "C" {
 #define CW_META_TRAP_EXIT 6u
 #define CW_META_FAST_TRAMPOLINE 7u
 #define CW_META_ENTRY(f) (8u + (f))
-#define CW_META_FLAGS(f) (2056u + (f))
+#define CW_META_FLAGS(f) (8u + CW_JIT_MAX_FUNCS + (f))
 #define CW_FLAG_NATIVE 1u
 
 #define CW_HAS_HOST_CALL 1
@@ -86,7 +87,7 @@ typedef struct CwJitImage {
     uint32_t *code;       /* MAP_JIT mapping (R-X except while compiling) */
     size_t code_bytes;
     uint32_t meta[CW_JIT_META_WORDS];
-    uint8_t fp_results[2048], f32_params[2048];
+    uint8_t fp_results[CW_JIT_MAX_FUNCS], f32_params[CW_JIT_MAX_FUNCS];
     uint32_t status;      /* WASM_OK or the compile error */
     uint64_t hash;
     size_t wasm_len;
@@ -115,6 +116,8 @@ uint32_t cw_jit_load(CwJit *j, const uint8_t *wasm, size_t len);
 uint32_t cw_jit_compile(CwJit *j, const uint8_t *wasm, size_t len);
 void cw_jit_free(CwJit *j);
 void cw_jit_set_host_fn(CwJit *j, CwHostFn fn, void *ud);
+/* Expand linear memory (e.g., imported memory) to `target_pages` via demand-paged zero pages. */
+int cw_jit_set_mem_pages(CwJit *j, uint32_t target_pages);
 /* Return an instance to its freshly initialised state (detaches any image, zeroes the vmBuf and
  * every linear-memory byte the previous module could have reached), keeping its allocations. */
 void cw_jit_reset(CwJit *j);

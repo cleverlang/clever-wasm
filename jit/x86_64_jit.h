@@ -22,8 +22,9 @@ extern "C" {
 #endif
 
 #define CW_JIT_CTX_WORDS 64u
-#define CW_JIT_META_WORDS 4104u
-#define CW_JIT_WORK_WORDS 655360u
+#define CW_JIT_MAX_FUNCS 32768u
+#define CW_JIT_META_WORDS (8u + 2u * CW_JIT_MAX_FUNCS)
+#define CW_JIT_WORK_WORDS 1114112u
 #define CW_JIT_DEFAULT_VM_WORDS 1048576u
 #define CW_JIT_DEFAULT_MEM_BYTES (4u * 1024u * 1024u)
 #define CW_JIT_DEFAULT_CODE_BYTES (16u * 1024u * 1024u) /* 16 MiB of x86_64 code */
@@ -37,7 +38,7 @@ extern "C" {
 #define CW_META_FUNCTAB 5u
 #define CW_META_TRAP_EXIT 6u
 #define CW_META_ENTRY(f) (8u + (f))
-#define CW_META_FLAGS(f) (2056u + (f))
+#define CW_META_FLAGS(f) (8u + CW_JIT_MAX_FUNCS + (f))
 #define CW_FLAG_NATIVE 1u
 
 #define CW_HAS_HOST_CALL 1
@@ -88,7 +89,7 @@ typedef struct CwJitImage {
     uint8_t *code;        /* W^X mapping (PROT_READ | PROT_EXEC after compilation) */
     size_t code_bytes;
     uint32_t meta[CW_JIT_META_WORDS];
-    uint32_t narrow_args[2048]; /* i32/f32 masks returned in work[] after linking */
+    uint32_t narrow_args[CW_JIT_MAX_FUNCS]; /* i32/f32 masks returned in work[] after linking */
     uint32_t status;      /* WASM_OK or the compile error */
     uint64_t hash;
     size_t wasm_len;
