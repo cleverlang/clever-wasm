@@ -42,7 +42,13 @@ private fun jcTarget(work: &mut Slice<U32>, st: &mut JitState, i: U64, t: U64, h
     return false
   }
   jwWrite(work, JW_INFO +% ti, jitInfoPack(true, h) | (if ((inf & JI_REACHED) != 0u64) { JI_MULTI_PRED } else { 0u64 }))
-  if (ti <= i) {
+  if (ti > i) {
+    val at = JW_PATCH +% JIT_MAX_FN_INSNS +% i
+    if (ti > jwRead(work, at)) { jwWrite(work, at, ti) }
+  } else {
+    // Back edges arrive in increasing source order. Keep the farthest
+    // latch for each header in the as-yet unused patch workspace.
+    jwWrite(work, JW_PATCH +% ti, i)
     jwWrite(work, JW_LABEL +% ti, jwRead(work, JW_LABEL +% ti) +% 1u64)
     val e = i +% 1u64
     if (e < st.codeLen) { jwWrite(work, JW_LABEL +% e, jwRead(work, JW_LABEL +% e) -% 1u64) }
@@ -81,6 +87,8 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
   st.codeLen = len
   for (i in 0u64 until JIT_MAX_FN_INSNS) {
     if (i >= len) { break }
+    jwWrite(work, JW_PATCH +% i, 0u64)
+    jwWrite(work, JW_PATCH +% JIT_MAX_FN_INSNS +% i, 0u64)
     jwWrite(work, JW_INFO +% i, 0u64)
     jwWrite(work, JW_LABEL +% i, 0u64)
   }
@@ -215,6 +223,7 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
   // exact call-crossing via prefix sum of calls, and top loop-weighted multi-insn constants for hoisting.
   for (x in 0u64 until JIT_MAX_LOCALS) {
     if (x >= nLocals) { break }
+    st.fpRawRead[x & 1023u64] = 0u8
     st.localFp[x & 1023u64] = 0u8
     st.localFirst[x & 1023u64] = if (x < nParams) { 0u32 } else { 0xFFFF_FFFFu32 }
     st.localLast[x & 1023u64] = 0u32
@@ -238,10 +247,19 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
   }
   for (k in 0u64 until 4u64) { st.globalWritten[k] = 0u64 }
   var calls = 0u64
-  var inLoopMask: Array<U8, 1024> = [0u8; 1024]
-  // Temporarily pack (calls << 16 | joins) into JW_LABEL[i] for O(1) interval queries, then clear it.
+  var loopEnd = 0u64
+  var forward = 0u64
+  var loopStart = 0u64
+  st.inlineDepth = 0u64
+  // A prefix maximum gives the outermost latch covering each instruction.
+  // Reuse each consumed header word for the join prefix.
   for (i in 0u64 until JIT_MAX_FN_INSNS) {
     if (i >= len) { break }
+    val latch = jwRead(work, JW_PATCH +% i)
+    if (i > loopEnd) { loopStart = i }
+    if (latch > loopEnd) { loopEnd = latch }
+    val skip = jwRead(work, JW_PATCH +% JIT_MAX_FN_INSNS +% i)
+    if (skip > forward) { forward = skip }
     d = (d +% jwRead(work, JW_LABEL +% i)) & 0xFFFF_FFFFu64
     val inf = jwRead(work, JW_INFO +% i)
     if ((inf & JI_JOIN) != 0u64) { joins = joins +% 1u64 }
@@ -259,6 +277,8 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
         val (ok, start, size, lm, written) = jCheckInlineLeaf(vmBuf, st, w1, cp, cr, (inf & JI_HMASK) -% base -% cp)
         if (ok) {
           real = false
+          val md = (lm & 65535u64) -% (lm >> 16u64) +% (inf & JI_HMASK) -% base -% cp
+          if (md > st.inlineDepth) { st.inlineDepth = md }
           if ((lm >> 16u64) > st.inlineRegs) { st.inlineRegs = lm >> 16u64 }
           for (j in 0u64 until 120u64) {
             if (j >= size) { break }
@@ -285,16 +305,22 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
         val x = w1 & 1023u64
         val ty = (jInsnW0(vmBuf, pc) >> 8u64) & 255u64
         st.localFp[x] = if (ty == 0x7Du64) { LF_F32 } else if (ty == 0x7Cu64) { LF_F64 } else { 0u8 }
+        if (op == 0x20u64 && st.localFp[x] != 0u8 && !jFpNaNBlind(work, vmBuf, st, i)) {
+          st.fpRawRead[x] = 1u8
+        }
         val nw = st.localW[x].toU64() +% weight
         st.localW[x] = if (nw > 0xFFFF_FFFFu64) { 0xFFFF_FFFFu32 } else { nw.truncU32() }
-        if (d > 0u64) { inLoopMask[x] = 1u8 }
+        st.localCalls[x] = loopEnd.truncU32()
         if (st.localFirst[x] == 0xFFFF_FFFFu32) {
           st.localFirst[x] = (i & 0xFFFF_FFFFu64).truncU32()
+          // A first write dominates every later access if no earlier
+          // forward edge can jump past it. This includes the entry block.
           if (op == 0x20u64) { st.localMustZero[x] = 1u8 }
+          else if (forward > i) { st.localMustZero[x] = 2u8 }
         }
         st.localLast[x] = (i & 0xFFFF_FFFFu64).truncU32()
       } else if (op == 0x43u64 || op == 0x44u64) {
-        if (d != 0u64) { jFpCandidate(st, w1, op == 0x44u64, d) }
+        if (d != 0u64) { jFpCandidate(st, w1, op == 0x44u64, d, loopStart, loopEnd) }
       } else if (op == 0x41u64 || op == 0x42u64) {
         // Multi-instruction constant candidate (>= 2 ARM64 insns to materialize)
         val needMulti = w1 >= 65536u64 && ((w1 & 0xFFFF_FFFF_FFFF_0000u64) != 0xFFFF_FFFF_FFFF_0000u64)
@@ -320,7 +346,9 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
         }
       }
     }
-    jwWrite(work, JW_LABEL +% i, ((calls & 0xFFFFu64) << 16u64) | (joins & 0xFFFFu64))
+    jwWrite(work, JW_PATCH +% i, joins)
+    jwWrite(work, JW_PATCH +% JIT_MAX_FN_INSNS +% i, st.callW)
+    jwWrite(work, JW_LABEL +% i, calls)
   }
   for (x in 0u64 until JIT_MAX_LOCALS) {
     if (x >= nLocals) { break }
@@ -331,25 +359,32 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
       // Single-Basic-Block Temporary Theorem: non-param local whose first access is a write
       // and with zero JI_JOIN targets anywhere in (f0, l0] is guaranteed written before read
       // and has exact live range [f0, l0].
-      val isSbbTemp = x >= nParams && st.localMustZero[xi] == 0u8 && f0 < len && l0 < len &&
-                      (jwRead(work, JW_LABEL +% l0) & 0xFFFFu64) == (jwRead(work, JW_LABEL +% f0) & 0xFFFFu64)
-      if (!isSbbTemp) {
-        if (x >= nParams) { st.localMustZero[xi] = 1u8 }
-        st.localFirst[xi] = 0u32
-        if (inLoopMask[xi] != 0u8) {
-          st.localLast[xi] = (len & 0xFFFF_FFFFu64).truncU32()
+      val isSbbTemp = x >= nParams && st.localMustZero[xi] != 1u8 && f0 < len && l0 < len &&
+                      jwRead(work, JW_PATCH +% l0) == jwRead(work, JW_PATCH +% f0)
+      if (isSbbTemp) { st.localMustZero[xi] = 0u8 } else {
+        // Parameters and implicit zeros are live from entry. An entry
+        // definition dominates all later reads, even across joins.
+        if (x < nParams || st.localMustZero[xi] != 0u8) {
+          if (x >= nParams) { st.localMustZero[xi] = 1u8 }
+          st.localFirst[xi] = 0u32
         }
+        if (st.localCalls[xi].toU64() > l0) { st.localLast[xi] = st.localCalls[xi] }
       }
       val ef = st.localFirst[xi].toU64()
       val el = st.localLast[xi].toU64()
-      val cAtF = if (ef < len) { (jwRead(work, JW_LABEL +% ef) >> 16u64) & 0xFFFFu64 } else { calls & 0xFFFFu64 }
-      val cAtL = if (el < len) { (jwRead(work, JW_LABEL +% el) >> 16u64) & 0xFFFFu64 } else { calls & 0xFFFFu64 }
-      // Prefix counts include the current instruction. A parameter can
-      // already be live at an indirect call or helper in the first position.
-      val before = if (ef == 0u64) { 0u64 } else { cAtF }
-      val noCallInside = calls != 0u64 && cAtL == before && (ef < len) &&
-        (isSbbTemp || inLoopMask[xi] == 0u8)
-      st.localCallSafe[xi] = if (noCallInside) { 1u8 } else { 0u8 }
+      val before = if (ef == 0u64) { 0u64 } else { jwRead(work, JW_LABEL +% ef -% 1u64) }
+      val span = jwRead(work, JW_LABEL +% el) -% before
+      st.localCalls[xi] = span.truncU32()
+      st.localCallSafe[xi] = if (span == 0u64) { 1u8 } else { 0u8 }
+    }
+  }
+  for (k in 0u64 until 8u64) {
+    if (st.fpConstW[k] != 0u64) {
+      // Compare loop-weighted uses and calls on the same scale.
+      val prefix = JW_PATCH +% JIT_MAX_FN_INSNS
+      val first = st.fpFirst[k].toU64()
+      val before = if (first == 0u64) { 0u64 } else { jwRead(work, prefix +% first -% 1u64) }
+      st.fpCalls[k] = (jwRead(work, prefix +% st.fpLast[k].toU64()) -% before).truncU32()
     }
   }
   for (i in 0u64 until JIT_MAX_FN_INSNS) {
