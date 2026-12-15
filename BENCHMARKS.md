@@ -1,81 +1,65 @@
-# `clever-wasm` Benchmarks
+# Benchmarks
 
-Honest, reproducible benchmarks of `clever-wasm` against **Rust `wasmi 0.40`** (production register-based interpreter) and **Rust `wasmtime 28`** (production Cranelift JIT), measured on a quiet 64-vCPU Linux x86_64 host.
+Measured on **Apple M5 Max** (macOS 27.3 arm64, 18 logical CPUs) across **5 rotated launches** of per-launch median warm latency in **microseconds** (41 timed calls after 100 ms warmup). Every timed launch cell (**650/650**) was checked against its exact expected 32-bit result.
 
-Raw machine-readable JSON and stdout logs live in [`bench/results/latest.json`](bench/results/latest.json) and [`bench/results/raw_run.log`](bench/results/raw_run.log).
-
----
-
-## Methodology & Hardware
-
-- **Host:** Linux 7.0.0 x86_64 (`Intel(R) Xeon(R) CPU @ 2.80GHz`, 64 vCPUs, 1-minute loadavg `2.38 -> 2.69` across 64 cores = `< 5%` host utilization).
-- **Compilers:**
-  - `clever-wasm` C11 (`dist/clever_wasm.c`) and AOT-C output: `clang 18.1.3 -std=c11 -O3 -march=native`
-  - Rust `wasmi 0.40` & `wasmtime 28`: `rustc` `--release` with `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`
-- **Metric:** Single-threaded median wall-clock latency (`clock_gettime(CLOCK_MONOTONIC)` / `std::time::Instant`) after warmup. Ratio = `clever-wasm / competitor` (**`< 1.00x` means `clever-wasm` is faster**; within 5% is a tie).
-- **Correctness check:** Every benchmark asserts **100% bit-exact output equality** across all 4 engines (`clever-wasm` interpreter, `clever-wasm` AOT-C, `wasmi`, and `wasmtime`).
-
-> **Important architectural disclosures (apples vs. oranges):**
-> 1. **Interpreter vs. JIT:** `wasmi` and `clever-wasm` interpreter are bytecode interpreters; `wasmtime` is a native Cranelift JIT compiler.
-> 2. **Interpreter architecture & fuel metering:** `wasmi 0.40` uses a **register-based VM** with tail-call / threaded dispatch and no fuel metering enabled in its default `Store`. `clever-wasm`'s interpreter is a portable, `@noabort(strict)` **stack-based VM** with **per-instruction deterministic fuel metering** and explicit bounds checks on every workspace access inside a single caller-owned `vmBuf` slice.
-> 3. **AOT-C vs. JIT:** `clever-wasm` AOT-C translates validated Wasm into zero-UB C11 compiled ahead-of-time by LLVM (`clang -O3 -march=native`, with runtime linear memory bounds checks and safe division helpers, but without per-instruction fuel metering), whereas `wasmtime` compiles on-the-fly with Cranelift (optimizing for fast compile time).
+<p align="center">
+  <img alt="clever-wasm Apple M5 Max 10-benchmark speedup chart" src="docs/charts/m5max.png" width="100%">
+</p>
 
 ---
 
-## 1. Module Parse + Full Validation Speed
+## Headline Geomean (`clever-jit`, 10/10 wins)
 
-Compares `clever_wasm_validate` (zero-heap stack state, full Wasm 2.0 type/stack/UTF-8/alignment/LEB128 validation) against `wasmi::Module::new` (parse + validate + bytecode lowering) and `wasmtime::Module::validate` (Rust `wasmparser` validate-only).
-
-| Module | Size | Iters | `clever-wasm` | `wasmi 0.40` | Ratio vs `wasmi` | `wasmtime 28` (`wasmparser`) | Ratio vs `wasmtime` | Verdict |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| `small_fib` | 61 B | 2,000 | **2.19 us** | 3.05 us | **0.72x** | 2.27 us | **0.96x** | **Win** / Tie |
-| `medium_sha256` | 852 B | 1,000 | 20.96 us | **8.18 us** | 2.56x | **5.29 us** | 3.96x | **Loss** |
-| `large_clever_wasm` (`dist/clever_wasm.wasm`, 217 funcs) | 213,920 B | 100 | 7,153.25 us | **3,283.26 us** | 2.18x | **1,317.88 us** | 5.43x | **Loss** |
-
-**Analysis:**
-- On tiny modules (`61 B`), `clever-wasm`'s zero-heap stack allocation avoids `malloc`/Vec setup and beats `wasmi` (`0.72x`) while tying `wasmtime` (`0.96x`).
-- On medium and large modules (`852 B` – `214 KB`), `clever-wasm` trails `wasmi` by `2.2x–2.6x` and `wasmtime`/`wasmparser` by `4.0x–5.4x`. Two clear causes: (1) `ValState` (`~14 KiB`) is zero-initialized on stack per call, and (2) `validateFunctionBody` dispatches opcodes via a chained `if / else if` ladder rather than a dense jump table.
-
----
-
-## 2. Execution Speed: Interpreter & AOT-C vs. `wasmi` & `wasmtime`
-
-All 7 workloads compile from standard WAT via `wat2wasm` and run the exact same `.wasm` bytes across all 4 engines.
-
-| Workload | Exact Result | Fuel Used (insns) | `clever-wasm` Interp | `wasmi 0.40` (Interp) | Interp Ratio (`cw / wasmi`) | `clever-wasm` AOT-C (`clang -O3`) | `wasmtime 28` (Cranelift JIT) | AOT Ratio (`aot / wasmtime`) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `fib(28)` | `317811` | 10,798,795 | 307,976.6 us | **24,915.3 us** | 12.36x *(Loss)* | **1,999.0 us** | 2,234.9 us | **0.89x (Win)** |
-| `sieve(50000)` | `5133` | 2,430,872 | 62,933.8 us | **2,082.8 us** | 30.22x *(Loss)* | **114.5 us** | 165.0 us | **0.69x (Win)** |
-| `sha256(64 blks)` | `4113636260` | 606,938 | 17,126.5 us | **547.4 us** | 31.29x *(Loss)* | **19.0 us** | 20.3 us | **0.94x (Win)** |
-| `crc32(16 KiB)` | `1786597540` | 3,047,847 | 77,206.4 us | **3,300.9 us** | 23.39x *(Loss)* | **153.2 us** | 617.1 us | **0.25x (Win)** |
-| `quicksort(4096)` | `4294314961` | 1,290,720 | 35,023.8 us | **1,519.5 us** | 23.05x *(Loss)* | 256.3 us | **231.2 us** | 1.11x *(Loss)* |
-| `memscan(32 KiB)` | `1830324660` | 278,542 | 7,361.6 us | **236.3 us** | 31.16x *(Loss)* | **5.6 us** | 8.0 us | **0.70x (Win)** |
-| `bsearch(16384x4000)` | `32681200` | 1,818,129 | 48,466.2 us | **1,796.8 us** | 26.97x *(Loss)* | **304.2 us** | 324.9 us | **0.94x (Win)** |
+| Engine | Geomean vs `wasmtime-speed` | `clever-jit` Speedup |
+|---|---:|---:|
+| **`clever-jit`** | **0.33×** | **1.00×** |
+| `v8-node` (Node 24 / V8 13.6, TurboFan) | 0.80× | **2.42×** |
+| `clever-aot` (Wasm→C, Apple `clang 21 -O3 -mcpu=native`) | 0.85× | **2.58×** |
+| `v8-deno` (Deno 2.9 / V8 15.0, TurboFan) | 0.87× | **2.64×** |
+| `jsc-bun` (Bun 1.4 / JavaScriptCore OMG) | 0.90× | **2.73×** |
+| `wasmtime-speed-size` (Wasmtime 51.0.1 Cranelift) | 0.99× | **3.00×** |
+| `wasmtime-speed` (Wasmtime 51.0.1 Cranelift) | 1.00× | **3.03×** |
+| `wasmtime-none` (Wasmtime 51.0.1 Cranelift) | 1.08× | **3.27×** |
+| `wasmtime-no-guard` (Wasmtime 51.0.1 Cranelift) | 1.20× | **3.64×** |
+| `wasmtime-fuel` (Wasmtime 51.0.1 Cranelift + fuel) | 1.25× | **3.79×** |
+| `wasmi` (`wasmi 2.0.5`) | 6.73× | **20.4×** |
+| `wasmtime-pulley` (Wasmtime 51.0.1 Pulley64) | 15.26× | **46.2×** |
+| `clever-interp` (fuel-metered bytecode VM) | 44.95× | **136×** |
 
 ---
 
-## 3. Honest Summary of Wins, Ties, and Losses
+## Full 13-Engine Table (µs, lower is better)
 
-### Wins
-- **AOT-C vs. `wasmtime 28` Cranelift JIT (6 of 7 workloads):** `clever_wasm_aot_emit_c` lowers stack slots to scalar C locals (`uint64_t s0..s31`) with direct structured `goto` control flow and inline bounds-checked memory helpers. LLVM (`clang -O3 -march=native`) promotes all virtual stack slots into x86_64 registers and optimizes inner loops aggressively — reaching **4.0× faster** on `crc32` (`0.25x`), **1.45× faster** on `sieve` (`0.69x`), **1.43× faster** on `memscan` (`0.70x`), and **6–11% faster** on `fib`, `sha256`, and `bsearch`.
-- **Tiny-module validation (`61 B`):** Zero-heap stack state beats `wasmi` (`0.72x`) and ties `wasmtime` (`0.96x`).
+Raw auto-generated report: [`bench_latest/RESULTS_M5MAX.md`](bench_latest/RESULTS_M5MAX.md).
 
-### Honest Losses
-- **Interpreter vs. `wasmi 0.40` (all 7 workloads, `12.4x–31.3x` slower):** `clever-wasm` interpreter executes ~35–42M Wasm instructions/sec (~25–28 ns/insn) versus `wasmi 0.40`'s register-based tail-call threaded interpreter. The gap comes directly from:
-  1. Stack-machine bytecode (~2–3× more instructions per loop than `wasmi`'s register-machine IR),
-  2. Portable `if / else if` dispatch instead of computed-goto / `musttail` indirect threading,
-  3. Per-instruction deterministic fuel decrement + explicit slice bounds checks on every `vmBuf` stack read/write under `@noabort(strict)`.
-- **Medium/large validation (`2.2x–5.4x` slower than `wasmi`/`wasmtime`):** `wasmparser` uses a dense match jump table with zero-copy cursors; `clever-wasm` clears its ~14 KiB stack `ValState` and dispatches via `if/else` chains.
-- **`quicksort` AOT-C (`1.11x` slower than `wasmtime`):** `wasmtime` eliminates bounds checks on 4 GiB guarded linear memory via virtual-memory guard pages (`SIGSEGV` handler), whereas `clever-wasm` AOT-C keeps explicit portable software bounds checks on every load/store in the hot partition loop.
+| Workload | Arg | `clever-jit` | `clever-aot` | `v8-node` | `v8-deno` | `jsc-bun` | `wasmtime-speed` | `wasmtime-speed-size` | `wasmtime-none` | `wasmtime-no-guard` | `wasmtime-fuel` | `wasmtime-pulley` | `wasmi` | `clever-interp` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `fib` | 28 | **119.83** | 659.04 | 745.29 | 696.12 | 383.62 | 1,014.58 | 1,006.12 | 1,012.08 | 1,011.79 | 2,171.50 | 13,123.42 | 4,431.67 | 15,386.58 |
+| `sieve` | 50000 | **55.83** | 107.50 | 72.62 | 73.17 | 75.54 | 66.25 | 66.12 | 64.88 | 90.12 | 90.38 | 907.17 | 480.46 | 2,836.75 |
+| `sha256` | 64 | **2.42** | 8.79 | 9.62 | 10.29 | 10.83 | 10.54 | 10.42 | 10.46 | 12.25 | 10.42 | 252.25 | 89.00 | 954.96 |
+| `crc32` | 16384 | **5.46** | 95.00 | 155.67 | 182.04 | 261.33 | 286.08 | 291.17 | 300.92 | 289.58 | 270.33 | 1,304.62 | 759.54 | 4,772.79 |
+| `quicksort` | 4096 | **30.17** | 43.29 | 35.67 | 39.88 | 43.92 | 46.71 | 46.54 | 53.50 | 48.42 | 48.83 | 645.96 | 345.62 | 1,983.33 |
+| `memscan` | 32768 | **2.12** | 7.46 | 5.54 | 5.67 | 5.75 | 5.42 | 5.42 | 6.17 | 7.75 | 5.75 | 104.58 | 50.29 | 350.21 |
+| `bsearch` | 16384 | **40.04** | 58.00 | 42.88 | 42.92 | 66.42 | 74.17 | 65.79 | 83.29 | 113.54 | 77.83 | 723.58 | 465.00 | 2,727.21 |
+| `chacha20` | 32 | **1.92** | 3.25 | 3.54 | 4.12 | 3.96 | 4.54 | 4.67 | 5.33 | 4.50 | 7.38 | 111.88 | 34.62 | 280.25 |
+| `matmul_i32` | 24 | **4.50** | 6.17 | 5.17 | 6.58 | 5.62 | 5.83 | 5.88 | 5.92 | 9.75 | 7.08 | 124.79 | 61.88 | 439.00 |
+| `json_scan` | 4897 | **2.29** | 2.75 | 2.54 | 3.08 | 3.62 | 3.04 | 3.04 | 3.58 | 3.25 | 4.38 | 78.50 | 23.33 | 222.62 |
+| **Geomean vs `wasmtime-speed`** | | **0.33×** | **0.85×** | **0.80×** | **0.87×** | **0.90×** | **1.00×** | **0.99×** | **1.08×** | **1.20×** | **1.25×** | **15.26×** | **6.73×** | **44.95×** |
 
 ---
 
-## Reproducing
+## Methodology & Reproduction
 
-```bash
-# Build Rust reference runner (wasmi + wasmtime)
-cd bench/rust_runner && cargo build --release && cd ../..
+- Every engine runs the exact same compiled `.wasm` binary produced by `wat2wasm` (`WABT 1.0.42`).
+- Engine and workload launch order rotates every round; each launch warms up for 100 ms and takes the median of 41 monotonic-clock calls (`CLOCK_MONOTONIC` / `hrtime.bigint`). Reported numbers are the minimum across 5 launches.
+- `v8-node` and `v8-deno` run with `--no-liftoff` so V8 compiles straight to TurboFan (peak optimizing tier).
+- `clever-aot` compiles `clever-wasm`'s AOT-C output with `cc -std=c11 -O3 -mcpu=native` (Apple clang 21.0.0).
 
-# Run all validation + execution benchmarks
-python3 bench/bench_all.py
+```sh
+# Build the verified JIT binary
+tools/build_jit_bin.sh
+
+# Run the full 13-engine suite
+python3 bench_latest/run.py --rounds 5 --iters 41 --warmup-ms 100 \
+  --engines clever-jit,clever-aot,v8-node,v8-deno,jsc-bun,wasmtime-speed,wasmtime-speed-size,wasmtime-none,wasmtime-no-guard,wasmtime-fuel,wasmtime-pulley,wasmi,clever-interp
 ```
