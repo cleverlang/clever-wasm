@@ -19,17 +19,29 @@ package clever_wasm
 // Header slots (27..29 were unused).
 const HDR_NUM_MEMS: U64 = 27u64
 const HDR_MEM_META: U64 = 28u64   // word offset of the memory table (0 = legacy layout)
-const HDR_MEM_EXT: U64  = 29u64   // 1 iff the module uses the extended memory layout
+const HDR_MEM_EXT: U64  = 29u64   // MEM_EXT_* bits
+const MEM_EXT_LAYOUT: U64 = 1u64  // the module uses the extended memory layout
+const MEM_EXT_INTERP: U64 = 2u64  // the module must run entirely in the interpreter
 
 // Internal VM opcode: w0 = OP_MEMX | kind << 8 | memidx << 24 | memidx2/0 << 40, w1 = offset/dataidx
-const OP_MEMX: U8 = 0xE3u8
+const OP_MEMX: U8 = 0xE8u8
 // OP_MEMX kinds besides the Wasm load/store/size/grow opcodes 0x28..0x40
 const MX_KIND_INIT: U32 = 0x108u32
 const MX_KIND_COPY: U32 = 0x10Au32
 const MX_KIND_FILL: U32 = 0x10Bu32
 
+// What the JITs test: they refuse the whole module (ERR_UNSUPPORTED_RUNTIME) when this holds and
+// the host runs it in the interpreter. True for the extended memory layout and for every other
+// feature native code does not model (1-byte pages, two-slot v128 values, exception / GC /
+// continuation references a collector must be able to see in every frame).
 @noabort(strict)
 fun vmMemExtended(vmBuf: &Slice<U64>): Bool = vmGet(vmBuf, HDR_MEM_EXT) != 0u64
+
+@noabort(strict)
+fun vmMemxLayout(vmBuf: &Slice<U64>): Bool = (vmGet(vmBuf, HDR_MEM_EXT) & MEM_EXT_LAYOUT) != 0u64
+
+@noabort(strict)
+fun vmInterpOnly(vmBuf: &mut Slice<U64>) { vmSet(vmBuf, HDR_MEM_EXT, vmGet(vmBuf, HDR_MEM_EXT) | MEM_EXT_INTERP) }
 
 // ---- Memory declarations ----
 
@@ -61,7 +73,7 @@ fun vmMemScan(buf: &Slice<U8>, vmBuf: &mut Slice<U64>, meta: U64): (U32, Bool) {
           if (kind == 0x00u8) {
             val (_, p3, _) = decodeU32(buf, p, secEnd); p = p3
           } else if (kind == 0x01u8) {
-            val (_, _, _, p3, _) = readLimits(buf, p +% 1u64, secEnd, false); p = p3
+            val (_, _, _, p3, _) = readLimits(buf, p +% 1u64, secEnd); p = p3
           } else if (kind == 0x03u8) {
             p = p +% 2u64
           } else if (kind == 0x02u8) {
@@ -74,9 +86,11 @@ fun vmMemScan(buf: &Slice<U8>, vmBuf: &mut Slice<U64>, meta: U64): (U32, Bool) {
           if (is64) { any64 = true }
           if (meta != 0u64 && n < VM_MAX_MEMS) {
             vmSet(vmBuf, mxMetaWord(meta, n, MX_MIN), minP)
-            vmSet(vmBuf, mxMetaWord(meta, n, MX_MAX), if (hasMax) { maxP } else { memPageLimit(is64) })
+            val lg = memLimitsPageLog2(buf, p, secEnd)
+            vmSet(vmBuf, mxMetaWord(meta, n, MX_MAX), if (hasMax) { maxP } else { memPageLimitAt(is64, lg) })
             vmSet(vmBuf, mxMetaWord(meta, n, MX_FLAGS),
-              (if (is64) { 1u64 } else { 0u64 }) | (if (hasMax) { 2u64 } else { 0u64 }))
+              (if (is64) { 1u64 } else { 0u64 }) | (if (hasMax) { 2u64 } else { 0u64 }) |
+              (if (lg == 0u64) { 4u64 } else { 0u64 }))
           }
           n = n +% 1u32
           p = p3
@@ -90,50 +104,56 @@ fun vmMemScan(buf: &Slice<U8>, vmBuf: &mut Slice<U64>, meta: U64): (U32, Bool) {
   (n, any64)
 }
 
+// log2 of memory `k`'s page size (0 or 16) from its descriptor flags.
+@noabort(strict)
+fun mxFlagsLog2(flags: U64): U64 = if ((flags & 4u64) != 0u64) { 0u64 } else { 16u64 }
+
 // Partition `mem` into one slot per memory and zero each memory's initial pages.
-// Every memory gets its minimum plus an equal share of the spare pages (never beyond its
-// maximum); what is left over goes to memory 0. Slots are disjoint and lie inside `mem`.
+// Every memory gets its minimum plus an equal share of the spare bytes, in whole pages (never
+// beyond its maximum); what is left over goes to memory 0. Slots are disjoint and lie in `mem`.
 @noabort(strict)
 fun vmMemLayout(vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>, meta: U64, n: U32): U32 {
   if (n > VM_MAX_MEMS) { return ERR_CAPACITY_EXCEEDED }
-  val totalPages = mem.len / WASM_PAGE_SIZE
   var need = 0u64
   for (k in 0u32 until VM_MAX_MEMS) {
     if (k >= n) { break }
+    val lg = mxFlagsLog2(vmGet(vmBuf, mxMetaWord(meta, k, MX_FLAGS)))
     val minP = vmGet(vmBuf, mxMetaWord(meta, k, MX_MIN))
-    if (minP > totalPages || need > totalPages -% minP) { return ERR_MEM_BUF_TOO_SMALL }
-    need = need +% minP
+    if (minP > (mem.len >> (lg & 16u64)) || need > mem.len -% (minP << (lg & 16u64))) { return ERR_MEM_BUF_TOO_SMALL }
+    need = need +% (minP << (lg & 16u64))
   }
-  val share = if (n == 0u32) { 0u64 } else { (totalPages -% need) / n.toU64() }
+  val share = if (n == 0u32) { 0u64 } else { (mem.len -% need) / n.toU64() }
   var used = 0u64
   for (k in 0u32 until VM_MAX_MEMS) {
     if (k >= n) { break }
+    val lg = mxFlagsLog2(vmGet(vmBuf, mxMetaWord(meta, k, MX_FLAGS)))
     val minP = vmGet(vmBuf, mxMetaWord(meta, k, MX_MIN))
     val maxP = vmGet(vmBuf, mxMetaWord(meta, k, MX_MAX))
     val room = if (maxP >= minP) { maxP -% minP } else { 0u64 }
-    val cap = minP +% (if (share < room) { share } else { room })
+    val cap = minP +% (if ((share >> (lg & 16u64)) < room) { share >> (lg & 16u64) } else { room })
     vmSet(vmBuf, mxMetaWord(meta, k, MX_CAP), cap)
-    used = used +% cap
+    used = used +% (cap << (lg & 16u64))
   }
-  if (n != 0u32 && used <= totalPages) {
+  if (n != 0u32 && used <= mem.len) {
     val w0 = mxMetaWord(meta, 0u32, MX_CAP)
-    vmSet(vmBuf, w0, vmGet(vmBuf, w0) +% (totalPages -% used))
+    vmSet(vmBuf, w0, vmGet(vmBuf, w0) +% ((mem.len -% used) >> (mxFlagsLog2(vmGet(vmBuf, mxMetaWord(meta, 0u32, MX_FLAGS))) & 16u64)))
   }
   var base = 0u64
   for (k in 0u32 until VM_MAX_MEMS) {
     if (k >= n) { break }
+    val lg = mxFlagsLog2(vmGet(vmBuf, mxMetaWord(meta, k, MX_FLAGS)))
     val minP = vmGet(vmBuf, mxMetaWord(meta, k, MX_MIN))
     val cap = vmGet(vmBuf, mxMetaWord(meta, k, MX_CAP))
     vmSet(vmBuf, mxMetaWord(meta, k, MX_BASE), base)
     vmSet(vmBuf, mxMetaWord(meta, k, MX_PAGES), minP)
-    val initBytes = minP *% WASM_PAGE_SIZE
+    val initBytes = minP << (lg & 16u64)
     var zi = 0u64
     while (zi < initBytes) decreases (initBytes - zi) {
       val at = base +% zi
       if (at < mem.len) { mem[at] = 0u8 }
       zi = zi +% 1u64
     }
-    base = base +% cap *% WASM_PAGE_SIZE
+    base = base +% (cap << (lg & 16u64))
   }
   if (base > mem.len) { return ERR_MEM_BUF_TOO_SMALL }
   if (n != 0u32) {
@@ -166,13 +186,16 @@ fun mxField(vmBuf: &Slice<U64>, k: U32, field: U64): U64 =
 @noabort(strict)
 fun mxIs64(vmBuf: &Slice<U64>, k: U32): Bool = (mxField(vmBuf, k, MX_FLAGS) & 1u64) != 0u64
 
+@noabort(strict)
+fun mxPageLog2(vmBuf: &Slice<U64>, k: U32): U64 = mxFlagsLog2(mxField(vmBuf, k, MX_FLAGS))
+
 // Current size of memory `k` in bytes, never beyond its slot (and so never beyond `mem`).
 @noabort(strict)
 fun mxCurBytes(vmBuf: &Slice<U64>, k: U32): U64 {
   val pages = mxPages(vmBuf, k)
   val cap = mxField(vmBuf, k, MX_CAP)
   val p = if (pages <= cap) { pages } else { cap }
-  if (p > 0xFFFF_FFFF_FFFFu64) { 0u64 } else { p *% WASM_PAGE_SIZE }
+  if (p > 0xFFFF_FFFF_FFFFu64) { 0u64 } else { p << (mxPageLog2(vmBuf, k) & 16u64) }
 }
 
 // Byte range [addr, addr + n) of memory `k` lies in its current size and inside `mem`.
@@ -181,6 +204,23 @@ fun mxRangeOk(vmBuf: &Slice<U64>, memLen: U64, k: U32, addr: U64, n: U64): Bool 
   val base = mxField(vmBuf, k, MX_BASE)
   checkRangeBounds(addr, n, mxCurBytes(vmBuf, k)) && mxNoCarry(base, addr) &&
     checkRangeBounds(mxPhys(base, addr), n, memLen)
+}
+
+// Physical byte offset of the `n`-byte access at `addr + off` of memory `k`, for instructions that
+// work on either layout (SIMD, atomics). `curBytes` is the legacy memory's size. Returns
+// (offset, in bounds); an admitted access lies inside the memory and inside `mem`.
+@noabort(strict)
+fun vmAccess(vmBuf: &Slice<U64>, memLen: U64, curBytes: U64, k: U32, addr: U64, off: U64, n: U64): (U64, Bool) {
+  if (!vmMemxLayout(vmBuf)) {
+    val a = mxAddr(addr, false)
+    val lim = if (curBytes <= memLen) { curBytes } else { memLen }
+    return (mxEa(a, off), mxEaOk(a, off, n, lim))
+  }
+  if (!mxIdxOk(k, vmGet(vmBuf, HDR_NUM_MEMS).truncU32())) { return (0u64, false) }
+  val a = mxAddr(addr, mxIs64(vmBuf, k))
+  if (!mxEaOk(a, off, n, mxCurBytes(vmBuf, k))) { return (0u64, false) }
+  val at = mxPhys(mxField(vmBuf, k, MX_BASE), mxEa(a, off))
+  (at, checkRangeBounds(at, n, memLen))
 }
 
 // ---- Active data segments (extended layout) ----
@@ -282,8 +322,9 @@ fun vmMemX(vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>, w0: U64, w1: U64, sp: U3
       return (sp, WASM_OK)
     }
     val newPages = pages +% delta
-    val from = mxPhys(base, pages *% WASM_PAGE_SIZE)
-    val to = mxPhys(base, newPages *% WASM_PAGE_SIZE)
+    val lg = mxPageLog2(vmBuf, k)
+    val from = mxPhys(base, pages << (lg & 16u64))
+    val to = mxPhys(base, newPages << (lg & 16u64))
     var zi = from
     while (zi < to) decreases (to - zi) {
       if (zi < mem.len) { mem[zi] = 0u8 }

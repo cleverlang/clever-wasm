@@ -407,9 +407,10 @@ fun readUtf8Name(buf: &Slice<U8>, pos: U64, end: U64): (U64, U64, U64, U32) {
   (p1, n, p1 +% n, WASM_OK)
 }
 
-// Read limits (`0x00 min` or `0x01 min max`). Returns (hasMax, min, max, nextPos, err).
+// Read table limits (`0x00 min` or `0x01 min max`). Returns (hasMax, min, max, nextPos, err).
+// Memory limits are decoded by readMemLimits (src/wasm3_mem.clvr).
 @noabort(strict)
-fun readLimits(buf: &Slice<U8>, pos: U64, end: U64, isMem: Bool): (Bool, U32, U32, U64, U32) {
+fun readLimits(buf: &Slice<U8>, pos: U64, end: U64): (Bool, U32, U32, U64, U32) {
   if (pos >= end || pos >= buf.len) { return (false, 0u32, 0u32, pos, ERR_TRUNCATED) }
   val flags = buf[pos]
   if (flags != 0x00u8 && flags != 0x01u8) { return (false, 0u32, 0u32, pos, ERR_BAD_LIMITS) }
@@ -424,8 +425,7 @@ fun readLimits(buf: &Slice<U8>, pos: U64, end: U64, isMem: Bool): (Bool, U32, U3
     maxV = mv
     p2 = pm
   }
-  val okLim = if (isMem) { checkMemLimits(hasMax, minV, maxV) } else { checkTableLimits(hasMax, minV, maxV) }
-  if (!okLim) { return (false, 0u32, 0u32, pos, ERR_BAD_LIMITS) }
+  if (!checkTableLimits(hasMax, minV, maxV)) { return (false, 0u32, 0u32, pos, ERR_BAD_LIMITS) }
   (hasMax, minV, maxV, p2, WASM_OK)
 }
 
@@ -608,7 +608,7 @@ fun validateImportSection(st: &mut ValState, buf: &Slice<U8>, pos: U64, end: U64
       if (p >= end || p >= buf.len) { return ERR_TRUNCATED }
       val rt = buf[p]
       if (!isRefType(rt)) { return ERR_BAD_REFTYPE }
-      val (_, _, _, p3, eLim) = readLimits(buf, p +% 1u64, end, false)
+      val (_, _, _, p3, eLim) = readLimits(buf, p +% 1u64, end)
       if (eLim != WASM_OK) { return eLim }
       if (st.numTables >= MAX_TABLES) { return ERR_CAPACITY_EXCEEDED }
       val ti = st.numTables.toU64()
@@ -682,7 +682,7 @@ fun validateTableSection(st: &mut ValState, buf: &Slice<U8>, pos: U64, end: U64)
     if (p >= end || p >= buf.len) { return ERR_TRUNCATED }
     val rt = buf[p]
     if (!isRefType(rt)) { return ERR_BAD_REFTYPE }
-    val (_, _, _, p1, eLim) = readLimits(buf, p +% 1u64, end, false)
+    val (_, _, _, p1, eLim) = readLimits(buf, p +% 1u64, end)
     if (eLim != WASM_OK) { return eLim }
     val ti = st.numTables.toU64()
     if (ti < 64u64) { st.tableRefType[ti] = rt }
@@ -1034,6 +1034,20 @@ fun vBinOp(st: &mut ValState, t: U8, r: U8): U32 {
   val (_, e2) = vPopValExpect(st, t)
   if (e2 != WASM_OK) { return e2 }
   vPushVal(st, r)
+}
+
+// Helper: validate a wide-arithmetic op `[i64 x nIn] -> [i64 i64]` (Wasm 3.0, 0xFC 19..22)
+@noabort(strict)
+fun vWideOp(st: &mut ValState, nIn: U32): U32 {
+  var k = 0u32
+  while (k < nIn) decreases (nIn - k) {
+    val (_, e) = vPopValExpect(st, VAL_I64)
+    if (e != WASM_OK) { return e }
+    k = k +% 1u32
+  }
+  val e1 = vPushVal(st, VAL_I64)
+  if (e1 != WASM_OK) { return e1 }
+  vPushVal(st, VAL_I64)
 }
 
 @noabort(strict)
@@ -1676,9 +1690,20 @@ fun validateFunctionBody(st: &mut ValState, buf: &Slice<U8>, bodyStart: U64, bod
         val (_, e1) = vPopValExpect(st, VAL_I32); if (e1 != WASM_OK) { return e1 }
         val (_, e2) = vPopValExpect(st, st.tableRefType[ti64]); if (e2 != WASM_OK) { return e2 }
         val (_, e3) = vPopValExpect(st, VAL_I32); if (e3 != WASM_OK) { return e3 }
+      } else if (sub == 19u32 || sub == 20u32) {
+        // Wasm 3.0 wide-arithmetic: i64.add128 / i64.sub128  [i64 i64 i64 i64] -> [i64 i64]
+        val e = vWideOp(st, 4u32); if (e != WASM_OK) { return e }
+      } else if (sub == 21u32 || sub == 22u32) {
+        // Wasm 3.0 wide-arithmetic: i64.mul_wide_s / i64.mul_wide_u  [i64 i64] -> [i64 i64]
+        val e = vWideOp(st, 2u32); if (e != WASM_OK) { return e }
       } else {
         return ERR_BAD_OPCODE
       }
+    } else if (op == 0xFDu8) {
+      // Explicit SIMD128 (src/simd.clvr)
+      val (pn, eS) = validateSimd(st, buf, p, bodyEnd)
+      if (eS != WASM_OK) { return eS }
+      p = pn
     } else {
       return ERR_BAD_OPCODE
     }
@@ -1786,4 +1811,71 @@ fun validateModule(buf: &Slice<U8>): U32 {
   if (st.hasDataCount && !st.hasDataSec && st.dataCount > 0u32) { return ERR_DATACOUNT_MISMATCH }
 
   WASM_OK
+}
+
+// custom-page-sizes: the implicit maximum page count (2^32 bytes) of a memory without a max.
+@noabort(strict)
+fun memDefaultMaxPages(pageLog2: U64): U64 =
+  if (pageLog2 == 0u64) { 0xFFFF_FFFFu64 } else { WASM_MAX_MEM_PAGES.toU64() }
+
+// ---------------------------------------------------------------------------------------------
+// branch-hinting: the `metadata.code.branch_hint` custom section
+// ---------------------------------------------------------------------------------------------
+// content := vec(funcidx:u32 vec(hint)), hint := offset:u32 size:u32 (= 1) value:byte (0 | 1)
+// Function indices and, per function, byte offsets (relative to the function body, locals
+// included) strictly increase. A custom section never affects validity: a malformed hint section
+// is ignored as a whole.
+
+// Little-endian compare of `n` (<= 8) bytes at `p` with the packed word `w`.
+@noabort(strict)
+private fun bhBytesEq(buf: &Slice<U8>, p: U64, w: U64, n: U64): Bool {
+  for (k in 0u64 until 8u64) {
+    if (k >= n) { break }
+    val at = p +% k
+    if (at >= buf.len || buf[at].toU64() != ((w >> (k *% 8u64)) & 255u64)) { return false }
+  }
+  true
+}
+
+// Content start of a branch-hint custom section whose payload is [start, end), or 0.
+@noabort(strict)
+fun branchHintContent(buf: &Slice<U8>, start: U64, end: U64): U64 {
+  val (nlen, p, ok) = decodeU32(buf, start, end)
+  if (!ok || nlen != 25u32 || p +% 25u64 > end || p +% 25u64 < p) { return 0u64 }
+  // "metadata" ".code.br" "anch_hin" "t"
+  if (!bhBytesEq(buf, p, 0x617461646174656Du64, 8u64) || !bhBytesEq(buf, p +% 8u64, 0x72622E65646F632Eu64, 8u64) ||
+      !bhBytesEq(buf, p +% 16u64, 0x6E69685F68636E61u64, 8u64) || !bhBytesEq(buf, p +% 24u64, 0x74u64, 1u64)) {
+    return 0u64
+  }
+  p +% 25u64
+}
+
+// Does [p, end) hold well-formed branch-hint content?
+@noabort(strict)
+fun branchHintsWellFormed(buf: &Slice<U8>, pos: U64, end: U64): Bool {
+  if (end > buf.len || pos > end) { return false }
+  val (nf, p0, ok0) = decodeU32(buf, pos, end)
+  if (!ok0) { return false }
+  var p = p0
+  var lastF = 0u64
+  for (i in 0u64 until buf.len) {
+    if (i >= nf.toU64()) { break }
+    val (fi, p1, ok1) = decodeU32(buf, p, end)
+    if (!ok1 || (i > 0u64 && fi.toU64() <= lastF)) { return false }
+    lastF = fi.toU64()
+    val (nh, p2, ok2) = decodeU32(buf, p1, end)
+    if (!ok2) { return false }
+    p = p2
+    var lastOff = 0u64
+    for (j in 0u64 until buf.len) {
+      if (j >= nh.toU64()) { break }
+      val (off, p3, ok3) = decodeU32(buf, p, end)
+      if (!ok3 || (j > 0u64 && off.toU64() <= lastOff)) { return false }
+      lastOff = off.toU64()
+      val (sz, p4, ok4) = decodeU32(buf, p3, end)
+      if (!ok4 || sz != 1u32 || p4 >= end || buf[p4] > 1u8) { return false }
+      p = p4 +% 1u64
+    }
+  }
+  p == end
 }

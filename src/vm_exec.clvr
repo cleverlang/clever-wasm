@@ -184,7 +184,8 @@ fun vmRunFrames(vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>, pc0: U32, end0: U32
   var fuel = initialFuel
   var curMemPages = vmGet(vmBuf, HDR_MEM_PAGES)
   val maxMemPages = vmGet(vmBuf, HDR_MEM_MAX_PAGES)
-  var curMemBytes = curMemPages *% WASM_PAGE_SIZE
+  val pageLog2 = vmPageLog2(vmBuf)
+  var curMemBytes = curMemPages << pageLog2
 
   // Deterministic fuel-bounded execution loop!
   // `decreases (fuel)` proves termination statically in CleverLang!
@@ -545,7 +546,7 @@ fun vmRunFrames(vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>, pc0: U32, end0: U32
       if (sp == 0u32) { return TRAP_VALUE_STACK_OVERFLOW }
       val delta = vmGet(vmBuf, OFF_VSTACK +% (sp -% 1u32).toU64()).truncU32().toU64()
       val newPages = curMemPages +% delta
-      val newBytes = newPages *% WASM_PAGE_SIZE
+      val newBytes = newPages << pageLog2
       if (newPages < curMemPages || newPages > maxMemPages || newBytes > mem.len) {
         vmSet(vmBuf, OFF_VSTACK +% (sp -% 1u32).toU64(), 0xFFFF_FFFFu64) // -1
       } else {
@@ -854,6 +855,32 @@ fun vmRunFrames(vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>, pc0: U32, end0: U32
         else if (op == 0xC3u8) { i64Extend16S(a) }
         else { i64Extend32S(a) }
       vmSet(vmBuf, OFF_VSTACK +% (sp -% 1u32).toU64(), r)
+    } else if (op == OP_ADD128 || op == OP_SUB128) {
+      // Wasm 3.0 i64.add128 / i64.sub128: [alo ahi blo bhi] -> [lo hi]
+      if (sp < 4u32) { return TRAP_VALUE_STACK_OVERFLOW }
+      val bhi = vmGet(vmBuf, OFF_VSTACK +% (sp -% 1u32).toU64())
+      val blo = vmGet(vmBuf, OFF_VSTACK +% (sp -% 2u32).toU64())
+      val ahi = vmGet(vmBuf, OFF_VSTACK +% (sp -% 3u32).toU64())
+      val alo = vmGet(vmBuf, OFF_VSTACK +% (sp -% 4u32).toU64())
+      val add = op == OP_ADD128
+      val lo = if (add) { alo +% blo } else { alo -% blo }
+      val hi = if (add) { i64Add128Hi(alo, ahi, blo, bhi) } else { i64Sub128Hi(alo, ahi, blo, bhi) }
+      sp = sp -% 2u32
+      vmSet(vmBuf, OFF_VSTACK +% (sp -% 2u32).toU64(), lo)
+      vmSet(vmBuf, OFF_VSTACK +% (sp -% 1u32).toU64(), hi)
+    } else if (op == OP_MUL_WIDE_S || op == OP_MUL_WIDE_U) {
+      // Wasm 3.0 i64.mul_wide_s / i64.mul_wide_u: [a b] -> [lo hi]
+      if (sp < 2u32) { return TRAP_VALUE_STACK_OVERFLOW }
+      val b = vmGet(vmBuf, OFF_VSTACK +% (sp -% 1u32).toU64())
+      val a = vmGet(vmBuf, OFF_VSTACK +% (sp -% 2u32).toU64())
+      val hi = if (op == OP_MUL_WIDE_S) { i64MulWideSHi(a, b) } else { i64MulWideUHi(a, b) }
+      vmSet(vmBuf, OFF_VSTACK +% (sp -% 2u32).toU64(), a *% b)
+      vmSet(vmBuf, OFF_VSTACK +% (sp -% 1u32).toU64(), hi)
+    } else if (op == OP_SIMD) {
+      // simd128 (src/simd.clvr): v128 operands are (lo, hi) slot pairs.
+      val (nsp, tr) = simdExec(vmBuf, mem, curMemBytes, sp, w0, w1)
+      if (tr != WASM_OK) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return tr }
+      sp = nsp
     } else {
       vmSet(vmBuf, HDR_FUEL_REM, fuel)
       return ERR_UNSUPPORTED_RUNTIME
