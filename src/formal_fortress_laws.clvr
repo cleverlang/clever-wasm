@@ -1,0 +1,1140 @@
+package clever_wasm
+
+// Formal Verification Fortress: machine-checked laws (`proof by bv`) for the corners of
+// cleverWASM that `src/laws.clvr`, `src/jit_laws.clvr`, `src/jit_x86_64_laws.clvr` and
+// `src/ir_laws.clvr` leave open.
+//
+// Run:
+//   clever test  src/formal_fortress_laws.clvr                  (randomized + edge inputs)
+//   clever laws  src/formal_fortress_laws.clvr --vacuity        (every guard is satisfiable AND refutable)
+//   clever prove src/formal_fortress_laws.clvr -o src/formal_fortress_laws.proofs.json
+//
+// Most laws are stated over SHIPPED code: the LEB128 packed codecs (`src/leb128.clvr`),
+// validator predicates (`src/types.clvr`), the vmBuf layout (`src/vm_layout.clvr`), the
+// bit-level float ops (`src/float_ops.clvr`), the Wasm integer ops (`src/ops.clvr`), the
+// ARM64/x86_64 JIT helpers and the AArch64 machine model already used by `src/jit_laws.clvr`.
+//
+// A few laws are stated over small reference models defined below (prefix `ff`). Each one
+// says what it models. Two reasons for models:
+//   * The `bv` kernel does not translate float primitives (`f32.fromu32`, ...) and does not
+//     unfold function bodies that use early `return` or return tuples (`f32TruncU64Mag`,
+//     `truncFloatToInt`, `f32Round`). For those, the model is a line-for-line expression-form
+//     copy of the shipped algorithm, and the law proves the property of the algorithm.
+//   * Some invariants live in the C host (`jit/unkernel_host.c`, `jit/unkernel_kwemu_jit.c`)
+//     or in a statement-form trap sequence; the model restates that exact arithmetic.
+//
+// Sections:
+//   1. LEB128 decoder: acceptance, length, value range, canonical re-encoding, sign extension
+//   2. Validator: section order, RFC 3629 UTF-8 (sound + complete + bijective), types, limits
+//   3. vmBuf layout: every region slot lands inside its region; regions pairwise disjoint
+//   4. IEEE-754 bit laws (f32 + f64): neg/abs/copysign algebra, NaN classes, exact
+//      int -> float, trunc / trunc_sat thresholds
+//   5. Wasm integer algebra: rotations, bit counts, sign-extension tower, i64 -> i32 wrap
+//      homomorphism, rem_s sign rule, signed comparison duality
+//   6. ARM64 / x86_64 JIT sandboxing: AArch64 alias decoding = Wasm semantics, SDIV edge,
+//      UMULH/SMULH edges, 8 GiB guard window, frame alignment, br_table clamp, call_indirect
+//      trap order, callee-saved masks, ARM64 / x86_64 SIMD alias guards
+//   7. unkernel host (`kwemu` + fibers): memory32 offset split and guard window, layout
+//      constants, arena rounding, fiber frame alignment, fiber-map probe completeness
+
+// ==== Reference models ==========================================================================
+
+// RFC 3629 code point of a 2/3/4-byte UTF-8 sequence (payload bits only; validity is separate).
+inline fun ffCp2(b0: U8, b1: U8): U32 =
+  ((b0.toU32() & 0x1Fu32) << 6u32) | (b1.toU32() & 0x3Fu32)
+inline fun ffCp3(b0: U8, b1: U8, b2: U8): U32 =
+  ((b0.toU32() & 0x0Fu32) << 12u32) | ((b1.toU32() & 0x3Fu32) << 6u32) | (b2.toU32() & 0x3Fu32)
+inline fun ffCp4(b0: U8, b1: U8, b2: U8, b3: U8): U32 =
+  ((b0.toU32() & 0x07u32) << 18u32) | ((b1.toU32() & 0x3Fu32) << 12u32) |
+    ((b2.toU32() & 0x3Fu32) << 6u32) | (b3.toU32() & 0x3Fu32)
+
+// RFC 3629 encoder (lead byte, then continuation bytes 10xxxxxx).
+inline fun ffCont(cp: U32, sh: U32): U8 = (((cp >> sh) & 0x3Fu32) | 0x80u32).truncU8()
+
+// vmBuf regions (index r): start word, slot count.
+inline fun ffRegionStart(r: U64): U64 =
+  if (r == 0u64) { OFF_GLOBALS } else if (r == 1u64) { OFF_TABLE } else if (r == 2u64) { OFF_FUNCS }
+  else if (r == 3u64) { OFF_TYPES } else if (r == 4u64) { OFF_EXPORTS } else if (r == 5u64) { OFF_VSTACK }
+  else if (r == 6u64) { OFF_CSTACK } else if (r == 7u64) { OFF_BRTAB } else { 0u64 }
+inline fun ffRegionLen(r: U64): U64 =
+  if (r == 0u64) { 512u64 } else if (r == 1u64) { VM_TABLE_CAP.toU64() } else if (r == 2u64) { 65536u64 }
+  else if (r == 3u64) { 512u64 } else if (r == 4u64) { 1024u64 } else if (r == 5u64) { VM_VSTACK_CAP.toU64() }
+  else if (r == 6u64) { 2u64 *% VM_CSTACK_CAP.toU64() } else if (r == 7u64) { VM_BRTAB_CAP.toU64() } else { 32u64 }
+
+// Exact u32 -> f32 bit pattern for 2^e <= a < 2^(e+1), e <= 24 (no rounding needed).
+inline fun ffU32ToF32With(a: U32, e: U32): U32 {
+  val mant = if (e <= 23u32) { a << ((23u32 -% e) & 31u32) } else { a >> ((e -% 23u32) & 31u32) }
+  ((127u32 +% e) << 23u32) | (mant & 0x007F_FFFFu32)
+}
+inline fun ffU32ToF32Exact(a: U32): U32 = ffU32ToF32With(a, 31u32 -% i32Clz(a))
+
+// Exact u64 -> f64 bit pattern for 2^e <= a < 2^(e+1), e <= 53.
+inline fun ffU64ToF64With(a: U64, e: U64): U64 {
+  val mant = if (e <= 52u64) { a << ((52u64 -% e) & 63u64) } else { a >> ((e -% 52u64) & 63u64) }
+  ((1023u64 +% e) << 52u64) | (mant & 0x000F_FFFF_FFFF_FFFFu64)
+}
+inline fun ffU64ToF64Exact(a: U64): U64 = ffU64ToF64With(a, 63u64 -% i64Clz(a))
+
+// Expression-form copy of `f32TruncU64Mag` (src/float_ops.clvr): floor(|x|) for exponents < 64;
+// the overflow flag of the shipped function is `exp >= 191`.
+inline fun ffF32TruncMag(b: U32): U64 {
+  val exp = (b >> 23u32) & 0xFFu32
+  val e = exp -% 127u32
+  val sig = ((b & 0x007F_FFFFu32) | 0x0080_0000u32).toU64()
+  if (exp < 127u32 || e >= 64u32) { 0u64 }
+  else if (e >= 23u32) { sig << ((e -% 23u32) & 63u32).toU64() }
+  else { sig >> ((23u32 -% e) & 63u32).toU64() }
+}
+
+// Expression-form copy of `f64TruncU64Mag`; overflow flag is `exp >= 1087`.
+inline fun ffF64TruncMag(b: U64): U64 {
+  val exp = (b >> 52u64) & 0x7FFu64
+  val e = exp -% 1023u64
+  val sig = (b & 0x000F_FFFF_FFFF_FFFFu64) | 0x0010_0000_0000_0000u64
+  if (exp < 1023u64 || e >= 64u64) { 0u64 }
+  else if (e >= 52u64) { sig << ((e -% 52u64) & 63u64) }
+  else { sig >> ((52u64 -% e) & 63u64) }
+}
+
+// High halves of 64 x 64 -> 128 products (AArch64 UMULH / SMULH, as executed by kwemu).
+inline fun ffUmulh(a: U64, b: U64): U64 = ((a.toU128() *% b.toU128()) >> 64u128).truncU64()
+inline fun ffSx128(a: U64): U128 =
+  if ((a >> 63u64) != 0u64) { a.toU128() | 0xFFFF_FFFF_FFFF_FFFF_0000_0000_0000_0000u128 } else { a.toU128() }
+inline fun ffSmulh(a: U64, b: U64): U64 = ((ffSx128(a) *% ffSx128(b)) >> 64u128).truncU64()
+
+// call_indirect trap sequence of the interpreter (src/vm_exec.clvr, `indirect` branch), which
+// both JITs must match bit-exactly: element index vs table length (8), null entry (9), callee
+// index vs function count (8), then the canonical type id in the low 16 bits of the callee
+// descriptor's second word against the expected id (10).
+inline fun ffCallIndTrap(idx: U64, len: U64, callee: U64, nFuncs: U64, cfw1: U64, expect: U64): U32 =
+  if (idx >= len) { TRAP_INDIRECT_CALL_OOB }
+  else if (callee == VM_NULL_REF) { TRAP_INDIRECT_CALL_NULL }
+  else if (callee >= nFuncs) { TRAP_INDIRECT_CALL_OOB }
+  else if ((cfw1 & 0xFFFFu64) != expect) { TRAP_INDIRECT_CALL_TYPE }
+  else { WASM_OK }
+
+// Runtime stream alias guards of the loop vectorizers, `rem` = remaining extent in bytes:
+//   ARM64 (src/arm64_simd.clvr): `sub x, ps, p0; subs xzr, x, len; b.lo slow` and the same with
+//   p0 - ps, i.e. both wrapped differences must be >= len.
+//   x86_64 (src/x86_64_avx2.clvr): `ps - p0 == 0` skips the check (in place), else both wrapped
+//   differences must be >= rem (`cmp; jb slow` twice).
+inline fun ffAliasGuardArm(p0: U64, ps: U64, len: U64): Bool = (ps -% p0) >= len && (p0 -% ps) >= len
+inline fun ffAliasGuardX86(p0: U64, ps: U64, rem: U64): Bool = ps == p0 || ffAliasGuardArm(p0, ps, rem)
+
+// ARM64 frame size (`jFrameBytes`, src/arm64_fn.clvr): nSlots * 8 rounded up to 16.
+inline fun ffFrameBytes(nSlots: U64): U64 = ((nSlots *% 8u64) +% 15u64) & 0xFFFF_FFFF_FFFF_FFF0u64
+
+// SysV x86_64 callee-saved set {rbx, rbp, r12, r13, r14, r15} as a register bit mask.
+inline fun ffSysvCalleeSaved(r: U64): Bool = r < 16u64 && ((0xF028u64 >> r) & 1u64) == 1u64
+
+// unkernel_host.c fiber layout: 16 KiB PROT_NONE guard, 256 KiB stack, initial frame at top - 160.
+inline fun ffFiberFrame(base: U64): U64 = base +% (16u64 *% 1024u64) +% (256u64 *% 1024u64) -% 160u64
+
+// ==== 1. LEB128 decoder =========================================================================
+
+law ff_leb_pack5_roundtrip(b0: U8, b1: U8, b2: U8, b3: U8, b4: U8, len: U8):
+  {
+    val p = packLeb5(b0, b1, b2, b3, b4, len)
+    lebB0(p) == b0 && lebB1(p) == b1 && lebB2(p) == b2 && lebB3(p) == b3 && lebB4(p) == b4 && lebLen(p) == len
+  }
+  proof by bv
+
+law ff_leb_dec32_pack_roundtrip(v: U32, len: U8, ok: Bool):
+  {
+    val r = packDec32(v, len, ok)
+    dec32Val(r) == v && dec32Len(r) == len && dec32Ok(r) == ok
+  }
+  proof by bv
+
+// u32: the only rejected 5-byte input is four continuation bytes followed by a byte > 0x0F.
+law ff_leb_u32_reject_iff_overlong(b0: U8, b1: U8, b2: U8, b3: U8, b4: U8):
+  dec32Ok(decodeU32Packed(b0, b1, b2, b3, b4)) ==
+    !((b0 & 0x80u8) != 0u8 && (b1 & 0x80u8) != 0u8 && (b2 & 0x80u8) != 0u8 && (b3 & 0x80u8) != 0u8 &&
+      !isValidLebU32Byte5(b4))
+  proof by bv
+
+law ff_leb_i32_reject_iff_overlong(b0: U8, b1: U8, b2: U8, b3: U8, b4: U8):
+  dec32Ok(decodeI32Packed(b0, b1, b2, b3, b4)) ==
+    !((b0 & 0x80u8) != 0u8 && (b1 & 0x80u8) != 0u8 && (b2 & 0x80u8) != 0u8 && (b3 & 0x80u8) != 0u8 &&
+      !isValidLebI32Byte5(b4))
+  proof by bv
+
+// The consumed length is exactly the position of the first byte without the continuation bit.
+law ff_leb_u32_len_is_terminator(b0: U8, b1: U8, b2: U8, b3: U8, b4: U8):
+  {
+    val r = decodeU32Packed(b0, b1, b2, b3, b4)
+    val expect = if ((b0 & 0x80u8) == 0u8) { 1u8 } else if ((b1 & 0x80u8) == 0u8) { 2u8 }
+      else if ((b2 & 0x80u8) == 0u8) { 3u8 } else if ((b3 & 0x80u8) == 0u8) { 4u8 } else { 5u8 }
+    !dec32Ok(r) || dec32Len(r) == expect
+  }
+  proof by bv
+
+law ff_leb_i32_len_matches_u32_len(b0: U8, b1: U8, b2: U8, b3: U8, b4: U8):
+  {
+    val ru = decodeU32Packed(b0, b1, b2, b3, b4)
+    val rs = decodeI32Packed(b0, b1, b2, b3, b4)
+    !dec32Ok(ru) || !dec32Ok(rs) || dec32Len(ru) == dec32Len(rs)
+  }
+  proof by bv
+
+// A k-byte unsigned LEB (k < 5) carries at most 7k bits.
+law ff_leb_u32_value_bound_by_len(b0: U8, b1: U8, b2: U8, b3: U8, b4: U8):
+  {
+    val r = decodeU32Packed(b0, b1, b2, b3, b4)
+    val v = dec32Val(r)
+    val n = dec32Len(r)
+    !dec32Ok(r) || (n == 1u8 && v < 0x80u32) || (n == 2u8 && v < 0x4000u32) ||
+      (n == 3u8 && v < 0x20_0000u32) || (n == 4u8 && v < 0x1000_0000u32) || n == 5u8
+  }
+  proof by bv
+
+// A k-byte signed LEB (k < 5) lies in [-2^(7k-1), 2^(7k-1)).
+law ff_leb_i32_value_bound_by_len(b0: U8, b1: U8, b2: U8, b3: U8, b4: U8):
+  {
+    val r = decodeI32Packed(b0, b1, b2, b3, b4)
+    val v = dec32Val(r)
+    val n = dec32Len(r)
+    !dec32Ok(r) || (n == 1u8 && (v +% 0x40u32) < 0x80u32) || (n == 2u8 && (v +% 0x2000u32) < 0x4000u32) ||
+      (n == 3u8 && (v +% 0x10_0000u32) < 0x20_0000u32) || (n == 4u8 && (v +% 0x0800_0000u32) < 0x1000_0000u32) ||
+      n == 5u8
+  }
+  proof by bv
+
+// Re-encoding a decoded value never needs more bytes than were read (padding only shrinks).
+law ff_leb_u32_reencode_not_longer(b0: U8, b1: U8, b2: U8, b3: U8, b4: U8):
+  {
+    val r = decodeU32Packed(b0, b1, b2, b3, b4)
+    !dec32Ok(r) || encodeU32Len(dec32Val(r)) <= dec32Len(r)
+  }
+  proof by bv
+
+law ff_leb_i32_reencode_not_longer(b0: U8, b1: U8, b2: U8, b3: U8, b4: U8):
+  {
+    val r = decodeI32Packed(b0, b1, b2, b3, b4)
+    !dec32Ok(r) || encodeI32Len(dec32Val(r)) <= dec32Len(r)
+  }
+  proof by bv
+
+// Canonical (minimal-length) inputs are reproduced byte for byte by the encoder.
+law ff_leb_u32_canonical_bytes_unique(b0: U8, b1: U8, b2: U8, b3: U8, b4: U8):
+  {
+    val r = decodeU32Packed(b0, b1, b2, b3, b4)
+    val v = dec32Val(r)
+    val n = dec32Len(r)
+    !dec32Ok(r) || encodeU32Len(v) != n ||
+      (encodeU32B0(v) == b0 && (n < 2u8 || encodeU32B1(v) == b1) && (n < 3u8 || encodeU32B2(v) == b2) &&
+        (n < 4u8 || encodeU32B3(v) == b3) && (n < 5u8 || encodeU32B4(v) == b4))
+  }
+  proof by bv
+
+law ff_leb_i32_canonical_bytes_unique(b0: U8, b1: U8, b2: U8, b3: U8, b4: U8):
+  {
+    val r = decodeI32Packed(b0, b1, b2, b3, b4)
+    val v = dec32Val(r)
+    val n = dec32Len(r)
+    !dec32Ok(r) || encodeI32Len(v) != n ||
+      (encodeI32B0(v) == b0 && (n < 2u8 || encodeI32B1(v) == b1) && (n < 3u8 || encodeI32B2(v) == b2) &&
+        (n < 4u8 || encodeI32B3(v) == b3) && (n < 5u8 || encodeI32B4(v) == b4))
+  }
+  proof by bv
+
+// Bytes after the terminator are never read.
+law ff_leb_u32_ignores_tail(b0: U8, b1: U8, x2: U8, x3: U8, x4: U8, y2: U8, y3: U8, y4: U8):
+  (b0 & 0x80u8) != 0u8 && (b1 & 0x80u8) != 0u8 ||
+    decodeU32Packed(b0, b1, x2, x3, x4) == decodeU32Packed(b0, b1, y2, y3, y4)
+  proof by bv
+
+law ff_leb_i32_ignores_tail(b0: U8, b1: U8, x2: U8, x3: U8, x4: U8, y2: U8, y3: U8, y4: U8):
+  (b0 & 0x80u8) != 0u8 && (b1 & 0x80u8) != 0u8 ||
+    decodeI32Packed(b0, b1, x2, x3, x4) == decodeI32Packed(b0, b1, y2, y3, y4)
+  proof by bv
+
+// Signed decode sign-extends from bit 7k-1, i.e. (raw << (32-7k)) >>s (32-7k) with Wasm's i32.shr_s.
+law ff_leb_i32_1byte_sign_extension(b0: U8, b1: U8, b2: U8, b3: U8, b4: U8):
+  (b0 & 0x80u8) != 0u8 ||
+    dec32Val(decodeI32Packed(b0, b1, b2, b3, b4)) == i32ShrS(i32Shl(b0.toU32(), 25u32), 25u32)
+  proof by bv
+
+law ff_leb_i32_2byte_sign_extension(b0: U8, b1: U8, b2: U8, b3: U8, b4: U8):
+  (b0 & 0x80u8) == 0u8 || (b1 & 0x80u8) != 0u8 || {
+    val raw = (b0 & 0x7Fu8).toU32() | ((b1 & 0x7Fu8).toU32() << 7u32)
+    dec32Val(decodeI32Packed(b0, b1, b2, b3, b4)) == i32ShrS(i32Shl(raw, 18u32), 18u32)
+  }
+  proof by bv
+
+// Encoder output shape: continuation bit on bytes 0..len-2, clear on byte len-1, zero after.
+law ff_leb_u32_encoding_shape(x: U32):
+  {
+    val n = encodeU32Len(x)
+    val c0 = (encodeU32B0(x) & 0x80u8) != 0u8
+    val c1 = (encodeU32B1(x) & 0x80u8) != 0u8
+    val c2 = (encodeU32B2(x) & 0x80u8) != 0u8
+    val c3 = (encodeU32B3(x) & 0x80u8) != 0u8
+    c0 == (n > 1u8) && c1 == (n > 2u8) && c2 == (n > 3u8) && c3 == (n > 4u8) &&
+      (encodeU32B4(x) & 0x80u8) == 0u8 &&
+      (n > 1u8 || encodeU32B1(x) == 0u8) && (n > 2u8 || encodeU32B2(x) == 0u8) &&
+      (n > 3u8 || encodeU32B3(x) == 0u8) && (n > 4u8 || encodeU32B4(x) == 0u8)
+  }
+  proof by bv
+
+law ff_leb_i32_encoding_shape(x: U32):
+  {
+    val n = encodeI32Len(x)
+    val c0 = (encodeI32B0(x) & 0x80u8) != 0u8
+    val c1 = (encodeI32B1(x) & 0x80u8) != 0u8
+    val c2 = (encodeI32B2(x) & 0x80u8) != 0u8
+    val c3 = (encodeI32B3(x) & 0x80u8) != 0u8
+    c0 == (n > 1u8) && c1 == (n > 2u8) && c2 == (n > 3u8) && c3 == (n > 4u8) &&
+      (encodeI32B4(x) & 0x80u8) == 0u8 &&
+      (n > 1u8 || encodeI32B1(x) == 0u8) && (n > 2u8 || encodeI32B2(x) == 0u8) &&
+      (n > 3u8 || encodeI32B3(x) == 0u8) && (n > 4u8 || encodeI32B4(x) == 0u8)
+  }
+  proof by bv
+
+// Negative values always end in a byte with bit 6 set (the SLEB sign bit), non-negative never.
+law ff_leb_i32_terminal_sign_bit(x: U32):
+  {
+    val n = encodeI32Len(x)
+    val last = if (n == 1u8) { encodeI32B0(x) } else if (n == 2u8) { encodeI32B1(x) }
+      else if (n == 3u8) { encodeI32B2(x) } else if (n == 4u8) { encodeI32B3(x) } else { encodeI32B4(x) }
+    ((last & 0x40u8) != 0u8) == ((x >> 31u32) != 0u32)
+  }
+  proof by bv
+
+law ff_leb_u32_i32_agree_below_64(x: U32):
+  x >= 0x40u32 ||
+    (encodeU32Len(x) == 1u8 && encodeI32Len(x) == 1u8 && encodeU32B0(x) == encodeI32B0(x))
+  proof by bv
+
+// Terminal-byte predicates: never accept a continuation bit; i32 and u32 both embed into s33.
+law ff_leb_terminal_byte_lattice(b: U8):
+  (!isValidLebU32Byte5(b) || isValidLebS33Byte5(b)) && (!isValidLebI32Byte5(b) || isValidLebS33Byte5(b)) &&
+    (!isValidLebS33Byte5(b) || (b & 0x80u8) == 0u8) && (!isValidLebI64Byte10(b) || (b & 0x80u8) == 0u8) &&
+    (!isValidLebU64Byte10(b) || (b & 0x80u8) == 0u8) && (!isValidLebU64Byte10(b) || isValidLebI64Byte10(b) || b == 1u8)
+  proof by bv
+
+law ff_leb_padded_edge_vectors():
+  {
+    val umax = decodeU32Packed(0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x0Fu8)
+    val upad = decodeU32Packed(0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x00u8)
+    val ubad = decodeU32Packed(0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x10u8)
+    val sneg = decodeI32Packed(0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x7Fu8)
+    val smin = decodeI32Packed(0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x78u8)
+    val sbad = decodeI32Packed(0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x08u8)
+    dec32Ok(umax) && dec32Val(umax) == 0xFFFF_FFFFu32 && dec32Len(umax) == 5u8 &&
+      dec32Ok(upad) && dec32Val(upad) == 0u32 && dec32Len(upad) == 5u8 && !dec32Ok(ubad) &&
+      dec32Ok(sneg) && dec32Val(sneg) == 0xFFFF_FFFFu32 &&
+      dec32Ok(smin) && dec32Val(smin) == 0x8000_0000u32 && !dec32Ok(sbad)
+  }
+  proof by bv
+
+// ==== 2. Validator ==============================================================================
+
+law ff_sec_rank_range(s: U8):
+  (sectionRank(s) == 255u8) == (s > 12u8) && (sectionRank(s) == 255u8 || sectionRank(s) <= 12u8)
+  proof by bv
+
+law ff_sec_rank_injective(s: U8, t: U8):
+  s > 12u8 || t > 12u8 || s == t || sectionRank(s) != sectionRank(t)
+  proof by bv
+
+law ff_sec_next_monotone(s: U8, r: U8):
+  sectionOrderNext(s, r) >= r
+  proof by bv
+
+law ff_sec_ok_iff_advances(s: U8, r: U8):
+  s == 0u8 || sectionOrderOk(s, r) == (sectionOrderNext(s, r) != r)
+  proof by bv
+
+// After a section is accepted, the same section id is rejected (no duplicates, no re-entry).
+law ff_sec_no_reentry(s: U8, r: U8):
+  s == 0u8 || !sectionOrderOk(s, r) || !sectionOrderOk(s, sectionOrderNext(s, r))
+  proof by bv
+
+law ff_sec_custom_transparent(r: U8):
+  sectionOrderOk(0u8, r) && sectionOrderNext(0u8, r) == r
+  proof by bv
+
+// The full Wasm 2.0 order 1..9, 12, 10, 11 is accepted, one step at a time: after section p,
+// the next standard section k is accepted and becomes the new last rank (custom sections are
+// transparent by ff_sec_custom_transparent). Chained, this accepts every well-ordered module.
+law ff_sec_canonical_order_steps(i: U8):
+  i > 10u8 || {
+    val p = if (i == 0u8) { 0u8 } else if (i <= 8u8) { i } else if (i == 9u8) { 9u8 } else { 12u8 }
+    val k = if (i <= 8u8) { i +% 1u8 } else if (i == 9u8) { 12u8 } else { 10u8 }
+    val r = sectionRank(p)
+    sectionOrderOk(k, r) && sectionOrderNext(k, r) == sectionRank(k)
+  } && sectionOrderOk(11u8, sectionRank(10u8)) && sectionOrderNext(11u8, sectionRank(10u8)) == 12u8
+  proof by bv
+
+law ff_sec_datacount_after_code_rejected(r: U8):
+  r < sectionRank(10u8) || !sectionOrderOk(12u8, r)
+  proof by bv
+
+law ff_utf8_2_codepoint_range(b0: U8, b1: U8):
+  !isValidUtf8_2(b0, b1) || (ffCp2(b0, b1) >= 0x80u32 && ffCp2(b0, b1) <= 0x7FFu32)
+  proof by bv
+
+law ff_utf8_3_codepoint_range(b0: U8, b1: U8, b2: U8):
+  !isValidUtf8_3(b0, b1, b2) || {
+    val cp = ffCp3(b0, b1, b2)
+    cp >= 0x800u32 && cp <= 0xFFFFu32 && (cp < 0xD800u32 || cp > 0xDFFFu32)
+  }
+  proof by bv
+
+// 4-byte sequences need an F0..FF lead and continuation bytes 2 and 3 ...
+law ff_utf8_4_lead_required(b0: U8, b1: U8, b2: U8, b3: U8):
+  b0 >= 0xF0u8 || !isValidUtf8_4(b0, b1, b2, b3)
+  proof by bv
+
+law ff_utf8_4_tail_required(b0: U8, b1: U8, b2: U8, b3: U8):
+  (isUtf8Cont(b2) && isUtf8Cont(b3)) || !isValidUtf8_4(b0, b1, b2, b3)
+  proof by bv
+
+// ... so ranging over the free payload bits (x, z2, z3) and any second byte b1 covers every
+// candidate sequence.
+law ff_utf8_4_codepoint_range(x: U8, b1: U8, z2: U8, z3: U8):
+  !isValidUtf8_4(0xF0u8 | (x & 0x0Fu8), b1, 0x80u8 | (z2 & 0x3Fu8), 0x80u8 | (z3 & 0x3Fu8)) || {
+    val cp = ffCp4(0xF0u8 | (x & 0x0Fu8), b1, 0x80u8 | (z2 & 0x3Fu8), 0x80u8 | (z3 & 0x3Fu8))
+    cp >= 0x1_0000u32 && cp <= 0x10_FFFFu32
+  }
+  proof by bv
+
+// Completeness: every scalar value of each length is accepted by the shipped validator.
+law ff_utf8_2_complete(cp: U32):
+  cp < 0x80u32 || cp > 0x7FFu32 || isValidUtf8_2(((cp >> 6u32) | 0xC0u32).truncU8(), ffCont(cp, 0u32))
+  proof by bv
+
+law ff_utf8_3_complete(cp: U32):
+  cp < 0x800u32 || cp > 0xFFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) ||
+    isValidUtf8_3(((cp >> 12u32) | 0xE0u32).truncU8(), ffCont(cp, 6u32), ffCont(cp, 0u32))
+  proof by bv
+
+law ff_utf8_4_complete(cp: U32):
+  cp < 0x1_0000u32 || cp > 0x10_FFFFu32 ||
+    isValidUtf8_4(((cp >> 18u32) | 0xF0u32).truncU8(), ffCont(cp, 12u32), ffCont(cp, 6u32), ffCont(cp, 0u32))
+  proof by bv
+
+// Bijection: accepted sequences are exactly the RFC 3629 encoding of their code point.
+law ff_utf8_2_bijective(b0: U8, b1: U8):
+  !isValidUtf8_2(b0, b1) || {
+    val cp = ffCp2(b0, b1)
+    ((cp >> 6u32) | 0xC0u32).truncU8() == b0 && ffCont(cp, 0u32) == b1
+  }
+  proof by bv
+
+law ff_utf8_3_bijective(b0: U8, b1: U8, b2: U8):
+  !isValidUtf8_3(b0, b1, b2) || {
+    val cp = ffCp3(b0, b1, b2)
+    ((cp >> 12u32) | 0xE0u32).truncU8() == b0 && ffCont(cp, 6u32) == b1 && ffCont(cp, 0u32) == b2
+  }
+  proof by bv
+
+law ff_utf8_4_bijective(x: U8, b1: U8, z2: U8, z3: U8):
+  !isValidUtf8_4(0xF0u8 | (x & 0x0Fu8), b1, 0x80u8 | (z2 & 0x3Fu8), 0x80u8 | (z3 & 0x3Fu8)) || {
+    val b0 = 0xF0u8 | (x & 0x0Fu8)
+    val b2 = 0x80u8 | (z2 & 0x3Fu8)
+    val b3 = 0x80u8 | (z3 & 0x3Fu8)
+    val cp = ffCp4(b0, b1, b2, b3)
+    ((cp >> 18u32) | 0xF0u32).truncU8() == b0 && ffCont(cp, 12u32) == b1 && ffCont(cp, 6u32) == b2 &&
+      ffCont(cp, 0u32) == b3
+  }
+  proof by bv
+
+// Continuation bytes and the never-valid leads C0, C1, F5..FF cannot start a sequence.
+law ff_utf8_bad_leads_rejected(b0: U8, b1: U8, b2: U8, b3: U8):
+  !(isUtf8Cont(b0) || b0 == 0xC0u8 || b0 == 0xC1u8 || b0 >= 0xF5u8) ||
+    (!isValidUtf8_2(b0, b1) && !isValidUtf8_3(b0, b1, b2) && !isValidUtf8_4(b0, b1, b2, b3))
+  proof by bv
+
+// A lead byte determines the sequence length: no byte is a valid lead for two lengths.
+law ff_utf8_lead_length_unique(b0: U8, b1: U8, b2: U8, b3: U8, c1: U8, c2: U8, d1: U8):
+  !(isValidUtf8_2(b0, b1) && isValidUtf8_3(b0, c1, c2)) && !(isValidUtf8_2(b0, b1) && isValidUtf8_4(b0, c1, c2, d1)) &&
+    !(isValidUtf8_3(b0, b1, b2) && isValidUtf8_4(b0, c1, c2, b3))
+  proof by bv
+
+law ff_valtype_exact_set(b: U8):
+  isValType(b) == (b == 0x7Fu8 || b == 0x7Eu8 || b == 0x7Du8 || b == 0x7Cu8 || b == 0x7Bu8 || b == 0x70u8 || b == 0x6Fu8)
+  proof by bv
+
+law ff_valtype_classes_partition(b: U8):
+  !(isNumType(b) && isVecType(b)) && !(isNumType(b) && isRefType(b)) && !(isVecType(b) && isRefType(b))
+  proof by bv
+
+// Blocktype decoding is unambiguous: the empty block byte, the functype tag and the unknown
+// type are never value types, so `0x40` / s33 type index / valtype never collide.
+law ff_blocktype_tags_not_valtypes(b: U8):
+  !isValType(BLOCK_EMPTY) && !isValType(FUNC_TYPE_TAG) && !isValType(VAL_UNKNOWN) &&
+    (!isValType(b) || (b >= 0x6Fu8 && b <= 0x7Fu8 && (b & 0x40u8) != 0u8))
+  proof by bv
+
+law ff_align_exact(a: U32, w: U32):
+  checkAlign(a, w) == ((w == 1u32 || w == 2u32 || w == 4u32 || w == 8u32 || w == 16u32) && a <= maxAlignForWidth(w))
+  proof by bv
+
+// An alignment hint whose 2^align does not divide the access width is always rejected
+// (equivalently: every accepted alignment divides the width).
+law ff_align_rejects_nondividing(a: U32, w: U32):
+  (w % (1u32 << (a & 31u32))) == 0u32 || !checkAlign(a, w)
+  proof by bv
+
+law ff_mem_limits_fit_4gib(hasMax: Bool, minP: U32, maxP: U32):
+  !checkMemLimits(hasMax, minP, maxP) ||
+    (minP.toU64() *% WASM_PAGE_SIZE <= 0x1_0000_0000u64 && (!hasMax || maxP.toU64() *% WASM_PAGE_SIZE <= 0x1_0000_0000u64))
+  proof by bv
+
+law ff_magic_version_le32(b0: U8, b1: U8, b2: U8, b3: U8):
+  checkMagic(b0, b1, b2, b3) == (packLe32(b0, b1, b2, b3) == 0x6D73_6100u32) &&
+    checkVersion(b0, b1, b2, b3) == (packLe32(b0, b1, b2, b3) == 1u32)
+  proof by bv
+
+law ff_fuel_conservation(fuel: U64, cost: U64):
+  (!consumeFuelOk(fuel, cost) || consumeFuelRem(fuel, cost) +% cost == fuel) &&
+    (consumeFuelOk(fuel, cost) || consumeFuelRem(fuel, cost) == 0u64) && consumeFuelRem(fuel, cost) <= fuel
+  proof by bv
+
+// ==== 3. vmBuf layout ============================================================================
+
+law ff_vm_regions_contiguous():
+  32u64 <= OFF_GLOBALS && HDR_DATA < OFF_GLOBALS && HDR_HOST_NRES < OFF_GLOBALS &&
+    OFF_GLOBALS +% 512u64 == OFF_TABLE && OFF_TABLE +% VM_TABLE_CAP.toU64() == OFF_FUNCS &&
+    OFF_FUNCS +% 2u64 *% 32768u64 == OFF_TYPES && OFF_TYPES +% 512u64 == OFF_EXPORTS &&
+    OFF_EXPORTS +% 2u64 *% 512u64 == OFF_VSTACK && OFF_VSTACK +% VM_VSTACK_CAP.toU64() == OFF_CSTACK &&
+    OFF_CSTACK +% 2u64 *% VM_CSTACK_CAP.toU64() == OFF_BRTAB && OFF_BRTAB +% VM_BRTAB_CAP.toU64() == OFF_CODE &&
+    VM_MIN_WORDS == OFF_CODE
+  proof by bv
+
+law ff_vm_global_slot_in_region(i: U32):
+  i >= 512u32 || (OFF_GLOBALS +% i.toU64() >= OFF_GLOBALS && OFF_GLOBALS +% i.toU64() < OFF_TABLE)
+  proof by bv
+
+law ff_vm_table_slot_in_region(i: U32):
+  i >= VM_TABLE_CAP || (OFF_TABLE +% i.toU64() >= OFF_TABLE && OFF_TABLE +% i.toU64() < OFF_FUNCS)
+  proof by bv
+
+law ff_vm_func_descriptor_in_region(i: U32, w: U32):
+  i >= 32768u32 || w >= 2u32 || {
+    val s = OFF_FUNCS +% 2u64 *% i.toU64() +% w.toU64()
+    s >= OFF_FUNCS && s < OFF_TYPES
+  }
+  proof by bv
+
+law ff_vm_type_slot_in_region(i: U32):
+  i >= 512u32 || (OFF_TYPES +% i.toU64() >= OFF_TYPES && OFF_TYPES +% i.toU64() < OFF_EXPORTS)
+  proof by bv
+
+law ff_vm_export_in_region(i: U32, w: U32):
+  i >= 512u32 || w >= 2u32 || {
+    val s = OFF_EXPORTS +% 2u64 *% i.toU64() +% w.toU64()
+    s >= OFF_EXPORTS && s < OFF_VSTACK
+  }
+  proof by bv
+
+law ff_vm_vstack_slot_in_region(i: U32):
+  i >= VM_VSTACK_CAP || (OFF_VSTACK +% i.toU64() >= OFF_VSTACK && OFF_VSTACK +% i.toU64() < OFF_CSTACK)
+  proof by bv
+
+law ff_vm_cstack_frame_in_region(i: U32, w: U32):
+  i >= VM_CSTACK_CAP || w >= 2u32 || {
+    val s = OFF_CSTACK +% 2u64 *% i.toU64() +% w.toU64()
+    s >= OFF_CSTACK && s < OFF_BRTAB
+  }
+  proof by bv
+
+law ff_vm_brtab_slot_in_region(i: U32):
+  i >= VM_BRTAB_CAP || (OFF_BRTAB +% i.toU64() >= OFF_BRTAB && OFF_BRTAB +% i.toU64() < OFF_CODE)
+  proof by bv
+
+// Any two slots of two different regions are different words of vmBuf.
+// (the 8 data regions; the header is below OFF_GLOBALS by ff_vm_regions_contiguous)
+law ff_vm_regions_pairwise_disjoint(s1: U8, i1: U16, s2: U8, i2: U16):
+  (s1 & 7u8) == (s2 & 7u8) || i1.toU64() >= ffRegionLen((s1 & 7u8).toU64()) ||
+    i2.toU64() >= ffRegionLen((s2 & 7u8).toU64()) ||
+    ffRegionStart((s1 & 7u8).toU64()) +% i1.toU64() != ffRegionStart((s2 & 7u8).toU64()) +% i2.toU64()
+  proof by bv
+
+// Code words start at OFF_CODE and never wrap: 2 words per instruction, any U32 pc.
+law ff_vm_code_slot_no_wrap(pc: U32, w: U32):
+  w >= 2u32 || {
+    val s = OFF_CODE +% 2u64 *% pc.toU64() +% w.toU64()
+    s >= OFF_CODE && s.toU128() == OFF_CODE.toU128() + 2u128 * pc.toU128() + w.toU128()
+  }
+  proof by bv
+
+// ARM64 and x86_64 agree on where vmBuf word w lives in the JIT context, 8-byte aligned.
+law ff_jctx_vm_offset_agree(w: U64):
+  w >= 0x1_0000_0000u64 ||
+    (jVmOff(w) == xVmOff(w) && (jVmOff(w) & 7u64) == 0u64 && jVmOff(w) >= JCTX_VMWORDS *% 8u64)
+  proof by bv
+
+law ff_null_ref_never_a_function_index(i: U32):
+  i.toU64() != VM_NULL_REF && i.toU64() != VM_NO_START || i == 0xFFFF_FFFFu32
+  proof by bv
+
+// ==== 4. IEEE-754 bit laws =====================================================================
+
+law ff_f32_neg_involution(a: U32):
+  f32Neg(f32Neg(a)) == a && (f32Neg(a) ^ a) == 0x8000_0000u32
+  proof by bv
+
+law ff_f64_neg_involution(a: U64):
+  f64Neg(f64Neg(a)) == a && (f64Neg(a) ^ a) == 0x8000_0000_0000_0000u64
+  proof by bv
+
+law ff_f32_abs_idempotent_absorbs_neg(a: U32):
+  f32Abs(f32Abs(a)) == f32Abs(a) && f32Abs(f32Neg(a)) == f32Abs(a) && (f32Abs(a) >> 31u32) == 0u32
+  proof by bv
+
+law ff_f64_abs_idempotent_absorbs_neg(a: U64):
+  f64Abs(f64Abs(a)) == f64Abs(a) && f64Abs(f64Neg(a)) == f64Abs(a) && (f64Abs(a) >> 63u64) == 0u64
+  proof by bv
+
+law ff_f32_copysign_self_and_last_wins(a: U32, b: U32, c: U32):
+  f32Copysign(a, a) == a && f32Copysign(f32Copysign(a, b), c) == f32Copysign(a, c)
+  proof by bv
+
+law ff_f64_copysign_self_and_last_wins(a: U64, b: U64, c: U64):
+  f64Copysign(a, a) == a && f64Copysign(f64Copysign(a, b), c) == f64Copysign(a, c)
+  proof by bv
+
+law ff_f32_copysign_magnitude_sign(a: U32, b: U32):
+  f32Abs(f32Copysign(a, b)) == f32Abs(a) && (f32Copysign(a, b) >> 31u32) == (b >> 31u32) &&
+    f32Copysign(a, 0u32) == f32Abs(a) && f32Copysign(a, 0x8000_0000u32) == f32Neg(f32Abs(a)) &&
+    f32Copysign(a, f32Neg(a)) == f32Neg(a)
+  proof by bv
+
+law ff_f64_copysign_magnitude_sign(a: U64, b: U64):
+  f64Abs(f64Copysign(a, b)) == f64Abs(a) && (f64Copysign(a, b) >> 63u64) == (b >> 63u64) &&
+    f64Copysign(a, 0u64) == f64Abs(a) && f64Copysign(a, 0x8000_0000_0000_0000u64) == f64Neg(f64Abs(a)) &&
+    f64Copysign(a, f64Neg(a)) == f64Neg(a)
+  proof by bv
+
+law ff_f32_nan_iff_exp_ones_mant_nonzero(b: U32):
+  f32IsNaN(b) == (((b >> 23u32) & 0xFFu32) == 0xFFu32 && (b & 0x007F_FFFFu32) != 0u32)
+  proof by bv
+
+law ff_f64_nan_iff_exp_ones_mant_nonzero(b: U64):
+  f64IsNaN(b) == (((b >> 52u64) & 0x7FFu64) == 0x7FFu64 && (b & 0x000F_FFFF_FFFF_FFFFu64) != 0u64)
+  proof by bv
+
+// neg / abs / copysign never change NaN-ness and never touch the payload (Wasm 2.0 §4.3.3).
+law ff_f32_sign_ops_preserve_nan_payload(a: U32, b: U32):
+  f32IsNaN(f32Neg(a)) == f32IsNaN(a) && f32IsNaN(f32Abs(a)) == f32IsNaN(a) && f32IsNaN(f32Copysign(a, b)) == f32IsNaN(a) &&
+    (f32Neg(a) & 0x7FFF_FFFFu32) == (a & 0x7FFF_FFFFu32) && (f32Copysign(a, b) & 0x7FFF_FFFFu32) == (a & 0x7FFF_FFFFu32)
+  proof by bv
+
+law ff_f64_sign_ops_preserve_nan_payload(a: U64, b: U64):
+  f64IsNaN(f64Neg(a)) == f64IsNaN(a) && f64IsNaN(f64Abs(a)) == f64IsNaN(a) && f64IsNaN(f64Copysign(a, b)) == f64IsNaN(a) &&
+    (f64Neg(a) & 0x7FFF_FFFF_FFFF_FFFFu64) == (a & 0x7FFF_FFFF_FFFF_FFFFu64) &&
+    (f64Copysign(a, b) & 0x7FFF_FFFF_FFFF_FFFFu64) == (a & 0x7FFF_FFFF_FFFF_FFFFu64)
+  proof by bv
+
+// Canonical NaNs: positive, quiet bit set, empty payload, and NaN.
+law ff_canonical_nans_exact():
+  f32IsNaN(F32_CANON_NAN) && (F32_CANON_NAN >> 31u32) == 0u32 && (F32_CANON_NAN & 0x0040_0000u32) != 0u32 &&
+    (F32_CANON_NAN & 0x003F_FFFFu32) == 0u32 &&
+    f64IsNaN(F64_CANON_NAN) && (F64_CANON_NAN >> 63u64) == 0u64 && (F64_CANON_NAN & 0x0008_0000_0000_0000u64) != 0u64 &&
+    (F64_CANON_NAN & 0x0007_FFFF_FFFF_FFFFu64) == 0u64 &&
+    !f32IsNaN(0x7F80_0000u32) && !f32IsNaN(0xFF80_0000u32) && !f64IsNaN(0x7FF0_0000_0000_0000u64) &&
+    !f64IsNaN(0xFFF0_0000_0000_0000u64)
+  proof by bv
+
+// Quiet vs signaling: every NaN is quiet (bit 22) or signaling with a non-empty low payload;
+// quieting (OR-ing in the quiet bit, as hardware does) keeps every NaN a NaN.
+law ff_f32_quiet_signaling_partition(b: U32):
+  !f32IsNaN(b) || ((b & 0x0040_0000u32) != 0u32) != ((b & 0x003F_FFFFu32) != 0u32 && (b & 0x0040_0000u32) == 0u32) &&
+    f32IsNaN(b | 0x0040_0000u32)
+  proof by bv
+
+law ff_f64_quiet_signaling_partition(b: U64):
+  !f64IsNaN(b) ||
+    ((b & 0x0008_0000_0000_0000u64) != 0u64) != ((b & 0x0007_FFFF_FFFF_FFFFu64) != 0u64 && (b & 0x0008_0000_0000_0000u64) == 0u64) &&
+    f64IsNaN(b | 0x0008_0000_0000_0000u64)
+  proof by bv
+
+
+// Exactly one IEEE class per bit pattern: zero, subnormal, normal, infinity, NaN.
+law ff_f32_class_partition(b: U32):
+  {
+    val e = (b >> 23u32) & 0xFFu32
+    val m = b & 0x007F_FFFFu32
+    val zero = e == 0u32 && m == 0u32
+    val sub = e == 0u32 && m != 0u32
+    val norm = e != 0u32 && e != 0xFFu32
+    val inf = e == 0xFFu32 && m == 0u32
+    val nan = f32IsNaN(b)
+    (if (zero) { 1u32 } else { 0u32 }) + (if (sub) { 1u32 } else { 0u32 }) + (if (norm) { 1u32 } else { 0u32 }) +
+      (if (inf) { 1u32 } else { 0u32 }) + (if (nan) { 1u32 } else { 0u32 }) == 1u32
+  }
+  proof by bv
+
+law ff_f64_class_partition(b: U64):
+  {
+    val e = (b >> 52u64) & 0x7FFu64
+    val m = b & 0x000F_FFFF_FFFF_FFFFu64
+    val zero = e == 0u64 && m == 0u64
+    val sub = e == 0u64 && m != 0u64
+    val norm = e != 0u64 && e != 0x7FFu64
+    val inf = e == 0x7FFu64 && m == 0u64
+    val nan = f64IsNaN(b)
+    (if (zero) { 1u32 } else { 0u32 }) + (if (sub) { 1u32 } else { 0u32 }) + (if (norm) { 1u32 } else { 0u32 }) +
+      (if (inf) { 1u32 } else { 0u32 }) + (if (nan) { 1u32 } else { 0u32 }) == 1u32
+  }
+  proof by bv
+
+// Integers up to 2^24 (f32) and 2^53 (f64) convert exactly and truncate back to themselves.
+// `e` is the index of the top set bit (ff_i32_clz_ctz_locate_bits proves 31 - clz(a) is that index);
+// at e = 24 / 53 only the power of two itself is exact.
+law ff_f32_int_exact_roundtrip(a: U32, e: U32):
+  e > 24u32 || (a >> (e & 31u32)) != 1u32 || (e == 24u32 && a != 0x0100_0000u32) || {
+    val f = ffU32ToF32With(a, e)
+    ffF32TruncMag(f) == a.toU64() && (f >> 31u32) == 0u32 && !f32IsNaN(f) && ((f >> 23u32) & 0xFFu32) == 127u32 +% e
+  }
+  proof by bv
+
+law ff_f64_int_exact_roundtrip(a: U64, e: U64):
+  e > 53u64 || (a >> (e & 63u64)) != 1u64 || (e == 53u64 && a != 0x0020_0000_0000_0000u64) || {
+    val f = ffU64ToF64With(a, e)
+    ffF64TruncMag(f) == a && (f >> 63u64) == 0u64 && !f64IsNaN(f) && ((f >> 52u64) & 0x7FFu64) == 1023u64 +% e
+  }
+  proof by bv
+
+// The exact encodings are strictly monotone: positive float bit order is integer order.
+law ff_f32_int_exact_monotone(a: U32, b: U32):
+  a == 0u32 || b > 0x0100_0000u32 || a >= b || ffU32ToF32Exact(a) < ffU32ToF32Exact(b)
+  proof by bv
+
+law ff_f64_int_exact_monotone(a: U64, b: U64):
+  a == 0u64 || b > 0x0020_0000_0000_0000u64 || a >= b || ffU64ToF64Exact(a) < ffU64ToF64Exact(b)
+  proof by bv
+
+// |x| < 1 truncates to 0 (so -0.5 -> 0, never a spurious trap on the negative branch).
+law ff_trunc_below_one_is_zero(b: U32, d: U64):
+  (((b >> 23u32) & 0xFFu32) >= 127u32 || ffF32TruncMag(b) == 0u64) &&
+    (((d >> 52u64) & 0x7FFu64) >= 1023u64 || ffF64TruncMag(d) == 0u64)
+  proof by bv
+
+// trunc_sat / trapping thresholds as bit patterns, for |x| < 2^64 (non-NaN):
+//   i32_s positive: mag > 2^31-1  <=>  |x| >= 2^31 (f32 0x4F000000, f64 0x41E0000000000000)
+//   i32_s negative: mag > 2^31    <=>  |x| >  2^31 (f32 next float 0x4F000001, f64 0x41E0000000200000 = 2^31+1)
+//   i32_u:          mag > 2^32-1  <=>  |x| >= 2^32 (f32 0x4F800000, f64 0x41F0000000000000)
+//   i64_s positive: mag > 2^63-1  <=>  |x| >= 2^63 (f32 0x5F000000, f64 0x43E0000000000000)
+law ff_f32_trunc_i32_thresholds(b: U32):
+  {
+    val m = b & 0x7FFF_FFFFu32
+    m >= 0x5F80_0000u32 || (
+      (ffF32TruncMag(m) > 0x7FFF_FFFFu64) == (m >= 0x4F00_0000u32) &&
+      (ffF32TruncMag(m) > 0x8000_0000u64) == (m >= 0x4F00_0001u32) &&
+      (ffF32TruncMag(m) > 0xFFFF_FFFFu64) == (m >= 0x4F80_0000u32) &&
+      (ffF32TruncMag(m) > 0x7FFF_FFFF_FFFF_FFFFu64) == (m >= 0x5F00_0000u32))
+  }
+  proof by bv
+
+law ff_f64_trunc_i32_thresholds(b: U64):
+  {
+    val m = b & 0x7FFF_FFFF_FFFF_FFFFu64
+    m >= 0x43F0_0000_0000_0000u64 || (
+      (ffF64TruncMag(m) > 0x7FFF_FFFFu64) == (m >= 0x41E0_0000_0000_0000u64) &&
+      (ffF64TruncMag(m) > 0x8000_0000u64) == (m >= 0x41E0_0000_0020_0000u64) &&
+      (ffF64TruncMag(m) > 0xFFFF_FFFFu64) == (m >= 0x41F0_0000_0000_0000u64))
+  }
+  proof by bv
+
+law ff_f64_trunc_i64_thresholds(b: U64):
+  {
+    val m = b & 0x7FFF_FFFF_FFFF_FFFFu64
+    m >= 0x43F0_0000_0000_0000u64 || (
+      (ffF64TruncMag(m) > 0x7FFF_FFFF_FFFF_FFFFu64) == (m >= 0x43E0_0000_0000_0000u64) &&
+      (ffF64TruncMag(m) > 0x8000_0000_0000_0000u64) == (m >= 0x43E0_0000_0000_0001u64))
+  }
+  proof by bv
+
+// Truncation is monotone in |x| (bit order = magnitude order for non-negative floats).
+law ff_f32_trunc_monotone(a: U32, b: U32):
+  a >= 0x5F80_0000u32 || b >= 0x5F80_0000u32 || a > b || ffF32TruncMag(a) <= ffF32TruncMag(b)
+  proof by bv
+
+law ff_f64_trunc_monotone(a: U64, b: U64):
+  a >= 0x43F0_0000_0000_0000u64 || b >= 0x43F0_0000_0000_0000u64 || a > b || ffF64TruncMag(a) <= ffF64TruncMag(b)
+  proof by bv
+
+// ==== 5. Wasm integer algebra ==================================================================
+
+law ff_i32_rotl_compose(a: U32, j: U32, k: U32):
+  i32Rotl(i32Rotl(a, j), k) == i32Rotl(a, j +% k)
+  proof by bv
+
+law ff_i64_rotl_compose(a: U64, j: U64, k: U64):
+  i64Rotl(i64Rotl(a, j), k) == i64Rotl(a, j +% k)
+  proof by bv
+
+law ff_i32_rotl_is_rotr_neg(a: U32, k: U32):
+  i32Rotl(a, k) == i32Rotr(a, 0u32 -% k) && i32Rotl(a, 32u32) == a
+  proof by bv
+
+law ff_i64_rotl_is_rotr_neg(a: U64, k: U64):
+  i64Rotl(a, k) == i64Rotr(a, 0u64 -% k) && i64Rotl(a, 64u64) == a
+  proof by bv
+
+// (fixed amounts: a symbolic amount makes the popcount-of-barrel-shift equivalence SAT-hard)
+law ff_i32_rot_preserves_popcnt(a: U32):
+  i32Popcnt(i32Rotl(a, 1u32)) == i32Popcnt(a) && i32Popcnt(i32Rotr(a, 8u32)) == i32Popcnt(a) &&
+    i32Popcnt(i32Rotl(a, 16u32)) == i32Popcnt(a)
+  proof by bv
+
+law ff_i64_rot_preserves_popcnt(a: U64):
+  i64Popcnt(i64Rotl(a, 1u64)) == i64Popcnt(a) && i64Popcnt(i64Rotr(a, 32u64)) == i64Popcnt(a)
+  proof by bv
+
+// clz / ctz locate the highest / lowest set bit exactly.
+law ff_i32_clz_ctz_locate_bits(x: U32):
+  x == 0u32 || ((x >> (31u32 -% i32Clz(x))) == 1u32 && ((x >> i32Ctz(x)) & 1u32) == 1u32 &&
+    (x & ((1u32 << i32Ctz(x)) -% 1u32)) == 0u32)
+  proof by bv
+
+law ff_i64_clz_ctz_locate_bits(x: U64):
+  x == 0u64 || ((x >> (63u64 -% i64Clz(x))) == 1u64 && ((x >> i64Ctz(x)) & 1u64) == 1u64 &&
+    (x & ((1u64 << i64Ctz(x)) -% 1u64)) == 0u64)
+  proof by bv
+
+// ctz(x) == popcnt((x & -x) - 1), including x == 0 (both 32 / 64).
+law ff_i32_ctz_via_popcnt(x: U32):
+  i32Ctz(x) == i32Popcnt((x & (0u32 -% x)) -% 1u32)
+  proof by bv
+
+law ff_i64_ctz_via_popcnt(x: U64):
+  i64Ctz(x) == i64Popcnt((x & (0u64 -% x)) -% 1u64)
+  proof by bv
+
+law ff_i32_bitcount_budget(x: U32):
+  x == 0u32 || i32Clz(x) + i32Ctz(x) + i32Popcnt(x) <= 32u32
+  proof by bv
+
+law ff_i64_bitcount_budget(x: U64):
+  x == 0u64 || i64Clz(x) + i64Ctz(x) + i64Popcnt(x) <= 64u64
+  proof by bv
+
+// popcnt is the sum of the per-byte popcounts: the ARM64 lowering `fmov; cnt v.8b; addv b`.
+law ff_i32_popcnt_byte_sum(a: U32):
+  i32Popcnt(a) == i32Popcnt(a & 0xFFu32) + i32Popcnt((a >> 8u32) & 0xFFu32) + i32Popcnt((a >> 16u32) & 0xFFu32) +
+    i32Popcnt(a >> 24u32)
+  proof by bv
+
+law ff_i64_popcnt_halves(a: U64):
+  i64Popcnt(a) == i64Popcnt(a & 0xFFFF_FFFFu64) + i64Popcnt(a >> 32u64) &&
+    i64Popcnt(a & 0xFFFF_FFFFu64) == i32Popcnt(i32WrapI64(a)).toU64()
+  proof by bv
+
+// Sign extension keeps the low bits and lands in the signed range of the narrow type.
+law ff_i32_extend_range_low_bits(a: U32):
+  (i32Extend8S(a) & 0xFFu32) == (a & 0xFFu32) && (i32Extend8S(a) +% 0x80u32) < 0x100u32 &&
+    (i32Extend16S(a) & 0xFFFFu32) == (a & 0xFFFFu32) && (i32Extend16S(a) +% 0x8000u32) < 0x1_0000u32
+  proof by bv
+
+law ff_i64_extend_range_low_bits(a: U64):
+  (i64Extend8S(a) +% 0x80u64) < 0x100u64 && (i64Extend16S(a) +% 0x8000u64) < 0x1_0000u64 &&
+    (i64Extend32S(a) +% 0x8000_0000u64) < 0x1_0000_0000u64 && (i64Extend32S(a) & 0xFFFF_FFFFu64) == (a & 0xFFFF_FFFFu64)
+  proof by bv
+
+// Narrower sign-extension wins: extend_n(extend_m(x)) == extend_min(n,m)(x).
+law ff_i32_extend_tower(a: U32):
+  i32Extend16S(i32Extend8S(a)) == i32Extend8S(a) && i32Extend8S(i32Extend16S(a)) == i32Extend8S(a)
+  proof by bv
+
+law ff_i64_extend_tower(a: U64):
+  i64Extend16S(i64Extend8S(a)) == i64Extend8S(a) && i64Extend32S(i64Extend8S(a)) == i64Extend8S(a) &&
+    i64Extend32S(i64Extend16S(a)) == i64Extend16S(a) && i64Extend8S(i64Extend32S(a)) == i64Extend8S(a) &&
+    i64Extend16S(i64Extend32S(a)) == i64Extend16S(a)
+  proof by bv
+
+law ff_extend_i32_s_agrees_with_i64_ops(a: U32):
+  i64ExtendI32S(a) == i64Extend32S(a.toU64()) && i64ExtendI32S(i32Extend8S(a)) == i64Extend8S(a.toU64()) &&
+    i64ExtendI32S(i32Extend16S(a)) == i64Extend16S(a.toU64()) && i64ExtendI32U(a) == (i64ExtendI32S(a) & 0xFFFF_FFFFu64)
+  proof by bv
+
+// i32.wrap_i64 is a ring homomorphism: the JIT may narrow i64 arithmetic whose result is wrapped.
+law ff_wrap_hom_add_sub(a: U64, b: U64):
+  i32WrapI64(i64Add(a, b)) == i32Add(i32WrapI64(a), i32WrapI64(b)) &&
+    i32WrapI64(i64Sub(a, b)) == i32Sub(i32WrapI64(a), i32WrapI64(b))
+  proof by bv
+
+law ff_wrap_hom_mul(a: U64, b: U64):
+  i32WrapI64(i64Mul(a, b)) == i32Mul(i32WrapI64(a), i32WrapI64(b))
+  proof by bv
+
+law ff_wrap_hom_bitwise(a: U64, b: U64):
+  i32WrapI64(i64And(a, b)) == i32And(i32WrapI64(a), i32WrapI64(b)) &&
+    i32WrapI64(i64Or(a, b)) == i32Or(i32WrapI64(a), i32WrapI64(b)) &&
+    i32WrapI64(i64Xor(a, b)) == i32Xor(i32WrapI64(a), i32WrapI64(b))
+  proof by bv
+
+law ff_wrap_hom_shl(a: U64, k: U32):
+  i32WrapI64(i64Shl(a, (k & 31u32).toU64())) == i32Shl(i32WrapI64(a), k)
+  proof by bv
+
+// Narrowing a right shift is NOT sound in general; it is when the shift reads only low bits.
+law ff_wrap_shru_needs_zero_high(a: U64, k: U32):
+  (a >> 32u64) != 0u64 || i32WrapI64(i64ShrU(a, (k & 31u32).toU64())) == i32ShrU(i32WrapI64(a), k)
+  proof by bv
+
+law ff_i32_sub_is_add_neg(a: U32, b: U32):
+  i32Sub(a, b) == i32Add(a, i32Sub(0u32, b)) && i32Sub(0u32, i32Sub(0u32, a)) == a
+  proof by bv
+
+law ff_i64_sub_is_add_neg(a: U64, b: U64):
+  i64Sub(a, b) == i64Add(a, i64Sub(0u64, b)) && i64Sub(0u64, i64Sub(0u64, a)) == a
+  proof by bv
+
+
+
+// rem_s takes the sign of the dividend (truncating division), never the divisor's.
+law ff_i32_rems_sign_follows_dividend(a: U32, b: U32):
+  b == 0u32 || {
+    val r = i32RemSVal(a, b)
+    r == 0u32 || (r >> 31u32) == (a >> 31u32)
+  }
+  proof by bv
+
+law ff_i64_rems_sign_follows_dividend(a: U64, b: U64):
+  b == 0u64 || {
+    val r = i64RemSVal(a, b)
+    r == 0u64 || (r >> 63u64) == (a >> 63u64)
+  }
+  proof by bv
+
+
+law ff_rems_by_unit_is_zero(a: U32, c: U64):
+  i32RemSVal(a, 1u32) == 0u32 && i32RemSVal(a, 0xFFFF_FFFFu32) == 0u32 &&
+    i64RemSVal(c, 1u64) == 0u64 && i64RemSVal(c, 0xFFFF_FFFF_FFFF_FFFFu64) == 0u64
+  proof by bv
+
+law ff_i32_signed_cmp_duality(a: U32, b: U32):
+  i32LtS(a, b) == i32GtS(b, a) && i32LeS(a, b) == 1u32 -% i32GtS(a, b) && i32GeS(a, b) == 1u32 -% i32LtS(a, b) &&
+    i32LtS(a, b) + i32Eq(a, b) + i32GtS(a, b) == 1u32
+  proof by bv
+
+law ff_i64_signed_cmp_duality(a: U64, b: U64):
+  i64LtS(a, b) == i64GtS(b, a) && i64LeS(a, b) == 1u32 -% i64GtS(a, b) && i64GeS(a, b) == 1u32 -% i64LtS(a, b) &&
+    i64LtS(a, b) + i64Eq(a, b) + i64GtS(a, b) == 1u32
+  proof by bv
+
+law ff_signed_unsigned_cmp_agree_same_sign(a: U32, b: U32, c: U64, d: U64):
+  ((a >> 31u32) != (b >> 31u32) || i32LtS(a, b) == i32LtU(a, b)) &&
+    ((c >> 63u64) != (d >> 63u64) || i64LtS(c, d) == i64LtU(c, d))
+  proof by bv
+
+// ==== 6. ARM64 / x86_64 JIT sandboxing =========================================================
+
+// AArch64 alias decoding (SBFM/UBFM/EXTR, Arm ARM C6.2) computes exactly the Wasm operation.
+law ff_arm_sxt_is_wasm_extend32(x: U32):
+  lmBfm32(true, x, 0u32, 7u32) == i32Extend8S(x) && lmBfm32(true, x, 0u32, 15u32) == i32Extend16S(x) &&
+    lmBfm32(false, x, 0u32, 7u32) == (x & 0xFFu32) && lmBfm32(false, x, 0u32, 15u32) == (x & 0xFFFFu32)
+  proof by bv
+
+law ff_arm_sxt_is_wasm_extend64(x: U64):
+  lmBfm64(true, x, 0u64, 7u64) == i64Extend8S(x) && lmBfm64(true, x, 0u64, 15u64) == i64Extend16S(x) &&
+    lmBfm64(true, x, 0u64, 31u64) == i64Extend32S(x) && lmBfm64(false, x, 0u64, 31u64) == (x & 0xFFFF_FFFFu64)
+  proof by bv
+
+law ff_arm_lsl_alias_is_shl32(x: U32, sh: U32):
+  lmBfm32(false, x, (32u32 -% sh) & 31u32, 31u32 -% (sh & 31u32)) == i32Shl(x, sh)
+  proof by bv
+
+law ff_arm_lsl_alias_is_shl64(x: U64, sh: U64):
+  lmBfm64(false, x, (64u64 -% sh) & 63u64, 63u64 -% (sh & 63u64)) == i64Shl(x, sh)
+  proof by bv
+
+law ff_arm_lsr_asr_alias_is_shr32(x: U32, sh: U32):
+  lmBfm32(false, x, sh & 31u32, 31u32) == i32ShrU(x, sh) && lmBfm32(true, x, sh & 31u32, 31u32) == i32ShrS(x, sh)
+  proof by bv
+
+law ff_arm_lsr_asr_alias_is_shr64(x: U64, sh: U64):
+  lmBfm64(false, x, sh & 63u64, 63u64) == i64ShrU(x, sh) && lmBfm64(true, x, sh & 63u64, 63u64) == i64ShrS(x, sh)
+  proof by bv
+
+law ff_arm_asr_model_is_wasm_shrs(x: U32, k: U32, y: U64, j: U64):
+  lmAsr32(x, k) == i32ShrS(x, k) && lmAsr64(y, j) == i64ShrS(y, j)
+  proof by bv
+
+law ff_arm_ror_extr_is_wasm_rotr(x: U32, r: U32, y: U64, s: U64):
+  lmRor32(x, r) == i32Rotr(x, r) && lmExtr32(x, x, r) == i32Rotr(x, r) &&
+    lmRor64(y, s) == i64Rotr(y, s) && lmExtr64(y, y, s) == i64Rotr(y, s)
+  proof by bv
+
+// SDIV agrees with Wasm div_s except where Wasm traps; there SDIV silently returns
+// INT_MIN / 0, which is why both JITs must emit the explicit guards.
+law ff_arm_sdiv32_vs_wasm(a: U32, b: U32):
+  (b == 0u32 || (a == 0x8000_0000u32 && b == 0xFFFF_FFFFu32) || lmSdiv32(a, b) == i32DivSVal(a, b)) &&
+    lmSdiv32(0x8000_0000u32, 0xFFFF_FFFFu32) == 0x8000_0000u32 && lmSdiv32(a, 0u32) == 0u32 &&
+    i32DivSTrap(0x8000_0000u32, 0xFFFF_FFFFu32) == TRAP_INT_OVERFLOW
+  proof by bv
+
+law ff_arm_sdiv64_vs_wasm(a: U64, b: U64):
+  (b == 0u64 || (a == 0x8000_0000_0000_0000u64 && b == 0xFFFF_FFFF_FFFF_FFFFu64) || lmSdiv64(a, b) == i64DivSVal(a, b)) &&
+    lmSdiv64(0x8000_0000_0000_0000u64, 0xFFFF_FFFF_FFFF_FFFFu64) == 0x8000_0000_0000_0000u64 &&
+    i64DivSTrap(0x8000_0000_0000_0000u64, 0xFFFF_FFFF_FFFF_FFFFu64) == TRAP_INT_OVERFLOW
+  proof by bv
+
+// UMULH / SMULH edge identities (kwemu executes guest MULH natively). Unlike SDIV, SMULH has no
+// overflow edge: SMULH(INT64_MIN, -1) is 0 (the 128-bit product 2^63 fits), never a trap.
+law ff_umulh_by_pow2(a: U64):
+  ffUmulh(a, 0u64) == 0u64 && ffUmulh(a, 1u64) == 0u64 && ffUmulh(a, 2u64) == a >> 63u64 &&
+    ffUmulh(a, 1u64 << 32u64) == a >> 32u64 && ffUmulh(a, 1u64 << 63u64) == a >> 1u64
+  proof by bv
+
+law ff_smulh_sign_edges(a: U64):
+  ffSmulh(a, 1u64) == i64ShrS(a, 63u64) && ffSmulh(a, 0u64) == 0u64 &&
+    ffSmulh(0x8000_0000_0000_0000u64, 0xFFFF_FFFF_FFFF_FFFFu64) == 0u64 &&
+    ffSmulh(a, 1u64 << 32u64) == i64ShrS(a, 32u64)
+  proof by bv
+
+// Guard-backed addressing: the widened EA plus any access (<= 16 bytes) stays inside the
+// `CW_JIT_GUARD_BYTES = 8 GiB + 64 KiB` PROT_NONE reservation (jit/jit_host.c), so an access
+// that misses the bounds check faults instead of touching host memory.
+law ff_jit_ea_inside_guard_window(base: U32, off: U32, w: U64):
+  w > 16u64 || (jitEffAddr(base, off) == effectiveAddr(base, off) &&
+    jitEffAddr(base, off) +% w <= (8u64 << 30u64) +% 65536u64 && jitEffAddr(base, off) < 0x2_0000_0000u64)
+  proof by bv
+
+// MEMLIM = min(cur, len) - 8 never lets a load pass that would leave [0, min(cur,len)).
+law ff_jit_bounds_sound_any_width(ea: U64, cur: U64, len: U64, w: U64):
+  !(w == 1u64 || w == 2u64 || w == 4u64 || w == 8u64) || cur < 8u64 || cur > 0x1_0000_0000u64 ||
+    ea > 0x1_FFFF_FFFEu64 || !jitBoundsOk(ea, jitMemLim(cur, len), w) ||
+    ea + w <= (if (cur <= len) { cur } else { len })
+  proof by bv
+
+// The fast check alone (width 8) implies every narrower width passes too.
+law ff_jit_fast_check_covers_narrow(ea: U64, lim: U64, w: U64):
+  !jitFastBoundsOk(ea, lim) || w > 8u64 || w == 0u64 || jitBoundsOk(ea, lim, w)
+  proof by bv
+
+law ff_frame_bytes_aligned(n: U64):
+  n >= 0x1000_0000_0000_0000u64 || {
+    val f = ffFrameBytes(n)
+    (f & 15u64) == 0u64 && f >= n *% 8u64 && f < n *% 8u64 +% 16u64
+  }
+  proof by bv
+
+law ff_frame_keeps_sp_aligned(sp: U64, n: U64):
+  (sp & 15u64) != 0u64 || n >= 0x1000_0000_0000_0000u64 || ((sp -% ffFrameBytes(n)) & 15u64) == 0u64
+  proof by bv
+
+law ff_brtable_clamp_monotone_idempotent(s1: U32, s2: U32, n: U32):
+  (s1 > s2 || jitBrTableIndex(s1, n) <= jitBrTableIndex(s2, n)) &&
+    jitBrTableIndex(jitBrTableIndex(s1, n), n) == jitBrTableIndex(s1, n)
+  proof by bv
+
+// Entry address of a clamped selector stays within the (n + 1)-entry, 4-byte-per-entry table.
+law ff_brtable_entry_address_in_table(sel: U32, n: U32, base: U64):
+  base > 0xFFFF_FFF0_0000_0000u64 || {
+    val a = base +% 4u64 *% jitBrTableIndex(sel, n).toU64()
+    a >= base && a <= base +% 4u64 *% n.toU64() && (a -% base) % 4u64 == 0u64
+  }
+  proof by bv
+
+law ff_callind_trap_codes(idx: U64, len: U64, c: U64, n: U64, w: U64, x: U64):
+  {
+    val t = ffCallIndTrap(idx, len, c, n, w, x)
+    (t == WASM_OK || t == 8u32 || t == 9u32 || t == 10u32) && TRAP_INDIRECT_CALL_OOB == 8u32 &&
+      TRAP_INDIRECT_CALL_NULL == 9u32 && TRAP_INDIRECT_CALL_TYPE == 10u32
+  }
+  proof by bv
+
+// Out-of-bounds dominates: the table entry and descriptor are never consulted when idx >= len.
+law ff_callind_oob_first(idx: U64, len: U64, c1: U64, c2: U64, n: U64, w1: U64, w2: U64, x: U64):
+  idx < len || (ffCallIndTrap(idx, len, c1, n, w1, x) == TRAP_INDIRECT_CALL_OOB &&
+    ffCallIndTrap(idx, len, c1, n, w1, x) == ffCallIndTrap(idx, len, c2, n, w2, x))
+  proof by bv
+
+// Null is reported before the callee range and signature checks (VM_NULL_REF >= every nFuncs, so
+// the order matters); success needs every check, and only the low 16 bits of the descriptor
+// word take part in the signature check.
+law ff_callind_null_before_type(idx: U64, len: U64, c: U64, n: U64, w: U64, x: U64, hi: U64):
+  (idx >= len || ffCallIndTrap(idx, len, VM_NULL_REF, n, w, x) == TRAP_INDIRECT_CALL_NULL) &&
+    (ffCallIndTrap(idx, len, c, n, w, x) != WASM_OK ||
+      (idx < len && c != VM_NULL_REF && c < n && (w & 0xFFFFu64) == x)) &&
+    ffCallIndTrap(idx, len, c, n, w, x) == ffCallIndTrap(idx, len, c, n, (w & 0xFFFFu64) | (hi << 16u64), x)
+  proof by bv
+
+// AAPCS64: the Tier-2 allocator's callee-saved GPRs are exactly x19..x26 (x26 drops out when
+// global 0 is pinned), and its callee-saved FPRs are exactly d8..d15.
+law ff_ir_saved_masks_aapcs64(r: U64):
+  r >= 32u64 || (
+    (((IR_GSAVED >> r) & 1u64) == 1u64) == (r >= 19u64 && r <= 26u64) &&
+    ((((IR_GSAVED & 0xFBFF_FFFFu64) >> r) & 1u64) == 1u64) == (r >= 19u64 && r <= 25u64) &&
+    (((IR_FSAVED >> r) & 1u64) == 1u64) == (r >= 8u64 && r <= 15u64))
+  proof by bv
+
+law ff_ir_caller_callee_disjoint():
+  (IR_GCALLER & IR_GSAVED) == 0u64 && (IR_FCALLER & IR_FSAVED) == 0u64 &&
+    (IR_GSAVE_CALLER & IR_GCALLER) == IR_GSAVE_CALLER && (IR_FSAVE_CALLER & IR_FCALLER) == IR_FSAVE_CALLER &&
+    (IR_GSAVED & 0x7_0000u64) == 0u64 && (IR_GCALLER & 0x7_0000u64) == 0u64
+  proof by bv
+
+law ff_x86_saved_regs_sysv(idx: U64):
+  ffSysvCalleeSaved(xjitSavedReg(idx & 3u64)) && !ffSysvCalleeSaved(xjitOpReg(idx))
+  proof by bv
+
+// SIMD alias guard soundness, in modular (wrapping) address arithmetic: if the x86 guard passes
+// and the streams differ, no byte i of one stream is byte j of the other (i, j < rem).
+law ff_simd_alias_guard_sound(p0: U64, ps: U64, rem: U64, i: U64, j: U64):
+  !ffAliasGuardX86(p0, ps, rem) || ps == p0 || i >= rem || j >= rem || p0 +% i != ps +% j
+  proof by bv
+
+// The emitted ARM64 pair `subs xzr, d, len; b.lo` passes exactly when the guard holds (through
+// the NZCV / ConditionHolds model), and the ARM64 guard implies the x86 one.
+law ff_arm_alias_guard_machine(p0: U64, ps: U64, len: U64):
+  (!lmCond(JC_LO, lmSubs64(ps -% p0, len)) && !lmCond(JC_LO, lmSubs64(p0 -% ps, len))) == ffAliasGuardArm(p0, ps, len) &&
+    (!ffAliasGuardArm(p0, ps, len) || ffAliasGuardX86(p0, ps, len))
+  proof by bv
+
+// ==== 7. unkernel host: kwemu + fibers =========================================================
+
+// kwemu memory32 access (jit/unkernel_kwemu_jit.c): `add x16, x27, wA, uxtw`, then a scaled
+// offset (aligned, < 2^24) is split into `add x16, x16, #(hi >> 12), lsl #12` and an LDR/STR
+// unsigned imm12 `lo >> shift`. Both immediates fit their 12-bit fields (no spill into the
+// neighbouring encoding bits) and reassemble exactly to the offset.
+law ff_kwemu_mem32_offset_split(off: U32, sh: U32):
+  sh > 4u32 || (off & ((1u32 << sh) -% 1u32)) != 0u32 || off >= 0x0100_0000u32 || {
+    val hi = if ((off >> sh) < 4096u32) { 0u32 } else { off & 0xFFFF_F000u32 }
+    val lo = off -% hi
+    (lo >> sh) < 4096u32 && (lo & ((1u32 << sh) -% 1u32)) == 0u32 && (hi & 0xFFFu32) == 0u32 &&
+      (hi >> 12u32) < 4096u32 && hi +% ((lo >> sh) << sh) == off
+  }
+  proof by bv
+
+// The zero-extended index plus any 32-bit offset plus a <= 16-byte access stays inside the
+// outer JIT's CW_JIT_GUARD_BYTES reservation behind x27 ("the entire memory32 sum plus access
+// width fits the host guard").
+law ff_kwemu_mem32_ea_in_guard(a: U32, off: U32, w: U64):
+  w > 16u64 || a.toU64() +% off.toU64() +% w <= (8u64 << 30u64) +% 65536u64
+  proof by bv
+
+// kwemu reads vmBuf with its own constants (TABLE_LEN = 8, TABLE = 544, FUNCS = 16928,
+// MAX_TABLE = 16384); they must equal vm_layout.clvr, or the host reads the wrong words.
+law ff_kwemu_layout_matches_vm_layout(w: U64):
+  HDR_TABLE_LEN == 8u64 && OFF_TABLE == 544u64 && OFF_FUNCS == 16928u64 && VM_TABLE_CAP == 16384u32 &&
+    (w >= 16384u64 || (OFF_TABLE +% w < OFF_FUNCS && 544u64 +% w < 16928u64))
+  proof by bv
+
+// kwemu arena rounding `(n + 15) & ~15u` (32-bit U): 16-aligned, covers n, wastes < 16 words.
+law ff_kwemu_arena_round16(n: U32):
+  n > 0xFFFF_FFF0u32 || {
+    val s = (n +% 15u32) & 0xFFFF_FFF0u32
+    (s & 15u32) == 0u32 && s >= n && s -% n < 16u32
+  }
+  proof by bv
+
+// Fibers: mmap returns page-aligned memory; the initial 160-byte frame is 16-aligned, ends at the
+// top of the mapping, and sits entirely above the 16 KiB PROT_NONE guard.
+law ff_fiber_frame_aligned_above_guard(base: U64):
+  (base & 0xFFFu64) != 0u64 || base > 0xFFFF_FFFF_FFF0_0000u64 || {
+    val f = ffFiberFrame(base)
+    (f & 15u64) == 0u64 && f +% 160u64 == base +% 278528u64 && f >= base +% 16384u64
+  }
+  proof by bv
+
+// Fiber map linear probing `(idx + step) & (CAP - 1)` visits every slot exactly once.
+law ff_fiber_map_probe_complete(idx: U32, s1: U32, s2: U32):
+  s1 >= 1024u32 || s2 >= 1024u32 || s1 == s2 || ((idx +% s1) & 1023u32) != ((idx +% s2) & 1023u32)
+  proof by bv
