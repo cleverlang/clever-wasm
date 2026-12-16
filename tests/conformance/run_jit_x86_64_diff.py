@@ -245,6 +245,84 @@ def adv_slp_fixed():
     return "(module (memory 1) " + data + " " + " ".join(funcs) + ")", calls
 
 
+def adv_spill_through():
+    """Loop counters beyond the x86 register pool make header phis spill.
+    Join phis that pass a counter through may share its slot; the old value
+    is read after the join, from a body exit and after the loop. Several
+    counter counts cover functions both tiers accept. A store in each
+    branch keeps the joins from becoming selects."""
+    funcs, calls = [], []
+    for m in (6, 8, 10, 12, 14, 16):
+        locs = " ".join(f"(local $c{k} i32)" for k in range(m))
+        bump = " ".join(f"(if (i32.eq (i32.and (local.get $x) (i32.const 15)) (i32.const {k})) "
+                        f"(then (i32.store8 (i32.const {128 + k}) (local.get $x)) "
+                        f"(local.set $c{k} (i32.add (local.get $c{k}) (i32.const {k + 1})))))" for k in range(m))
+        fold = " ".join(f"(local.get $c{k}) (i32.const {2*k+1}) (i32.mul) (i32.xor)" for k in range(m))
+        funcs.append(f"""(func (export "pass{m}") (param $n i32) (param $stop i32) (result i32) (local $i i32) (local $x i32) (local $old i32) {locs}
+        (block $out (loop $l
+          (br_if $out (i32.ge_u (local.get $i) (local.get $n)))
+          (local.set $x (i32.add (i32.load8_u (i32.and (local.get $i) (i32.const 15))) (local.get $i)))
+          (local.set $old (local.get $c3))
+          {bump}
+          ;; The pre-join value of c3 stays live past the join.
+          (local.set $c0 (i32.add (local.get $c0) (local.get $old)))
+          ;; A body exit returns a counter before the latch.
+          (if (i32.eq (local.get $i) (local.get $stop)) (then (return (i32.add (local.get $c5) (i32.mul (local.get $c1) (i32.const 3))))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $l)))
+        (i32.const 0) {fold})""")
+        funcs.append(f"""(func (export "plain{m}") (param $n i32) (result i32) (local $i i32) (local $x i32) {locs}
+        (block $out (loop $l
+          (br_if $out (i32.ge_u (local.get $i) (local.get $n)))
+          (local.set $x (i32.add (i32.load8_u (i32.and (local.get $i) (i32.const 15))) (local.get $i)))
+          {bump}
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $l)))
+        (i32.const 0) {fold})""")
+        funcs.append(f"""(func (export "callpass{m}") (param $n i32) (result i32) (local $i i32) (local $x i32) {locs}
+        (block $out (loop $l
+          (br_if $out (i32.ge_u (local.get $i) (local.get $n)))
+          (local.set $x (call $mix (local.get $i)))
+          {bump}
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $l)))
+        (i32.const 0) {fold})""")
+        # Integer selects whose arms are spilled counters, with the result
+        # written back to one of them or to a third counter.
+        sel = " ".join(f"(local.set $c{(k + 2) % m} (select (local.get $c{k}) (local.get $c{(k + 1) % m}) "
+                       f"(i32.lt_u (local.get $c{(k + 3) % m}) (local.get $x))))" for k in range(0, m, 2))
+        funcs.append(f"""(func (export "sel{m}") (param $n i32) (result i32) (local $i i32) (local $x i32) {locs}
+        {" ".join(f"(local.set $c{k} (i32.mul (local.get $n) (i32.const {k * 7 + 3})))" for k in range(m))}
+        (block $out (loop $l
+          (br_if $out (i32.ge_u (local.get $i) (local.get $n)))
+          (local.set $x (i32.add (i32.load8_u (i32.and (local.get $i) (i32.const 15))) (i32.mul (local.get $i) (i32.const 5))))
+          {bump}
+          {sel}
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $l)))
+        (i32.const 0) {fold})""")
+        for n in (0, 2, 31, 300):
+            calls.append((f"sel{m}", [n], None))
+        for n, stop in ((0, 0), (1, 5), (17, 100), (64, 63), (200, 1000), (333, 77)):
+            calls.append((f"pass{m}", [n, stop], None))
+        for n in (0, 3, 50, 257):
+            calls.append((f"plain{m}", [n], None))
+            calls.append((f"callpass{m}", [n], None))
+    wat = """(module (memory 1)
+      (data (i32.const 0) "\\03\\0b\\05\\0e\\07\\01\\0f\\08\\02\\0a\\04\\0d\\06\\09\\0c\\00")
+      (func $mix (param i32) (result i32)
+        (i32.store (i32.const 64) (local.get 0))
+        (i32.xor (i32.mul (local.get 0) (i32.const 2654435761)) (i32.shr_u (local.get 0) (i32.const 7))))
+      """ + " ".join(funcs) + ")"
+    return wat, calls
+
+
+def suite_spill_through(td, jit_test, tally):
+    wat, calls = adv_spill_through()
+    p = base.wat2wasm(wat, td, "spill_through")
+    tally.add("spill_through", base.run_batch(jit_test, p, calls, require_native=True), group="fixed")
+
+
 def suite_slp(td, jit_test, tally, n, seed):
     wat, calls = adv_slp_fixed()
     p = base.wat2wasm(wat, td, "slp_fixed")
@@ -283,7 +361,8 @@ def main():
                   ("adversarial", lambda: base.suite_adversarial(td, args.jit_test, tally, arithmetic_outputs=arithmetic_outputs)),
                   ("matrix", lambda: base.suite_matrix(td, args.jit_test, tally)),
                   ("fuzz", lambda: base.suite_fuzz(td, args.jit_test, tally, args.fuzz, args.seed)),
-                  ("slp", lambda: suite_slp(td, args.jit_test, tally, args.slp, args.seed))]
+                  ("slp", lambda: suite_slp(td, args.jit_test, tally, args.slp, args.seed)),
+                  ("spill_through", lambda: suite_spill_through(td, args.jit_test, tally))]
         for name, run in suites:
             if args.only and name not in args.only.split(","):
                 continue

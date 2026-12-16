@@ -450,6 +450,22 @@ private fun irxKeepConst(w: &Slice<U32>, i: U64): Bool {
   irWide(w, i) && !xjitDisp32Fits(v) && (v >> 32u64) != 0u64 && (hoisted || irUses(w, i) >= 2u64)
 }
 
+// Every use of phi p is an incoming value of phi h, and some incoming
+// value of p is h itself, so sharing h's slot turns that copy into nothing.
+private fun irxPassesThrough(w: &Slice<U32>, p: U64, h: U64): Bool {
+  var through = false
+  for (k in 0u64 until IR_MAX_BLOCKS) {
+    if (k >= irC(w, p)) { break }
+    if (irResolve(w, irArg(w, irImmLo(w, p) +% k) & IR_NONE) == h) { through = true }
+  }
+  var feeds = 0u64
+  for (k in 0u64 until IR_MAX_BLOCKS) {
+    if (k >= irC(w, h)) { break }
+    if (irResolve(w, irArg(w, irImmLo(w, h) +% k) & IR_NONE) == p) { feeds = feeds +% 1u64 }
+  }
+  through && feeds == irUses(w, p)
+}
+
 private fun irxScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U16, 512>, fp: Bool, vm: &Slice<U64>, sig: U64) {
   val caller = if (fp) { IRX_FCALLER } else { IRX_GCALLER }
   val saved = if (fp) { IRX_FSAVED } else { IRX_GSAVED }
@@ -559,6 +575,108 @@ private fun irxScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U16, 
   }
 }
 
+// A phi p whose every use feeds a spilled phi h gains nothing from a
+// register: each back edge stores it into h's slot anyway, and each edge
+// that passes h through loads it first. Moving p into h's slot removes
+// both copies and leaves one store on edges that change the value. The
+// slot must hold nothing else during p's interval except h dying at p.
+private fun irxSpillThrough(w: &mut Slice<U32>, ir: &IrState) {
+  for (h in 0u64 until IR_MAX_INSTS) {
+    if (h >= ir.nInsts) { break }
+    if (irOp(w, h) == IR_PHI && irReg(w, h) == IR_REG_NONE && irSpill(w, h) < ir.nSpills &&
+        (irAFlags(w, h) & (IRA_DEAD | IRA_FUSED)) == 0u64) {
+      val s = irSpill(w, h)
+      for (k in 0u64 until IR_MAX_BLOCKS) {
+        if (k >= irC(w, h)) { break }
+        val p = irResolve(w, irArg(w, irImmLo(w, h) +% k) & IR_NONE)
+        if (p < ir.nInsts && p != h && irOp(w, p) == IR_PHI && irReg(w, p) < 16u64 &&
+            irFp(w, p) == irFp(w, h) && irWide(w, p) == irWide(w, h) &&
+            (irAFlags(w, p) & (IRA_DEAD | IRA_FUSED | IRA_CALL_SAVE)) == 0u64 &&
+            irxPassesThrough(w, p, h) && irxSlotFree(w, ir, s, p, h)) {
+          irSetReg(w, p, IR_REG_NONE)
+          irSetSpill(w, p, s)
+        }
+      }
+    }
+  }
+}
+
+// h's interval may span p's because h is also read after the loop, but
+// within the body h is dead once copied into p: no read of h may be
+// reachable from p's block without passing through h's header again.
+// Any other occupant of the slot must not overlap p's interval.
+private fun irxSlotFree(w: &Slice<U32>, ir: &IrState, s: U64, p: U64, h: U64): Bool {
+  val ps = irStartOrd(w, p)
+  val pe = irEndOrd(w, p)
+  val hb = irBlock(w, h)
+  val jb = irBlock(w, p)
+  if (jb == hb || irLoopHeader(w, hb) != hb) { return false }
+  var seen: Array<U8, 4096> = [0u8; 4096]
+  var queue: Array<U16, 4096> = [0u16; 4096]
+  var n = 1u64
+  queue[0] = jb.truncU16()
+  seen[jb & 4095u64] = 1u8
+  for (q in 0u64 until 4096u64) {
+    if (q >= n) { break }
+    val b = queue[q & 4095u64].toU64()
+    for (k in 0u64 until 2049u64) {
+      if (k >= irSuccCount(w, b)) { break }
+      val t = irSucc(w, b, k)
+      if (t < 4096u64 && t != hb && seen[t] == 0u8 && n < 4096u64) {
+        seen[t] = 1u8
+        queue[n & 4095u64] = t.truncU16()
+        n = n +% 1u64
+      }
+    }
+  }
+  for (v in 0u64 until IR_MAX_INSTS) {
+    if (v >= ir.nInsts) { break }
+    if ((irAFlags(w, v) & IRA_DEAD) == 0u64) {
+      val op = irOp(w, v)
+      val vb = irBlock(w, v)
+      if (op == IR_PHI) {
+        for (k in 0u64 until IR_MAX_BLOCKS) {
+          if (k >= irC(w, v)) { break }
+          val arg = irArg(w, irImmLo(w, v) +% k)
+          val eb = arg >> (16u64 & 63u64)
+          // An edge leaving a block p reaches copies after p overwrote h.
+          if (irResolve(w, arg & IR_NONE) == h && eb < 4096u64 && seen[eb] != 0u8) { return false }
+        }
+      } else if (vb < 4096u64 && seen[vb] != 0u8) {
+        if ((irHasA(op) && irResolve(w, irA(w, v)) == h) || (irHasB(op) && irResolve(w, irB(w, v)) == h) ||
+            (irHasC(op) && irResolve(w, irC(w, v)) == h)) { return false }
+        if (irHasArgs(op)) {
+          for (k in 0u64 until JIT_MAX_PARAMS) {
+            if (k >= irC(w, v)) { break }
+            if (irResolve(w, irArg(w, irImmLo(w, v) +% k) & IR_NONE) == h) { return false }
+          }
+        }
+      }
+    }
+  }
+  // Terminators and returns may also read h.
+  for (b in 0u64 until 4096u64) {
+    if (b >= ir.nBlocks) { break }
+    if (seen[b] != 0u8 && irResolve(w, irCondVal(w, b)) == h) { return false }
+    if (seen[b] != 0u8 && irTermKind(w, b) == TERM_RET) {
+      for (k in 0u64 until JIT_MAX_ARGS) {
+        if (k >= irSucc1(w, b)) { break }
+        if (irResolve(w, irArg(w, irSucc0(w, b) +% k) & IR_NONE) == h) { return false }
+      }
+    }
+  }
+  for (v in 0u64 until IR_MAX_INSTS) {
+    if (v >= ir.nInsts) { break }
+    if (v != p && v != h && irSpill(w, v) == s && (irAFlags(w, v) & (IRA_DEAD | IRA_FUSED)) == 0u64 &&
+        (irReg(w, v) == IR_REG_NONE || (irAFlags(w, v) & IRA_CALL_SAVE) != 0u64)) {
+      val vs = irStartOrd(w, v)
+      val ve = irEndOrd(w, v)
+      if (vs <= pe && ps <= ve) { return false }
+    }
+  }
+  true
+}
+
 private inline fun irxRegBit(w: &Slice<U32>, v: U64): U64 =
   if (irReg(w, v) < 16u64) { 1u64 << ((irReg(w, v) +% (if (irFp(w, v)) { 16u64 } else { 0u64 })) & 63u64) } else { 0u64 }
 
@@ -641,6 +759,7 @@ fun irxRegAlloc(work: &mut Slice<U32>, vm: &Slice<U64>, sig: U64, ir: &mut IrSta
   var ends: Array<U16, 512> = [0u16; 512]
   irxScan(work, ir, ends, false, vm, sig)
   irxScan(work, ir, ends, true, vm, sig)
+  irxSpillThrough(work, ir)
   for (b in 0u64 until IR_MAX_BLOCKS) {
     if (b >= ir.nBlocks || ir.failed != 0u64) { break }
     if (irTermKind(work, b) == TERM_JMP) { irxCoalesceLatch(work, b) }
@@ -1839,8 +1958,9 @@ private fun irxSelect(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, i
     var rb = irReg(w, b)
     if (ra == IR_REG_REMAT) { xMovImmNoFlags(code, st, XR_S0, irImm(w, a) & irIntMask(wide)); ra = XR_S0 }
     else if (ra == IR_REG_NONE) { ra = irxReadG(code, w, st, a, XR_S0) }
+    // A frame-slot arm loads straight into d when d keeps no other arm.
     if (rb == IR_REG_REMAT) { xMovImmNoFlags(code, st, XR_S1, irImm(w, b) & irIntMask(wide)); rb = XR_S1 }
-    else if (rb == IR_REG_NONE) { rb = irxReadG(code, w, st, b, XR_S1) }
+    else if (rb == IR_REG_NONE) { rb = irxReadG(code, w, st, b, if (d != ra && d < 16u64) { d } else { XR_S1 }) }
     if (d == ra) { xCmov(code, st, wide, xjitInvertCond(cc), d, rb) }
     else { xMov64(code, st, d, rb); xCmov(code, st, wide, cc, d, ra) }
   }
