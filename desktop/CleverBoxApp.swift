@@ -3,6 +3,7 @@
 //   CleverBox.app/Contents/MacOS/CleverBox                normal launch
 //   ... --smoke-test [--screenshot DIR]                   run everything once, print a report, exit
 //   ... --smoke-test omarchy|omarchy-resume [...]         the same for the Omarchy desktop
+//   ... --smoke-test android4|android8 [...]              the same for the Android phone
 import AppKit
 import SwiftUI
 
@@ -124,22 +125,38 @@ final class MetalView: NSView {
         let x = (p.x - (bounds.width - w * k) / 2) / (w * k), y = 1 - (p.y - (bounds.height - h * k) / 2) / (h * k)
         linux.event(2, 3, 0, Int(max(0, min(1, x)) * 32767)); linux.event(2, 3, 1, Int(max(0, min(1, y)) * 32767)); linux.event(2, 0, 0, 0)
     }
+    /// Two fingers on the trackpad are one finger on the phone's screen: scrolling drags it.
+    private var drag: NSPoint?
+    private func scrollFinger(_ e: NSEvent) {
+        let w = CGFloat(linux.mode.w), h = CGFloat(linux.mode.h), k = min(bounds.width / max(1, w), bounds.height / max(1, h))
+        func put(_ p: NSPoint) {
+            let x = (p.x - (bounds.width - w * k) / 2) / (w * k), y = 1 - (p.y - (bounds.height - h * k) / 2) / (h * k)
+            linux.event(2, 3, 0, Int(max(0, min(1, x)) * 32767)); linux.event(2, 3, 1, Int(max(0, min(1, y)) * 32767))
+        }
+        if e.phase == .began { let p = convert(e.locationInWindow, from: nil); drag = p; put(p); button(0x110, 1) }
+        guard var p = drag else { return }
+        if e.phase == .ended || e.phase == .cancelled { drag = nil; button(0x110, 0); return }
+        p.x += e.scrollingDeltaX; p.y -= e.scrollingDeltaY
+        drag = p
+        put(p); linux.event(2, 0, 0, 0)
+    }
     private func button(_ code: Int, _ down: Int) { linux.event(2, 1, code, down); linux.event(2, 0, 0, 0) }
     override func updateTrackingAreas() {
         trackingAreas.forEach(removeTrackingArea)
         addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect], owner: self))
     }
-    override func mouseMoved(with e: NSEvent) { point(e) }
+    override func mouseMoved(with e: NSEvent) { if !linux.touch { point(e) } }       // a finger in the air is no event
     override func mouseDragged(with e: NSEvent) { point(e) }
     override func mouseDown(with e: NSEvent) { window?.makeFirstResponder(self); point(e); button(0x110, 1) }
     override func mouseUp(with e: NSEvent) { button(0x110, 0) }
-    override func rightMouseDown(with e: NSEvent) { point(e); button(0x111, 1) }
-    override func rightMouseUp(with e: NSEvent) { button(0x111, 0) }
-    override func rightMouseDragged(with e: NSEvent) { point(e) }
-    override func otherMouseDown(with e: NSEvent) { point(e); button(0x112, 1) }
-    override func otherMouseUp(with e: NSEvent) { button(0x112, 0) }
+    override func rightMouseDown(with e: NSEvent) { if linux.touch { linux.press(Phone.back) } else { point(e); button(0x111, 1) } }
+    override func rightMouseUp(with e: NSEvent) { if !linux.touch { button(0x111, 0) } }
+    override func rightMouseDragged(with e: NSEvent) { if !linux.touch { point(e) } }
+    override func otherMouseDown(with e: NSEvent) { if linux.touch { linux.press(Phone.home) } else { point(e); button(0x112, 1) } }
+    override func otherMouseUp(with e: NSEvent) { if !linux.touch { button(0x112, 0) } }
     private var wheel = 0.0
     override func scrollWheel(with e: NSEvent) {
+        if linux.touch, e.hasPreciseScrollingDeltas { scrollFinger(e); return }
         wheel += e.hasPreciseScrollingDeltas ? e.scrollingDeltaY / 20 : e.scrollingDeltaY
         let clicks = Int(wheel)
         guard clicks != 0 else { return }
@@ -147,6 +164,9 @@ final class MetalView: NSView {
         linux.event(2, 2, 8, clicks); linux.event(2, 0, 0, 0)
     }
 }
+
+/// Keys of the phone's keyboard device.
+enum Phone { static let back = 158, home = 172 }
 
 struct Hosted<V: NSView>: NSViewRepresentable {
     let view: V
@@ -178,9 +198,12 @@ struct HUD: View {
                 Gauge(name: "Desktop", value: String(format: "%.1f s", d / 1000), help: "From the start of the kernel to a finished desktop. The next launch restores it instead.")
             }
             if linux.resumed, let r = linux.restoreMs {
-                Gauge(name: "Desktop restored", value: ms(r), help: "The saved desktop, mapped copy-on-write and running again")
+                Gauge(name: linux.touch ? "Phone restored" : "Desktop restored", value: ms(r), help: "The saved machine, mapped copy-on-write and running again")
             }
-            Gauge(name: "Linux boot", value: ms(linux.bootMs), help: "Kernel entry to shell prompt. Compiling the kernel to machine code happens once per launch and took \(ms(linux.compileMs)).")
+            if linux.touch {
+                Gauge(name: "First picture", value: ms(linux.pictureMs), help: "From the restore to the first picture on the phone's screen, with its GPU state rebuilt")
+                Gauge(name: "Touch to picture", value: ms(linux.touchMs), help: "From a finger going down to the next picture Android shows")
+            } else { Gauge(name: "Linux boot", value: ms(linux.bootMs), help: "Kernel entry to shell prompt. Compiling the kernel to machine code happens once per launch and took \(ms(linux.compileMs)).") }
             Gauge(name: "Linux RSS", value: linux.rssMiB > 0 ? String(format: "%.0f MiB", linux.rssMiB) : "–", help: "Resident memory of the Linux sandbox process")
             Gauge(name: "Metal", value: viewport.source == .off ? "off" : String(format: "%.0f FPS", viewport.fps),
                   help: String(format: "Frames shown by the display, from its own timestamps. GPU time of the last command buffer: %.2f ms. %@", viewport.gpuMs, viewport.device))
@@ -232,7 +255,7 @@ struct Sidebar: View {
             }
             Section("Machines") {
                 ForEach(Preset.all) { p in
-                    action(p.name, p.disk == nil ? "power" : "desktopcomputer", p.available ? p.detail : "no disk image",
+                    action(p.name, p.android != nil ? "iphone" : p.disk == nil ? "power" : "desktopcomputer", p.available ? p.detail : "no disk image",
                            p.available && linux.phase != .missing && (p != linux.preset || canBoot)) { model.start(p) }
                         .help(p.available ? "Start this machine. It replaces the one that runs." : p.missing)
                 }
@@ -245,11 +268,17 @@ struct Sidebar: View {
                 action("Snapshot", "camera", time(linux.snapshotMs), linux.phase == .running) { linux.snapshot() }
                 action("Restore", "arrow.counterclockwise", time(linux.restoreMs), linux.phase == .running && linux.hasSnapshot) { linux.restore() }
             }
+            if linux.touch {
+                Section("Phone") {
+                    action("Back", "chevron.backward", "right click", linux.phase == .running) { linux.press(Phone.back) }
+                    action("Home", "circle", "middle click", linux.phase == .running) { linux.press(Phone.home) }
+                }
+            }
             Section("Viewport") {
                 action("WebGPU Metal Demo", viewport.source == .demo ? "pause.fill" : "play.fill", viewport.source == .demo ? String(format: "%.0f Hz", viewport.fps) : "", true) {
                     viewport.source = viewport.source == .demo ? .off : .demo
                 }
-                action(linux.preset.disk == nil ? "Linux /dev/fb0" : "Linux desktop", "display", linux.mode.w > 0 ? "\(linux.mode.w)×\(linux.mode.h)" : "not open", linux.mode.w > 0) { viewport.source = .framebuffer }
+                action(linux.touch ? "Phone screen" : linux.preset.disk == nil ? "Linux /dev/fb0" : "Linux desktop", "display", linux.mode.w > 0 ? "\(linux.mode.w)×\(linux.mode.h)" : "not open", linux.mode.w > 0) { viewport.source = .framebuffer }
             }
         }
         .listStyle(.sidebar)
@@ -339,6 +368,7 @@ final class SmokeTest {
     private func wait(_ what: String, _ seconds: Double, _ ok: @escaping @MainActor @Sendable () -> Bool) async {
         let end = Date().addingTimeInterval(seconds)
         while Date() < end { if await MainActor.run(body: ok) { return }; try? await Task.sleep(nanoseconds: 20_000_000) }
+        log("\(what) failed; console:\n" + (await console()).trimmingCharacters(in: .newlines))
         failed.append(what)
     }
     private func type(_ s: String) async { await MainActor.run { model.linux.input(Array((s + "\r").utf8)) } }
@@ -352,6 +382,26 @@ final class SmokeTest {
                   let image = unsafeBitCast(f, to: Capture.self)(.null, 8, UInt32(w.windowNumber), 1)?.takeRetainedValue() else { log("no screenshot"); return }
             try? NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: shots + "/" + name + ".png"))
         }
+    }
+    /// What the viewport draws, at its size, by its own code but into a texture: macOS shows and
+    /// captures nothing of a window while the screen is locked.
+    private func offscreen(_ name: String) async {
+        guard let shots, let region = model.linux.shared, let gpu = cb_gpu_create(64 << 20) else { return }
+        defer { cb_gpu_free(gpu) }
+        let m = model.linux.mode, size = await MainActor.run { model.viewport.layer.frame.size }
+        let w = max(1, Int(size.width) * 2), h = max(1, Int(size.height) * 2)
+        ms_surface_size(cb_gpu_shim(gpu), UInt32(w), UInt32(h))
+        guard let s = cb_screen_create(gpu, region + framebufferOffset, UInt64(framebufferBytes - framebufferOffset)) else { failed.append("offscreen viewport"); return }
+        defer { cb_screen_free(s) }
+        var px = [UInt8](repeating: 0, count: w * h * 4)
+        guard cb_screen_draw(s, m.w, m.h, m.stride) == 0, ms_offscreen_read(cb_gpu_shim(gpu), &px) == 0,
+              let data = CGDataProvider(data: Data(px) as CFData),
+              let image = CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
+                                  provider: data, decode: nil, shouldInterpolate: false, intent: .defaultIntent) else { failed.append("offscreen viewport"); return }
+        let lit = stride(from: 0, to: px.count, by: 404).filter { Int(px[$0]) + Int(px[$0 + 1]) + Int(px[$0 + 2]) > 60 }.count
+        if lit * 404 < px.count / 5 { failed.append("a lit viewport") }
+        try? NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: shots + "/" + name + ".png"))
     }
     private func visible() async -> Bool { await MainActor.run { NSApp.windows.contains { $0.occlusionState.contains(.visible) && $0.styleMask.contains(.titled) } } }
     private func console() async -> String { await MainActor.run { model.terminal.screen.text() } }
@@ -390,6 +440,86 @@ final class SmokeTest {
             m.sampleMemory()
             report = ["cpus": m.preset.cpus, "resumed": m.resumed, "console_ms": m.bootMs ?? -1, "desktop_ms": m.desktopMs ?? -1, "restore_ms": m.restoreMs ?? -1,
                       "viewport_fps": v.fps, "covered": !seen, "linux_rss_mib": m.rssMiB, "display_hz": NSScreen.main?.maximumFramesPerSecond ?? 0]
+        }
+        await finish()
+    }
+
+    @MainActor private static func viewport(_ v: NSView) -> MetalView? {
+        if let m = v as? MetalView { return m }
+        for s in v.subviews { if let m = viewport(s) { return m } }
+        return nil
+    }
+
+    /// The phone in the real window: resumed, shown, and answering to a mouse in the viewport.
+    func runAndroid(_ preset: Preset) async {
+        let m = model.linux, v = model.viewport
+        await MainActor.run { model.start(preset) }
+        await wait("picture", 60) { m.pictureMs != nil && v.source == .framebuffer && m.mode.w == 1080 }
+        let first = await MainActor.run { m.pictureMs ?? -1 }
+        await type("uname -m; nproc; getprop ro.build.version.release")
+        await wait("shell", 20) { let t = self.model.terminal.screen.text(); return t.contains("aarch64\n\(preset.cpus)\n17") }
+        func pixels() -> [UInt32] {
+            let p = (m.shared! + framebufferOffset).assumingMemoryBound(to: UInt32.self)
+            return stride(from: 0, to: 1080 * 1920, by: 31).map { p[$0] }
+        }
+        @Sendable func differ(_ a: [UInt32], _ b: [UInt32]) -> Double { Double(zip(a, b).filter { $0 != $1 }.count) / Double(a.count) }
+        func rest() async { try? await Task.sleep(nanoseconds: 2_500_000_000) }
+        /// Mouse events of AppKit, at a place on the phone's screen.
+        func mouse(_ kind: NSEvent.EventType, _ x: CGFloat, _ y: CGFloat) async {
+            await MainActor.run {
+                guard let w = NSApp.windows.first(where: { $0.isVisible }), let view = w.contentView.flatMap(Self.viewport) else { return }
+                let b = view.bounds, k = min(b.width / 1080, b.height / 1920)
+                let at = view.convert(NSPoint(x: b.midX + (x - 540) * k, y: b.midY + (960 - y) * k), to: nil)
+                guard let e = NSEvent.mouseEvent(with: kind, location: at, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber,
+                                                 context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else { return }
+                switch kind { case .leftMouseDown: view.mouseDown(with: e); case .leftMouseDragged: view.mouseDragged(with: e); default: view.mouseUp(with: e) }
+            }
+        }
+        func swipe() async {
+            await mouse(.leftMouseDown, 540, 1500)
+            for i in 1...30 { try? await Task.sleep(nanoseconds: 8_000_000); await mouse(.leftMouseDragged, 540, 1500 - CGFloat(i) * 33) }
+            await mouse(.leftMouseUp, 540, 510)
+        }
+        await rest()
+        let home = pixels(), colours = Set(home).count
+        if colours < 100 { failed.append("a lit home screen") }
+        await shot("\(preset.id)-home")
+        await swipe()
+        await rest()
+        let drawer = pixels()
+        if differ(home, drawer) < 0.2 { failed.append("the swipe opens the app drawer") }
+        await shot("\(preset.id)-drawer")
+        await offscreen("\(preset.id)-viewport")
+        await MainActor.run { m.snapshot() }
+        await wait("snapshot", 20) { m.hasSnapshot && m.snapshotMs != nil }
+        await mouse(.leftMouseDown, 412, 520); try? await Task.sleep(nanoseconds: 50_000_000); await mouse(.leftMouseUp, 412, 520)
+        await rest(); await rest()
+        let app = pixels()
+        if differ(drawer, app) < 0.1 { failed.append("the tap opens an app") }
+        await shot("\(preset.id)-app")
+        await MainActor.run { m.pictureMs = nil; m.restore() }
+        await wait("restored picture", 20) { m.pictureMs != nil }
+        await rest()
+        let again = pixels()
+        if differ(drawer, again) > 0.02 { failed.append("Restore brings the drawer back") }
+        // the Escape key, typed into the window, is Android's Back
+        await MainActor.run {
+            guard let w = NSApp.windows.first(where: { $0.isVisible }), let view = w.contentView.flatMap(Self.viewport) else { return }
+            for kind in [NSEvent.EventType.keyDown, .keyUp] {
+                guard let e = NSEvent.keyEvent(with: kind, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber, context: nil,
+                                               characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53) else { return }
+                if kind == .keyDown { view.keyDown(with: e) } else { view.keyUp(with: e) }
+            }
+        }
+        await rest()
+        if differ(home, pixels()) > 0.05 { failed.append("Escape closes the drawer") }
+        let seen = await visible()
+        await MainActor.run {
+            if seen && v.fps < 30 { failed.append("frame rate") }
+            m.sampleMemory()
+            report = ["cpus": preset.cpus, "first_picture_ms": first, "restore_ms": m.restoreMs ?? -1, "restore_picture_ms": m.pictureMs ?? -1, "snapshot_ms": m.snapshotMs ?? -1,
+                      "touch_ms": m.touchMs ?? -1, "home_colours": colours, "swipe_changed": differ(home, drawer), "tap_changed": differ(drawer, app),
+                      "viewport_fps": v.fps, "covered": !seen, "rss_mib": m.rssMiB, "display_hz": NSScreen.main?.maximumFramesPerSecond ?? 0]
         }
         await finish()
     }
@@ -469,13 +599,14 @@ final class Delegate: NSObject, NSApplicationDelegate {
             let t = SmokeTest(model, args.firstIndex(of: "--screenshot").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil })
             smoke = t
             let kind = args.firstIndex(of: "--smoke-test").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil }
-            Task.detached { if let kind, kind.hasPrefix("omarchy") { await t.runOmarchy(fresh: kind == "omarchy") } else { await t.run() } }
+            Task.detached { if let p = Preset.all.first(where: { $0.id == kind && $0.android != nil }) { await t.runAndroid(p) } else if let kind, kind.hasPrefix("omarchy") { await t.runOmarchy(fresh: kind == "omarchy") } else { await t.run() } }
         }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ a: NSApplication) -> Bool { true }
     func applicationWillTerminate(_ n: Notification) { model.viewport.stop(); model.linux.shutdown() }
     @objc func boot() { model.start(.linux) }
     @objc func bootOmarchy() { model.start(.omarchy) }
+    @objc func bootAndroid() { model.start(.android(4)) }
     @objc func snapshot() { model.linux.snapshot() }
     @objc func restore() { model.linux.restore() }
 }
@@ -501,7 +632,7 @@ enum CleverBox {
         add("CleverBox", [("About CleverBox", #selector(NSApplication.orderFrontStandardAboutPanel(_:)), ""), ("-", nil, ""),
                           ("Hide CleverBox", #selector(NSApplication.hide(_:)), "h"), ("Quit CleverBox", #selector(NSApplication.terminate(_:)), "q")])
         add("Edit", [("Copy", #selector(TerminalView.copy(_:)), "c"), ("Paste", #selector(TerminalView.paste(_:)), "v")])
-        add("Sandbox", [("Boot Linux", #selector(Delegate.boot), "b"), ("Boot Omarchy ARM64 (SMP)", #selector(Delegate.bootOmarchy), "o"), ("Snapshot", #selector(Delegate.snapshot), "s"), ("Restore", #selector(Delegate.restore), "r")])
+        add("Sandbox", [("Boot Linux", #selector(Delegate.boot), "b"), ("Boot Omarchy ARM64 (SMP)", #selector(Delegate.bootOmarchy), "o"), ("Start Android 17 (wasmdroid SMP)", #selector(Delegate.bootAndroid), "a"), ("Snapshot", #selector(Delegate.snapshot), "s"), ("Restore", #selector(Delegate.restore), "r")])
         add("Window", [("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m"), ("Close", #selector(NSWindow.performClose(_:)), "w"),
                        ("Enter Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f")])
         return bar

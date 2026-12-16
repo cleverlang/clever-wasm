@@ -5,13 +5,17 @@
  * other: a restore ends the running one and starts a copy-on-write copy of the snapshot.
  *
  *   cleverbox-linux KERNEL.wasm --control FD [--shm FD] [--cpus N] [--mem MIB] [--display WxH]
- *                   [--disk FILE]... [--append STR] [--prompt STR] [--restore FILE] [--cache-dir DIR]
+ *                   [--disk FILE[:cow]]... [--virgl FILE] [--append STR] [--prompt STR] [--restore FILE]
+ *                   [--cache-dir DIR]
  *
  * stdin/stdout are the guest console (a pty in raw mode). FD carries lines, both ways:
  *   app:    boot | snap | save FILE | restore | size ROWS COLS | display W H |
- *           ev DEVICE TYPE CODE VALUE | quit
+ *           ev DEVICE TYPE CODE VALUE | exec ID COMMAND | shot FILE | stats | quit
  *   helper: ready LOAD_MS JIT_MS NATIVE TOTAL CODE_BYTES WARM | prompt BOOT_MS |
  *           snap PAUSE_US BYTES TOTAL_US | saved MS BYTES | restore US | fb W H STRIDE | input MASK |
+ *           picture MS (the first one a restored 3D machine shows, since the restore) |
+ *           touch MS (from a finger going down to the next picture) |
+ *           out ID BASE64 | done ID STATUS TEXT | shot FILE | stats NAME VALUE ... |
  *           exit CODE | error TEXT
  * The shared memory is a Screen (unkernel_host.c): a header page, then the pixels.
  */
@@ -34,6 +38,7 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 static Sandbox machine, *live;
 static Snapshot snap = {.fd = -1};
+static double created;
 static int have_snap, saving, next_action, booted;
 static double asked;
 static char save_to[PATH_MAX];
@@ -79,6 +84,8 @@ static void note(Sandbox *sb, int what, int error) {
     switch (what) {
     case NOTE_PROMPT: say("prompt %.3f", sb->t_prompt - sb->t_enter); break;
     case NOTE_SCREEN: say("fb %u %u %u", opt.screen->width, opt.screen->width ? opt.screen->height : 0, opt.screen->stride); break;
+    case NOTE_PICTURE: say("picture %.1f", now_ms() - created); break;
+    case NOTE_TOUCH: say("touch %.1f", sb->dev.touch_ms); break;
     case NOTE_INPUT: say("input %u", sb->dev.s.input_open); break;
     case NOTE_SNAPSHOT: {
         pthread_mutex_lock(&lock);
@@ -108,6 +115,39 @@ static void note(Sandbox *sb, int what, int error) {
     }
 }
 
+/* A command in an Android guest. */
+static void exec_output(Sandbox *sb, uint32_t id, const uint8_t *p, size_t n) {
+    static const char digits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    (void)sb;
+    for (size_t k; n; p += k, n -= k) {
+        char b[401];
+        size_t at = 0;
+        k = n < 300 ? n : 300;
+        for (size_t i = 0; i < k; i += 3) {
+            uint32_t x = (uint32_t)p[i] << 16 | (i + 1 < k ? (uint32_t)p[i + 1] << 8 : 0) | (i + 2 < k ? p[i + 2] : 0);
+            b[at++] = digits[x >> 18];
+            b[at++] = digits[x >> 12 & 63];
+            b[at++] = i + 1 < k ? digits[x >> 6 & 63] : '=';
+            b[at++] = i + 2 < k ? digits[x & 63] : '=';
+        }
+        b[at] = 0;
+        say("out %u %s", id, b);
+    }
+}
+static void exec_done(Sandbox *sb, uint32_t id, int status, const char *error) {
+    (void)sb;
+    say("done %u %d %s", id, status, error ? error : "");
+}
+
+static void stats(void) {
+    const Devices *d = &live->dev;
+    const WdStats *w = d->gl && d->gl->v ? wd_stats(d->gl->v) : NULL;
+    say("stats pictures %llu rss %.1f footprint %.1f gl_load %.1f gl_jit %.1f gl_open %.1f gl_restore %.1f gl_save %.1f commands %llu calls %llu "
+        "blocks %llu block_bytes %llu", (unsigned long long)d->flushes, peak_rss_mib(), footprint_mib(), w ? w->load_ms : 0, w ? w->jit_ms : 0,
+        w ? w->gl_ms : 0, w ? w->restore_ms : 0, w ? w->save_ms : 0, w ? (unsigned long long)w->commands : 0,
+        w ? (unsigned long long)w->gl_calls : 0, (unsigned long long)d->blocks, (unsigned long long)d->block_bytes);
+}
+
 /* End the running machine; main() goes on with `action`. With the lock. */
 static void stop(int action) {
     next_action = action;
@@ -133,7 +173,7 @@ static void command(const char *c) {
         if (strncmp(c, "ev ", 3)) say("error the machine does not run");
     } else if (sscanf(c, "ev %u %u %u %d", &a, &t, &b, &v) == 4)
         input_event(live, a, t, b, v);
-    else if (sscanf(c, "display %u %u", &a, &b) == 2 && a >= 64 && b >= 64 && a <= 3840 && b <= 2160) {
+    else if (sscanf(c, "display %u %u", &a, &b) == 2 && a >= 64 && b >= 64 && a <= 3840 && b <= 3840) {
         opt.display_w = a;
         opt.display_h = b;
         display_resize(live, a, b);
@@ -145,7 +185,13 @@ static void command(const char *c) {
         }
         asked = now_ms();
         snapshot_request(live);
-    } else if (!strcmp(c, "restore")) {
+    } else if (sscanf(c, "exec %u %n", &a, &v) == 1 && c[v]) {
+        if (tty_exec(live, a, c + v)) say("done %u 255 out of memory", a);
+    } else if (!strncmp(c, "shot /", 6)) {
+        if (screenshot(&live->dev, c + 5)) say("error cannot write %s", c + 5);
+        else say("shot %s", c + 5);
+    } else if (!strcmp(c, "stats")) stats();
+    else if (!strcmp(c, "restore")) {
         if (have_snap) stop(NEXT_RESTORE);
         else say("error there is no snapshot");
     }
@@ -153,7 +199,7 @@ static void command(const char *c) {
 
 static void *reader(void *arg) {
     (void)arg;
-    static char line[PATH_MAX + 16];
+    static char line[65536];
     size_t n = 0;
     for (char c;;) {
         ssize_t r = read(control, &c, 1);
@@ -170,7 +216,7 @@ static void *reader(void *arg) {
 
 static int usage_error(const char *why) {
     fprintf(stderr, "cleverbox-linux: %s\nusage: cleverbox-linux KERNEL.wasm --control FD [--shm FD] [--cpus N] [--mem MIB] "
-            "[--display WxH] [--disk FILE]... [--append STR] [--prompt STR] [--restore FILE] [--cache-dir DIR]\n", why);
+            "[--display WxH] [--disk FILE[:cow]]... [--virgl FILE] [--append STR] [--prompt STR] [--restore FILE] [--cache-dir DIR]\n", why);
     return 2;
 }
 
@@ -184,14 +230,16 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--shm")) shm = atoi(value);
         else if (!strcmp(a, "--mem")) opt.mem_mib = (uint32_t)atoi(value);
         else if (!strcmp(a, "--cpus")) opt.cpus = (uint32_t)atoi(value);
+        else if (!strcmp(a, "--virgl")) opt.virgl = value;
         else if (!strcmp(a, "--append")) append = value;
         else if (!strcmp(a, "--prompt")) opt.prompt = value;
         else if (!strcmp(a, "--restore")) restore = value;
         else if (!strcmp(a, "--cache-dir")) cache = value;
-        else if (!strcmp(a, "--display")) { if (display_size(value, &opt)) return usage_error("a display is at most 3840x2160"); }
+        else if (!strcmp(a, "--display")) { if (display_size(value, &opt)) return usage_error("a display is at most 3840x3840"); }
         else if (!strcmp(a, "--disk")) {
             if (opt.ndisks == MAX_DISKS || disk_open(value, &disks[opt.ndisks])) return usage_error("cannot use the disk");
-            if (disks[opt.ndisks++].writable) return usage_error("a snapshot cannot hold a writable disk");
+            const Disk *d = &disks[opt.ndisks++];
+            if (d->writable && !d->cow_dir) return usage_error("a snapshot cannot hold a writable disk");
         } else return usage_error("unknown option");
     }
     if (argc < 2 || control < 0) return usage_error("no kernel or control channel");
@@ -200,6 +248,8 @@ int main(int argc, char **argv) {
     us_thread_setup("main");
     opt.disks = disks;
     opt.note = note;
+    opt.exec_output = exec_output;
+    opt.exec_done = exec_done;
     if (shm >= 0) {
         void *m = mmap(NULL, SCREEN_OFFSET + SCREEN_MAX_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, shm, 0);
         if (m == MAP_FAILED) return usage_error("cannot map the shared memory");
@@ -233,7 +283,7 @@ int main(int argc, char **argv) {
     while (!booted) pthread_cond_wait(&changed, &lock);
     int from = have_snap;
     for (;;) {
-        double t = now_ms();
+        double t = created = now_ms();
         if (sandbox_create(&machine, &module, &opt, 0, from ? &snap : NULL)) {
             say("error cannot create the machine: %s", strerror(errno));
             return 1;
@@ -241,7 +291,10 @@ int main(int argc, char **argv) {
         next_action = NEXT_EXIT;
         live = &machine;
         pthread_mutex_unlock(&lock);
-        if (from) say("restore %.1f", (now_ms() - t) * 1e3);
+        if (from) {
+            say("restore %.1f", (now_ms() - t) * 1e3);
+            say("input %u", machine.dev.s.input_open); /* opened before the snapshot was taken */
+        }
         sandbox_run(&machine);
         pthread_mutex_lock(&lock);
         live = NULL;

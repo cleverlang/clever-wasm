@@ -731,6 +731,26 @@ int ms_surface_present(MsShim *s, uint32_t slot) {
     }
 }
 
+int ms_offscreen_read(MsShim *s, void *bgra) {
+    @autoreleasepool {
+        id<MTLTexture> t = s->layer || !s->frame ? nil : (__bridge id<MTLTexture>)s->offscreen[(s->frame - 1) % OFFSCREEN];
+        if (!t || ms_wait(s)) return 1;
+        NSUInteger pitch = t.width * 4;
+        id<MTLBuffer> b = [(__bridge id<MTLDevice>)s->device newBufferWithLength:pitch * t.height options:MTLResourceStorageModeShared];
+        id<MTLCommandBuffer> cb = [(__bridge id<MTLCommandQueue>)s->queue commandBuffer];
+        id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+        if (!b || !e) return 1;
+        [e copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(t.width, t.height, 1)
+                  toBuffer:b destinationOffset:0 destinationBytesPerRow:pitch destinationBytesPerImage:pitch * t.height];
+        [e endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) return 1;
+        memcpy(bgra, b.contents, pitch * t.height);
+        return 0;
+    }
+}
+
 /* ---- Window ---- */
 
 /* AppKit through the runtime: the library that the app links needs no second copy of its UI code. */

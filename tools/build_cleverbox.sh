@@ -7,13 +7,13 @@
 #   tools/build_cleverbox.sh test        build, prove, and run every CleverBox test
 #
 # Environment:
-#   CLEVER_BIN     CleverLang 0.3.1 compiler
+#   CLEVER_BIN     CleverLang 0.3.2 compiler
 #   UNKERNEL_WASM  Linux kernel image to bundle (unkernel.wasm, not part of this repository).
 #                  Without it the app still builds; its Linux sandbox reports that it has no kernel.
 #   ZIG            zig compiler for the guests (default: zig)
 set -euo pipefail
 cd "$(dirname "$0")/.."
-: "${CLEVER_BIN:=/Users/betterclever/projects/clever/worktrees/cleverlang-031-flow-switch/.lake/build/bin/clever}"
+: "${CLEVER_BIN:=/Users/betterclever/projects/clever/worktrees/cleverlang-032-switch/.lake/build/bin/clever}"
 : "${UNKERNEL_WASM:=/private/tmp/unkernel-inspect/npm-pkg/latest/package/dist/unkernel.wasm}"
 export CLEVER_BIN CLEVER_TV=strict
 [[ $(uname -s)/$(uname -m) == Darwin/arm64 ]] || { echo "build_cleverbox: needs macOS on Apple Silicon" >&2; exit 2; }
@@ -49,7 +49,7 @@ core webgpu_wgsl_msl cw_wgsl
 [[ $traps == 0 && $unsafe == 0 ]] || { echo "build_cleverbox: $traps trap sites, $unsafe unsafe blocks in the WebGPU core" >&2; exit 1; }
 
 # ---- JIT, Metal shim, bridge, Linux host ----
-if [[ ! -x out/unkernel_host || ! -s out/jit/unkernel.id || -n $(find src jit -newer out/unkernel_host -type f ! -name 'webgpu_*' | head -1) ]]; then
+if [[ ! -x out/unkernel_host || ! -s out/jit/unkernel.id || -n $(find src jit desktop/wasmdroid_* -newer out/unkernel_host -type f ! -name 'webgpu_*' | head -1) ]]; then
   bash tools/build_unkernel.sh
 fi
 inc=("-I$o" -Iout/jit -Ijit -Idesktop)
@@ -60,7 +60,8 @@ clang "${flags[@]}" -std=c23 -c desktop/cleverbox_bridge.c -o "$o/cleverbox_brid
 jit=(out/jit/cw_interp.o out/jit/cw_jit.o out/jit/jit_host.o out/jit/jit_cache.o)
 objs=("$o/cw_gpu.o" "$o/cw_wgsl.o" "$o/metal_shim.o" "$o/cleverbox_bridge.o" "${jit[@]}")
 clang "${flags[@]}" -std=c11 "-DCW_UNK_BUILD_ID=\"$(cat out/jit/unkernel.id)\"" desktop/cleverbox_linux.c "${jit[@]}" \
-  out/jit/unkernel_smp.o out/jit/unkernel_kwemu_jit.o out/jit/fiber_arm64.o -o "$o/cleverbox-linux"
+  out/jit/unkernel_smp.o out/jit/unkernel_kwemu_jit.o out/jit/fiber_arm64.o out/jit/wasmdroid_virgl.o \
+  -framework IOSurface -framework CoreFoundation -o "$o/cleverbox-linux"
 
 if [[ $what == lib || $what == test ]]; then
   fw=(-framework Foundation -framework Metal -framework QuartzCore)
@@ -113,7 +114,10 @@ cat >"$o/entitlements.plist" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict><key>com.apple.security.cs.allow-jit</key><true/></dict></plist>
 PLIST
-for b in "$app/Contents/MacOS/cleverbox-linux" "$app"; do codesign --force --sign - --options runtime --entitlements "$o/entitlements.plist" "$b" 2>/dev/null; done
+# The helper draws Android's 3D with the ANGLE of an installed Chromium or Electron app, which another team signed.
+sed 's@</dict>@<key>com.apple.security.cs.disable-library-validation</key><true/></dict>@' "$o/entitlements.plist" >"$o/helper.plist"
+codesign --force --sign - --options runtime --entitlements "$o/helper.plist" "$app/Contents/MacOS/cleverbox-linux" 2>/dev/null
+codesign --force --sign - --options runtime --entitlements "$o/entitlements.plist" "$app" 2>/dev/null
 codesign --verify --deep --strict "$app"
 echo "build_cleverbox: ok -> $app ($(du -sh "$app" | cut -f1 | tr -d ' '); $traps trap sites, $unsafe unsafe, $proven/$laws laws proven)"
 
