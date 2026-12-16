@@ -731,6 +731,7 @@ private fun irLoopSize(w: &Slice<U32>, b: U64, guard: Bool): (U64, U64) {
 
 // Inputs are block-local and in definition order until renaming.
 private fun irCloneTestedBlock(w: &mut Slice<U32>, ir: &mut IrState, src: U64, dst: U64) {
+  if (src != dst && irSelectHinted(ir, src)) { irAddSelectHint(ir, dst) }
   // An exact counted loop can be doubled in place. Snapshot the
   // original tail so the walk never visits the appended instructions.
   val last = irLast(w, src)
@@ -1171,6 +1172,71 @@ private fun irUnrollLoops(w: &mut Slice<U32>, ir: &mut IrState): Bool {
   changed
 }
 
+// Before SSA: an arm of a two-way branch that if-conversion can run
+// eagerly. Local reads and writes become phi inputs; one to three
+// trap-free integer operations besides constants (an arm of constants
+// sets a flag the latch tests, which latch duplication threads away
+// instead). Returns the one local the arm writes, IR_NONE if it writes
+// none, IR_ARM_NO if it is not selectable or writes more than one.
+const IR_ARM_NO: U64 = 0x1_0000u64
+
+private fun irSelectableArm(w: &Slice<U32>, p: U64): U64 {
+  var n = 0u64
+  var slot = IR_NONE
+  var i = irFirst(w, p)
+  for (j in 0u64 until 12u64) {
+    if (i == IR_NONE) { return if (n == 0u64) { IR_ARM_NO } else { slot } }
+    val op = irOp(w, i)
+    if (op == IR_BINOP || op == IR_UNOP || op == IR_CMP) {
+      if ((irFlags(w, i) & IR_TRAP) != 0u64 || irFp(w, i) || n >= 3u64) { return IR_ARM_NO }
+      n = n +% 1u64
+    } else if (op == IR_VSET) {
+      if (slot != IR_NONE && slot != irC(w, i)) { return IR_ARM_NO }
+      slot = irC(w, i)
+    } else if (op != IR_CONST && op != IR_VGET) { return IR_ARM_NO }
+    i = irNext(w, i)
+  }
+  IR_ARM_NO
+}
+
+// Latch predecessors p0 and p1 are the two arms of one branch, both
+// short and pure, and together they write one local (a CRC step).
+// Duplicating the latch into them would hide the diamond that
+// if-conversion turns into one select. The branch block is recorded,
+// with every later clone of it (`irCloneTestedBlock`), up to sixteen per
+// function; only those diamonds get the wider arm budget in
+// `irIfConvert`. A full table leaves the latch duplicated.
+private fun irSelectableDiamond(w: &Slice<U32>, ir: &mut IrState, p0: U64, p1: U64): Bool {
+  val e0 = irPredHead(w, p0)
+  val e1 = irPredHead(w, p1)
+  if (p0 == p1 || e0 == IR_NONE || e1 == IR_NONE || irNextEdge(w, e0) != IR_NONE || irNextEdge(w, e1) != IR_NONE) { return false }
+  val q = irPredBlk(w, e0)
+  if (q != irPredBlk(w, e1) || irTermKind(w, q) != TERM_BR_IF ||
+      !((irSucc0(w, q) == p0 && irSucc1(w, q) == p1) || (irSucc0(w, q) == p1 && irSucc1(w, q) == p0)) ||
+      !irOneLocal(irSelectableArm(w, p0), irSelectableArm(w, p1))) { return false }
+  irAddSelectHint(ir, q)
+}
+
+private fun irAddSelectHint(ir: &mut IrState, q: U64): Bool {
+  for (k in 0u64 until 16u64) {
+    if (ir.selects[k] == IR_NO_BLK || ir.selects[k] == q) {
+      ir.selects[k] = q
+      return true
+    }
+  }
+  false
+}
+
+private fun irSelectHinted(ir: &IrState, b: U64): Bool {
+  for (k in 0u64 until 16u64) {
+    if (ir.selects[k] == b) { return true }
+  }
+  false
+}
+
+private inline fun irOneLocal(a: U64, b: U64): Bool =
+  a != IR_ARM_NO && b != IR_ARM_NO && (a == b || a == IR_NONE || b == IR_NONE)
+
 // Duplicate a short latch into its two unconditional incoming edges.
 // Neither edge speculates the test. Before renaming each cloned VGET
 // reads the predecessor's outgoing locals and stack.
@@ -1197,7 +1263,8 @@ private fun irDuplicateLatches(w: &mut Slice<U32>, ir: &mut IrState): Bool {
             n = n +% 1u64
             x = irNextEdge(w, x)
           }
-          if (ok && x == IR_NONE && n >= 2u64 && n <= 4u64) {
+          if (ok && x == IR_NONE && n >= 2u64 && n <= 4u64 &&
+              !(n == 2u64 && irSelectableDiamond(w, ir, irPredBlk(w, e), irPredBlk(w, irNextEdge(w, e))))) {
             val (cost, total) = irLoopSize(w, b, true)
             if (cost <= 5u64 && total <= 16u64 && ir.nInsts +% total *% n +% 1024u64 <= IR_MAX_INSTS &&
                 ir.nEdges +% n < IR_MAX_EDGES) {
@@ -1218,7 +1285,70 @@ private fun irDuplicateLatches(w: &mut Slice<U32>, ir: &mut IrState): Bool {
   changed
 }
 
+// Two wasm loops that start at the same offset share one header. Its
+// back edges then mix the inner loop's unconditional latch with the
+// outer loop's conditional one, so neither loop has the two-predecessor
+// shape that rotation and unrolling expect. Before SSA a block holds only
+// local reads and writes, so the entries and the conditional back edges
+// can enter through a new empty block that jumps to the header: the
+// outer loop's header. The inner loop keeps one entry and one latch.
+// Only a two-block scan loop (header test, latch step) small enough to
+// unroll four times is split; a larger loop gains nothing from the shape
+// and its changed register pressure would only move the Tier-2 gate.
+private fun irSplitSharedHeaders(w: &mut Slice<U32>, ir: &mut IrState): Bool {
+  var changed = false
+  val original = ir.nBlocks
+  for (h in 1u64 until IR_MAX_BLOCKS) {
+    if (h >= original || ir.failed != 0u64 || ir.nBlocks +% 33u64 > IR_MAX_BLOCKS) { break }
+    var latch = IR_NO_BLK
+    var latches = 0u64
+    var outer = 0u64
+    var entries = 0u64
+    var ok = true
+    var e = irPredHead(w, h)
+    for (k in 0u64 until 64u64) {
+      if (e == IR_NONE) { break }
+      val p = irPredBlk(w, e)
+      val kind = irTermKind(w, p)
+      if (p == h || (kind != TERM_JMP && kind != TERM_BR_IF)) { ok = false }
+      else if (!irDominates(w, ir, h, p)) { entries = entries +% 1u64 }
+      else if (kind == TERM_JMP) {
+        latch = p
+        latches = latches +% 1u64
+      } else { outer = outer +% 1u64 }
+      e = irNextEdge(w, e)
+    }
+    val le = if (latch == IR_NO_BLK) { IR_NONE } else { irPredHead(w, latch) }
+    if (ok && e == IR_NONE && latches == 1u64 && outer >= 1u64 && entries >= 1u64 &&
+        le != IR_NONE && irNextEdge(w, le) == IR_NONE && irPredBlk(w, le) == h) {
+      val (cost, _) = irLoopSize(w, h, false)
+      val (lcost, _) = irLoopSize(w, latch, false)
+      if (cost != IR_NONE && lcost != IR_NONE && cost +% lcost <= 14u64) {
+        val g = irNewBlock(w, ir)
+        if (g == IR_NO_BLK) { return changed }
+        jwWrite(w, IRW_BRANGE +% g, jwRead(w, IRW_BRANGE +% h))
+        irSetBlockPos(w, g, irBlockPos(w, h))
+        irSetTerm(w, g, TERM_JMP, IR_NONE, h, IR_NO_BLK, 0u64)
+        e = irPredHead(w, h)
+        for (k in 0u64 until 64u64) {
+          if (e == IR_NONE) { break }
+          val p = irPredBlk(w, e)
+          if (p != latch) {
+            if (irSucc0(w, p) == h) { irSetSucc0(w, p, g) }
+            if (irTermKind(w, p) == TERM_BR_IF && irSucc1(w, p) == h) { irSetSucc1(w, p, g) }
+          }
+          e = irNextEdge(w, e)
+        }
+        changed = true
+      }
+    }
+  }
+  changed
+}
+
 fun irExpandLoops(w: &mut Slice<U32>, ir: &mut IrState): Bool {
+  if (irSplitSharedHeaders(w, ir)) { irRepairCFG(w, ir) }
+  if (ir.failed != 0u64) { return false }
   // A rotation changes its neighbours' predecessors; repair, then try
   // loops it left alone (e.g. one entered from a rotated loop's exit).
   for (round in 0u64 until 3u64) {
@@ -2476,16 +2606,26 @@ private inline fun irSinglePredIs(w: &Slice<U32>, b: U64, p: U64): Bool {
   e != IR_NONE && irPredBlk(w, e) == p && irNextEdge(w, e) == IR_NONE
 }
 
+// An arm that may run eagerly: at most limit pure, trap-free
+// instructions. Under the wider in-loop budget of three, constants are
+// free (at most eight instructions in all) and a floating-point operation
+// or comparison (multi-cycle latency, division and square root far more)
+// or a nested select (a dependent conditional move) counts as three, so
+// it stays the arm's only one.
 private fun irArmPureCount(w: &Slice<U32>, b: U64, limit: U64): Bool {
   var n = 0u64
   var i = irFirst(w, b)
   for (j in 0u64 until 8u64) {
     if (i == IR_NONE) { return true }
-    if (n >= limit) { return false }
     val op = irOp(w, i)
     if ((irFlags(w, i) & (IR_PURE | IR_TRAP | IR_MEM_READ | IR_MEM_WRITE | IR_CALL_FLAG)) != IR_PURE) { return false }
     if (op != IR_CONST && op != IR_BINOP && op != IR_UNOP && op != IR_CMP && op != IR_SELECT && op != IR_COPY) { return false }
-    n = n +% 1u64
+    val wide = limit >= 3u64
+    if (op != IR_CONST || !wide) {
+      if (n >= limit) { return false }
+      val slow = wide && (op == IR_SELECT || irFp(w, i) || (op != IR_COPY && op != IR_CONST && irFp(w, irA(w, i))))
+      n = n +% (if (slow) { 3u64 } else { 1u64 })
+    }
     i = irNext(w, i)
   }
   i == IR_NONE
@@ -2552,9 +2692,19 @@ private fun irIfConvert(w: &mut Slice<U32>, ir: &mut IrState): Bool {
           val predsOk = e0 != IR_NONE && e1 != IR_NONE && irNextEdge(w, e1) == IR_NONE &&
             ((irPredBlk(w, e0) == pFalse && irPredBlk(w, e1) == pTrue) ||
              (irPredBlk(w, e0) == pTrue && irPredBlk(w, e1) == pFalse))
+          // A loop-carried value computed by one of two short integer
+          // arms right before the latch (a CRC step) follows the data, so
+          // its branch mispredicts about half the time; speculating up to
+          // three operations per arm is cheaper. Latch duplication left
+          // such diamonds intact and recorded them. Any other diamond
+          // keeps one operation: measured on both suites, a wider budget
+          // mostly converted predictable branches and lost time.
+          val onePhi = predsOk && irFirst(w, join) != IR_NONE && irOp(w, irFirst(w, join)) == IR_PHI &&
+            (irNext(w, irFirst(w, join)) == IR_NONE || irOp(w, irNext(w, irFirst(w, join))) != IR_PHI)
+          val armLimit = if (onePhi && irSelectHinted(ir, b)) { 3u64 } else { 1u64 }
           val armsOk = predsOk &&
-            (tri1 || irArmPureCount(w, s0, 1u64)) &&
-            (tri0 || irArmPureCount(w, s1, 1u64))
+            (tri1 || irArmPureCount(w, s0, armLimit)) &&
+            (tri0 || irArmPureCount(w, s1, armLimit))
           if (armsOk) {
             var nPhis = 0u64
             var phisOk = true

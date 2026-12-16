@@ -1,6 +1,61 @@
 # WasmIR regression analysis
 
-The Wave 3 section at the top is the current state. The sections after it record Wave 2 and the earlier branches. Wave 3 beat c423c83 on both Zen 5 suites but missed all three timing targets (230 µs public, 245 µs ocorp, 180 µs M5 Max).
+The Wave 4 section at the top is the current state. The sections after it record Wave 3, Wave 2 and the earlier branches. Wave 4 is level with 79e6525 on both Zen 5 suites and missed both timing targets (215 µs public, 230 µs ocorp). Its gains are on branch-bound kernels: bench_latest crc32 runs 2.5–3.1× faster on ARM64 and 4.0× faster on Zen 5, and quicksort 2.6–2.8× faster on ARM64.
+
+## Wave 4 at `ca5f54c` (branch `wt-claude3-wave4-ir`, on `79e6525`)
+
+| Suite (official wasm.fyi, isolated adapters, CPU 0) | 79e6525 | ca5f54c | Δ | W/L | V8 TurboFan | Wasmtime |
+|---|---:|---:|---:|---:|---:|---:|
+| Zen 5 public 5x10 | 233.70 | **233.64** | −0.03% | 80/72 | 345.66 (−32.41%, 137/15) | 295.89 (−21.04%, 140/12) |
+| Zen 5 balanced (`ocorp`) 3x5 | 248.39 | **248.91** | +0.21% | 82/70 | 428.35 (−41.89%, 140/12) | 299.28 (−16.83%, 137/15) |
+
+All four engines ran in one session on 2026-12-16 with **152/152** checksums on both corpora. Other sessions raised the load average from 0.6 to 8 during the balanced run. Compile time fell 0.9% on public (4777 -> 4736 µs) and rose 0.3% on balanced (6151 -> 6172 µs). Every public workload moved by less than 9% in either direction. The largest balanced outliers are bimodal and do not reproduce. base64-jwt-codec (+49.8%) runs at 1122 µs with both builds when pinned under `jit_bench`, and the earlier A/B runs caught 79e6525 itself at 1563 and 1715 µs. gemver (+19.2%) and trisolv (+19.9%) moved the other way in those A/B runs.
+
+bench_latest (`bench_latest/run.py --engines clever-jit`, min of three launches, 25 calls each, M5 Max, load 11–14, two alternating runs per build, every result exact):
+
+| Workload | 79e6525 | ca5f54c | |
+|---|---:|---:|---:|
+| crc32 | 342.2, 343.5 µs | 110.4, 134.5 µs | 2.5–3.1× |
+| quicksort | 118.4, 135.9 µs | 41.6, 52.7 µs | 2.6–2.8× |
+| bsearch | 79.6, 108.4 µs | 68.4, 97.4 µs | identical code |
+| others | | | identical code, within noise |
+
+Zen 5, `jit_bench` pinned to CPU 4, 200 calls, three runs: crc32 427.7–431.4 -> 106.4–108.0 µs (4.0×), quicksort 131.7–135.5 -> 121.2–125.6 µs (−8%). bsearch, fib and sieve are unchanged.
+
+Changes:
+
+- If-conversion of CRC-style latch diamonds (`irSelectableDiamond`, `irIfConvert`). bench_latest's crc32 step `if (crc & 1) crc = (crc >> 1) ^ P else crc = crc >> 1` is a loop-carried value chosen by a data-dependent bit, so the branch mispredicts about half the time. Latch duplication (`irDuplicateLatches`) copied the short latch into both arms before if-conversion ran, leaving a branch that if-conversion could no longer see. It now leaves that latch alone when its two predecessors are the arms of one branch, each arm computes one to three trap-free integer operations, and together they write one local. The branch block and every later clone of it (`irCloneTestedBlock`, so unrolled copies too) are recorded in `IrState.selects`. `irIfConvert` gives only those diamonds, and only with one join phi, a budget of three operations per arm. A floating-point operation or a nested select counts as three there. All other diamonds keep the old one-instruction rule unchanged. Both architectures now compile the step to `cmov`/`csel`. `ir_select_diamond_eager` and `ir_select_crc_step` prove the eager select equal to the branch.
+- Shared loop headers (`irSplitSharedHeaders`). Two wasm `loop`s that begin at the same offset (quicksort's partition loop and its `while (a[i] < p) i++`) share one IR header. That header has the inner loop's unconditional latch and the outer loop's conditional back edge, so neither rotation nor `irSmallLoopCopies` applied. The inner loop then ran `cmp; jg out; add; jmp back` on x86 (two taken branches per iteration), and on ARM64 it ran `add; csel; b.lt` with the select on the induction variable. Before SSA the entries and the conditional back edges now enter through a new empty block, so a two-block scan loop with header and latch cost of at most 14 gets one entry and one latch and is unrolled four times. A first version split every shared header. That let url-normalize-parse's largest function pass the x86 spill gate, and its spilling Tier-2 code ran 7.2% slower than Tier 1, so the split is limited to loops the unroller copies. No suite workload changes code from it.
+- Self-inlining (`irCheckInline`). A recursive function that contains a loop no longer inlines itself at a call outside every loop. quicksort inlined both of its recursive calls. On x86 that spilled `i` to the stack inside the hot scan loop. On ARM64 the spill gate rejected Tier 2, so quicksort ran Tier 1 (the `csel` loops in its disassembly were Tier-1 code). A call inside a loop still inlines: moonbit-json-twitter-parse's tree walk saves one call per iteration, and excluding it measured +7.1% there. Five public workloads and one balanced workload change code (lua ×3, tinyexpr, wasmparser). Officially the public ones moved −2.4% to +0.3%, and balanced tinyexpr-formula-eval moved +4.8%. A 5-round A/B measured that balanced change at −0.9%.
+- x86 spill reuse (`irxSpillHeld`). A value spilled at its definition is read from the register that stored it while the emitter is still at that position. Block labels and the start of a function reset the record. `ir_spill_reuse_widths` covers the 32/64-bit read of a full-width store and `ir_spill_record_layout` the three new work-arena words. csv-sales-aggregate's hot loop lost its `mov [rsp+0x20],r11; mov r10d,[rsp+0x20]` pairs. An A/B at load 11 measured −1.00% balanced (85/67) and +0.08% public (76/76) over 143–144 changed images.
+
+Measured and not kept:
+
+- A general three-operation budget for in-loop diamonds with one join phi changed 19 public and 22 balanced workloads: +0.69% (9/9) and +0.44% (10/9) in 5-round A/B runs on those workloads. The loss came from predictable branches. With two join phis moonbit-markdown-lexer lost 32.2%: three dependent `cmov`s and a loop bound pushed to the stack. Without operation weights, tinyexpr's libm `asin` speculated `vdivsd` on every call. Counting constants as free also widened the old rule and changed lodepng and stb-image-resize, so the old rule now counts exactly as before.
+- Skipping latch duplication for bsearch's two-value diamond (`lo`, `hi`) made ARM64 bsearch branchless. It ran a steady 91 µs against 66.6–82.5 µs (min of launches) for the branchy code, because `ir_arm64` materializes the shared condition with `cset` and then `cmp #0` before each `csel`. Zen 5 gained 19% (229 -> 185 µs), but one merged local is now required so that ARM64 does not lose. Fusing one compare into several selects in the ARM64 emitter would recover the Zen 5 gain.
+- Keeping hoisted loop constants that are read twice or more in registers on ARM64 (`irKeepConst`) did not change crc32's or quicksort's time, so it was not kept. The `mov #37; mov #13` pairs in the unrolled init loop are rematerialized constants and cost two cheap moves per copy.
+
+Requested passes:
+
+- Inlining and size limits. The inliner already takes multi-block and looping callees (220 bytecodes, 96 blocks, depth 4, budget 1156). Raising `IR_MAX_BC` to 40960 (with `IR_MAX_PATCHES` 4096 and the arena shifted) only moves yyjson's 35K-bytecode parser from "too long" to failing inside IR construction on the instruction and block limits. The arena has 8192 free words before `JW_SLOW`, so a real increase needs wider IR fields and a new `ir_arena_bounds_disjoint`. A sampling profiler put 3.0 public and 2.7 balanced workload-equivalents of time in functions rejected for size, 11.6 public in functions IR construction rejects (mostly polybench bodies that Tier 1 vectorizes with AVX2 by design), and 6.1 public / 4.0 balanced in functions the spill gate rejects.
+- Alias analysis and redundant loads. `irStoreLoadForward` already forwards across stores through one base with disjoint offsets in extended basic blocks and both arms of a branch, and Wave 3 hoists loads past disjoint stores. What remains is forwarding through joins. No profile pointed at it.
+- Compare chains. Dense chains with a span under 64 are rare: 3 `or` chains and 3 branch chains in public and none in balanced. LLVM already emits about 635 public and 562 balanced `1 << x & mask` tests. They compile to `shlx; and; jcc`, which Zen 5 macro-fuses. `bt` does not fuse with `jcc`, so it saves no uops, and it was not added.
+- Rematerialization. Constants are already rematerialized. In a balanced spill profile weighted by loop depth, constant, `MEM_OFF` and `GGET` spills are 0.23 and base+imm values 1.44 of 19.4 workload-equivalents. Loads and parameters are 4.5 and phis 4.7, so remat would address little.
+- Unrolling. Small self-loops and two-to-four-block loops already unroll four times (`irUnrollLoops`, `irSmallLoopCopies`). The new header split lets quicksort's scan loops use it.
+
+Other findings checked:
+
+- Self tail calls. Across the 152 modules of each suite, 828 direct self calls, and 1 of them in tail position (as-btree-index). LLVM-built code has already turned them into loops. A jump would also need the call-depth accounting at the back edge to keep Wasm's exhaustion trap, and ARM64's epilogue (outside `ir_*`) subtracts rather than restores the depth. Not implemented.
+- Call-depth and value-stack counters. x86 Tier 2 checks and bumps `[r15+0x198]` and `[r15+0x1a0]` with two RMW adds and restores them from callee-saved copies. Store-to-load forwarding covers the next call's compare. Packing both into one word changes the context layout that Tier 1, the runtime and the ARM64 emitter share, so it was left to their owners.
+- Repeated address shifts. Tier-2 GVN already shares `i << 2` between quicksort's loads and stores on x86 (`mov edx,[r14+rax]` reuses the compare's index). The repeated `lsl w16,w19,#2` came from ARM64 Tier-1 code.
+
+Verification at `ca5f54c`:
+
+- `clever c --freestanding --require-noabort` passes for `jit_api.clvr`, `jit_x86_64_api.clvr` and `api.clvr` with the 0.3.2 worktree build (`cleverlang-032-switch`) and with the 0.3.1 build (`cleverlang-031-flow-switch`). `clever checks` reports 0 sites on all three. The generated C has no FMA, heap or abort calls. No `unsafe` outside comments in `src/*.clvr`.
+- Zen 5: `run_jit_x86_64_diff.py --fuzz 300` agreed on 76,183 calls and `run_jit_x86_64_loop_diff.py` on 85,894, with 0 disagreements.
+- M5: `run_jit_diff.py --fuzz 1000` agreed on 68,057 calls.
+- `src/ir_laws.clvr`: 80 laws (76 + 4 new) proven in the Clever kernel, and `clever laws --vacuity` reports no vacuous guard. `src/ir_x86_64_laws.clvr` is unchanged, and its vacuity check passes.
+- unkernel was not rerun.
 
 ## Wave 3 at `cef89b0` (branch `wt-claude3-sub180`, on `c423c83`)
 
