@@ -2055,6 +2055,20 @@ private fun irSafeRead(w: &Slice<U32>, ir: &IrState, i: U64): Bool =
   irOp(w, i) == IR_LOAD && irB(w, i) == 0u64 &&
   irInBounds(irMaxU32(w, irA(w, i)), irImmLo(w, i), jitLoadWidth(irC(w, i)), ir.minBytes)
 
+// Wasm addresses are zext(base) + offset without wrap, so two accesses
+// through one address value are disjoint exactly when their offset
+// ranges are (`ir_licm_disjoint_offsets`).
+inline fun irOffsetsDisjoint(loA: U64, hiA: U64, loB: U64, hiB: U64): Bool = hiA <= loB || hiB <= loA
+
+// A load no write of the loop can reach: every write uses the load's
+// address value at offsets outside the load's bytes.
+private fun irLoadClear(w: &Slice<U32>, i: U64, open: Bool, base: U64, lo: U64, hi: U64): Bool {
+  if (!open || irOp(w, i) != IR_LOAD) { return false }
+  if (base == IR_NONE) { return true }
+  val off = irImmLo(w, i)
+  irResolve(w, irA(w, i)) == base && irOffsetsDisjoint(off, off +% jitLoadWidth(irC(w, i)), lo, hi)
+}
+
 // Union all latches of the same header before walking predecessors.
 // The header is already marked, so the search stops at its entry.
 private fun irNaturalLoop(w: &mut Slice<U32>, st: &JitState, ir: &mut IrState, h: U64) {
@@ -2091,6 +2105,13 @@ private fun irNaturalLoop(w: &mut Slice<U32>, st: &JitState, ir: &mut IrState, h
   }
   ir.hasLoops = 1u64
   var effect = false
+  // Linear-memory writes of a call-free loop that all use one address
+  // value: aliasBase (IR_NONE while none was seen) and the union
+  // [aliasLo, aliasHi) of their offset ranges. Global writes do not alias.
+  var aliasOpen = true
+  var aliasBase = IR_NONE
+  var aliasLo = 0xFFFF_FFFFu64
+  var aliasHi = 0u64
   var last = h
   for (q in 0u64 until IR_MAX_BLOCKS) {
     if (q >= n) { break }
@@ -2101,9 +2122,22 @@ private fun irNaturalLoop(w: &mut Slice<U32>, st: &JitState, ir: &mut IrState, h
     irSetLoopDepth(w, b, irLoopDepth(w, b) +% 1u64)
     var i = irFirst(w, b)
     for (j in 0u64 until IR_MAX_INSTS) {
-      if (i == IR_NONE || effect) { break }
+      if (i == IR_NONE || (effect && !aliasOpen)) { break }
       val op = irOp(w, i)
-      effect = (irFlags(w, i) & (IR_MEM_WRITE | IR_CALL_FLAG)) != 0u64
+      val flags = irFlags(w, i)
+      if ((flags & (IR_MEM_WRITE | IR_CALL_FLAG)) != 0u64) {
+        effect = true
+        if (op == IR_STORE && (flags & IR_CALL_FLAG) == 0u64) {
+          val a = irResolve(w, irA(w, i))
+          if (aliasBase == IR_NONE) { aliasBase = a }
+          if (a == aliasBase && a < IR_MAX_INSTS) {
+            val lo = irImmLo(w, i)
+            val hi = lo +% jitStoreWidth(irC(w, i))
+            if (lo < aliasLo) { aliasLo = lo }
+            if (hi > aliasHi) { aliasHi = hi }
+          } else { aliasOpen = false }
+        } else if (op != IR_GSET) { aliasOpen = false }
+      }
       i = irNext(w, i)
     }
     if (b != h) {
@@ -2149,7 +2183,7 @@ private fun irNaturalLoop(w: &mut Slice<U32>, st: &JitState, ir: &mut IrState, h
       val b = irScratch(w, queue +% q)
       // The preheader jumps only to h. Move an ordered prefix of
       // invariant reads, stopping at the first possible earlier trap.
-      var canRead = b == h && !effect && entries == 1u64
+      var canRead = b == h && (!effect || aliasOpen) && entries == 1u64
       var i = irFirst(w, b)
       for (j in 0u64 until IR_MAX_INSTS) {
         if (i == IR_NONE || hoisted >= maxHoist) { break }
@@ -2157,7 +2191,8 @@ private fun irNaturalLoop(w: &mut Slice<U32>, st: &JitState, ir: &mut IrState, h
         val op = irOp(w, i)
         // A load under a guard can execute zero times. Speculate only
         // when its entire byte interval is valid in every instance.
-        val read = !effect && (op == IR_LOAD || op == IR_LOAD_OFF) &&
+        val read = (!effect || irLoadClear(w, i, aliasOpen, aliasBase, aliasLo, aliasHi)) &&
+          (op == IR_LOAD || op == IR_LOAD_OFF) &&
           irOutside(w, ir, irA(w, i), pre) && (op == IR_LOAD || irOutside(w, ir, irB(w, i), pre)) &&
           (canRead || irSafeRead(w, ir, i))
         if (!read && (irFlags(w, i) & (IR_TRAP | IR_CALL_FLAG | IR_MEM_WRITE)) != 0u64) { canRead = false }

@@ -2915,22 +2915,39 @@ fun irCompileFnX64(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U6
   if (ir.failed != 0u64 || !irxRegAlloc(work, vmBuf, sig, ir)) { return false }
   var realSpillSlots = 0u64
   var seenSlot: Array<U8, 512> = [0u8; 512]
+  // Spill traffic and total work, both weighted by loop depth. A use's
+  // weight was summed into IRW_GVN by the interval pass.
+  var spillCost = 0u64
+  var workCost = 0u64
+  var callCost = 0u64
   for (i in 0u64 until IR_MAX_INSTS) {
     if (i >= ir.nInsts) { break }
-    if (irTy(work, i) != IR_TY_VOID && (irAFlags(work, i) & (IRA_DEAD | IRA_FUSED)) == 0u64 &&
-        irReg(work, i) == IR_REG_NONE) {
-      val s = irSpill(work, i)
-      if (s < 512u64 && seenSlot[s & 511u64] == 0u8) {
-        seenSlot[s & 511u64] = 1u8
-        realSpillSlots = realSpillSlots +% 1u64
+    if ((irAFlags(work, i) & (IRA_DEAD | IRA_FUSED)) == 0u64) {
+      val weight = irxWeight(irLoopDepth(work, irBlock(work, i)))
+      val op = irOp(work, i)
+      if (op != IR_PHI && op != IR_NOP) { workCost = workCost +% weight }
+      if (irIsCall(op)) { callCost = callCost +% weight }
+      if (irTy(work, i) != IR_TY_VOID && irReg(work, i) == IR_REG_NONE) {
+        spillCost = spillCost +% jwRead(work, IRW_GVN +% i) +% weight
+        val s = irSpill(work, i)
+        if (s < 512u64 && seenSlot[s & 511u64] == 0u8) {
+          seenSlot[s & 511u64] = 1u8
+          realSpillSlots = realSpillSlots +% 1u64
+        }
       }
     }
   }
-  val allowSpills = if (ir.hasLoops != 0u64 || ir.hasCalls == 0u64) { st.nSlots } else { 0u64 }
   // A memory-homed local can split into several disjoint SSA ranges.
   // Allow limited growth only when Tier 1 already spills in a loop function.
   val margin = if (ir.hasLoops != 0u64 && t1Spills >= 8u64) { 4u64 } else { 0u64 }
-  if (realSpillSlots > allowSpills +% margin) { return false }
+  // Beyond Tier 1's frame, admit Tier 2 while weighted spill loads and
+  // stores stay below a share of the weighted instruction count: three
+  // tenths when a loop repeats them, three quarters in a loop-free body.
+  val limit = if (ir.hasLoops != 0u64) { workCost *% 3u64 } else { (workCost *% 15u64) >> 1u64 }
+  if (realSpillSlots > st.nSlots +% margin && spillCost *% 10u64 > limit) { return false }
+  // A spilling loop-free body that is mostly calls gains little over Tier 1
+  // and pays for its spills and register saves on every call.
+  if (ir.hasLoops == 0u64 && realSpillSlots != 0u64 && callCost *% 4u64 > workCost) { return false }
   irxEmit(code, work, vmBuf, st, ir, leaf, sig)
 }
 

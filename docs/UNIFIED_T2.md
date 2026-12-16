@@ -1,6 +1,47 @@
 # WasmIR regression analysis
 
-The Wave 2 section at the top is the current state. The sections after it record the earlier branches. Results from 2026-12-16 compare the fresh base `29d66cc`, the first unified checkpoint `8a49585` and the corrected compiler `56a7d6d`. Both Zen 5 suites beat the base. M5 Max remained 0.63% slower. All three missed the requested timing targets. The existing Tier 1 optimizations remain in place pending parity.
+The Wave 3 section at the top is the current state. The sections after it record Wave 2 and the earlier branches. Wave 3 beat c423c83 on both Zen 5 suites but missed all three timing targets (230 µs public, 245 µs ocorp, 180 µs M5 Max).
+
+## Wave 3 at `cef89b0` (branch `wt-claude3-sub180`, on `c423c83`)
+
+| Suite (official wasm.fyi, isolated adapters, CPU 0) | c423c83 | cef89b0 | Δ | W/L | V8 TurboFan | Wasmtime |
+|---|---:|---:|---:|---:|---:|---:|
+| Zen 5 public 5x10 | 236.24 | **235.16** | −0.46% | 71/81 | 339.12 (−30.65%, 133/19) | 294.18 (−20.06%, 139/13) |
+| Zen 5 balanced (`ocorp`) 3x5 | 251.63 | **248.89** | −1.09% | 89/63 | 555.42 (−55.19%, 145/7) | 472.87 (−47.37%, 152/0) |
+
+All four engines ran in one session on 2026-12-16 with **152/152** checksums on both corpora. The c423c83 numbers reproduce Wave 2 (236.01 / 251.79). Other sessions' fuzzers raised the load average from 2 to 10 during the balanced run. CleverWASM's own numbers held, but the V8 and Wasmtime balanced columns (Wave 2: 261.56 / 326.44) are inflated and should not be compared with earlier runs. Compile time fell 1.5% on public (4777 -> 4705 µs) and 1.0% on balanced (6135 -> 6074 µs).
+
+M5 Max: the ARM64 output is unchanged (the shared LICM change never fires there). All 80 public workloads that `jit_bench` can run standalone produce byte-identical ARM64 images at c423c83 and cef89b0. One ABBA pass over them measured +0.51% (35/39), which is the noise floor at load 9–17, with every checksum equal. The ARM64 gate change tried in this wave was dropped (see below).
+
+Changes:
+
+- x86 Tier-2 spill gate (`irCompileFnX64`). The old gate rejected any function needing more stack slots than Tier 1's frame, and any spill at all in a loop-free function with calls. It was the largest Tier-1 fallback reason: a sampling profiler attributed 16.8 workload-equivalents of public time and 11.2 of balanced time to functions it rejected. The new gate weighs spill loads and stores by loop depth (`irxWeight`) against the weighted instruction count. It admits a loop body while spill traffic stays under 3/10 of its work and a loop-free body under 3/4. The 3/10 loop limit removed the ciborium-cbor-roundtrip loss of a plain threshold (+36% down to level). A spilling loop-free body whose weighted work is more than a quarter calls stays in Tier 1. That cut the balanced tinyexpr-formula-eval loss from +18.6% to +6.5%, which is still its largest loss there. Most public losses are 1–4% and come from shifted placement, so public wins 71 of 152 workloads while its geomean improves. Official public results: zig-ed25519-verify −19.6% (balanced −48.3%), moonbit-expr-eval −15.8%, tinygo-base64-codec −15.5%, serde-json-twitter-serialize −9.8%, pulldown-cmark-html −8.2% (balanced −10.0%).
+- Guarded LICM (`irNaturalLoop`, `irLoadClear`). A loop-invariant load is hoisted past the loop's stores when the loop has no calls and every store goes through the load's own address value at offsets outside the load's bytes. `ir_licm_disjoint_offsets` proves the offset test for wasm's non-wrapping `zext(base) + offset` addressing. A hand-written struct loop gets its header load hoisted, but no function in either corpus matches: x86 images were byte-identical across all 304 workloads with and without the change. In real code, in-loop stores use a different address value from the load (a recomputed pointer), or the loop calls.
+
+The remaining regressions are code placement. moonbit-bytecode-vm (+23.8% public) runs byte-identical Tier-2 code for its dispatch function; it moved from 0x18e0 to 0x3c00 because earlier functions entered Tier 2. utf-as-encode (+7.9%) changes only in a cold allocator helper (f0, now Tier 2), which shifts the hot loop from offset 32 to offset 0 of a 64-byte line. In both cases the slow copy has its loop header on a 64-byte boundary.
+
+Tried and dropped:
+
+- 64-byte alignment of every Tier-2 entry made layout independent of earlier functions but did not help on average: −0.06% public / −0.36% balanced on c423c83. It moved individual results by ±10–33% (zig-csv-columnar balanced +33%, lz4-compress-text balanced −11%) and left moonbit-bytecode-vm at +26%.
+- A balanced range tree for `br_table` with five or fewer target runs: tinygo-url-parse +7%, moonbit-bytecode-vm +4%, no consistent gains.
+- Keeping Tier 1 when inlined callees push Tier 2 past Tier 1's frame cost most of the wins: moonbit-expr-eval, pulldown-cmark, serde-json and moonbit-bst-map all spill only after inlining.
+- ARM64: allowing loop-free spilling bodies in `irCompileFnArm64` changed 8 M5 workloads and measured −0.28% (4/4) in 5 ABBA rounds, so it was not kept. The earlier pulldown-cmark-html −10% on M5 was noise: its ARM64 image did not change.
+
+Not attempted: raising the Tier-2 size limits. yyjson (35 KB) and wasmparser (75 KB) bodies exceed `IR_MAX_BC`. Above that, the 16-bit IR operand fields and the fixed work-arena layout limit growth, and `ir_arena_bounds_disjoint` proves that layout. Polybench and zig-sparse-cg run in Tier 1 by design, because Tier 1 vectorizes their loops with AVX2.
+
+Open items:
+
+- Zen 5 placement sensitivity: a principled fix has to model the op cache and the loop-stream detector, not just pad entries or headers.
+- `jit_test` with `--seed 21` disagrees on 3 fuzz calls in memory contents on ARM64. c423c83 does too, built with CleverLang 0.3.2 or 0.3.1. The default seed agrees on all 68,057 calls.
+- The Wave 2 open items about pulldown-cmark size limits, spill-at-definition stores and ARM64 `__multi3` still apply.
+
+Verification at `cef89b0`:
+
+- `clever c --freestanding --require-noabort` passes for `jit_api.clvr` and `jit_x86_64_api.clvr`, and `clever checks` reports 0 sites on both. `unsafe` in `src/*.clvr` appears only in comments, unchanged from c423c83. The change adds no FMA and no heap use.
+- Zen 5: `run_jit_x86_64_diff.py --fuzz 300` agreed on 76,183 calls and `run_jit_x86_64_loop_diff.py` on 85,894 calls, with 0 disagreements.
+- M5: `run_jit_diff.py --fuzz 1000` agreed on 68,057 calls (default seed).
+- `src/ir_laws.clvr` proves in the Clever kernel (76 laws, including the new `ir_licm_disjoint_offsets`), and `clever laws --vacuity` reports no vacuous guard.
+- unkernel was not rerun. The ARM64 images are byte-identical to c423c83, and the x86 change only moves functions between tiers, which the differential suites cover.
 
 ## Wave 2 at `613413e` (branch `wt-claude3-sub185`, on `cc23747`)
 
