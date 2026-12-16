@@ -91,8 +91,12 @@ def build():
     step(*out("wgslc"), desk("wgslc.m") + out("cw_wgsl.o"), "clang", *flags, "-fobjc-arc", *desk("wgslc.m"), *out("cw_wgsl.o"), *fw, "-framework", "CoreGraphics", "-o", *out("wgslc"))
     guest = os.path.join(ROOT, "desktop", "guest")
     embeds = [os.path.join(d, f) for d, _, fs in os.walk(os.path.join(ROOT, "desktop", "shaders")) for f in fs] + [os.path.join(guest, f) for f in os.listdir(guest)]
-    for f in ("gpu_test", "gfx_test", "demo_shader"):
+    for f in ("gpu_test", "gfx_test", "compositor", "demo_shader"):
         step(*out(f + ".wasm"), embeds, zig, "cc", *WASM_FLAGS, *warn, os.path.join(guest, f + ".c"), "-o", *out(f + ".wasm"))
+    for f in ("gfx_test", "compositor"):           # the same files as Linux and macOS programs
+        native = ["-std=gnu2x", "-O2", "-ffp-contract=off", *warn, os.path.join(guest, f + ".c"), os.path.join(guest, "clever_wgpu_client.c"), "-o"]
+        step(*out(f + "_linux"), embeds, zig, "cc", "-target", "aarch64-linux-musl", "-static", *native, *out(f + "_linux"))
+        step(*out(f + "_mac"), embeds, "clang", minos, *native, *out(f + "_mac"))
     return changed
 
 
@@ -118,7 +122,7 @@ class Info(C.Structure):
 
 
 class Stats(C.Structure):
-    _fields_ = [("presented", U64), ("fps", C.c_double), ("gpu_ms", C.c_double), ("errors", U64), ("direct", U64), ("staged", U64)]
+    _fields_ = [("presented", U64), ("fps", C.c_double), ("gpu_ms", C.c_double), ("errors", U64), ("direct", U64), ("staged", U64), ("steady_fps", C.c_double)]
 
 
 class Guest:
