@@ -1088,6 +1088,670 @@ private fun irNeon(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, ir:
   }
 }
 
+// ---------------------------------------------------------------------------------------------
+// IR_VLOOP: vector prefix of a counted loop (see ir_types.clvr for the program). It uses only
+// registers that hold no value live at this instruction, plus x15..x17 and v7. Every check
+// precedes the first store, so a failed check leaves memory untouched and the scalar loop runs
+// all iterations. All outputs are written once at the end.
+// ---------------------------------------------------------------------------------------------
+
+private inline fun irVTake(pool: U64, pair: Bool): U64 {
+  var r = 32u64
+  for (k in 0u64 until 32u64) {
+    val need = if (pair) { 3u64 } else { 1u64 }
+    if (r == 32u64 && (!pair || k < 31u64) && ((pool >> k) & need) == need) { r = k }
+  }
+  r
+}
+
+private fun irVArgHome(w: &Slice<U32>, i: U64, k: U64): U64 = irHome(w, irResolve(w, irArg(w, irImmLo(w, i) +% k) & IR_NONE))
+
+// LD2 {Vt, Vt+1}[lane], [Xn], Xm.
+private inline fun irVLd2Lane(wide: Bool, t: U64, n: U64, lane: U64, m: U64): U64 =
+  jitEncVec2(0x0DE0_8000u64 | ((m & 31u64) << 16u64) |
+             (if (wide) { 1024u64 | ((lane & 1u64) << 30u64) } else { ((lane & 2u64) << 29u64) | ((lane & 1u64) << 12u64) }), t, n)
+
+private fun irVLabel(st: &mut JitState) {
+  jClearSlots(st)
+  st.immValid = 0u64
+  st.flagsLocal = JNOLOCAL
+  st.flagsReg = JR_ZR
+}
+
+// Vector operation for a node. Scalar forms for per-lane recurrences.
+private fun irVOp(op: U64, ty: U64, scalar: Bool, d: U64, a: U64, b: U64): U64 {
+  val wide = ty == IR_TY_F64
+  val fp = ty == IR_TY_F32 || ty == IR_TY_F64
+  if (scalar) {
+    val k = if (wide) { op -% 0xA0u64 } else { op -% 0x92u64 }
+    if (k <= 3u64) {
+      val base = if (k == 0u64) { 0x1E20_2800u64 } else if (k == 1u64) { 0x1E20_3800u64 }
+                 else if (k == 2u64) { 0x1E20_0800u64 } else { 0x1E20_1800u64 }
+      return jitEncFpBin(base, wide, d, a, b)
+    }
+    val un = if (op == 0x8Bu64 || op == 0x99u64) { 0x1E20_C000u64 } else if (op == 0x8Cu64 || op == 0x9Au64) { 0x1E21_4000u64 }
+             else { 0x1E21_C000u64 }
+    return jitEncFpUn(un, wide, d, a)
+  }
+  if (fp && (op == 0x8Bu64 || op == 0x8Cu64 || op == 0x99u64 || op == 0x9Au64)) {
+    return jitEncVec2(jitVecSign(op == 0x8Cu64 || op == 0x9Au64, wide), d, a)
+  }
+  if (op == 0x91u64 || op == 0x9Fu64) { return jitEncVec2(jitMapOp(op), d, a) }
+  jitEncVec3(jitMapOp(op), d, a, b)
+}
+
+// Exclusive end of stream s (x16) for m iterations in gm.
+private fun irVEnd(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, i: U64, p: U64, s: U64,
+                   ptr: U64, gm: U64, width: U64) {
+  val at = p +% IRV_STREAM +% s *% IRV_SW
+  val w0 = irArg(w, at)
+  val kind = w0 & 15u64
+  val lw = if (width == 8u64) { 3u64 } else { 2u64 }
+  if (kind == IRV_CONTIG || kind == IRV_PAIR) {
+    jEmit(code, st, jitEncRRR(JO_ADD_R, true, JR_S0, ptr, gm, 0u64, if (kind == IRV_PAIR) { lw +% 1u64 } else { lw }))
+  } else if (kind == IRV_FIXED) {
+    jAddImm(code, st, false, true, JR_S0, ptr, width)
+  } else {
+    if (((w0 >> 16u64) & 255u64) < 32u64) {
+      irMove(code, w, st, JR_S1, irVArgHome(w, i, (w0 >> 16u64) & 255u64), false)
+      jEmit(code, st, jitEncRRR(JO_ORR_R, false, JR_S1, JR_ZR, JR_S1, 0u64, 0u64))
+      val sh = (w0 >> 24u64) & 3u64
+      if (sh != 0u64) { jEmit(code, st, jitEncBitfield(JO_UBFM, true, JR_S1, JR_S1, jitLslImmr(sh, 64u64), jitLslImms(sh, 64u64))) }
+    } else { jMovImm(code, st, JR_S1, irArg(w, at +% 4u64)) }
+    jAddImm(code, st, true, true, JR_S0, gm, 1u64)
+    jEmit(code, st, jitEncDp3(JO_MADD, true, JR_S0, JR_S0, JR_S1, ptr))
+    jAddImm(code, st, false, true, JR_S0, JR_S0, width *% 2u64)
+  }
+}
+
+private fun irVLoop(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, i: U64) {
+  val p = irImmLo(w, i) +% irC(w, i)
+  val h0 = irArg(w, p)
+  val h1 = irArg(w, p +% 1u64)
+  val width = h0 & 255u64
+  val nNodes = (h0 >> 8u64) & 255u64
+  val nStreams = (h0 >> 16u64) & 255u64
+  val nOuts = (h0 >> 24u64) & 255u64
+  val wide = width == 8u64
+  val lanes = if (wide) { 2u64 } else { 4u64 }
+  val laneLog = if (wide) { 1u64 } else { 2u64 }
+  val full = ((h1 >> 17u64) & 1u64) != 0u64
+  // Registers live here, including inputs ending and results starting at this instruction.
+  val x = irOrd(w, i)
+  var gBusy = 0u64
+  var fBusy = 0u64
+  for (v in 0u64 until IR_MAX_INSTS) {
+    if (v >= ir.nInsts) { break }
+    val r = irReg(w, v)
+    if (r < 32u64 && irTy(w, v) != IR_TY_VOID && (irAFlags(w, v) & (IRA_DEAD | IRA_FUSED)) == 0u64 &&
+        irStartOrd(w, v) <= x && x <= irEndOrd(w, v)) {
+      if (irFp(w, v)) { fBusy = fBusy | (1u64 << r) } else { gBusy = gBusy | (1u64 << r) }
+    }
+  }
+  var savedF = 0u64
+  for (k in 0u64 until 8u64) {
+    if (k < st.fpPairs *% 2u64) { savedF = savedF | (1u64 << (8u64 +% k)) }
+  }
+  var gFree = (IR_GCALLER | (st.savedRegs & 0x00F8_0000u64)) & ~gBusy
+  var fFree = ((IR_FCALLER | savedF) & ~fBusy) & ~0x80u64
+  var gUsed = 0u64
+  var fUsed = 0u64
+  // Plan registers. Nothing is emitted until the plan succeeds.
+  var ok = nNodes <= 64u64 && nStreams <= 8u64 && nOuts <= 8u64 && nOuts != 0u64 && (width == 4u64 || width == 8u64)
+  var ptr = [32u64; 8]
+  var nIv = 0u64
+  var intRed = 0u64
+  for (o in 0u64 until 8u64) {
+    if (o < nOuts) {
+      val c = irArg(w, p +% IRV_OUT +% o *% 3u64) & 255u64
+      if (c == IRV_O_IV) { nIv = nIv +% 1u64 }
+      if (c == IRV_O_RED && irArg(w, p +% IRV_OUT +% o *% 3u64 +% 1u64) == 0x6Au64) { intRed = intRed +% 1u64 }
+    }
+  }
+  // Pointers double as induction result temporaries after the loop.
+  val nPtr = if (nStreams > nIv) { nStreams } else { nIv }
+  var gWork = [32u64; 8]
+  for (k in 0u64 until 8u64) {
+    if (k < nPtr) {
+      val r = irVTake(gFree, false)
+      if (r >= 32u64) { ok = false }
+      gWork[k] = r
+      gFree = gFree & ~(1u64 << (r & 63u64)); gUsed = gUsed | (1u64 << (r & 63u64))
+    }
+  }
+  for (s in 0u64 until 8u64) { ptr[s] = gWork[s] }
+  val gm = irVTake(gFree, false)
+  gFree = gFree & ~(1u64 << (gm & 63u64)); gUsed = gUsed | (1u64 << (gm & 63u64))
+  val gRem = if (full) { irVTake(gFree, false) } else { 0u64 }
+  if (full) { gFree = gFree & ~(1u64 << (gRem & 63u64)); gUsed = gUsed | (1u64 << (gRem & 63u64)) }
+  if (gm >= 32u64 || gRem >= 32u64) { ok = false }
+  var accReg = [32u64; 8]
+  var nodeReg = [32u64; 64]
+  var colReg = [32u64; 64]
+  var loadReg = [32u64; 8]
+  var pairScratch = 32u64
+  for (o in 0u64 until 8u64) {
+    if (o < nOuts) {
+      val ow = irArg(w, p +% IRV_OUT +% o *% 3u64)
+      if ((ow & 255u64) == IRV_O_RED) {
+        val intAcc = irArg(w, p +% IRV_OUT +% o *% 3u64 +% 1u64) == 0x6Au64
+        val r = irVTake(if (intAcc) { gFree } else { fFree }, false)
+        if (r >= 32u64) { ok = false }
+        accReg[o] = r
+        if (intAcc) { gFree = gFree & ~(1u64 << (r & 63u64)); gUsed = gUsed | (1u64 << (r & 63u64)) } else { fFree = fFree & ~(1u64 << (r & 63u64)); fUsed = fUsed | (1u64 << (r & 63u64)) }
+      }
+    }
+  }
+  // Uniform values and recurrence state live through the loop.
+  for (n in 0u64 until 64u64) {
+    if (n < nNodes) {
+      val nw = irArg(w, p +% IRV_NODE +% n *% 2u64)
+      val dom = (nw >> 24u64) & 3u64
+      if (dom == IRV_DOM_U || (nw & 255u64) == IRV_K_SER) {
+        val r = irVTake(fFree, false)
+        if (r >= 32u64) { ok = false }
+        nodeReg[n] = r
+        fFree = fFree & ~(1u64 << (r & 63u64)); fUsed = fUsed | (1u64 << (r & 63u64))
+      }
+    }
+  }
+  var pairStore = false
+  for (s in 0u64 until 8u64) {
+    if (s < nStreams) {
+      val sw = irArg(w, p +% IRV_STREAM +% s *% IRV_SW)
+      if ((sw & 15u64) == IRV_PAIR && ((sw >> 6u64) & 3u64) != 0u64) { pairStore = true }
+    }
+  }
+  if (pairStore) {
+    pairScratch = irVTake(fFree, true)
+    if (pairScratch >= 31u64) { ok = false }
+    fFree = fFree & ~(3u64 << (pairScratch & 31u64)); fUsed = fUsed | (3u64 << (pairScratch & 31u64))
+  }
+  // Collected lanes and per-lane scalars.
+  var sTemps = 0u64
+  for (n in 0u64 until 64u64) {
+    if (n < nNodes) {
+      val nw = irArg(w, p +% IRV_NODE +% n *% 2u64)
+      if (((nw >> 26u64) & 1u64) != 0u64) {
+        val r = irVTake(fFree, false)
+        if (r >= 32u64) { ok = false }
+        colReg[n] = r
+        fFree = fFree & ~(1u64 << (r & 63u64)); fUsed = fUsed | (1u64 << (r & 63u64))
+      }
+    }
+  }
+  for (n in 0u64 until 64u64) {
+    if (n < nNodes) {
+      val nw = irArg(w, p +% IRV_NODE +% n *% 2u64)
+      if (((nw >> 24u64) & 3u64) == IRV_DOM_S && (nw & 255u64) != IRV_K_SER) {
+        val r = irVTake(fFree, false)
+        if (r >= 32u64) { ok = false }
+        nodeReg[n] = r
+        fFree = fFree & ~(1u64 << (r & 63u64)); fUsed = fUsed | (1u64 << (r & 63u64))
+        sTemps = sTemps | (1u64 << (r & 63u64))
+      }
+    }
+  }
+  fFree = fFree | sTemps
+  // Last vector use of each node: 64 for the reductions and stores.
+  var last = [0u64; 64]
+  for (n in 0u64 until 64u64) {
+    if (n < nNodes) {
+      val nw = irArg(w, p +% IRV_NODE +% n *% 2u64)
+      val kd = nw & 255u64
+      if (((nw >> 24u64) & 3u64) == IRV_DOM_V && kd != IRV_K_LOAD) {
+        last[(nw >> 8u64) & 63u64] = n
+        if (kd == IRV_K_BIN) { last[(nw >> 16u64) & 63u64] = n }
+      }
+    }
+  }
+  for (s in 0u64 until 8u64) {
+    if (s < nStreams) {
+      val wn = irArg(w, p +% IRV_STREAM +% s *% IRV_SW +% 5u64)
+      if ((wn & 255u64) != 0u64) { last[((wn & 255u64) -% 1u64) & 63u64] = 64u64 }
+      if (((wn >> 8u64) & 255u64) != 0u64) { last[(((wn >> 8u64) & 255u64) -% 1u64) & 63u64] = 64u64 }
+    }
+  }
+  for (o in 0u64 until 8u64) {
+    if (o < nOuts) {
+      val ow = irArg(w, p +% IRV_OUT +% o *% 3u64)
+      if ((ow & 255u64) == IRV_O_RED) { last[(ow >> 16u64) & 63u64] = 64u64 }
+    }
+  }
+  // Streams load at the top of each iteration. A stream frees its registers after the last
+  // use of both components.
+  var sLast = [0u64; 8]
+  for (s in 0u64 until 8u64) {
+    if (s < nStreams) {
+      val sw = irArg(w, p +% IRV_STREAM +% s *% IRV_SW)
+      val kind = sw & 15u64
+      if (((sw >> 4u64) & 3u64) != 0u64 && kind != IRV_FIXED) {
+        val r = irVTake(fFree, kind != IRV_CONTIG)
+        if (r >= 31u64 || (kind == IRV_CONTIG && r >= 32u64)) { ok = false }
+        loadReg[s] = r
+        fFree = fFree & ~((if (kind == IRV_CONTIG) { 1u64 } else { 3u64 }) << (r & 31u64)); fUsed = fUsed | ((if (kind == IRV_CONTIG) { 1u64 } else { 3u64 }) << (r & 31u64))
+      }
+    }
+  }
+  for (n in 0u64 until 64u64) {
+    if (n < nNodes) {
+      val nw = irArg(w, p +% IRV_NODE +% n *% 2u64)
+      if ((nw & 255u64) == IRV_K_LOAD && ((nw >> 24u64) & 3u64) == IRV_DOM_V) {
+        val aux = irArg(w, p +% IRV_NODE +% n *% 2u64 +% 1u64)
+        val s = aux & 7u64
+        nodeReg[n] = loadReg[s] +% ((aux >> 8u64) & 1u64)
+        if (last[n] > sLast[s]) { sLast[s] = last[n] }
+      }
+    }
+  }
+  for (n in 0u64 until 64u64) {
+    if (n < nNodes) {
+      val nw = irArg(w, p +% IRV_NODE +% n *% 2u64)
+      val kd = nw & 255u64
+      if (((nw >> 24u64) & 3u64) == IRV_DOM_V && kd != IRV_K_LOAD) {
+        val a = (nw >> 8u64) & 63u64
+        val b = if (kd == IRV_K_BIN) { (nw >> 16u64) & 63u64 } else { 64u64 }
+        for (q in 0u64 until 2u64) {
+          val o = if (q == 0u64) { a } else { b }
+          if (o < 64u64 && (q == 0u64 || b != a) && last[o] == n) {
+            val ow = irArg(w, p +% IRV_NODE +% o *% 2u64)
+            val od = (ow >> 24u64) & 3u64
+            if ((ow & 255u64) == IRV_K_LOAD && od == IRV_DOM_V) {
+              val s = irArg(w, p +% IRV_NODE +% o *% 2u64 +% 1u64) & 7u64
+              val sw = irArg(w, p +% IRV_STREAM +% s *% IRV_SW)
+              if (sLast[s] == n && loadReg[s] < 32u64) {
+                fFree = fFree | ((if ((sw & 15u64) == IRV_CONTIG) { 1u64 } else { 3u64 }) << (loadReg[s] & 31u64))
+              }
+            } else if (od == IRV_DOM_V && nodeReg[o] < 32u64) { fFree = fFree | (1u64 << (nodeReg[o] & 63u64)) }
+            else if (od == IRV_DOM_S && colReg[o] < 32u64) { fFree = fFree | (1u64 << (colReg[o] & 63u64)) }
+          }
+        }
+        val r = irVTake(fFree, false)
+        if (r >= 32u64) { ok = false }
+        nodeReg[n] = r
+        fFree = fFree & ~(1u64 << (r & 63u64)); fUsed = fUsed | (1u64 << (r & 63u64))
+      }
+    }
+  }
+  irVLabel(st)
+  if (!ok) {
+    // Pass-through: the scalar loop runs every iteration.
+    var nc = 0u64
+    for (o in 0u64 until 8u64) {
+      if (o < nOuts && (irAFlags(w, i +% o) & IRA_DEAD) == 0u64) {
+        val ow = irArg(w, p +% IRV_OUT +% o *% 3u64)
+        if ((ow & 255u64) != IRV_O_REM) {
+          nc = irCopy(w, nc, irHome(w, i +% o), irVArgHome(w, i, (ow >> 8u64) & 31u64), irWide(w, i +% o))
+        }
+      }
+    }
+    irEmitCopyList(code, w, st, nc)
+    for (o in 0u64 until 8u64) {
+      if (o < nOuts && (irAFlags(w, i +% o) & IRA_DEAD) == 0u64 &&
+          (irArg(w, p +% IRV_OUT +% o *% 3u64) & 255u64) == IRV_O_REM) {
+        jMovImm(code, st, JR_S0, 1u64)
+        irMove(code, w, st, irHome(w, i +% o), JR_S0, false)
+      }
+    }
+    return
+  }
+  // Callers keep values in caller-saved registers this function does not clobber.
+  ir.usedCallerGpr = ir.usedCallerGpr | (gUsed & IR_GCALLER)
+  ir.usedCallerFpr = ir.usedCallerFpr | (fUsed & IR_FCALLER)
+  var fails = [0u64; 64]
+  var nf = 0u64
+  // Recurrence and reduction state start from the entry values.
+  for (n in 0u64 until 64u64) {
+    if (n < nNodes) {
+      val nw = irArg(w, p +% IRV_NODE +% n *% 2u64)
+      if ((nw & 255u64) == IRV_K_SER) {
+        val aux = irArg(w, p +% IRV_NODE +% n *% 2u64 +% 1u64)
+        irMove(code, w, st, 32u64 +% nodeReg[n], irVArgHome(w, i, aux & 31u64), ((nw >> 27u64) & 7u64) == IR_TY_F64)
+      }
+    }
+  }
+  for (o in 0u64 until 8u64) {
+    if (o < nOuts) {
+      val ow = irArg(w, p +% IRV_OUT +% o *% 3u64)
+      if ((ow & 255u64) == IRV_O_RED) {
+        val intAcc = irArg(w, p +% IRV_OUT +% o *% 3u64 +% 1u64) == 0x6Au64
+        irMove(code, w, st, (if (intAcc) { 0u64 } else { 32u64 }) +% accReg[o], irVArgHome(w, i, (ow >> 8u64) & 31u64),
+               ((ow >> 24u64) & 7u64) == IR_TY_F64)
+      }
+    }
+  }
+  // Trip count N of the scalar loop from its entry state, then whole vector iterations.
+  val ctrArg = (irArg(w, p +% IRV_OUT) >> 8u64) & 31u64
+  val cstep = irArg(w, p +% 2u64) & 0xFFFF_FFFFu64
+  val neg = cstep >= 0x8000_0000u64
+  val mag = if (neg) { 0x1_0000_0000u64 -% cstep } else { cstep }
+  var lg = 0u64
+  for (k in 0u64 until 13u64) {
+    if ((1u64 << k) == mag) { lg = k }
+  }
+  irMove(code, w, st, JR_S0, irVArgHome(w, i, ctrArg), false)
+  if (((h1 >> 4u64) & 1u64) != 0u64) { irMove(code, w, st, JR_S1, irVArgHome(w, i, (h1 >> 8u64) & 31u64), false) }
+  else { jMovImm(code, st, JR_S1, irArg(w, p +% 3u64) & 0xFFFF_FFFFu64) }
+  if ((h1 & 15u64) == 0u64) {
+    if (neg) { jEmit(code, st, jitEncRRR(JO_SUB_R, false, JR_S0, JR_S0, JR_S1, 0u64, 0u64)) }
+    else { jEmit(code, st, jitEncRRR(JO_SUB_R, false, JR_S0, JR_S1, JR_S0, 0u64, 0u64)) }
+    if (lg != 0u64) {
+      jEmit(code, st, jitEncBitfield(JO_UBFM, false, JR_S1, JR_S0, 0u64, lg -% 1u64))
+      fails[nf & 63u64] = st.pos
+      nf = nf +% 1u64
+      jEmit(code, st, jitEncCbz(true, false, JR_S1))
+      jEmit(code, st, jitEncBitfield(JO_UBFM, false, JR_S0, JR_S0, lg, 31u64))
+    }
+  } else {
+    // The counter must not wrap before it reaches the bound: bound + step <= 2^32.
+    jAddImm(code, st, false, true, JR_S2, JR_S1, mag)
+    jEmit(code, st, jitEncBitfield(JO_UBFM, true, JR_S2, JR_S2, 32u64, 63u64))
+    fails[nf & 63u64] = st.pos
+    nf = nf +% 1u64
+    jEmit(code, st, jitEncCbz(true, true, JR_S2))
+    jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, JR_S0, JR_S1, 0u64, 0u64))
+    fails[nf & 63u64] = st.pos
+    nf = nf +% 1u64
+    jEmit(code, st, jitEncBcond(JC_HS))
+    jEmit(code, st, jitEncRRR(JO_SUB_R, false, JR_S0, JR_S1, JR_S0, 0u64, 0u64))
+    jAddImm(code, st, true, false, JR_S0, JR_S0, 1u64)
+    if (lg != 0u64) { jEmit(code, st, jitEncBitfield(JO_UBFM, false, JR_S0, JR_S0, lg, 31u64)) }
+    jAddImm(code, st, false, false, JR_S0, JR_S0, 1u64)
+  }
+  // x16 = N (zero means 2^32 iterations: leave those to the scalar loop).
+  fails[nf & 63u64] = st.pos
+  nf = nf +% 1u64
+  jEmit(code, st, jitEncCbz(false, false, JR_S0))
+  if (full) { jEmit(code, st, jitEncBitfield(JO_UBFM, false, JR_S2, JR_S0, laneLog, 31u64)) }
+  else {
+    jAddImm(code, st, true, false, JR_S1, JR_S0, 1u64)
+    jEmit(code, st, jitEncBitfield(JO_UBFM, false, JR_S2, JR_S1, laneLog, 31u64))
+  }
+  fails[nf & 63u64] = st.pos
+  nf = nf +% 1u64
+  jEmit(code, st, jitEncCbz(false, false, JR_S2))
+  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_S2, 1024u64, true))
+  fails[nf & 63u64] = st.pos
+  nf = nf +% 1u64
+  jEmit(code, st, jitEncBcond(JC_HS))
+  jEmit(code, st, jitEncBitfield(JO_UBFM, false, gm, JR_S2, jitLslImmr(laneLog, 32u64), jitLslImms(laneLog, 32u64)))
+  if (full) { jEmit(code, st, jitEncRRR(JO_SUB_R, false, gRem, JR_S0, gm, 0u64, 0u64)) }
+  // Stream addresses: wrapping i32 expression, then the 64-bit memarg offset. Each span
+  // must end within the current memory; spans with a store must not overlap.
+  for (s in 0u64 until 8u64) {
+    if (s < nStreams) {
+      val at = p +% IRV_STREAM +% s *% IRV_SW
+      val sw = irArg(w, at)
+      val terms = irArg(w, at +% 1u64)
+      val r = ptr[s]
+      val nt = (sw >> 8u64) & 3u64
+      if (nt == 0u64) { jMovImm(code, st, r, 0u64) }
+      for (t in 0u64 until 3u64) {
+        if (t < nt) {
+          val tw = (terms >> ((t *% 10u64) & 63u64)) & 1023u64
+          val sh = (tw >> 8u64) & 3u64
+          if (t == 0u64) {
+            irMove(code, w, st, r, irVArgHome(w, i, tw & 31u64), false)
+            if (sh != 0u64) { jEmit(code, st, jitEncBitfield(JO_UBFM, false, r, r, jitLslImmr(sh, 32u64), jitLslImms(sh, 32u64))) }
+          } else {
+            irMove(code, w, st, JR_S1, irVArgHome(w, i, tw & 31u64), false)
+            jEmit(code, st, jitEncRRR(JO_ADD_R, false, r, r, JR_S1, 0u64, sh))
+          }
+        }
+      }
+      val disp = irArg(w, at +% 2u64) & 0xFFFF_FFFFu64
+      if (disp != 0u64) {
+        jMovImm(code, st, JR_S1, disp)
+        jEmit(code, st, jitEncRRR(JO_ADD_R, false, r, r, JR_S1, 0u64, 0u64))
+      }
+      if (nt != 0u64 && disp == 0u64) { jEmit(code, st, jitEncRRR(JO_ORR_R, false, r, JR_ZR, r, 0u64, 0u64)) }
+      val off = irArg(w, at +% 3u64) & 0xFFFF_FFFFu64
+      if (off != 0u64) {
+        jMovImm(code, st, JR_S1, off)
+        jEmit(code, st, jitEncRRR(JO_ADD_R, true, r, r, JR_S1, 0u64, 0u64))
+      }
+      irVEnd(code, w, st, i, p, s, r, gm, width)
+      jLdrCtx(code, st, JR_S1, JCTX_MEMLIM)
+      jAddImm(code, st, false, true, JR_S1, JR_S1, 8u64)
+      jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, JR_S0, JR_S1, 0u64, 0u64))
+      fails[nf & 63u64] = st.pos
+      nf = nf +% 1u64
+      jEmit(code, st, jitEncBcond(JC_HI))
+    }
+  }
+  for (a in 0u64 until 8u64) {
+    for (b in 0u64 until 8u64) {
+      if (a < b && b < nStreams && nf < 60u64) {
+        val wa = (irArg(w, p +% IRV_STREAM +% a *% IRV_SW) >> 6u64) & 3u64
+        val wb = (irArg(w, p +% IRV_STREAM +% b *% IRV_SW) >> 6u64) & 3u64
+        if ((wa | wb) != 0u64) {
+          irVEnd(code, w, st, i, p, a, ptr[a], gm, width)
+          jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, JR_S0, ptr[b], 0u64, 0u64))
+          val disjoint = st.pos
+          jEmit(code, st, jitEncBcond(JC_LS))
+          irVEnd(code, w, st, i, p, b, ptr[b], gm, width)
+          jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, JR_S0, ptr[a], 0u64, 0u64))
+          fails[nf & 63u64] = st.pos
+          nf = nf +% 1u64
+          jEmit(code, st, jitEncBcond(JC_HI))
+          jPatchAt(code, st, disjoint, st.pos)
+        }
+      }
+    }
+  }
+  if (nf >= 60u64) { st.fnFailed = 1u64 }
+  for (s in 0u64 until 8u64) {
+    if (s < nStreams) { jEmit(code, st, jitEncRRR(JO_ADD_R, true, ptr[s], JR_MEMBASE, ptr[s], 0u64, 0u64)) }
+  }
+  val fpLoop = ((h1 >> 16u64) & 1u64) != 0u64
+  if (fpLoop) { jSimdEnterDN(code, st) }
+  // Uniform values.
+  for (n in 0u64 until 64u64) {
+    if (n < nNodes) {
+      val nw = irArg(w, p +% IRV_NODE +% n *% 2u64)
+      val aux = irArg(w, p +% IRV_NODE +% n *% 2u64 +% 1u64)
+      val kd = nw & 255u64
+      val ty = (nw >> 27u64) & 7u64
+      val d = nodeReg[n]
+      val wty = ty == IR_TY_F64
+      if (((nw >> 24u64) & 3u64) == IRV_DOM_U) {
+        if (kd == IRV_K_INV) {
+          irMove(code, w, st, 32u64 +% d, irVArgHome(w, i, aux & 31u64), wty)
+          jEmit(code, st, jitBroadcast(wty, d, d))
+        } else if (kd == IRV_K_CONST) {
+          val c = aux & 7u64
+          jMovImm(code, st, JR_S0, irArg(w, p +% IRV_CONST +% c *% 2u64) | (irArg(w, p +% IRV_CONST +% c *% 2u64 +% 1u64) << 32u64))
+          jEmit(code, st, jitEncVec2(if (wty) { 0x4E08_0C00u64 } else { 0x4E04_0C00u64 }, d, JR_S0))
+        } else if (kd == IRV_K_LOAD) {
+          jEmit(code, st, jitEncLdStImm(if (wty) { 0xFD40_0000u64 } else { 0xBD40_0000u64 }, d, ptr[aux & 7u64], 0u64))
+          jEmit(code, st, jitBroadcast(wty, d, d))
+        } else if (kd == IRV_K_SHIFT) {
+          jEmit(code, st, jitEncVec2(jitVecShift(aux & 255u64, (aux >> 8u64) & 31u64), d, nodeReg[(nw >> 8u64) & 63u64]))
+        } else {
+          jEmit(code, st, irVOp(aux & 255u64, ty, false, d, nodeReg[(nw >> 8u64) & 63u64], nodeReg[(nw >> 16u64) & 63u64]))
+        }
+      }
+    }
+  }
+  val top = st.pos
+  irVLabel(st)
+  // Per-lane recurrences in Wasm order. Each lane reads the state of its iteration.
+  var hasS = false
+  for (n in 0u64 until 64u64) {
+    if (n < nNodes && ((irArg(w, p +% IRV_NODE +% n *% 2u64) >> 24u64) & 3u64) == IRV_DOM_S) { hasS = true }
+  }
+  for (lane in 0u64 until 4u64) {
+    if (hasS && lane < lanes) {
+      for (n in 0u64 until 64u64) {
+        if (n < nNodes) {
+          val nw = irArg(w, p +% IRV_NODE +% n *% 2u64)
+          val kd = nw & 255u64
+          if (((nw >> 24u64) & 3u64) == IRV_DOM_S && kd != IRV_K_SER) {
+            jEmit(code, st, irVOp(irArg(w, p +% IRV_NODE +% n *% 2u64 +% 1u64) & 255u64, (nw >> 27u64) & 7u64, true,
+                                  nodeReg[n], nodeReg[(nw >> 8u64) & 63u64], nodeReg[(nw >> 16u64) & 63u64]))
+          }
+        }
+      }
+      for (n in 0u64 until 64u64) {
+        if (n < nNodes && colReg[n] < 32u64) { jEmit(code, st, jitInsertScalar(wide, colReg[n], nodeReg[n], lane)) }
+      }
+      for (n in 0u64 until 64u64) {
+        if (n < nNodes) {
+          val nw = irArg(w, p +% IRV_NODE +% n *% 2u64)
+          if ((nw & 255u64) == IRV_K_SER) {
+            val o = (nw >> 16u64) & 7u64
+            val u = (irArg(w, p +% IRV_OUT +% o *% 3u64) >> 16u64) & 63u64
+            if (nodeReg[u] != nodeReg[n]) { jEmit(code, st, jitEncFpUn(0x1E20_4000u64, wide, nodeReg[n], nodeReg[u])) }
+          }
+        }
+      }
+    }
+  }
+  // Loads advance their pointers unless the same stream also stores.
+  for (s in 0u64 until 8u64) {
+    if (s < nStreams) {
+      val at = p +% IRV_STREAM +% s *% IRV_SW
+      val sw = irArg(w, at)
+      val kind = sw & 15u64
+      val r = loadReg[s]
+      val writes = ((sw >> 6u64) & 3u64) != 0u64
+      if (((sw >> 4u64) & 3u64) != 0u64 && kind != IRV_FIXED) {
+        if (kind == IRV_CONTIG) {
+          if (writes) { jEmit(code, st, jitEncLdStImm(JO_LDR_Q, r, ptr[s], 0u64)) }
+          else { jEmit(code, st, jitQPost(true, r, ptr[s])) }
+        } else if (kind == IRV_PAIR) {
+          if (writes) { jEmit(code, st, jitEncVec2(0x4C40_8800u64 | (if (wide) { 1024u64 } else { 0u64 }), r, ptr[s])) }
+          else { jEmit(code, st, jitStruct2(true, wide, r, ptr[s])) }
+        } else {
+          val m = JR_S0
+          val ra = (sw >> 16u64) & 255u64
+          if (ra < 32u64) {
+            irMove(code, w, st, JR_S0, irVArgHome(w, i, ra), false)
+            jEmit(code, st, jitEncRRR(JO_ORR_R, false, JR_S0, JR_ZR, JR_S0, 0u64, 0u64))
+            val sh = (sw >> 24u64) & 3u64
+            if (sh != 0u64) { jEmit(code, st, jitEncBitfield(JO_UBFM, true, JR_S0, JR_S0, jitLslImmr(sh, 64u64), jitLslImms(sh, 64u64))) }
+          } else { jMovImm(code, st, JR_S0, irArg(w, at +% 4u64)) }
+          for (lane in 0u64 until 4u64) {
+            if (lane < lanes) { jEmit(code, st, irVLd2Lane(wide, r, ptr[s], lane, m)) }
+          }
+        }
+      }
+    }
+  }
+  for (n in 0u64 until 64u64) {
+    if (n < nNodes) {
+      val nw = irArg(w, p +% IRV_NODE +% n *% 2u64)
+      val aux = irArg(w, p +% IRV_NODE +% n *% 2u64 +% 1u64)
+      val kd = nw & 255u64
+      if (((nw >> 24u64) & 3u64) == IRV_DOM_V && kd != IRV_K_LOAD) {
+        val a = (nw >> 8u64) & 63u64
+        val b = (nw >> 16u64) & 63u64
+        val ra = if (colReg[a] < 32u64) { colReg[a] } else { nodeReg[a] }
+        val rb = if (colReg[b] < 32u64) { colReg[b] } else { nodeReg[b] }
+        if (kd == IRV_K_SHIFT) {
+          jEmit(code, st, jitEncVec2(jitVecShift(aux & 255u64, (aux >> 8u64) & 31u64), nodeReg[n], ra))
+        } else { jEmit(code, st, irVOp(aux & 255u64, (nw >> 27u64) & 7u64, false, nodeReg[n], ra, rb)) }
+      }
+    }
+  }
+  // Reductions add the lanes in iteration order.
+  for (o in 0u64 until 8u64) {
+    if (o < nOuts) {
+      val ow = irArg(w, p +% IRV_OUT +% o *% 3u64)
+      if ((ow & 255u64) == IRV_O_RED) {
+        val t = (ow >> 16u64) & 63u64
+        val tr = if (colReg[t] < 32u64) { colReg[t] } else { nodeReg[t] }
+        val intAcc = irArg(w, p +% IRV_OUT +% o *% 3u64 +% 1u64) == 0x6Au64
+        for (lane in 0u64 until 4u64) {
+          if (lane < lanes) {
+            if (intAcc) {
+              jEmit(code, st, jitEncVecLane(JO_UMOV_S, JR_S0, tr, lane))
+              jEmit(code, st, jitEncRRR(JO_ADD_R, false, accReg[o], accReg[o], JR_S0, 0u64, 0u64))
+            } else {
+              if (lane != 0u64) { jEmit(code, st, jitScalarLane(wide, 7u64, tr, lane)) }
+              jEmit(code, st, jitEncFpBin(0x1E20_2800u64, wide, accReg[o], accReg[o], if (lane == 0u64) { tr } else { 7u64 }))
+            }
+          }
+        }
+      }
+    }
+  }
+  for (s in 0u64 until 8u64) {
+    if (s < nStreams) {
+      val at = p +% IRV_STREAM +% s *% IRV_SW
+      val sw = irArg(w, at)
+      val wn = irArg(w, at +% 5u64)
+      if (((sw >> 6u64) & 3u64) != 0u64) {
+        val n0 = ((wn & 255u64) -% 1u64) & 63u64
+        val r0 = if (colReg[n0] < 32u64) { colReg[n0] } else { nodeReg[n0] }
+        if ((sw & 15u64) == IRV_CONTIG) { jEmit(code, st, jitQPost(false, r0, ptr[s])) }
+        else {
+          val n1 = (((wn >> 8u64) & 255u64) -% 1u64) & 63u64
+          val r1 = if (colReg[n1] < 32u64) { colReg[n1] } else { nodeReg[n1] }
+          if (r1 == r0 +% 1u64) { jEmit(code, st, jitStruct2(false, wide, r0, ptr[s])) }
+          else {
+            jEmit(code, st, jitEncVec3(JO_VORR_16B, pairScratch, r0, r0))
+            jEmit(code, st, jitEncVec3(JO_VORR_16B, pairScratch +% 1u64, r1, r1))
+            jEmit(code, st, jitStruct2(false, wide, pairScratch, ptr[s]))
+          }
+        }
+      }
+    }
+  }
+  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_S2, JR_S2, 1u64, false))
+  jEmit(code, st, jitPatchField(jitEncBcond(JC_NE), top -% st.pos))
+  if (fpLoop) { jSimdLeaveDN(code, st) }
+  val skip = st.pos
+  jEmit(code, st, JO_B)
+  for (k in 0u64 until 64u64) {
+    if (k < nf) { jPatchAt(code, st, fails[k], st.pos) }
+  }
+  irVLabel(st)
+  jMovImm(code, st, gm, 0u64)
+  if (full) { jMovImm(code, st, gRem, 1u64) }
+  jPatchAt(code, st, skip, st.pos)
+  irVLabel(st)
+  // Results: inductions advance by M steps; recurrences and reductions are in registers.
+  var nc = 0u64
+  var t = 0u64
+  for (o in 0u64 until 8u64) {
+    if (o < nOuts) {
+      val ow = irArg(w, p +% IRV_OUT +% o *% 3u64)
+      val c = ow & 255u64
+      val live = (irAFlags(w, i +% o) & IRA_DEAD) == 0u64
+      val wty = irWide(w, i +% o)
+      if (c == IRV_O_IV) {
+        val r = gWork[t & 7u64]
+        t = t +% 1u64
+        if (live) {
+          irMove(code, w, st, r, irVArgHome(w, i, (ow >> 8u64) & 31u64), false)
+          val da = irArg(w, p +% IRV_OUT +% o *% 3u64 +% 2u64)
+          if ((da & 1u64) != 0u64) { irMove(code, w, st, JR_S0, irVArgHome(w, i, (da >> 8u64) & 31u64), false) }
+          else { jMovImm(code, st, JR_S0, irArg(w, p +% IRV_OUT +% o *% 3u64 +% 1u64) & 0xFFFF_FFFFu64) }
+          jEmit(code, st, jitEncDp3(JO_MADD, false, r, gm, JR_S0, r))
+          nc = irCopy(w, nc, irHome(w, i +% o), r, false)
+        }
+      } else if (live && c == IRV_O_SER) {
+        var sr = 32u64
+        for (n in 0u64 until 64u64) {
+          if (n < nNodes) {
+            val nw = irArg(w, p +% IRV_NODE +% n *% 2u64)
+            if ((nw & 255u64) == IRV_K_SER && ((nw >> 16u64) & 7u64) == o) { sr = nodeReg[n] }
+          }
+        }
+        if (sr < 32u64) { nc = irCopy(w, nc, irHome(w, i +% o), 32u64 +% sr, wty) } else { st.fnFailed = 1u64 }
+      } else if (live && c == IRV_O_RED) {
+        val intAcc = irArg(w, p +% IRV_OUT +% o *% 3u64 +% 1u64) == 0x6Au64
+        nc = irCopy(w, nc, irHome(w, i +% o), (if (intAcc) { 0u64 } else { 32u64 }) +% accReg[o], wty)
+      } else if (live && c == IRV_O_REM) {
+        nc = irCopy(w, nc, irHome(w, i +% o), gRem, false)
+      }
+    }
+  }
+  irEmitCopyList(code, w, st, nc)
+  irVLabel(st)
+}
+
 private fun irEmitInst(code: &mut Slice<U32>, w: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState, ir: &mut IrState, i: U64) {
   val op = irOp(w, i)
   if (op == IR_PHI || op == IR_PARAM || op == IR_CALL_RES || irFused(w, i)) { return }
@@ -1106,6 +1770,7 @@ private fun irEmitInst(code: &mut Slice<U32>, w: &mut Slice<U32>, vm: &Slice<U64
     if (save) { irSaveRestoreCallerRegs(code, w, st, irOrd(w, i), mask, true) }
     return
   }
+  if (op == IR_VLOOP) { irVLoop(code, w, st, ir, i); return }
   val r = irReg(w, i)
   val fp = irFp(w, i)
   val d = if (r < 32u64) { r } else if (fp) { 7u64 } else { JR_S2 }

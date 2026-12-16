@@ -511,7 +511,7 @@ private fun irLoopSize(w: &Slice<U32>, b: U64, guard: Bool): (U64, U64) {
   for (j in 0u64 until IR_MAX_INSTS) {
     if (i == IR_NONE) { break }
     val op = irOp(w, i)
-    if (irIsCall(op) || op == IR_MAP || op == IR_PARAM ||
+    if (irIsCall(op) || op == IR_MAP || op == IR_VLOOP || op == IR_PARAM ||
         (guard && (irFlags(w, i) & (IR_MEM_WRITE | IR_CALL_FLAG | IR_TRAP)) != 0u64)) {
       return (IR_NONE, IR_NONE)
     }
@@ -897,15 +897,19 @@ private fun irWholeGroups(w: &Slice<U32>, h: U64, copies: U64): Bool {
   false
 }
 
-private fun irUnrollLoops(w: &mut Slice<U32>, ir: &mut IrState): Bool {
+private fun irUnrollLoops(w: &mut Slice<U32>, ir: &mut IrState, arm: Bool): Bool {
   val original = ir.nBlocks
   var changed = false
   var edges = ir.nEdges
   for (h in 0u64 until IR_MAX_BLOCKS) {
     if (h >= original) { break }
     val zero = irSucc0(w, h) == h
-    if (irTermKind(w, h) == TERM_BR_IF && zero != (irSucc1(w, h) == h)) {
-      irVectorPrefix(w, ir, h)
+    // A vectorized loop keeps its scalar body for the remainder.
+    val vec = if (irTermKind(w, h) == TERM_BR_IF && zero != (irSucc1(w, h) == h) &&
+                  !irVectorPrefix(w, ir, h) && arm) { irVecLoop(w, ir, h) } else { 0u64 }
+    if (vec == 2u64) { changed = true; edges = edges +% 2u64 }
+    if (vec != 0u64) {
+    } else if (irTermKind(w, h) == TERM_BR_IF && zero != (irSucc1(w, h) == h)) {
       val (cost, total) = irLoopSize(w, h, false)
       val extra = if (cost <= 28u64 && irUnrollFits(ir, edges, total, 3u64)) { 3u64 } else { 1u64 }
       if (cost <= 88u64 && irUnrollFits(ir, edges, total, extra)) {
@@ -973,13 +977,13 @@ private fun irDuplicateLatches(w: &mut Slice<U32>, ir: &mut IrState): Bool {
   changed
 }
 
-fun irExpandLoops(w: &mut Slice<U32>, ir: &mut IrState): Bool {
+fun irExpandLoops(w: &mut Slice<U32>, ir: &mut IrState, arm: Bool): Bool {
   val rotated = irRotateLoops(w, ir)
   if (rotated) { irRepairCFG(w, ir) }
   if (ir.failed != 0u64) { return false }
   if (irDuplicateLatches(w, ir)) { irRepairCFG(w, ir) }
   if (ir.failed != 0u64) { return false }
-  if (irUnrollLoops(w, ir)) { irRepairCFG(w, ir) }
+  if (irUnrollLoops(w, ir, arm)) { irRepairCFG(w, ir) }
   ir.failed == 0u64
 }
 
@@ -2713,4 +2717,789 @@ fun irOptimizeFunc(work: &mut Slice<U32>, st: &JitState, ir: &mut IrState) {
   irDCE(work, ir)
   // Threading newly empty arms can remove the last use of a condition.
   if (irJumpThread(work, ir, true) && ir.failed == 0u64) { irDCE(work, ir) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Loop vectorizer. While local definitions are still explicit, a single-block counted loop is
+// effectively in SSA form: each VGET is the loop phi of its variable (or an invariant when the
+// block never assigns it), and the VSETs are the back-edge values. A recognised loop gets one
+// IR_VLOOP in its preheader that runs whole vector iterations and defines every loop-carried
+// variable for the scalar remainder. The remainder keeps the original exits, traps and live-out
+// temporaries: the prefix covers only iterations whose accesses are all in bounds and whose
+// stores cannot overlap another stream, so the scalar loop sees exactly the original state.
+// ---------------------------------------------------------------------------------------------
+
+data IrVec(
+  val nArgs: U64, val argVar: Array<U64, 32>, val argTy: Array<U64, 32>,
+  val nNodes: U64, val kind: Array<U64, 64>, val na: Array<U64, 64>, val nb: Array<U64, 64>,
+  val aux: Array<U64, 64>, val dom: Array<U64, 64>, val ty: Array<U64, 64>,
+  val nStreams: U64, val sKind: Array<U64, 8>, val sNt: Array<U64, 8>, val sVar: Array<U64, 32>,
+  val sSh: Array<U64, 32>, val sDisp: Array<U64, 8>, val sOff: Array<U64, 8>, val sStride: Array<U64, 8>,
+  val sReg: Array<U64, 8>, val sRegSh: Array<U64, 8>, val sReads: Array<U64, 8>, val sWrites: Array<U64, 8>,
+  val sW: Array<U64, 16>, val sCur: Array<U64, 16>,
+  val nConsts: U64, val cBits: Array<U64, 8>
+)
+
+private fun irVecInit(): IrVec = IrVec(
+  0u64, [0u64; 32], [0u64; 32],
+  0u64, [0u64; 64], [0u64; 64], [0u64; 64], [0u64; 64], [0u64; 64], [0u64; 64],
+  0u64, [0u64; 8], [0u64; 8], [0u64; 32], [0u64; 32], [0u64; 8], [0u64; 8], [0u64; 8],
+  [0u64; 8], [0u64; 8], [0u64; 8], [0u64; 8], [0u64; 16], [0u64; 16],
+  0u64, [0u64; 8]
+)
+
+private fun irVArg(v: &mut IrVec, x: U64, ty: U64): U64 {
+  for (k in 0u64 until 32u64) {
+    if (k >= v.nArgs) { break }
+    if (v.argVar[k] == x) { return k }
+  }
+  val k = v.nArgs
+  if (k >= 32u64) { return 255u64 }
+  v.argVar[k & 31u64] = x
+  v.argTy[k & 31u64] = ty
+  v.nArgs = k +% 1u64
+  k
+}
+
+private fun irVNew(v: &mut IrVec, kind: U64, a: U64, b: U64, aux: U64, dom: U64, ty: U64): U64 {
+  val k = v.nNodes
+  if (k >= 64u64) { return 255u64 }
+  v.kind[k & 63u64] = kind
+  v.na[k & 63u64] = a
+  v.nb[k & 63u64] = b
+  v.aux[k & 63u64] = aux
+  v.dom[k & 63u64] = dom
+  v.ty[k & 63u64] = ty
+  v.nNodes = k +% 1u64
+  k
+}
+
+private fun irVPos(w: &Slice<U32>, ids: &Array<U64, 256>, n: U64, v: U64): U64 {
+  if (v >= IR_MAX_INSTS) { return 256u64 }
+  val p = irScratch(w, v) -% 1u64
+  if (p < n && ids[p & 255u64] == v) { p } else { 256u64 }
+}
+
+// i32 address as sum(coef * variable) + constant, modulo 2^32. Only add, sub and shifts or
+// multiplications by constants. Terms are block-entry variables.
+private fun irVAffine(w: &Slice<U32>, root: U64, vars: &mut Array<U64, 4>, coefs: &mut Array<U64, 4>): (Bool, U64, U64) {
+  var sv = [0u64; 16]
+  var sc = [0u64; 16]
+  sv[0u64] = root
+  sc[0u64] = 1u64
+  var sp = 1u64
+  var nt = 0u64
+  var k = 0u64
+  for (step in 0u64 until 48u64) {
+    if (sp == 0u64) { break }
+    sp = sp -% 1u64
+    val v = sv[sp & 15u64]
+    val c = sc[sp & 15u64]
+    val op = irOp(w, v)
+    if (op == IR_CONST && irTy(w, v) == IR_TY_I32) {
+      k = (k +% c *% irImmLo(w, v)) & 0xFFFF_FFFFu64
+    } else if (op == IR_VGET && irTy(w, v) == IR_TY_I32) {
+      val x = irC(w, v)
+      var found = false
+      for (t in 0u64 until 4u64) {
+        if (t >= nt) { break }
+        if (vars[t] == x) { coefs[t] = (coefs[t] +% c) & 0xFFFF_FFFFu64; found = true }
+      }
+      if (!found) {
+        if (nt >= 4u64) { return (false, 0u64, 0u64) }
+        vars[nt & 3u64] = x
+        coefs[nt & 3u64] = c
+        nt = nt +% 1u64
+      }
+    } else if (op == IR_BINOP && irTy(w, v) == IR_TY_I32 && sp < 14u64) {
+      val o = irC(w, v)
+      val a = irA(w, v)
+      val b = irB(w, v)
+      val bc = irOp(w, b) == IR_CONST
+      if (o == 0x6Au64 || o == 0x6Bu64) {
+        sv[sp & 15u64] = a
+        sc[sp & 15u64] = c
+        sv[(sp +% 1u64) & 15u64] = b
+        sc[(sp +% 1u64) & 15u64] = if (o == 0x6Bu64) { (0u64 -% c) & 0xFFFF_FFFFu64 } else { c }
+        sp = sp +% 2u64
+      } else if (o == 0x74u64 && bc) {
+        sv[sp & 15u64] = a
+        sc[sp & 15u64] = (c << (irImmLo(w, b) & 31u64)) & 0xFFFF_FFFFu64
+        sp = sp +% 1u64
+      } else if (o == 0x6Cu64 && (bc || irOp(w, a) == IR_CONST)) {
+        sv[sp & 15u64] = if (bc) { a } else { b }
+        sc[sp & 15u64] = (c *% irImmLo(w, if (bc) { b } else { a })) & 0xFFFF_FFFFu64
+        sp = sp +% 1u64
+      } else { return (false, 0u64, 0u64) }
+    } else { return (false, 0u64, 0u64) }
+  }
+  (sp == 0u64, nt, k)
+}
+
+// Find or add the stream of one access. Returns stream | component << 8, or 0xFFFF.
+// Streams compare their full affine form. Two components of a stride-2w stream (or a
+// gather) are adjacent elements, either through the memarg offset or the displacement.
+private fun irVStream(w: &Slice<U32>, v: &mut IrVec, role: &Array<U8, 512>, step: &Array<U32, 512>,
+                      reg: &Array<U16, 512>, vgetTy: &Array<U8, 512>, addr: U64, off: U64,
+                      width: U64, store: Bool): U64 {
+  var vars = [0u64; 4]
+  var coefs = [0u64; 4]
+  val (ok, nt, k) = irVAffine(w, addr, vars, coefs)
+  if (!ok) { return 0xFFFFu64 }
+  var tv = [0u64; 4]
+  var ts = [0u64; 4]
+  var m = 0u64
+  var stride = 0u64
+  var rv = 0xFFFFu64
+  var rs = 0u64
+  for (t in 0u64 until 4u64) {
+    if (t >= nt) { break }
+    val x = vars[t] & 511u64
+    val c = coefs[t]
+    if (c != 0u64) {
+      val r = role[x]
+      if (r != 1u8 && r != 4u8) { return 0xFFFFu64 }
+      val sh = if (c == 1u64) { 0u64 } else if (c == 2u64) { 1u64 } else if (c == 4u64) { 2u64 }
+               else if (c == 8u64) { 3u64 } else { 9u64 }
+      if (sh == 9u64 || m >= 3u64) { return 0xFFFFu64 }
+      tv[m & 3u64] = x
+      ts[m & 3u64] = sh
+      m = m +% 1u64
+      if (r == 1u8) {
+        if (reg[x] != 0xFFFFu16) {
+          if (rv != 0xFFFFu64) { return 0xFFFFu64 }
+          rv = reg[x].toU64()
+          rs = sh
+        } else { stride = (stride +% (c *% step[x].toU64())) & 0xFFFF_FFFFu64 }
+      }
+    }
+  }
+  // Canonical term order.
+  for (pass in 0u64 until 3u64) {
+    for (t in 0u64 until 2u64) {
+      if (t +% 1u64 < m && tv[t] > tv[t +% 1u64]) {
+        val x = tv[t]
+        tv[t] = tv[t +% 1u64]
+        tv[t +% 1u64] = x
+        val y = ts[t]
+        ts[t] = ts[t +% 1u64]
+        ts[t +% 1u64] = y
+      }
+    }
+  }
+  val kind = if (rv != 0xFFFFu64) { if (stride == 0u64) { IRV_GATHER } else { 9u64 } }
+             else if (stride == 0u64) { IRV_FIXED } else if (stride == width) { IRV_CONTIG }
+             else if (stride == width *% 2u64) { IRV_PAIR }
+             else if (stride <= 4096u64) { IRV_GATHER } else { 9u64 }
+  if (kind == 9u64 || (store && (kind == IRV_GATHER || kind == IRV_FIXED))) { return 0xFFFFu64 }
+  val disp = k
+  for (s in 0u64 until 8u64) {
+    if (s >= v.nStreams) { break }
+    var same = v.sKind[s] == kind && v.sNt[s] == m && v.sStride[s] == stride && v.sReg[s] == rv && v.sRegSh[s] == rs
+    for (t in 0u64 until 3u64) {
+      if (t < m && (v.sVar[s *% 4u64 +% t] != tv[t] || v.sSh[s *% 4u64 +% t] != ts[t])) { same = false }
+    }
+    if (same) {
+      val d0 = v.sDisp[s]
+      val o0 = v.sOff[s]
+      if (disp == d0 && off == o0) { return s }
+      if (kind == IRV_PAIR || kind == IRV_GATHER) {
+        if ((disp == d0 && off == o0 +% width) || (off == o0 && disp == ((d0 +% width) & 0xFFFF_FFFFu64))) {
+          return s | 256u64
+        }
+        if ((disp == d0 && off +% width == o0) || (off == o0 && ((disp +% width) & 0xFFFF_FFFFu64) == d0)) {
+          // Rebase so the new access is component 0.
+          if (((v.sReads[s] | v.sWrites[s]) & 2u64) != 0u64) { return 0xFFFFu64 }
+          v.sDisp[s] = disp
+          v.sOff[s] = off
+          v.sReads[s] = v.sReads[s] << 1u64
+          v.sWrites[s] = v.sWrites[s] << 1u64
+          v.sW[s *% 2u64 +% 1u64] = v.sW[s *% 2u64]
+          v.sW[s *% 2u64] = 0u64
+          v.sCur[s *% 2u64 +% 1u64] = v.sCur[s *% 2u64]
+          v.sCur[s *% 2u64] = 0u64
+          for (q in 0u64 until 64u64) {
+            if (q >= v.nNodes) { break }
+            if (v.kind[q] == IRV_K_LOAD && (v.aux[q] & 255u64) == s) { v.aux[q] = s | 256u64 }
+          }
+          return s
+        }
+      }
+    }
+  }
+  val s = v.nStreams
+  if (s >= 8u64) { return 0xFFFFu64 }
+  v.sKind[s & 7u64] = kind
+  v.sNt[s & 7u64] = m
+  for (t in 0u64 until 4u64) {
+    v.sVar[(s *% 4u64 +% t) & 31u64] = tv[t]
+    v.sSh[(s *% 4u64 +% t) & 31u64] = ts[t]
+  }
+  v.sDisp[s & 7u64] = disp
+  v.sOff[s & 7u64] = off
+  v.sStride[s & 7u64] = stride
+  v.sReg[s & 7u64] = rv
+  v.sRegSh[s & 7u64] = rs
+  v.nStreams = s +% 1u64
+  s
+}
+
+// 1 binary, 2 unary, 3 shift by constant, 0 otherwise. Lanes match the access width.
+private fun irVOpKind(op: U64, ty: U64, width: U64): U64 {
+  if (width == 4u64 && ty == IR_TY_F32) {
+    if (op >= 0x92u64 && op <= 0x95u64) { return 1u64 }
+    if (op == 0x8Bu64 || op == 0x8Cu64 || op == 0x91u64) { return 2u64 }
+  }
+  if (width == 8u64 && ty == IR_TY_F64) {
+    if (op >= 0xA0u64 && op <= 0xA3u64) { return 1u64 }
+    if (op == 0x99u64 || op == 0x9Au64 || op == 0x9Fu64) { return 2u64 }
+  }
+  if (width == 4u64 && ty == IR_TY_I32) {
+    if (op == 0x6Au64 || op == 0x6Bu64 || op == 0x6Cu64 || (op >= 0x71u64 && op <= 0x73u64)) { return 1u64 }
+    if (op >= 0x74u64 && op <= 0x76u64) { return 3u64 }
+  }
+  0u64
+}
+
+// Leaf node for a constant or a block-entry variable, created on first use.
+private fun irVLeaf(w: &Slice<U32>, v: &mut IrVec, node: &mut Array<U8, 256>, ids: &Array<U64, 256>,
+                    p: U64, role: &Array<U8, 512>, width: U64): U64 {
+  if (p >= 256u64) { return 255u64 }
+  if (node[p & 255u64] != 0u8) { return node[p & 255u64].toU64() -% 1u64 }
+  val i = ids[p & 255u64]
+  val op = irOp(w, i)
+  val ty = irTy(w, i)
+  val lane = if (width == 8u64) { ty == IR_TY_F64 } else { ty == IR_TY_F32 || ty == IR_TY_I32 }
+  if (!lane) { return 255u64 }
+  var k = 255u64
+  if (op == IR_CONST) {
+    // One node per distinct constant.
+    for (q in 0u64 until 64u64) {
+      if (q >= v.nNodes) { break }
+      if (v.kind[q] == IRV_K_CONST && v.ty[q] == ty && v.cBits[v.aux[q] & 7u64] == irImm(w, i)) {
+        node[p & 255u64] = (q +% 1u64).truncU8()
+        return q
+      }
+    }
+    val c = v.nConsts
+    if (c >= 8u64) { return 255u64 }
+    v.cBits[c & 7u64] = irImm(w, i)
+    v.nConsts = c +% 1u64
+    k = irVNew(v, IRV_K_CONST, 0u64, 0u64, c, IRV_DOM_U, ty)
+  } else if (op == IR_UNOP && irVReinterpret(w, i, role)) {
+    // Same bits in another register class.
+    val a = irA(w, i)
+    val c = irVArg(v, irC(w, a) & 511u64, irTy(w, a))
+    if (c >= 32u64) { return 255u64 }
+    k = irVNew(v, IRV_K_INV, 0u64, 0u64, c, IRV_DOM_U, ty)
+  } else if (op == IR_VGET) {
+    val x = irC(w, i) & 511u64
+    if (role[x] == 4u8 || role[x] == 2u8) {
+      val a = irVArg(v, x, ty)
+      if (a >= 32u64) { return 255u64 }
+      k = irVNew(v, if (role[x] == 4u8) { IRV_K_INV } else { IRV_K_SER }, 0u64, 0u64, a,
+                 if (role[x] == 4u8) { IRV_DOM_U } else { IRV_DOM_S }, ty)
+    }
+  }
+  if (k < 64u64) { node[p & 255u64] = (k +% 1u64).truncU8() }
+  k
+}
+
+private fun irVReinterpret(w: &Slice<U32>, i: U64, role: &Array<U8, 512>): Bool {
+  val c = irC(w, i)
+  val a = irA(w, i)
+  irOp(w, i) == IR_UNOP && c >= 0xBCu64 && c <= 0xBFu64 && irOp(w, a) == IR_VGET && irC(w, a) < 512u64 &&
+    role[irC(w, a) & 511u64] == 4u8
+}
+
+private inline fun irVLeafOk(w: &Slice<U32>, node: &Array<U8, 256>, ids: &Array<U64, 256>, p: U64, role: &Array<U8, 512>): Bool =
+  p < 256u64 && (node[p & 255u64] != 0u8 || irOp(w, ids[p & 255u64]) == IR_CONST || irVReinterpret(w, ids[p & 255u64], role) ||
+    (irOp(w, ids[p & 255u64]) == IR_VGET && (role[irC(w, ids[p & 255u64]) & 511u64] == 4u8 ||
+                                             role[irC(w, ids[p & 255u64]) & 511u64] == 2u8)))
+
+// Is variable x dead on every path from block `start` until its next assignment? Follow at
+// most 48 blocks; a read, an unknown terminator or an exhausted budget means live.
+private fun irVDeadFrom(w: &Slice<U32>, ir: &IrState, start: U64, x: U64): Bool {
+  var stack = [0u64; 32]
+  var seen = [0u64; 64]
+  stack[0u64] = start
+  var sp = 1u64
+  for (step in 0u64 until 48u64) {
+    if (sp == 0u64) { return true }
+    sp = sp -% 1u64
+    val b = stack[sp & 31u64]
+    if (b >= ir.nBlocks || b >= 4096u64) { return false }
+    val bit = 1u64 << (b & 63u64)
+    if ((seen[(b >> 6u64) & 63u64] & bit) == 0u64) {
+      seen[(b >> 6u64) & 63u64] = seen[(b >> 6u64) & 63u64] | bit
+      var killed = false
+      var i = irFirst(w, b)
+      for (j in 0u64 until IR_MAX_INSTS) {
+        if (i == IR_NONE) { break }
+        val op = irOp(w, i)
+        if (op == IR_VGET && irC(w, i) == x) { return false }
+        if (op == IR_VSET && irC(w, i) == x) { killed = true; break }
+        i = irNext(w, i)
+      }
+      if (!killed) {
+        val t = irTermKind(w, b)
+        if (t == TERM_JMP || t == TERM_BR_IF) {
+          for (k in 0u64 until 2u64) {
+            if (k < irSuccCount(w, b)) {
+              if (sp >= 31u64) { return false }
+              stack[sp & 31u64] = irSucc(w, b, k)
+              sp = sp +% 1u64
+            }
+          }
+        } else if (t != TERM_RET && t != TERM_TRAP) { return false }
+      }
+    }
+  }
+  sp == 0u64
+}
+
+// Recognize the loop at self-looping block h. 0: unchanged, 1: vector prefix added,
+// 2: added together with a new preheader edge to the exit (the CFG must be repaired).
+private fun irVecLoop(w: &mut Slice<U32>, ir: &mut IrState, h: U64): U64 {
+  if (ir.failed != 0u64 || h == 0u64 || irTermKind(w, h) != TERM_BR_IF) { return 0u64 }
+  val onTrue = irSucc1(w, h) == h
+  if (onTrue == (irSucc0(w, h) == h)) { return 0u64 }
+  val exit = if (onTrue) { irSucc0(w, h) } else { irSucc1(w, h) }
+  val e = irPredHead(w, h)
+  if (e == IR_NONE) { return 0u64 }
+  val f = irNextEdge(w, e)
+  if (f == IR_NONE || irNextEdge(w, f) != IR_NONE) { return 0u64 }
+  val pre = if (irPredBlk(w, e) == h) { irPredBlk(w, f) } else { irPredBlk(w, e) }
+  if (pre == h || pre == exit || exit >= ir.nBlocks || irTermKind(w, pre) != TERM_JMP || irSucc0(w, pre) != h) { return 0u64 }
+  if (ir.nInsts +% 128u64 >= IR_MAX_INSTS || ir.nArgs +% IRV_WORDS +% 64u64 > IR_MAX_ARGS ||
+      ir.nBlocks +% 40u64 > IR_MAX_BLOCKS || ir.nEdges +% 40u64 > IR_MAX_EDGES) { return 0u64 }
+  var ids = [0u64; 256]
+  var n = 0u64
+  var i = irFirst(w, h)
+  for (j in 0u64 until 256u64) {
+    if (i == IR_NONE) { break }
+    ids[j] = i
+    irSetScratch(w, i, j +% 1u64)
+    n = j +% 1u64
+    i = irNext(w, i)
+  }
+  if (i != IR_NONE || n < 4u64) { return 0u64 }
+  var vget = [0xFFFFu16; 512]
+  var vset = [0xFFFFu16; 512]
+  var vgetTy = [0u8; 512]
+  var uses = [0u16; 256]
+  var width = 0u64
+  var stores = 0u64
+  for (j in 0u64 until 256u64) {
+    if (j >= n) { break }
+    val v = ids[j]
+    val op = irOp(w, v)
+    val mem = op == IR_LOAD || op == IR_STORE
+    if (op != IR_VGET && op != IR_VSET && op != IR_CONST && op != IR_BINOP && op != IR_UNOP &&
+        op != IR_CMP && !mem) { return 0u64 }
+    if (!mem && (irFlags(w, v) & (IR_TRAP | IR_CALL_FLAG | IR_MEM_READ | IR_MEM_WRITE)) != 0u64) { return 0u64 }
+    if (op == IR_VGET || op == IR_VSET) {
+      val x = irC(w, v)
+      if (x >= 512u64) { return 0u64 }
+      if (op == IR_VGET) {
+        if (vget[x & 511u64] != 0xFFFFu16) { return 0u64 }
+        vget[x & 511u64] = v.truncU16()
+        vgetTy[x & 511u64] = irTy(w, v).truncU8()
+      } else { vset[x & 511u64] = irA(w, v).truncU16() }
+    }
+    if (mem) {
+      val c = irC(w, v)
+      val wd = if (c == 0x28u64 || c == 0x2Au64 || c == 0x36u64 || c == 0x38u64) { 4u64 }
+               else if (c == 0x2Bu64 || c == 0x39u64) { 8u64 } else { 0u64 }
+      if (wd == 0u64 || (width != 0u64 && width != wd) || irImm(w, v) > 0xFFFF_FFFFu64) { return 0u64 }
+      width = wd
+      if (op == IR_STORE) { stores = stores +% 1u64 }
+    }
+    if (irHasA(op)) {
+      val p = irVPos(w, ids, n, irA(w, v))
+      if (p >= 256u64) { return 0u64 }
+      uses[p & 255u64] = uses[p & 255u64] +% 1u16
+    }
+    if (irHasB(op)) {
+      val p = irVPos(w, ids, n, irB(w, v))
+      if (p >= 256u64) { return 0u64 }
+      uses[p & 255u64] = uses[p & 255u64] +% 1u16
+    }
+  }
+  val cond = irCondVal(w, h)
+  val cp = irVPos(w, ids, n, cond)
+  if (width == 0u64 || cp >= 256u64) { return 0u64 }
+  uses[cp & 255u64] = uses[cp & 255u64] +% 1u16
+  // Classify every variable. 1: induction (add of a constant or an invariant), 2: scalar FP
+  // recurrence, 3: reduction (add whose only use of the old value), 4: invariant, 5: temporary.
+  var role = [0u8; 512]
+  var step = [0u32; 512]
+  var reg = [0xFFFFu16; 512]
+  for (x in 0u64 until 512u64) {
+    val g = vget[x].toU64()
+    val s = vset[x].toU64()
+    if (g != 0xFFFFu64 && s == 0xFFFFu64) { role[x] = 4u8 }
+    else if (g == 0xFFFFu64 && s != 0xFFFFu64) { role[x] = 5u8 }
+    else if (g != 0xFFFFu64) {
+      val so = irOp(w, s)
+      val sc = irC(w, s)
+      if (so == IR_BINOP && irTy(w, s) == IR_TY_I32 && irTy(w, g) == IR_TY_I32 && (sc == 0x6Au64 || sc == 0x6Bu64)) {
+        val a = irA(w, s)
+        val b = irB(w, s)
+        val other = if (a == g) { b } else if (sc == 0x6Au64 && b == g) { a } else { IR_NONE }
+        if (other != IR_NONE && irOp(w, other) == IR_CONST) {
+          role[x] = 1u8
+          val d = irImmLo(w, other) & 0xFFFF_FFFFu64
+          step[x] = (if (sc == 0x6Bu64) { (0u64 -% d) & 0xFFFF_FFFFu64 } else { d }).truncU32()
+        } else if (other != IR_NONE && sc == 0x6Au64 && irOp(w, other) == IR_VGET && irC(w, other) < 512u64 &&
+                   vset[irC(w, other) & 511u64] == 0xFFFFu16 && irTy(w, other) == IR_TY_I32) {
+          role[x] = 1u8
+          reg[x] = irC(w, other).truncU16()
+        }
+      }
+      if (role[x] == 0u8 && so == IR_BINOP && (sc == 0x92u64 || sc == 0xA0u64 || sc == 0x6Au64)) {
+        val a = irA(w, s)
+        val b = irB(w, s)
+        val gp = irVPos(w, ids, n, g)
+        if ((a == g || b == g) && a != b && gp < 256u64 && uses[gp & 255u64] == 1u16) { role[x] = 3u8 }
+      }
+      if (role[x] == 0u8 && (irTy(w, g) == IR_TY_F32 || irTy(w, g) == IR_TY_F64)) { role[x] = 2u8 }
+      if (role[x] == 0u8) { return 0u64 }
+    }
+  }
+  // Continue condition on the counter's next value.
+  var ctrVal = IR_NONE
+  var boundV = IR_NONE
+  var lt = false
+  // eqz of a comparison or of another eqz inverts the sense.
+  var cnd = cond
+  var sense = onTrue
+  for (k in 0u64 until 4u64) {
+    if (irOp(w, cnd) == IR_UNOP && irC(w, cnd) == 0x45u64) {
+      val inner = irA(w, cnd)
+      if (irOp(w, inner) == IR_CMP || (irOp(w, inner) == IR_UNOP && irC(w, inner) == 0x45u64)) {
+        cnd = inner
+        sense = !sense
+      }
+    }
+  }
+  val co = irOp(w, cnd)
+  val cc = irC(w, cnd)
+  if (co == IR_CMP) {
+    val a = irA(w, cnd)
+    val b = irB(w, cnd)
+    if ((sense && cc == 0x47u64) || (!sense && cc == 0x46u64)) {
+      // Either operand order. The counter is the operand assigned to an induction variable.
+      var aIv = false
+      for (x in 0u64 until 512u64) {
+        if (role[x] == 1u8 && vset[x].toU64() == a) { aIv = true }
+      }
+      ctrVal = if (aIv) { a } else { b }
+      boundV = if (aIv) { b } else { a }
+    } else if ((sense && cc == 0x49u64) || (!sense && cc == 0x4Fu64)) { ctrVal = a; boundV = b; lt = true }
+    else if ((sense && cc == 0x4Bu64) || (!sense && cc == 0x4Du64)) { ctrVal = b; boundV = a; lt = true }
+    else { return 0u64 }
+  } else if (sense) { ctrVal = cnd }
+  else if (co == IR_UNOP && cc == 0x45u64) { ctrVal = irA(w, cnd) }
+  else { return 0u64 }
+  var ctr = 512u64
+  for (x in 0u64 until 512u64) {
+    if (role[x] == 1u8 && reg[x] == 0xFFFFu16 && vset[x].toU64() == ctrVal) { ctr = x }
+  }
+  if (ctr >= 512u64) { return 0u64 }
+  val cstep = step[ctr & 511u64].toU64()
+  val mag = if (cstep >= 0x8000_0000u64) { 0x1_0000_0000u64 -% cstep } else { cstep }
+  if (mag == 0u64 || mag > 4096u64 || (mag & (mag -% 1u64)) != 0u64 || (lt && cstep >= 0x8000_0000u64)) { return 0u64 }
+  var v = irVecInit()
+  // The counter is output 0, so it is argument 0.
+  irVArg(v, ctr, IR_TY_I32)
+  var boundIsArg = 0u64
+  var boundArg = 0u64
+  var boundC = 0u64
+  if (boundV != IR_NONE) {
+    if (irOp(w, boundV) == IR_CONST) { boundC = irImmLo(w, boundV) & 0xFFFF_FFFFu64 }
+    else if (irOp(w, boundV) == IR_VGET && irC(w, boundV) < 512u64 && role[irC(w, boundV) & 511u64] == 4u8 &&
+             irTy(w, boundV) == IR_TY_I32) {
+      boundIsArg = 1u64
+      boundArg = irVArg(v, irC(w, boundV), IR_TY_I32)
+    } else { return 0u64 }
+  }
+  // Streams and the vector DAG, in program order. Addresses are affine and need no nodes.
+  var node = [0u8; 256]
+  var fp = 0u64
+  for (j in 0u64 until 256u64) {
+    if (j >= n) { break }
+    val iv = ids[j]
+    val op = irOp(w, iv)
+    if (op == IR_LOAD || op == IR_STORE) {
+      val store = op == IR_STORE
+      val sc = irVStream(w, v, role, step, reg, vgetTy, irA(w, iv), irImmLo(w, iv), width, store)
+      if (sc == 0xFFFFu64) { return 0u64 }
+      val s = sc & 7u64
+      val comp = (sc >> 8u64) & 1u64
+      val slot = s *% 2u64 +% comp
+      if (store) {
+        val vp = irVPos(w, ids, n, irB(w, iv))
+        var vn = 255u64
+        if (vp < 256u64 && node[vp & 255u64] != 0u8) { vn = node[vp & 255u64].toU64() -% 1u64 }
+        else if (irVLeafOk(w, node, ids, vp, role)) { vn = irVLeaf(w, v, node, ids, vp, role, width) }
+        if (vn >= 64u64) { return 0u64 }
+        v.sW[slot & 15u64] = vn +% 1u64
+        v.sCur[slot & 15u64] = vn +% 1u64
+        v.sWrites[s] = v.sWrites[s] | (1u64 << comp)
+      } else {
+        v.sReads[s] = v.sReads[s] | (1u64 << comp)
+        var cur = v.sCur[slot & 15u64]
+        if (cur == 0u64) {
+          val k = irVNew(v, IRV_K_LOAD, 0u64, 0u64, s | (comp << 8u64),
+                         if (v.sKind[s] == IRV_FIXED) { IRV_DOM_U } else { IRV_DOM_V }, irTy(w, iv))
+          if (k >= 64u64) { return 0u64 }
+          cur = k +% 1u64
+          v.sCur[slot & 15u64] = cur
+        }
+        node[j] = cur.truncU8()
+      }
+      if (irC(w, iv) != 0x28u64 && irC(w, iv) != 0x36u64) { fp = 1u64 }
+    } else if (op == IR_BINOP || op == IR_UNOP) {
+      val kind = irVOpKind(irC(w, iv), irTy(w, iv), width)
+      val pa = irVPos(w, ids, n, irA(w, iv))
+      val pb = if (op == IR_BINOP) { irVPos(w, ids, n, irB(w, iv)) } else { 256u64 }
+      val bin = kind == 1u64 && op == IR_BINOP
+      val un = kind == 2u64 && op == IR_UNOP
+      val sh = kind == 3u64 && op == IR_BINOP && pb < 256u64 && irOp(w, ids[pb & 255u64]) == IR_CONST
+      if ((bin || un || sh) && irVLeafOk(w, node, ids, pa, role) && (!bin || irVLeafOk(w, node, ids, pb, role))) {
+        val a = irVLeaf(w, v, node, ids, pa, role, width)
+        val b = if (bin) { irVLeaf(w, v, node, ids, pb, role, width) } else { 0u64 }
+        if (a >= 64u64 || b >= 64u64) { return 0u64 }
+        var d = v.dom[a]
+        if (bin && v.dom[b] > d) { d = v.dom[b] }
+        // A per-lane scalar recurrence is limited to the scalar FP operations.
+        val fpTy = irTy(w, iv) == IR_TY_F32 || irTy(w, iv) == IR_TY_F64
+        if (d != IRV_DOM_S || fpTy) {
+          val aux = if (sh) { irC(w, iv) | ((irImmLo(w, ids[pb & 255u64]) & 31u64) << 8u64) } else { irC(w, iv) }
+          val k = irVNew(v, if (bin) { IRV_K_BIN } else if (un) { IRV_K_UN } else { IRV_K_SHIFT }, a, b, aux, d, irTy(w, iv))
+          if (k >= 64u64) { return 0u64 }
+          node[j] = (k +% 1u64).truncU8()
+          if (fpTy) { fp = 1u64 }
+        }
+      }
+    }
+  }
+  // Outputs: counter first, other inductions, recurrences, reductions.
+  var oClass = [0u64; 8]
+  var oArg = [0u64; 8]
+  var oNode = [0u64; 8]
+  var oTy = [0u64; 8]
+  var oDelta = [0u64; 8]
+  var oDArg = [0u64; 8]
+  var no = 0u64
+  var moving = 0u64
+  for (s in 0u64 until 8u64) {
+    if (s < v.nStreams && v.sKind[s] != IRV_FIXED) { moving = moving +% 1u64 }
+    if (s < v.nStreams && v.sKind[s] == IRV_PAIR && v.sWrites[s] != 0u64 && v.sWrites[s] != 3u64) { return 0u64 }
+  }
+  if (moving == 0u64) { return 0u64 }
+  var reductions = 0u64
+  var allDead = true
+  for (q in 0u64 until 513u64) {
+    // q == 0 visits the counter; q > 0 visits variable q - 1 except the counter.
+    val x = if (q == 0u64) { ctr } else { (q -% 1u64) & 511u64 }
+    val r = role[x]
+    if ((q == 0u64 || x != ctr) && r != 0u8 && r != 4u8) {
+      if (r == 5u8) {
+        if (allDead && !irVDeadFrom(w, ir, exit, x)) { allDead = false }
+      } else {
+        if (no >= 8u64) { return 0u64 }
+        val o = no & 7u64
+        val gty = vgetTy[x].toU64()
+        oTy[o] = gty
+        oArg[o] = irVArg(v, x, gty)
+        if (oArg[o] >= 32u64) { return 0u64 }
+        if (r == 1u8) {
+          oClass[o] = IRV_O_IV
+          if (reg[x] != 0xFFFFu16) {
+            val rx = reg[x].toU64() & 511u64
+            oDArg[o] = 1u64 | (irVArg(v, rx, IR_TY_I32) << 8u64)
+            if ((oDArg[o] >> 8u64) >= 32u64) { return 0u64 }
+          } else { oDelta[o] = step[x].toU64() }
+        } else if (r == 2u8) {
+          if ((gty != IR_TY_F32 || width != 4u64) && (gty != IR_TY_F64 || width != 8u64)) { return 0u64 }
+          oClass[o] = IRV_O_SER
+          val gp = irVPos(w, ids, n, vget[x].toU64())
+          val up = irVPos(w, ids, n, vset[x].toU64())
+          val sn = if (irVLeafOk(w, node, ids, gp, role)) { irVLeaf(w, v, node, ids, gp, role, width) } else { 255u64 }
+          var un = 255u64
+          if (up < 256u64 && node[up & 255u64] != 0u8) { un = node[up & 255u64].toU64() -% 1u64 }
+          else if (irVLeafOk(w, node, ids, up, role)) { un = irVLeaf(w, v, node, ids, up, role, width) }
+          if (sn >= 64u64 || un >= 64u64 || v.kind[sn] != IRV_K_SER || v.dom[un] == IRV_DOM_V ||
+              (v.kind[un] == IRV_K_SER && un != sn)) { return 0u64 }
+          v.nb[sn] = o
+          oNode[o] = un
+        } else {
+          val s = vset[x].toU64()
+          val g = vget[x].toU64()
+          val t = if (irA(w, s) == g) { irB(w, s) } else { irA(w, s) }
+          val tp = irVPos(w, ids, n, t)
+          var tn = 255u64
+          if (tp < 256u64 && node[tp & 255u64] != 0u8) { tn = node[tp & 255u64].toU64() -% 1u64 }
+          else if (irVLeafOk(w, node, ids, tp, role)) { tn = irVLeaf(w, v, node, ids, tp, role, width) }
+          if (tn >= 64u64 || irTy(w, s) != gty) { return 0u64 }
+          if ((irC(w, s) == 0x6Au64) != (gty == IR_TY_I32) || (gty == IR_TY_F64 && width != 8u64) ||
+              (gty != IR_TY_F64 && width != 4u64)) { return 0u64 }
+          oClass[o] = IRV_O_RED
+          oNode[o] = tn
+          oDelta[o] = irC(w, s)
+          reductions = reductions +% 1u64
+        }
+        no = no +% 1u64
+      }
+    }
+  }
+  if (stores == 0u64 && reductions == 0u64) { return 0u64 }
+  val full = allDead && irTermKind(w, exit) != TERM_NONE
+  // Live nodes. Operands precede their users.
+  var live = [0u8; 64]
+  for (s in 0u64 until 16u64) {
+    if (v.sW[s] != 0u64) { live[(v.sW[s] -% 1u64) & 63u64] = 1u8 }
+  }
+  for (o in 0u64 until 8u64) {
+    if (o < no && (oClass[o] == IRV_O_SER || oClass[o] == IRV_O_RED)) { live[oNode[o] & 63u64] = 1u8 }
+  }
+  for (k in 0u64 until 64u64) {
+    if (k < v.nNodes && v.kind[k] == IRV_K_SER) { live[k] = 1u8 }
+  }
+  for (q in 0u64 until 64u64) {
+    val k = 63u64 -% q
+    if (k < v.nNodes && live[k] != 0u8) {
+      val kd = v.kind[k]
+      if (kd == IRV_K_BIN || kd == IRV_K_UN || kd == IRV_K_SHIFT) { live[v.na[k] & 63u64] = 1u8 }
+      if (kd == IRV_K_BIN) { live[v.nb[k] & 63u64] = 1u8 }
+    }
+  }
+  var map = [0u64; 64]
+  var m = 0u64
+  for (k in 0u64 until 64u64) {
+    if (k < v.nNodes && live[k] != 0u8) { map[k] = m; m = m +% 1u64 }
+  }
+  // Collect: a per-lane scalar consumed as a vector.
+  var collect = [0u8; 64]
+  for (k in 0u64 until 64u64) {
+    if (k < v.nNodes && live[k] != 0u8 && v.dom[k] == IRV_DOM_V) {
+      val kd = v.kind[k]
+      if ((kd == IRV_K_BIN || kd == IRV_K_UN || kd == IRV_K_SHIFT) && v.dom[v.na[k] & 63u64] == IRV_DOM_S) { collect[v.na[k] & 63u64] = 1u8 }
+      if (kd == IRV_K_BIN && v.dom[v.nb[k] & 63u64] == IRV_DOM_S) { collect[v.nb[k] & 63u64] = 1u8 }
+    }
+  }
+  for (s in 0u64 until 16u64) {
+    if (v.sW[s] != 0u64 && v.dom[(v.sW[s] -% 1u64) & 63u64] == IRV_DOM_S) { collect[(v.sW[s] -% 1u64) & 63u64] = 1u8 }
+  }
+  for (o in 0u64 until 8u64) {
+    if (o < no && oClass[o] == IRV_O_RED && v.dom[oNode[o] & 63u64] == IRV_DOM_S) { collect[oNode[o] & 63u64] = 1u8 }
+  }
+  // Remaining-iterations output for the preheader exit edge.
+  if (full) {
+    if (no >= 8u64) { return 0u64 }
+    oClass[no & 7u64] = IRV_O_REM
+    oTy[no & 7u64] = IR_TY_I32
+    no = no +% 1u64
+  }
+  // Register every argument before emitting anything, then build the program words.
+  var sTerms = [0u64; 8]
+  var sRa = [255u64; 8]
+  for (s in 0u64 until 8u64) {
+    if (s < v.nStreams) {
+      for (t in 0u64 until 3u64) {
+        if (t < v.sNt[s]) {
+          val a = irVArg(v, v.sVar[(s *% 4u64 +% t) & 31u64], IR_TY_I32)
+          if (a >= 32u64) { return 0u64 }
+          sTerms[s] = sTerms[s] | ((a | (v.sSh[(s *% 4u64 +% t) & 31u64] << 8u64)) << ((t *% 10u64) & 63u64))
+        }
+      }
+      if (v.sReg[s] != 0xFFFFu64) {
+        sRa[s] = irVArg(v, v.sReg[s] & 511u64, IR_TY_I32)
+        if (sRa[s] >= 32u64) { return 0u64 }
+      }
+    }
+  }
+  var serial = 0u64
+  for (k in 0u64 until 64u64) {
+    if (k < v.nNodes && live[k] != 0u8 && v.dom[k] == IRV_DOM_S) { serial = 1u64 << 18u64 }
+  }
+  var prog = [0u64; 256]
+  prog[0u64] = width | (m << 8u64) | (v.nStreams << 16u64) | (no << 24u64)
+  prog[1u64] = (if (lt) { 1u64 } else { 0u64 }) | (boundIsArg << 4u64) | (boundArg << 8u64) |
+               (fp << 16u64) | (if (full) { 1u64 << 17u64 } else { 0u64 }) | serial
+  prog[2u64] = cstep
+  prog[3u64] = boundC
+  for (s in 0u64 until 8u64) {
+    if (s < v.nStreams) {
+      val at = IRV_STREAM +% s *% IRV_SW
+      prog[at & 255u64] = v.sKind[s] | (v.sReads[s] << 4u64) | (v.sWrites[s] << 6u64) | (v.sNt[s] << 8u64) |
+                          (sRa[s] << 16u64) | (v.sRegSh[s] << 24u64)
+      prog[(at +% 1u64) & 255u64] = sTerms[s]
+      prog[(at +% 2u64) & 255u64] = v.sDisp[s]
+      prog[(at +% 3u64) & 255u64] = v.sOff[s]
+      prog[(at +% 4u64) & 255u64] = v.sStride[s]
+      val w0 = v.sW[s *% 2u64]
+      val w1 = v.sW[(s *% 2u64 +% 1u64) & 15u64]
+      prog[(at +% 5u64) & 255u64] = (if (w0 != 0u64) { map[(w0 -% 1u64) & 63u64] +% 1u64 } else { 0u64 }) |
+                                    ((if (w1 != 0u64) { map[(w1 -% 1u64) & 63u64] +% 1u64 } else { 0u64 }) << 8u64)
+    }
+  }
+  for (k in 0u64 until 64u64) {
+    if (k < v.nNodes && live[k] != 0u8) {
+      val at = IRV_NODE +% map[k] *% 2u64
+      val kd = v.kind[k]
+      val a = if (kd == IRV_K_BIN || kd == IRV_K_UN || kd == IRV_K_SHIFT) { map[v.na[k] & 63u64] } else { 0u64 }
+      val b = if (kd == IRV_K_BIN) { map[v.nb[k] & 63u64] } else if (kd == IRV_K_SER) { v.nb[k] } else { 0u64 }
+      prog[at & 255u64] = kd | (a << 8u64) | (b << 16u64) | (v.dom[k] << 24u64) | (collect[k].toU64() << 26u64) |
+                          (v.ty[k] << 27u64)
+      prog[(at +% 1u64) & 255u64] = v.aux[k]
+    }
+  }
+  for (o in 0u64 until 8u64) {
+    if (o < no) {
+      val at = IRV_OUT +% o *% 3u64
+      prog[at & 255u64] = oClass[o] | (oArg[o] << 8u64) | (map[oNode[o] & 63u64] << 16u64) | (oTy[o] << 24u64)
+      prog[(at +% 1u64) & 255u64] = oDelta[o]
+      prog[(at +% 2u64) & 255u64] = oDArg[o]
+    }
+  }
+  for (c in 0u64 until 8u64) {
+    prog[(IRV_CONST +% c *% 2u64) & 255u64] = v.cBits[c] & 0xFFFF_FFFFu64
+    prog[(IRV_CONST +% c *% 2u64 +% 1u64) & 255u64] = v.cBits[c] >> 32u64
+  }
+  val land = if (full) { irNewBlock(w, ir) } else { IR_NO_BLK }
+  if (full && land == IR_NO_BLK) { return 0u64 }
+  val nA = v.nArgs
+  val start = irReserveArgs(ir, nA +% IRV_WORDS)
+  if (start == IR_NONE) { return 0u64 }
+  for (k in 0u64 until 32u64) {
+    if (k >= nA) { break }
+    val g = irEmit(w, ir, pre, IR_VGET, v.argTy[k], 0u64, IR_NONE, IR_NONE, v.argVar[k], 0u64)
+    irSetArg(w, start +% k, g)
+  }
+  for (q in 0u64 until IRV_WORDS) { irSetArg(w, start +% nA +% q, prog[q & 255u64]) }
+  val vl = irEmit(w, ir, pre, IR_VLOOP, IR_TY_I32, IR_MEM_READ | IR_MEM_WRITE, IR_NONE, IR_NONE, nA, start | (h << 32u64))
+  if (vl == IR_NONE) { return 0u64 }
+  var rem = IR_NONE
+  for (o in 1u64 until 8u64) {
+    if (o >= no) { break }
+    val r = irEmit(w, ir, pre, IR_CALL_RES, oTy[o], 0u64, vl, IR_NONE, o, 0u64)
+    if (oClass[o] == IRV_O_REM) { rem = r }
+  }
+  for (o in 0u64 until 8u64) {
+    if (o >= no) { break }
+    if (oClass[o] != IRV_O_REM) {
+      irEmit(w, ir, pre, IR_VSET, IR_TY_VOID, 0u64, vl +% o, IR_NONE, v.argVar[oArg[o] & 31u64], 0u64)
+    }
+  }
+  if (ir.failed != 0u64) { return 0u64 }
+  if (!full) { return 1u64 }
+  // The prefix may finish the loop: enter the remainder through a new preheader.
+  irSetBlockStart(w, land, irBlockStart(w, h))
+  irSetBlockPos(w, land, irBlockPos(w, h))
+  irSetTerm(w, land, TERM_JMP, IR_NONE, h, IR_NO_BLK, 0u64)
+  irSetTerm(w, pre, TERM_BR_IF, rem, exit, land, 0u64)
+  2u64
 }
