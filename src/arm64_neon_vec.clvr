@@ -1,0 +1,216 @@
+package clever_wasm
+
+// Tier 2 runs after SSA loop rotation, cloning and register allocation.
+// Recognize a ring of identical tested iterations. Advance only by whole
+// rings and leave at least one scalar iteration to reconstruct live-outs.
+// A prefix has no calls, stack traffic, speculative traps or FP reassociation.
+data ArmStream(
+  val step: U64, val bound: U64, val scale: U64, val needle: U64,
+  val x: U64, val y: U64, val dst: U64, val add: U64, val mul: U64,
+  val pointer: U64, val sum: U64
+)
+
+private inline fun anOther(w: &Slice<U32>, v: U64, a: U64): U64 =
+  if (irA(w, v) == a) { irB(w, v) } else if (irB(w, v) == a) { irA(w, v) } else { IR_NONE }
+
+private fun anBack(w: &Slice<U32>, phi: U64, latch: U64, v: U64): Bool {
+  for (j in 0u64 until 2u64) {
+    if (irArg(w, irImmLo(w, phi) +% j) == irPair(v, latch)) { return true }
+  }
+  false
+}
+
+// The only effects allowed are the exact loads and optional final store
+// below. Check the recurrence, including every cloned latch, by SSA identity.
+private fun anStep(w: &Slice<U32>, b: U64, first: Bool, s: &mut ArmStream): Bool {
+  if (irTermKind(w, b) != TERM_BR_IF) { return false }
+  val cond = irCondVal(w, b)
+  if (irOp(w, cond) != IR_CMP || irC(w, cond) != 0x49u64 || irB(w, cond) != s.bound) { return false }
+  val next = irA(w, cond)
+  if (irOp(w, next) != IR_BINOP || irC(w, next) != 0x6Au64 || irA(w, next) != s.pointer ||
+      irOp(w, irB(w, next)) != IR_CONST || irImm(w, irB(w, next)) != s.step) { return false }
+  var addr = s.pointer
+  var a = IR_NONE
+  var y = IR_NONE
+  var store = IR_NONE
+  var product = IR_NONE
+  var plus = IR_NONE
+  var test = IR_NONE
+  var i = irFirst(w, b)
+  val byte = s.step == 1u64
+  val reduce = s.sum != IR_NONE
+  for (j in 0u64 until 14u64) {
+    if (i == IR_NONE) { break }
+    val op = irOp(w, i)
+    val c = irC(w, i)
+    if (op == IR_PHI && first && (i == s.pointer || i == s.sum)) {
+      if (c != 2u64) { return false }
+    } else if (op == IR_MEM_BASE && irA(w, i) == s.pointer && irImm(w, i) == 0u64) {
+      addr = i
+    } else if (op == IR_LOAD || op == IR_STORE) {
+      val pre = if (op == IR_LOAD) { irB(w, i) } else { irImmHi(w, i) }
+      if (store != IR_NONE || irA(w, i) != addr || pre != (if (addr == s.pointer) { 0u64 } else { 1u64 }) ||
+          irImmLo(w, i) > 65504u64 || (irImmLo(w, i) & 15u64) != 0u64) { return false }
+      if (op == IR_STORE) { store = i }
+      else if (a == IR_NONE) { a = i }
+      else if (y == IR_NONE) { y = i }
+      else { return false }
+    } else if (i == next || i == cond) {
+      if (irBlock(w, next) != b || irBlock(w, cond) != b) { return false }
+    } else if (op == IR_CMP && c == 0x46u64 && byte && test == IR_NONE) { test = i }
+    else if (op == IR_BINOP && c == s.mul && product == IR_NONE) { product = i }
+    else if (op == IR_BINOP && c == s.add && plus == IR_NONE) { plus = i }
+    else { return false }
+    i = irNext(w, i)
+  }
+  if (i != IR_NONE || a == IR_NONE || plus == IR_NONE || reduce != (store == IR_NONE) ||
+      irBlock(w, next) != b || irBlock(w, cond) != b) { return false }
+  val xoff = irImmLo(w, a)
+  var yoff = 0u64
+  var dst = 0u64
+  var scale = IR_NONE
+  var needle = 0u64
+  if (byte) {
+    if (!reduce || irC(w, a) != 0x2Du64 || y != IR_NONE || test == IR_NONE || product != IR_NONE ||
+        irA(w, test) != a || irOp(w, irB(w, test)) != IR_CONST || anOther(w, plus, s.sum) != test) { return false }
+    needle = irImm(w, irB(w, test))
+    if (needle > 255u64) { return false }
+  } else {
+    val load = if (s.step == 8u64) { 0x2Bu64 } else if (s.add == 0x92u64) { 0x2Au64 } else { 0x28u64 }
+    if (y == IR_NONE || product == IR_NONE || irC(w, a) != load || irC(w, y) != load) { return false }
+    yoff = irImmLo(w, y)
+    if (reduce) {
+      if (anOther(w, product, a) != y || anOther(w, plus, s.sum) != product) { return false }
+    } else {
+      if (irC(w, store) != load +% 14u64 || irB(w, store) != plus || anOther(w, plus, y) != product) { return false }
+      scale = anOther(w, product, a)
+      if (scale == IR_NONE || irOp(w, scale) != IR_PARAM || irReg(w, scale) >= 32u64 ||
+          (irFp(w, scale) && irReg(w, scale) == 6u64)) { return false }
+      dst = irImmLo(w, store)
+      if (!irStreamIndependent(dst, xoff, 16u64) || !irStreamIndependent(dst, yoff, 16u64)) { return false }
+    }
+  }
+  if (first) {
+    s.x = xoff; s.y = yoff; s.dst = dst; s.scale = scale; s.needle = needle
+  } else if (s.x != xoff || s.y != yoff || s.dst != dst || s.scale != scale || s.needle != needle) { return false }
+  s.pointer = next
+  if (reduce) { s.sum = plus }
+  true
+}
+
+inline fun anChunk(step: U64): U64 = if (step == 8u64) { 32u64 } else { 16u64 }
+
+inline fun anByteWord(k: U64): U64 =
+  if (k == 0u64) { jitEncVec2(0x4E01_0C00u64, 6u64, JR_S0) }       // dup v6.16b,w16
+  else if (k == 1u64) { jitEncVec3(0x6E20_8C00u64, 7u64, 7u64, 6u64) }
+  else if (k == 2u64) { jitEncVec2(0x6F09_0400u64, 7u64, 7u64) }  // ushr #7
+  else { jitEncVec2(0x4E31_B800u64, 7u64, 7u64) }                 // addv b7
+
+inline fun anFoldWord(wide: Bool, sum: U64, lane: U64): U64 =
+  jitEncFpBin(0x1E20_2800u64, wide, sum, sum, if (lane == 0u64) { 7u64 } else { 6u64 })
+
+private fun anEmit(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, ir: &IrState,
+                   s: &ArmStream, p: U64, acc: U64) {
+  val chunk = anChunk(s.step)
+  val bound = irReg(w, s.bound)
+  val wide = s.step == 8u64
+  val fp = s.add != 0x6Au64
+  val desc = irPair(s.dst, s.x) | (s.y << 32u64)
+  // bound <= minBytes - maxOffset, p < bound - chunk. Neither
+  // subtraction nor the induction update may wrap a Wasm32 address.
+  jMovImm(code, st, JR_S0, irStreamLimit(desc, ir.minBytes))
+  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, bound, JR_S0, 0u64, 0u64))
+  val guard = st.pos
+  jEmit(code, st, jitEncBcond(JC_HI))
+  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_S1, bound, chunk, false))
+  val short = st.pos
+  jEmit(code, st, jitEncBcond(JC_LS))
+  jEmit(code, st, jitEncFmovFromFp(true, JR_S2, 6u64))
+  if (s.step == 1u64) {
+    jMovImm(code, st, JR_S0, s.needle)
+    jEmit(code, st, anByteWord(0u64))
+  }
+  val head = st.pos
+  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, p, JR_S1, 0u64, 0u64))
+  val tail = st.pos
+  jEmit(code, st, jitEncBcond(JC_HS))
+  jEmit(code, st, jitEncAddExt(JR_S0, JR_MEMBASE, p, 2u64, 0u64))
+  for (q in 0u64 until 2u64) {
+    if (q != 0u64 && !wide) { break }
+    jEmit(code, st, jitEncLdStImm(0x3DC0_0000u64, 7u64, JR_S0, (s.x >> 4u64) +% q))
+    if (s.step == 1u64) {
+      for (k in 1u64 until 4u64) { jEmit(code, st, anByteWord(k)) }
+    } else if (s.scale != IR_NONE) {
+      val r = irReg(w, s.scale)
+      jEmit(code, st, if (fp) { jitBroadcast(wide, 6u64, r) } else { jitEncVec2(0x4E04_0C00u64, 6u64, r) })
+      jEmit(code, st, jitEncVec3(jitMapOp(s.mul), 7u64, 7u64, 6u64))
+      jEmit(code, st, jitEncLdStImm(0x3DC0_0000u64, 6u64, JR_S0, (s.y >> 4u64) +% q))
+      jEmit(code, st, jitEncVec3(jitMapOp(s.add), 7u64, 7u64, 6u64))
+      jEmit(code, st, jitEncLdStImm(0x3D80_0000u64, 7u64, JR_S0, (s.dst >> 4u64) +% q))
+    } else {
+      jEmit(code, st, jitEncLdStImm(0x3DC0_0000u64, 6u64, JR_S0, (s.y >> 4u64) +% q))
+      jEmit(code, st, jitEncVec3(jitMapOp(s.mul), 7u64, 7u64, 6u64))
+      if (fp) {
+        // Products round independently. Add in scalar iteration order.
+        for (lane in 0u64 until 4u64) {
+          if (wide && lane == 2u64) { break }
+          if (lane != 0u64) { jEmit(code, st, jitScalarLane(wide, 6u64, 7u64, lane)) }
+          jEmit(code, st, anFoldWord(wide, acc, lane))
+        }
+      } else { jEmit(code, st, jitEncVec2(0x4EB1_B800u64, 7u64, 7u64)) }
+    }
+    if (!fp && s.scale == IR_NONE) {
+      jEmit(code, st, jitEncFmovFromFp(false, JR_S0, 7u64))
+      jEmit(code, st, jitEncRRR(JO_ADD_R, false, acc, acc, JR_S0, 0u64, 0u64))
+    }
+  }
+  jAddImm(code, st, false, false, p, p, chunk)
+  jEmit(code, st, jitPatchField(JO_B, head -% st.pos))
+  jPatchAt(code, st, tail, st.pos)
+  jEmit(code, st, jitEncFmovToFp(true, 6u64, JR_S2))
+  jPatchAt(code, st, short, st.pos)
+  jPatchAt(code, st, guard, st.pos)
+  st.immValid = 0u64
+  jClearSlots(st)
+}
+
+fun armStreamPrefix(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, ir: &IrState, h: U64) {
+  if (ir.minBytes == 0u64 || irTermKind(w, h) != TERM_BR_IF) { return }
+  val c = irCondVal(w, h)
+  if (irOp(w, c) != IR_CMP || irC(w, c) != 0x49u64) { return }
+  val next = irA(w, c)
+  val bound = irB(w, c)
+  if (irOp(w, next) != IR_BINOP || irOp(w, bound) != IR_PARAM || irReg(w, bound) >= 31u64) { return }
+  val ptr = irA(w, next)
+  val step = irImm(w, irB(w, next))
+  if (irOp(w, ptr) != IR_PHI || irBlock(w, ptr) != h || irReg(w, ptr) >= 31u64 ||
+      (step != 1u64 && step != 4u64 && step != 8u64)) { return }
+  var sum = irFirst(w, h)
+  if (sum == ptr) { sum = irNext(w, sum) }
+  if (sum == IR_NONE || irOp(w, sum) != IR_PHI) { sum = IR_NONE }
+  if (sum != IR_NONE && (irReg(w, sum) >= 32u64 || (irFp(w, sum) && irReg(w, sum) == 6u64))) { return }
+  // Try integer and floating point shapes separately for four-byte streams.
+  for (kind in 0u64 until 2u64) {
+    if (kind != 0u64 && step != 4u64) { break }
+    val add = if (step == 8u64) { 0xA0u64 } else if (kind == 1u64) { 0x92u64 } else { 0x6Au64 }
+    if (add != 0x6Au64 && st.needsDN == 0u64) { return }
+    var s = ArmStream(step, bound, IR_NONE, 0u64, 0u64, 0u64, 0u64, add, add +% 2u64, ptr, sum)
+    var b = h
+    for (k in 0u64 until 4u64) {
+      if (k != 0u64) {
+        val e = irPredHead(w, b)
+        if (e == IR_NONE || irNextEdge(w, e) != IR_NONE) { break }
+      }
+      if (!anStep(w, b, k == 0u64, s)) { break }
+      if (irSucc1(w, b) == h) {
+        if ((k == 0u64 || k == 1u64 || k == 3u64) && anBack(w, ptr, b, s.pointer) &&
+            (sum == IR_NONE || anBack(w, sum, b, s.sum))) {
+          anEmit(code, w, st, ir, s, irReg(w, ptr), if (sum == IR_NONE) { 0u64 } else { irReg(w, sum) })
+          return
+        }
+        break
+      }
+      b = irSucc1(w, b)
+    }
+  }
+}

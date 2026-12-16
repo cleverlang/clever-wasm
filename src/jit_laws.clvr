@@ -314,14 +314,15 @@ inline fun lmLdStRegOk(base: U64, t: U64, n: U64, m: U64): Bool {
   // size 111 V=0 00 opc 1 Rm option=011 (LSL/UXTX: 64-bit index) S=0 10 Rn Rt
   ((w >> 27u64) & 7u64) == 7u64 && ((w >> 24u64) & 7u64) == 0u64 && ((w >> 21u64) & 1u64) == 1u64 &&
     ((w >> 13u64) & 7u64) == 3u64 && ((w >> 12u64) & 1u64) == 0u64 && ((w >> 10u64) & 3u64) == 2u64 &&
-    lmRm(w) == m && lmRn(w) == n && lmRd(w) == t && (w >> 30u64) == (base >> 30u64) &&
+    lmRm(w) == (m & 31u64) && lmRn(w) == (n & 31u64) && lmRd(w) == (t & 31u64) && (w >> 30u64) == (base >> 30u64) &&
     ((w >> 22u64) & 3u64) == ((base >> 22u64) & 3u64)
 }
 
 inline fun lmLdStImmOk(base: U64, t: U64, n: U64, imm12: U64): Bool {
   val w = jitEncLdStImm(base, t, n, imm12)
   // size 111 V=0 01 opc imm12 Rn Rt
-  ((w >> 24u64) & 0x3Fu64) == 0x39u64 && ((w >> 10u64) & 0xFFFu64) == imm12 && lmRn(w) == n && lmRd(w) == t &&
+  ((w >> 24u64) & 0x3Fu64) == 0x39u64 && ((w >> 10u64) & 0xFFFu64) == (imm12 & 4095u64) &&
+    lmRn(w) == (n & 31u64) && lmRd(w) == (t & 31u64) &&
     (w >> 22u64) == (base >> 22u64)
 }
 
@@ -511,8 +512,9 @@ law jit_enc_mov_wide(is64: Bool, d0: U64, imm160: U64, hw0: U64):
   }
   proof by bv
 
+// Check the encoder on every input, including register and immediate
+// truncation. Valid fields round-trip unchanged.
 law jit_enc_ldr_str_reg(t: U64, n: U64, m: U64):
-  t >= 32u64 || n >= 32u64 || m >= 32u64 ||
     (lmLdStRegOk(JO_LDRX_R, t, n, m) && lmLdStRegOk(JO_STRX_R, t, n, m) && lmLdStRegOk(JO_LDRW_R, t, n, m) &&
      lmLdStRegOk(JO_STRW_R, t, n, m) && lmLdStRegOk(JO_LDRB_R, t, n, m) && lmLdStRegOk(JO_STRB_R, t, n, m) &&
      lmLdStRegOk(JO_LDRH_R, t, n, m) && lmLdStRegOk(JO_STRH_R, t, n, m) && lmLdStRegOk(JO_LDRSBW_R, t, n, m) &&
@@ -521,7 +523,6 @@ law jit_enc_ldr_str_reg(t: U64, n: U64, m: U64):
   proof by bv
 
 law jit_enc_ldr_str_imm(t: U64, n: U64, imm12: U64):
-  t >= 32u64 || n >= 32u64 || imm12 >= 4096u64 ||
     (lmLdStImmOk(JO_LDR_X, t, n, imm12) && lmLdStImmOk(JO_STR_X, t, n, imm12) &&
      lmLdStImmOk(JO_LDR_W, t, n, imm12) && lmLdStImmOk(JO_STR_W, t, n, imm12) &&
      (JO_LDR_X >> 22u64) == 0x3E5u64 && (JO_STR_X >> 22u64) == 0x3E4u64 &&
@@ -1953,4 +1954,275 @@ law jit_simd_dead_scan_straight(op: U64):
   !jSimStraight(op) ||
     (op >= 0x10u64 && op <= 0xFCu64 && op != 0xE0u64 && op != 0xE1u64 && op != 0xE2u64 &&
      op != 0xF0u64 && op != 0xF1u64 && op != 0xF4u64)
+  proof by bv
+
+// The flag producer belongs to this block only if at least one word
+// was emitted after its label. At a join, test the actual incoming phi.
+law jit_phi_select_flags(label: U64, pos: U64, phi: U32, stale: U64, cc: U64):
+  pos != label || {
+    val flags = if (pos > label) { stale } else { lmSubs32(phi, 0u32) }
+    lmCond(if (pos > label) { cc } else { JC_NE }, flags) == (phi != 0u32)
+  }
+  proof by bv
+
+law jit_unscaled_mem(load: Bool, fp: Bool, op: U64, t: U64, n: U64, off: U64, base: U64):
+  off >= 256u64 || {
+    val opc = (if (load) { jitLoadImmOpc(op) } else { jitStoreImmOpc(op) }) |
+              (if (fp) { 0x0400_0000u64 } else { 0u64 })
+    val w = jitUnscaled(opc, t, n, off)
+    (w & 0x3B20_0C00u64) == 0x3800_0000u64 && (w & 0xC4C0_0000u64) == (opc & 0xC4C0_0000u64) &&
+      lmRn(w) == (n & 31u64) && lmRd(w) == (t & 31u64) &&
+      base +% ((w >> 12u64) & 511u64) == base +% off
+  }
+  proof by bv
+
+law jit_sign_branch(wide: Bool, x: U64, neg: Bool, r: U64):
+  {
+    val w = jitBitBranch(neg, r, irIntSize(wide) -% 1u64)
+    val bit = ((w >> 26u64) & 32u64) | ((w >> 19u64) & 31u64)
+    val flags = if (wide) { lmSubs64(x, 0u64) } else { lmSubs32(x.truncU32(), 0u32) }
+    (w & 0x7E07_FFE0u64) == 0x3600_0000u64 && lmRd(w) == (r & 31u64) &&
+      (((x >> (bit & 63u64)) & 1u64) == ((w >> 24u64) & 1u64)) ==
+      lmCond(if (neg) { JC_LT } else { JC_GE }, flags)
+  }
+  proof by bv
+
+law jit_unsigned_zero_branch(x: U64, wide: Bool, nz: Bool):
+  {
+    val flags = if (wide) { lmSubs64(x, 0u64) } else { lmSubs32(x.truncU32(), 0u32) }
+    val take = ((x & irIntMask(wide)) != 0u64) == nz
+    take == lmCond(if (nz) { JC_HI } else { JC_LS }, flags) &&
+      take == lmCond(if (nz) { JC_NE } else { JC_EQ }, flags)
+  }
+  proof by bv
+
+law jit_extract_pair(wide: Bool, hi: U64, lo: U64, k: U64):
+  k == 0u64 || k >= irIntSize(wide) || {
+    val w = jitEncExtr(wide, 3u64, 4u64, 5u64, k)
+    val rot = (w >> 10u64) & 63u64
+    val value = if (wide) { lmExtr64(hi, lo, rot) }
+                else { lmExtr32(hi.truncU32(), lo.truncU32(), rot.truncU32()).toU64() }
+    value == (((lo & irIntMask(wide)) >> (k & 63u64)) |
+              ((hi << ((irIntSize(wide) -% k) & 63u64)) & irIntMask(wide)))
+  }
+  proof by bv
+
+law jit_insert_high(wide: Bool, d: U64, n: U64, hi: U64, lo: U64, k: U64):
+  k == 0u64 || k >= irIntSize(wide) || {
+    val w = jitInsertHigh(wide, d, n, k)
+    val r = (w >> 16u64) & 63u64
+    val s = (w >> 10u64) & 63u64
+    val shift = (irIntSize(wide) -% r) & 63u64
+    val keep = irIntMask(wide) >> ((s +% 1u64) & 63u64)
+    (w & 0xFFC0_0000u64) == (if (wide) { 0xB340_0000u64 } else { 0x3300_0000u64 }) &&
+      lmRn(w) == (n & 31u64) && lmRd(w) == (d & 31u64) && s < r &&
+      ((lo & keep) | ((hi << shift) & irIntMask(wide))) ==
+      ((lo & ((1u64 << (k & 63u64)) -% 1u64)) | ((hi << (k & 63u64)) & irIntMask(wide)))
+  }
+  proof by bv
+
+law jit_leaf_constant_bank(used: U64, reg: U64):
+  reg >= 32u64 || {
+    val bit = 1u64 << (reg & 63u64)
+    val free = 0x7F00u64 & (used ^ 0xFFFF_FFFFu64)
+    (free & bit) == 0u64 || (reg >= 8u64 && reg <= 14u64 && (used & bit) == 0u64 &&
+      ((used | bit) & bit) != 0u64 && (IR_GCALLER & bit) != 0u64)
+  }
+  proof by bv
+
+law jit_neon_prefix_bounds(p: U32, bound: U32, bytes: U64, desc: U64, step: U64, k: U64):
+  k >= 3u64 || (step != 1u64 && step != 4u64 && step != 8u64) || {
+    val z = anChunk(step)
+    val end = bound.toU64()
+    val start = p.toU64()
+    end > irStreamLimit(desc, bytes) || end <= z || start >= end -% z ||
+      (start +% z < end && start +% z <= 0xFFFF_FFFFu64 &&
+       start +% z +% irStreamOff(desc, k) <= bytes &&
+       (z == step *% 4u64 || (step == 1u64 && z == 16u64)))
+  }
+  proof by bv
+
+law jit_neon_alias(dst: U64, src: U64, i: U64, j: U64):
+  dst > 65504u64 || src > 65504u64 || i >= j || j >= 16u64 ||
+    !irStreamIndependent(dst, src, 16u64) || dst +% i != src +% j
+  proof by bv
+
+law jit_neon_count_byte(x: U8, needle: U8, prior: U8):
+  prior >= 16u8 || {
+    val mask = if (x == needle) { 255u8 } else { 0u8 }
+    val count = prior +% (mask >> 7u8)
+    count.toU64() == prior.toU64() +% (if (x == needle) { 1u64 } else { 0u64 })
+  }
+  proof by bv
+
+law jit_neon_count_words(k: U64):
+  k >= 4u64 || anByteWord(k) == (if (k == 0u64) { 0x4E01_0E06u64 }
+    else if (k == 1u64) { 0x6E26_8CE7u64 } else if (k == 2u64) { 0x6F09_04E7u64 } else { 0x4E31_B8E7u64 })
+  proof by bv
+
+law jit_neon_int_fold(a: U32, b: U32, c: U32, d: U32, initial: U32, r: U64):
+  {
+    val sum = (a +% b) +% (c +% d)
+    initial +% sum == (((initial +% a) +% b) +% c) +% d &&
+      jitEncVec2(0x4EB1_B800u64, 7u64, 7u64) == 0x4EB1_B8E7u64 &&
+      jitEncVec2(0x4E04_0C00u64, 6u64, r) == (0x4E04_0C06u64 | ((r & 31u64) << 5u64)) &&
+      jitEncVec3(jitMapOp(0x6Cu64), 7u64, 7u64, 6u64) == 0x4EA6_9CE7u64 &&
+      jitEncVec3(jitMapOp(0x6Au64), 7u64, 7u64, 6u64) == 0x4EA6_84E7u64
+  }
+  proof by bv
+
+// FP proofs check instruction selection, precision and lane order.
+law jit_neon_ordered_add(wide: Bool, acc: U64, lane: U64):
+  lane >= (if (wide) { 2u64 } else { 4u64 }) || {
+    val w = anFoldWord(wide, acc, lane)
+    val copy = jitScalarLane(wide, 6u64, 7u64, lane)
+    val imm5 = (copy >> 16u64) & 31u64
+    (w & 0xFFE0_FC00u64) == (if (wide) { 0x1E60_2800u64 } else { 0x1E20_2800u64 }) &&
+      lmRn(w) == (acc & 31u64) && lmRd(w) == (acc & 31u64) &&
+      lmRm(w) == (if (lane == 0u64) { 7u64 } else { 6u64 }) &&
+      (copy & 0xFFE0_FFFFu64) == 0x5E00_04E6u64 &&
+      imm5 == (if (wide) { 8u64 +% lane *% 16u64 } else { 4u64 +% lane *% 8u64 })
+  }
+  proof by bv
+
+law jit_bfxil_join(wide: Bool, k: U64, src: U64, old: U64):
+  k == 0u64 || k >= irIntSize(wide) || {
+    val mask = irIntMask(wide)
+    val w = jitEncBitfield(JO_BFM, wide, 0u64, 1u64, k, irIntSize(wide) -% 1u64)
+    val r = (w >> 16u64) & 63u64
+    val top = (w >> 10u64) & 63u64
+    val field = mask >> r
+    top +% 1u64 == irIntSize(wide) && r <= top &&
+      (((src >> r) & field) | (old & (mask ^ field))) ==
+      (((src & mask) >> (k & 63u64)) | (old & (mask ^ (mask >> (k & 63u64)))))
+  }
+  proof by bv
+
+law jit_xor_not(wide: Bool, d: U64, x: U64, y: U64, a: U64, b: U64):
+  {
+    val w = jitEncRRR(JO_EOR_R | 0x0020_0000u64, wide, d, y, x, 0u64, 0u64)
+    val mask = irIntMask(wide)
+    (w & 0xFFE0_FC00u64) == (if (wide) { 0xCA20_0000u64 } else { 0x4A20_0000u64 }) &&
+      lmRn(w) == (y & 31u64) && lmRm(w) == (x & 31u64) && lmRd(w) == (d & 31u64) &&
+      ((b ^ (a ^ 0xFFFF_FFFF_FFFF_FFFFu64)) & mask) == (((a ^ mask) ^ b) & mask)
+  }
+  proof by bv
+
+law jit_signed_select_neg(wide: Bool, yes: Bool, f: U64, cc: U64, x: U64):
+  cc >= 14u64 || f >= 16u64 || {
+    val word = jitEncCsel(JO_CSNEG, wide, 1u64, 2u64, 2u64, if (yes) { jitInvertCond(cc) } else { cc })
+    val value = if (lmCond((word >> 12u64) & 15u64, f)) { x } else { 0u64 -% x }
+    val mask = irIntMask(wide)
+    (word & 0xFFFF_0FFFu64) == (if (wide) { 0xDA82_0441u64 } else { 0x5A82_0441u64 }) &&
+      (value & mask) == (if (lmCond(cc, f) == yes) { (0u64 -% (x & mask)) & mask } else { x & mask })
+  }
+  proof by bv
+
+law jit_long_accumulate(signed: Bool, sub: Bool, d: U64, a: U64, b: U64, acc: U64):
+  {
+    val w = jitLongAcc(signed, sub, d, a, b, acc)
+    (w & 0xFFE0_8000u64) == ((if (signed) { 0x9B20_0000u64 } else { 0x9BA0_0000u64 }) |
+      (if (sub) { 0x8000u64 } else { 0u64 })) &&
+      lmRd(w) == (d & 31u64) && lmRn(w) == (a & 31u64) && lmRm(w) == (b & 31u64) &&
+      ((w >> 10u64) & 31u64) == (acc & 31u64)
+  }
+  proof by bv
+
+law jit_long_operand(signed: Bool, x: U64):
+  {
+    val ext = if (signed) { lmExecBfm64(jitEncBitfield(JO_SBFM, true, 0u64, 1u64, 0u64, 31u64), x) }
+              else { x & 0xFFFF_FFFFu64 }
+    val low = x.truncU32().toU64()
+    ext == (if (signed && low >= 0x8000_0000u64) { low | 0xFFFF_FFFF_0000_0000u64 } else { low }) &&
+      ext.truncU32() == x.truncU32()
+  }
+  proof by bv
+
+// Replacing a scratch copy by its still-live slot source preserves
+// both W and X operands. Neither of the two other scratches can alias it.
+law jit_spill_source(r: U64, value: U64, wide: Bool):
+  !(r < 15u64 || (r >= 19u64 && r < 27u64) || r == 29u64) || {
+    val mov = jitEncRRR(JO_ORR_R, true, JR_S0, JR_ZR, r, 0u64, 0u64)
+    r != JR_S0 && r != JR_S1 && r != JR_S2 && lmRm(mov) == r && lmRn(mov) == JR_ZR &&
+      ((0u64 | value) & irIntMask(wide)) == (value & irIntMask(wide))
+  }
+  proof by bv
+
+law jit_fallthrough_epi(pc: U64):
+  pc +% jitBranchDisp(jitPatchField(JO_B, 1u64)) == pc +% 1u64
+  proof by bv
+
+// A duplicated latch may compare *different* updates on each edge.
+// Selecting its operands before the comparison preserves the branch
+// and leaves unrelated incoming phi values unchanged.
+law jit_select_latch(k: U64, c: U32, tx: U64, ty: U64, fx: U64, fy: U64, outside: Bool, z: U64):
+  k > 9u64 || {
+    val f = lmSubs32(c, 0u32)
+    val cc = (jitEncCsel(JO_CSEL, true, 0u64, 1u64, 2u64, JC_NE) >> 12u64) & 15u64
+    val x = if (lmCond(cc, f)) { tx } else { fx }
+    val y = if (lmCond(cc, f)) { ty } else { fy }
+    lmCmp64(k, x, y) == (if (c != 0u32) { lmCmp64(k, tx, ty) } else { lmCmp64(k, fx, fy) }) &&
+      (if (outside) { z } else { x }) == (if (outside) { z } else if (c == 0u32) { fx } else { tx })
+  }
+  proof by bv
+
+law jit_select_update(wide: Bool, inc: Bool, yes: Bool, cc: U64, f: U64, x: U64, y: U64):
+  cc >= 14u64 || f >= 16u64 || {
+    val mask = irIntMask(wide)
+    val w = jitEncCsel(if (inc) { JO_CSINC } else { JO_CSINV }, wide, 1u64, 2u64, 3u64,
+                       if (yes) { jitInvertCond(cc) } else { cc })
+    val update = if ((w & 1024u64) != 0u64) { x +% 1u64 } else { x ^ 0xFFFF_FFFF_FFFF_FFFFu64 }
+    val result = if (lmCond((w >> 12u64) & 15u64, f)) { y } else { update }
+    lmRd(w) == 1u64 && lmRn(w) == 2u64 && lmRm(w) == 3u64 && lmSf(w) == wide &&
+      (w & 0x7FE0_0C00u64) == (if (inc) { 0x1A80_0400u64 } else { 0x5A80_0000u64 }) &&
+      (result & mask) == ((if (lmCond(cc, f) == yes) {
+        if (inc) { x +% 1u64 } else { x ^ mask }
+      } else { y }) & mask)
+  }
+  proof by bv
+
+law jit_select_xor_shift(wide: Bool, yes: Bool, x: U64, bits: U64, c: U32, test: U32):
+  {
+    val mask = irIntMask(wide)
+    val f = if ((c & test) == 0u32) { 4u64 } else { 0u64 }
+    val word = jitEncCsel(JO_CSEL, wide, 0u64, 1u64, JR_ZR, if (yes) { JC_NE } else { JC_EQ })
+    val rhs = if (lmCond((word >> 12u64) & 15u64, f)) { bits } else { 0u64 }
+    ((x ^ rhs) & mask) == (if (((c & test) != 0u32) == yes) { (x ^ bits) & mask } else { x & mask })
+  }
+  proof by bv
+
+law jit_recursion_limits(depth: U64, fp: U64, peak: U64, step: U64):
+  depth > JIT_CSTACK_CAP || fp > JIT_VSTACK_CAP || peak > JIT_VSTACK_CAP ||
+  fp +% peak > JIT_VSTACK_CAP || step > 255u64 || {
+    val bias = ARM_DEPTH_BIAS | ((ARM_STACK_BIAS +% peak) << 16u64)
+    val incoming = (depth | (fp << 16u64)) +% bias
+    val bump = jitEncAddSubImm(JO_ADD_I, false, JR_S0, JR_S0, jitImmField(step << 16u64), true)
+    val child = (incoming +% 1u64 +% lmAddSubImm(bump)) & 0xFFFF_FFFFu64
+    val restored = child -% bias
+    (incoming & 0x8000_8000u64) == 0u64 &&
+      ((child & 0x8000u64) != 0u64) == (depth == JIT_CSTACK_CAP) &&
+      ((child & 0x8000_0000u64) != 0u64) == (fp +% step +% peak > JIT_VSTACK_CAP) &&
+      (restored & 65535u64) == depth +% 1u64 && (restored >> 16u64) == fp +% step
+  }
+  proof by bv
+
+law jit_recursion_pack(depth: U64, fp: U64, peak: U64):
+  depth > JIT_CSTACK_CAP || fp > JIT_VSTACK_CAP || peak > JIT_VSTACK_CAP || {
+    val word = jitEncRRR(JO_ORR_R, false, JR_S0, JR_S0, JR_S1, 0u64, 16u64)
+    val packed = depth | (fp << ((word >> 10u64) & 31u64))
+    word == 0x2A11_4210u64 && (packed & 65535u64) == depth &&
+      (packed >> 16u64) == fp && ARM_STACK_BIAS +% peak < 32768u64 &&
+      IRW_SCRATCH +% ARM_REC_BODY < JW_WORDS && ARM_REC_REG > 2048u64 +% IR_MAX_INSTS
+  }
+  proof by bv
+
+law jit_recursion_edge(at: U64, delta: U64):
+  !jitPatchFits(jitEncBcond(JC_EQ), delta) || {
+    val tail = jitPatchField(jitEncBcond(JC_EQ), delta)
+    val fast = jitPatchField(jitEncBcond(JC_EQ), 3u64)
+    val skip = jitPatchField(JO_B, 2u64)
+    (tail & 15u64) == JC_EQ && at +% jitBranchDisp(tail) == at +% delta &&
+      at +% jitBranchDisp(fast) == at +% 3u64 &&
+      at +% 2u64 +% jitBranchDisp(skip) == at +% 4u64
+  }
   proof by bv
