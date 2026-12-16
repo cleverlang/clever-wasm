@@ -608,32 +608,49 @@ private fun irLastReadIn(w: &Slice<U32>, b: U64, u: U64): U64 {
   last
 }
 
+// irLiveOut keeps its marks, queue and stamp in the low halves of the
+// phi-hint words [IRS_HINT, IRS_WORDS). Hints are consumed by then, but the
+// high halves (maximum use depth) are still read after allocation.
+const IRS_LIVE_STAMP: U64 = IRS_WORDS -% 1u64
+// Values scanned by local recolors per bank (see irCoalescePhis).
+const IR_LOCAL_RECOLOR_WORK: U64 = 262144u64
+
+inline fun irLow(w: &Slice<U32>, i: U64): U64 = irScratch(w, i) & 0xFFFFu64
+inline fun irSetLow(w: &mut Slice<U32>, i: U64, x: U64) {
+  irSetScratch(w, i, (irScratch(w, i) & 0xFFFF_0000u64) | (x & 0xFFFFu64))
+}
+
+private fun irClearLiveMarks(w: &mut Slice<U32>, ir: &IrState) {
+  for (k in 0u64 until IR_MAX_BLOCKS) {
+    if (k >= ir.nBlocks) { break }
+    irSetLow(w, IRS_HINT +% k, 0u64)
+  }
+  irSetLow(w, IRS_LIVE_STAMP, 0u64)
+}
+
 // Whether u may be read after block b: a walk over successors that stops
 // at u's own block (SSA redefines u there) and treats any read, any phi
-// use or an exhausted budget as live. Allocation is over, so the phi-hint
-// scratch [IRS_HINT, IRS_WORDS) holds the visit marks and the queue.
+// use or an exhausted budget as live.
 private fun irLiveOut(w: &mut Slice<U32>, ir: &IrState, b: U64, u: U64): Bool {
   val visit = IRS_HINT
   val queue = IRS_HINT +% IR_MAX_BLOCKS
-  val stamp = 1u64
-  for (k in 0u64 until IR_MAX_BLOCKS) {
-    if (k >= ir.nBlocks) { break }
-    irSetScratch(w, visit +% k, 0u64)
-  }
+  if (irLow(w, IRS_LIVE_STAMP) >= 0xFFFEu64) { irClearLiveMarks(w, ir) }
+  val stamp = irLow(w, IRS_LIVE_STAMP) +% 1u64
+  irSetLow(w, IRS_LIVE_STAMP, stamp)
   var head = 0u64
   var tail = 0u64
   for (k in 0u64 until 2049u64) {
     if (k >= irSuccCount(w, b)) { break }
     val s = irSucc(w, b, k)
-    if (s < ir.nBlocks && irScratch(w, visit +% s) != stamp) {
-      irSetScratch(w, visit +% s, stamp)
-      irSetScratch(w, queue +% tail, s)
+    if (s < ir.nBlocks && irLow(w, visit +% s) != stamp) {
+      irSetLow(w, visit +% s, stamp)
+      irSetLow(w, queue +% tail, s)
       tail = tail +% 1u64
     }
   }
-  for (step in 0u64 until 256u64) {
+  for (step in 0u64 until 64u64) {
     if (head >= tail) { return false }
-    val x = irScratch(w, queue +% head)
+    val x = irLow(w, queue +% head)
     head = head +% 1u64
     // Any phi use in x counts, whatever the edge.
     var p = irFirst(w, x)
@@ -650,10 +667,10 @@ private fun irLiveOut(w: &mut Slice<U32>, ir: &IrState, b: U64, u: U64): Bool {
       for (k in 0u64 until 2049u64) {
         if (k >= irSuccCount(w, x)) { break }
         val s = irSucc(w, x, k)
-        if (s < ir.nBlocks && irScratch(w, visit +% s) != stamp) {
+        if (s < ir.nBlocks && irLow(w, visit +% s) != stamp) {
           if (tail >= IR_MAX_BLOCKS) { return true }
-          irSetScratch(w, visit +% s, stamp)
-          irSetScratch(w, queue +% tail, s)
+          irSetLow(w, visit +% s, stamp)
+          irSetLow(w, queue +% tail, s)
           tail = tail +% 1u64
         }
       }
@@ -715,6 +732,7 @@ private fun irRecolorLocal(w: &mut Slice<U32>, ir: &IrState, v: U64, r: U64, fp:
 fun irCoalescePhis(w: &mut Slice<U32>, ir: &IrState, gSaved: U64, fSaved: U64) {
   if (ir.failed != 0u64 || ir.nTotalOrd >= IRS_SORT) { return }
   irMarkColdInputs(w, ir)
+  irClearLiveMarks(w, ir)
   for (bank in 0u64 until 2u64) {
     val fp = bank == 1u64
     val saved = if (fp) { fSaved } else { gSaved }
@@ -745,6 +763,9 @@ fun irCoalescePhis(w: &mut Slice<U32>, ir: &IrState, gSaved: U64, fSaved: U64) {
         }
       }
     }
+    // Each local recolor scans every value: bound that work per bank so
+    // very large functions keep a linear-time allocator.
+    var localWork = 0u64
     for (round in 0u64 until 2u64) {
       var changed = false
       for (p in 0u64 until IR_MAX_INSTS) {
@@ -754,8 +775,11 @@ fun irCoalescePhis(w: &mut Slice<U32>, ir: &IrState, gSaved: U64, fSaved: U64) {
             if (k >= irC(w, p)) { break }
             val v = irArg(w, irImmLo(w, p) +% k) & IR_NONE
             if (v < IR_MAX_INSTS && irReg(w, v) < 32u64 && irReg(w, v) != irReg(w, p)) {
-              if (irRecolor(w, v, irReg(w, p), fp, saved) || irRecolor(w, p, irReg(w, v), fp, saved) ||
-                  irRecolorLocal(w, ir, v, irReg(w, p), fp, saved)) { changed = true }
+              if (irRecolor(w, v, irReg(w, p), fp, saved) || irRecolor(w, p, irReg(w, v), fp, saved)) { changed = true }
+              else if (localWork < IR_LOCAL_RECOLOR_WORK) {
+                localWork = localWork +% ir.nInsts
+                if (irRecolorLocal(w, ir, v, irReg(w, p), fp, saved)) { changed = true }
+              }
             }
           }
         }
