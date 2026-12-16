@@ -19,7 +19,7 @@ Module i is a pure function of (--seed, i), so any reported index can be regener
      V8 and, when the two differ, with `wasm-tools validate`.
   5. Steps 1, 2 and 4 run again in an ASan + UBSan build of the generated C and the JIT host.
 
-A difference from V8 is rechecked after every f32.demote / f64.promote in the module got the NaN
+A difference from V8 is rechecked after every demote / promote (scalar and vector) in the module got the NaN
 canonicalization that wasm-smith gives all other float instructions: the payload of those NaNs is
 unspecified (cleverWASM returns the canonical one), so a difference that this removes is counted
 under `v8_nan_payload`, not reported.
@@ -303,7 +303,7 @@ def run_driver(exe, plan_lines, tmp, tag, env):
 
 V8_TRAPS = [("unreachable", {1}), ("divide by zero", {2}), ("remainder by zero", {2}), ("divide result unrepresentable", {3}),
             ("float unrepresentable in integer range", {3}), ("memory access out of bounds", {4, 14}), ("data segment", {4}),
-            ("null function", {8, 9, 18}), ("table index is out of bounds", {8, 11}), ("function signature", {9, 10}),
+            ("null function", {8, 9, 10, 18}), ("table index is out of bounds", {8, 11}), ("function signature", {9, 10}),
             ("null", {9, 10, 13, 18}), ("illegal cast", {19}), ("array", {27, 4, 11, 28}), ("operation does not support unaligned", {4, 14}),
             ("table", {8, 11}), ("element segment", {11}), ("exception", {12}), ("Atomics.wait", {16}), ("unaligned", {4, 14})]
 
@@ -389,17 +389,24 @@ CANON = """  (func $cw_c32 (param f32) (result f32) f32.const nan local.get 0 lo
   (func $cw_c64 (param f64) (result f64) f64.const nan local.get 0 local.get 0 local.get 0 f64.ne select)
 )
 """
+# The helpers of the vector forms are added only where used: the others must not need simd128.
+CANON_V = """  (func $cw_v32 (param v128) (result v128) v128.const f32x4 nan nan nan nan local.get 0 local.get 0 local.get 0 f32x4.ne v128.bitselect)
+  (func $cw_v64 (param v128) (result v128) v128.const f64x2 nan nan local.get 0 local.get 0 local.get 0 f64x2.ne v128.bitselect)
+"""
 
 
 def canonical_copy(opts, path, out):
     """Rewrite `path` with canonical NaNs after demote / promote; False when it has neither."""
     text = subprocess.run([opts.wasm_tools, "print", str(path)], capture_output=True).stdout.decode()
     new = text.replace("f32.demote_f64\n", "f32.demote_f64 call $cw_c32\n").replace("f64.promote_f32\n", "f64.promote_f32 call $cw_c64\n")
+    scalar = new
+    new = new.replace("f32x4.demote_f64x2_zero\n", "f32x4.demote_f64x2_zero call $cw_v32\n")
+    new = new.replace("f64x2.promote_low_f32x4\n", "f64x2.promote_low_f32x4 call $cw_v64\n")
     if new == text:
         return False
     at = new.rindex(")")
     wat = out.with_suffix(".wat")
-    wat.write_text(new[:at] + CANON)
+    wat.write_text(new[:at] + (CANON_V if new != scalar else "") + CANON)
     return subprocess.run([opts.wasm_tools, "parse", str(wat), "-o", str(out)], capture_output=True).returncode == 0
 
 
