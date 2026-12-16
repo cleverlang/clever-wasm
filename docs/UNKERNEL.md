@@ -18,6 +18,7 @@ tools/clever_unkernel.sh bench                                # the tables below
 The script builds `out/unkernel_host` when it is missing (that needs `CLEVER_BIN`) and looks
 for the kernel in `$UNKERNEL_WASM`, the repository, `~/.cache/clever-wasm/unkernel/` and
 `node_modules/unkernel/dist/`. `out/unkernel_host --help` lists every option.
+[WASMDROID.md](WASMDROID.md) is about Android 17 on the same runner.
 
 ## Measured
 
