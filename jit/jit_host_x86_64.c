@@ -211,11 +211,14 @@ static void fp_types(const uint8_t *wasm, size_t len, uint32_t *types) {
             for (unsigned part = 0; part < 2; ++part) {
                 uint32_t n;
                 if (!read_uleb(&p, end, &n) || n > (size_t)(end - p)) return;
-                if (n > 8) small = 0;
-                for (unsigned k = 0; k < n && k < 8; ++k) {
-                    unsigned bit = k + 8 * part;
+                /* The masks count 64-bit slots: a v128 (0x7b) is two integer slots. */
+                unsigned slot = 0;
+                for (uint32_t k = 0; small && k < n; ++k) {
+                    unsigned slots = p[k] == 0x7b ? 2u : 1u, bit = slot + 8 * part;
+                    if (slot + slots > 8) { small = 0; break; }
                     if (p[k] == 0x7d || p[k] == 0x7c) mask |= 1u << bit;
                     if (p[k] == 0x7c) mask |= 1u << (bit + 16);
+                    slot += slots;
                 }
                 p += n;
             }
@@ -245,6 +248,8 @@ int cw_jit_image_build(CwJitImage *img, const uint8_t *wasm, size_t len, const u
     nohugepage(work, work_bytes);
     fp_types(wasm, len, work + CW_JIT_TYPE_BASE);
     work[CW_JIT_AVX512] = !!__builtin_cpu_supports("avx512f");
+    work[CW_JIT_AVX512VL] = __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512bw") &&
+                            __builtin_cpu_supports("avx512dq") && !getenv("CW_JIT_NO_AVX512VL");
     uint32_t rc = clever_wasm_jit_x86_64_compile(wasm, len, vm, vm_words, (uint8_t *)map, bytes, img->meta,
                                                  CW_JIT_META_WORDS, work, CW_JIT_WORK_WORDS);
     if (!rc) memcpy(img->narrow_args, work, img->meta[CW_META_NFUNCS] * sizeof *work);

@@ -21,6 +21,8 @@ emit_c() {
   "$CLVR" c "$ROOT/src/jit_x86_64_api.clvr" --require-noabort -o "$OUT/cw_jit_x86_64.c"
   echo "[3/3] Emitting interpreter C (--require-noabort) -> out/jit_x86_64/cw_interp.c..."
   "$CLVR" c "$ROOT/src/api.clvr" --require-noabort -o "$OUT/cw_interp.c"
+  "$CLVR" header "$ROOT/src/jit_x86_64_api.clvr" -o "$OUT/cw_jit_x86_64.h"
+  "$CLVR" header "$ROOT/src/api.clvr" -o "$OUT/cw_interp.h"
 }
 
 build_cc() {
@@ -29,11 +31,11 @@ build_cc() {
   echo "[cc] Building out/jit_test_x86_64..."
   "$CC" "${CFLAGS[@]}" \
     "$ROOT/jit/jit_host_x86_64.c" "$ROOT/jit/jit_cache_x86_64.c" "$ROOT/jit/jit_test_x86_64.c" \
-    "$OUT/cw_jit_x86_64.c" "$OUT/cw_interp.c" -o "$ROOT/out/jit_test_x86_64"
+    "$OUT/cw_jit_x86_64.c" "$OUT/cw_interp.c" -lm -o "$ROOT/out/jit_test_x86_64"
   echo "[cc] Building out/jit_bench_x86_64..."
   "$CC" "${CFLAGS[@]}" \
     "$ROOT/jit/jit_host_x86_64.c" "$ROOT/jit/jit_cache_x86_64.c" "$ROOT/jit/jit_bench_x86_64.c" \
-    "$OUT/cw_jit_x86_64.c" "$OUT/cw_interp.c" -o "$ROOT/out/jit_bench_x86_64"
+    "$OUT/cw_jit_x86_64.c" "$OUT/cw_interp.c" -lm -o "$ROOT/out/jit_bench_x86_64"
 }
 
 case "$MODE" in
