@@ -1,0 +1,2405 @@
+package clever_wasm
+
+// WebAssembly Component Model: binary decoder, static validator and Canonical ABI engine.
+// Zero `unsafe`, zero heap allocation, 100% `@noabort(strict)`: total on arbitrary untrusted
+// component bytes, guest memories, flat values and host value streams.
+//
+// Three layers, all over caller-owned slices (the C host in jit/component_host.c owns the memory):
+//
+//   1. `cw_cm_decode` parses a component (nested components, component / instance types, aliases,
+//      canonical definitions, imports, exports, start) without recursion, validates every index
+//      against its index space at that point of the binary, and writes a flat list of records (the
+//      "IR", see CMOP_*). The host never reads the untrusted component encoding itself.
+//   2. `cw_cm_type_add` hash-conses component value types into a flat arena where every child
+//      precedes its parent. Size, alignment, flat count and handle / pointer / borrow flags are
+//      computed once; structural type equality is node-id equality.
+//   3. `cw_cm_lift` / `cw_cm_lower` move values between guest memory or flat core values and a
+//      compact host value stream, and `cw_cm_handle_*` implement the per-instance handle table.
+//
+// Value stream (little-endian, unaligned): bool/s8/u8 1 byte, s16/u16 2, s32/u32/f32/char/handle 4,
+// s64/u64/f64 8; string = u32 byte length + UTF-8; list = u32 count + elements; record / tuple =
+// fields; variant / enum / option / result = u32 case index + payload; flags = u32 bits.
+//
+// `cabi_realloc` protocol: lowering is two passes over the same stream. CML_PLAN records the
+// (size, alignment) of every allocation in order; the host calls the guest's realloc for each and
+// checks the returned pointer with `cmAllocOk`; CML_STORE then writes, re-checking every range
+// against the memory size observed after the last realloc.
+//
+// The word-level predicates used here are machine-checked in src/component_laws.clvr.
+
+// ---- Status codes (disjoint from interpreter traps 1..11, API 20..26, core validation 100..147) ----
+const CM_E_TRUNCATED: U32   = 200u32
+const CM_E_HEADER: U32      = 201u32
+const CM_E_LEB: U32         = 202u32
+const CM_E_SECTION: U32     = 203u32
+const CM_E_SIZE: U32        = 204u32
+const CM_E_UTF8: U32        = 205u32
+const CM_E_SORT: U32        = 206u32
+const CM_E_INDEX: U32       = 207u32
+const CM_E_TYPE: U32        = 208u32
+const CM_E_TYPE_KIND: U32   = 209u32
+const CM_E_LABEL: U32       = 210u32
+const CM_E_NAME: U32        = 211u32
+const CM_E_DUP: U32         = 212u32
+const CM_E_EMPTY: U32       = 213u32
+const CM_E_CANON: U32       = 214u32
+const CM_E_OPTION: U32      = 215u32
+const CM_E_NESTING: U32     = 216u32
+const CM_E_CAPACITY: U32    = 217u32
+const CM_E_UNSUPPORTED: U32 = 218u32
+const CM_E_ALIAS: U32       = 219u32
+const CM_E_RESOURCE: U32    = 220u32
+const CM_E_VALUE: U32       = 221u32
+const CM_E_FLAGS: U32       = 222u32
+const CM_E_OPCODE: U32      = 223u32
+
+// Canonical ABI traps
+const CM_T_OOB: U32         = 230u32
+const CM_T_ALIGN: U32       = 231u32
+const CM_T_UTF8: U32        = 232u32
+const CM_T_UTF16: U32       = 233u32
+const CM_T_CHAR: U32        = 234u32
+const CM_T_CASE: U32        = 235u32
+const CM_T_LENGTH: U32      = 236u32
+const CM_T_HANDLE: U32      = 237u32
+const CM_T_HANDLE_TYPE: U32 = 238u32
+const CM_T_LENT: U32        = 239u32
+const CM_T_NOT_OWNED: U32   = 240u32
+const CM_T_TABLE_FULL: U32  = 241u32
+const CM_T_REALLOC: U32     = 242u32
+const CM_T_STREAM: U32      = 243u32
+const CM_T_BUDGET: U32      = 244u32
+
+// ---- Index spaces ----
+const CMX_FUNC: U32      = 0u32
+const CMX_VALUE: U32     = 1u32
+const CMX_TYPE: U32      = 2u32
+const CMX_COMPONENT: U32 = 3u32
+const CMX_INSTANCE: U32  = 4u32
+const CMX_CFUNC: U32     = 5u32
+const CMX_CTABLE: U32    = 6u32
+const CMX_CMEM: U32      = 7u32
+const CMX_CGLOBAL: U32   = 8u32
+const CMX_CTYPE: U32     = 9u32
+const CMX_CMODULE: U32   = 10u32
+const CMX_CINSTANCE: U32 = 11u32
+const CMX_CTAG: U32      = 12u32
+const CMX_NONE: U32      = 15u32
+
+// ---- IR records: word 0 = opcode | record words << 32. Strings are offset | length << 32. ----
+const CMOP_CORE_MODULE: U64       = 1u64    // offset, length
+const CMOP_CORE_INSTANTIATE: U64  = 2u64    // module, n, (name, core instance) * n
+const CMOP_CORE_EXPORTS: U64      = 3u64    // n, (name, space | index << 32) * n
+const CMOP_CORE_TYPE: U64         = 4u64    // offset, length
+const CMOP_COMPONENT: U64         = 5u64    // word index of the matching END
+const CMOP_END: U64               = 6u64
+const CMOP_INSTANTIATE: U64       = 7u64    // component, n, (name, space | index << 32) * n
+const CMOP_EXPORTS: U64           = 8u64    // n, (name, space | index << 32) * n
+const CMOP_ALIAS_EXPORT: U64      = 9u64    // space, instance, name
+const CMOP_ALIAS_CORE: U64        = 10u64   // space, core instance, name
+const CMOP_ALIAS_OUTER: U64       = 11u64   // space, scopes up, index
+const CMOP_TYPE_VALUE: U64        = 12u64   // kind, n, a, items
+const CMOP_TYPE_FUNC: U64         = 13u64   // n, result, (label, type) * n
+const CMOP_TYPE_COMPONENT: U64    = 14u64   // word index of the matching END
+const CMOP_TYPE_INSTANCE: U64     = 15u64   // word index of the matching END
+const CMOP_TYPE_RESOURCE: U64     = 16u64   // destructor core func + 1, or 0
+const CMOP_LIFT: U64              = 17u64   // core func, type, encoding, memory+1, realloc+1, post-return+1
+const CMOP_LOWER: U64             = 18u64   // func, encoding, memory+1, realloc+1
+const CMOP_RESOURCE_NEW: U64      = 19u64   // type
+const CMOP_RESOURCE_DROP: U64     = 20u64   // type
+const CMOP_RESOURCE_REP: U64      = 21u64   // type
+const CMOP_START: U64             = 22u64   // func, results, n, value * n
+const CMOP_IMPORT: U64            = 23u64   // name, desc, arg, name hash, previous import
+const CMOP_EXPORT: U64            = 24u64   // name, desc or 0, arg, name hash, previous export, space | index << 32
+
+// Extern descriptors
+const CMD_CORE_MODULE: U64 = 1u64
+const CMD_FUNC: U64        = 2u64
+const CMD_VALUE_EQ: U64    = 3u64
+const CMD_VALUE: U64       = 4u64
+const CMD_TYPE_EQ: U64     = 5u64
+const CMD_TYPE_SUB: U64    = 6u64
+const CMD_COMPONENT: U64   = 7u64
+const CMD_INSTANCE: U64    = 8u64
+
+// Value types inside the IR: a type index, or CMV_PRIM | kind, or CMV_NONE.
+const CMV_PRIM: U64 = 0x1_0000_0000u64
+const CMV_NONE: U64 = 0x2_0000_0000u64
+
+// Value type kinds (IR and type arena)
+const CMK_BOOL: U32    = 1u32
+const CMK_S8: U32      = 2u32
+const CMK_U8: U32      = 3u32
+const CMK_S16: U32     = 4u32
+const CMK_U16: U32     = 5u32
+const CMK_S32: U32     = 6u32
+const CMK_U32: U32     = 7u32
+const CMK_S64: U32     = 8u32
+const CMK_U64: U32     = 9u32
+const CMK_F32: U32     = 10u32
+const CMK_F64: U32     = 11u32
+const CMK_CHAR: U32    = 12u32
+const CMK_STRING: U32  = 13u32
+const CMK_LIST: U32    = 14u32
+const CMK_RECORD: U32  = 15u32
+const CMK_TUPLE: U32   = 16u32
+const CMK_VARIANT: U32 = 17u32
+const CMK_ENUM: U32    = 18u32
+const CMK_OPTION: U32  = 19u32
+const CMK_RESULT: U32  = 20u32
+const CMK_FLAGS: U32   = 21u32
+const CMK_OWN: U32     = 22u32
+const CMK_BORROW: U32  = 23u32
+const CMK_FUNC: U32    = 24u32
+
+// Static kind of each type index (0 = known only once aliases are resolved by the host linker)
+const CMT_UNKNOWN: U64   = 0u64
+const CMT_VALUE: U64     = 1u64
+const CMT_FUNC: U64      = 2u64
+const CMT_COMPONENT: U64 = 3u64
+const CMT_INSTANCE: U64  = 4u64
+const CMT_RESOURCE: U64  = 5u64
+
+const CM_SCOPE_CAP: U32    = 64u32
+const CM_FRAME_CAP: U32    = 256u32
+const CM_ITEM_CAP: U32     = 100000u32   // items of one vector
+const CM_NAME_CAP: U32     = 10000u32    // named items compared pairwise
+const CM_LABEL_CAP: U32    = 2048u32
+
+// String encodings
+const CM_UTF8: U32   = 0u32
+const CM_UTF16: U32  = 1u32
+const CM_LATIN1: U32 = 2u32              // latin1+utf16
+
+const CM_MAX_BYTES: U64  = 0x0FFF_FFFFu64  // MAX_STRING_BYTE_LENGTH = MAX_LIST_BYTE_LENGTH = 2^28 - 1
+const CM_TYPE_DEPTH: U32 = 100u32
+const CM_WALK_CAP: U32   = 128u32
+
+// ============================================================================
+// Word-level predicates (proven exact in src/component_laws.clvr)
+// ============================================================================
+
+// Component header: `\0asm`, version 0x0d, layer 1.
+@noabort(strict)
+fun cmHeaderOk(b0: U8, b1: U8, b2: U8, b3: U8, b4: U8, b5: U8, b6: U8, b7: U8): Bool =
+  checkMagic(b0, b1, b2, b3) && b4 == 0x0Du8 && b5 == 0x00u8 && b6 == 0x01u8 && b7 == 0x00u8
+
+// Round `x` up to a multiple of 2^lg (lg <= 3).
+@noabort(strict)
+fun cmAlignUp(x: U64, lg: U32): U64 {
+  val mask = (1u64 << (lg.toU64() & 3u64)) -% 1u64
+  (x +% mask) & (mask ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+}
+
+@noabort(strict)
+fun cmAligned(x: U64, lg: U32): Bool =
+  (x & ((1u64 << (lg.toU64() & 3u64)) -% 1u64)) == 0u64
+
+// A pointer returned by realloc for `size` bytes at alignment 2^lg is usable.
+@noabort(strict)
+fun cmAllocOk(ptr: U64, size: U64, lg: U32, memLen: U64): Bool =
+  cmAligned(ptr, lg) && checkRangeBounds(ptr, size, memLen)
+
+// Byte length of a list: count < 2^32 and elemSize < 2^28, so the product never wraps.
+@noabort(strict)
+fun cmListBytes(count: U32, elemSize: U64): U64 = count.toU64() *% (elemSize & CM_MAX_BYTES)
+
+@noabort(strict)
+fun cmListOk(ptr: U64, count: U32, elemSize: U64, lg: U32, memLen: U64): Bool {
+  val n = cmListBytes(count, elemSize)
+  n <= CM_MAX_BYTES && cmAllocOk(ptr, n, lg, memLen)
+}
+
+// Address of list element `i`.
+@noabort(strict)
+fun cmElemAddr(ptr: U64, i: U32, elemSize: U64): U64 = ptr +% cmListBytes(i, elemSize)
+
+// log2 of the discriminant size in bytes for `n` cases: 1 byte up to 256, 2 up to 65536, else 4.
+@noabort(strict)
+fun cmDiscLog2(n: U32): U32 =
+  if (n <= 256u32) { 0u32 } else if (n <= 65536u32) { 1u32 } else { 2u32 }
+
+// log2 of the size of a flags value with `n` labels (n <= 32).
+@noabort(strict)
+fun cmFlagsLog2(n: U32): U32 =
+  if (n <= 8u32) { 0u32 } else if (n <= 16u32) { 1u32 } else { 2u32 }
+
+// Bits of a flags value that name a label.
+@noabort(strict)
+fun cmFlagsMask(v: U64, n: U32): U64 =
+  if (n >= 32u32) { v & 0xFFFF_FFFFu64 } else { v & ((1u64 << (n.toU64() & 31u64)) -% 1u64) }
+
+// Unicode scalar value
+@noabort(strict)
+fun cmCharOk(c: U64): Bool = c < 0xD800u64 || (c > 0xDFFFu64 && c < 0x11_0000u64)
+
+@noabort(strict)
+fun cmIsHighSurrogate(u: U32): Bool = (u & 0xFFFF_FC00u32) == 0xD800u32
+
+@noabort(strict)
+fun cmIsLowSurrogate(u: U32): Bool = (u & 0xFFFF_FC00u32) == 0xDC00u32
+
+@noabort(strict)
+fun cmSurrogatePair(hi: U32, lo: U32): U32 =
+  0x1_0000u32 +% (((hi & 0x3FFu32) << 10u32) | (lo & 0x3FFu32))
+
+@noabort(strict)
+fun cmHighOf(c: U32): U32 = 0xD800u32 | (((c -% 0x1_0000u32) >> 10u32) & 0x3FFu32)
+
+@noabort(strict)
+fun cmLowOf(c: U32): U32 = 0xDC00u32 | ((c -% 0x1_0000u32) & 0x3FFu32)
+
+// UTF-8 length of a scalar value
+@noabort(strict)
+fun cmUtf8Len(c: U32): U32 =
+  if (c < 0x80u32) { 1u32 } else if (c < 0x800u32) { 2u32 } else if (c < 0x1_0000u32) { 3u32 } else { 4u32 }
+
+// The UTF-8 bytes of a scalar value, first byte in bits 0..7.
+@noabort(strict)
+fun cmUtf8Pack(c: U32): U32 =
+  if (c < 0x80u32) { c }
+  else if (c < 0x800u32) { (0xC0u32 | (c >> 6u32)) | ((0x80u32 | (c & 0x3Fu32)) << 8u32) }
+  else if (c < 0x1_0000u32) {
+    (0xE0u32 | (c >> 12u32)) | ((0x80u32 | ((c >> 6u32) & 0x3Fu32)) << 8u32) |
+      ((0x80u32 | (c & 0x3Fu32)) << 16u32)
+  } else {
+    (0xF0u32 | ((c >> 18u32) & 0x07u32)) | ((0x80u32 | ((c >> 12u32) & 0x3Fu32)) << 8u32) |
+      ((0x80u32 | ((c >> 6u32) & 0x3Fu32)) << 16u32) | ((0x80u32 | (c & 0x3Fu32)) << 24u32)
+  }
+
+// Length of a valid UTF-8 sequence from its first byte.
+@noabort(strict)
+fun cmUtf8Width(b0: U8): U32 =
+  if (b0 < 0x80u8) { 1u32 } else if (b0 < 0xE0u8) { 2u32 } else if (b0 < 0xF0u8) { 3u32 } else { 4u32 }
+
+// Decode a valid sequence (unused trailing bytes are ignored).
+@noabort(strict)
+fun cmUtf8Unpack(b0: U8, b1: U8, b2: U8, b3: U8): U32 {
+  val x1 = (b1 & 0x3Fu8).toU32(); val x2 = (b2 & 0x3Fu8).toU32(); val x3 = (b3 & 0x3Fu8).toU32()
+  if (b0 < 0x80u8) { b0.toU32() }
+  else if (b0 < 0xE0u8) { ((b0 & 0x1Fu8).toU32() << 6u32) | x1 }
+  else if (b0 < 0xF0u8) { ((b0 & 0x0Fu8).toU32() << 12u32) | (x1 << 6u32) | x2 }
+  else { ((b0 & 0x07u8).toU32() << 18u32) | (x1 << 12u32) | (x2 << 6u32) | x3 }
+}
+
+// NaN canonicalization on raw bits
+@noabort(strict)
+fun cmCanonF32(b: U64): U64 =
+  if ((b & 0x7FFF_FFFFu64) > 0x7F80_0000u64) { 0x7FC0_0000u64 } else { b & 0xFFFF_FFFFu64 }
+
+@noabort(strict)
+fun cmCanonF64(b: U64): U64 =
+  if ((b & 0x7FFF_FFFF_FFFF_FFFFu64) > 0x7FF0_0000_0000_0000u64) { 0x7FF8_0000_0000_0000u64 } else { b }
+
+// Core value types as ASCII ('i' i32, 'I' i64, 'f' f32, 'F' f64, 0 = no value yet) and the
+// `join` used when variant cases share a flat slot.
+const CM_FLAT_I32: U8 = 105u8
+const CM_FLAT_I64: U8 = 73u8
+const CM_FLAT_F32: U8 = 102u8
+const CM_FLAT_F64: U8 = 70u8
+
+@noabort(strict)
+fun cmJoin(a: U8, b: U8): U8 =
+  if (a == 0u8) { b } else if (b == 0u8) { a } else if (a == b) { a }
+  else if ((a == CM_FLAT_I32 && b == CM_FLAT_F32) || (a == CM_FLAT_F32 && b == CM_FLAT_I32)) { CM_FLAT_I32 }
+  else { CM_FLAT_I64 }
+
+// Sign-extend the low 8 << lg bits to an i32, zero-extended into the 64-bit flat slot.
+@noabort(strict)
+fun cmSignFlat(v: U64, lg: U32): U64 =
+  if (lg == 0u32) { if ((v & 0x80u64) != 0u64) { (v & 0xFFu64) | 0xFFFF_FF00u64 } else { v & 0xFFu64 } }
+  else if (lg == 1u32) { if ((v & 0x8000u64) != 0u64) { (v & 0xFFFFu64) | 0xFFFF_0000u64 } else { v & 0xFFFFu64 } }
+  else { v & 0xFFFF_FFFFu64 }
+
+// Type node header word packing: kind:8 | flat:8 | alignLog2:4 | discLog2:4 | flags:4 | depth:8 | n:24
+const CMN_PTR: U64    = 1u64             // contains a string or list
+const CMN_HANDLE: U64 = 2u64             // contains a handle
+const CMN_BORROW: U64 = 4u64             // contains a borrow
+
+@noabort(strict)
+fun cmNodePack(kind: U32, flat: U32, lg: U32, disc: U32, flags: U64, depth: U32, n: U32): U64 =
+  (kind.toU64() & 0xFFu64) | ((flat.toU64() & 0xFFu64) << 8u64) | ((lg.toU64() & 0xFu64) << 16u64) |
+    ((disc.toU64() & 0xFu64) << 20u64) | ((flags & 0xFu64) << 24u64) | ((depth.toU64() & 0xFFu64) << 28u64) |
+    ((n.toU64() & 0xFF_FFFFu64) << 40u64)
+
+@noabort(strict)
+fun cmNodeKind(w: U64): U32 = (w & 0xFFu64).truncU32()
+@noabort(strict)
+fun cmNodeFlat(w: U64): U32 = ((w >> 8u64) & 0xFFu64).truncU32()
+@noabort(strict)
+fun cmNodeLg(w: U64): U32 = ((w >> 16u64) & 0xFu64).truncU32()
+@noabort(strict)
+fun cmNodeDisc(w: U64): U32 = ((w >> 20u64) & 0xFu64).truncU32()
+@noabort(strict)
+fun cmNodeFlags(w: U64): U64 = (w >> 24u64) & 0xFu64
+@noabort(strict)
+fun cmNodeDepth(w: U64): U32 = ((w >> 28u64) & 0xFFu64).truncU32()
+@noabort(strict)
+fun cmNodeN(w: U64): U32 = ((w >> 40u64) & 0xFF_FFFFu64).truncU32()
+
+// Handle table entry: state in bits 0..1 (0 free, 1 own, 2 borrow), lent mark in bit 2,
+// resource type id in bits 32..63.
+const CMH_OWN: U64    = 1u64
+const CMH_BORROW: U64 = 2u64
+const CMH_LENT: U64   = 4u64
+
+@noabort(strict)
+fun cmHandlePack(state: U64, rt: U32): U64 = (state & 3u64) | (rt.toU64() << 32u64)
+@noabort(strict)
+fun cmHandleState(w: U64): U64 = w & 3u64
+@noabort(strict)
+fun cmHandleRt(w: U64): U32 = (w >> 32u64).truncU32()
+
+// The resource type id carries its defining instance: borrows lowered into that instance pass the
+// representation instead of a handle.
+@noabort(strict)
+fun cmRtOwner(rt: U32): U32 = rt >> 16u32
+
+// ============================================================================
+// Byte helpers
+// ============================================================================
+
+@noabort(strict)
+fun cmLoad(mem: &Slice<U8>, p: U64, lg: U32): U64 {
+  val width = 1u64 << (lg.toU64() & 3u64)
+  var v = 0u64
+  for (i in 0u64 until 8u64) {
+    if (i >= width) { break }
+    val at = p +% i
+    if (at < mem.len) { v = v | (mem[at].toU64() << ((i *% 8u64) & 63u64)) }
+  }
+  v
+}
+
+@noabort(strict)
+fun cmStore(mem: &mut Slice<U8>, p: U64, v: U64, lg: U32) {
+  val width = 1u64 << (lg.toU64() & 3u64)
+  for (i in 0u64 until 8u64) {
+    if (i >= width) { break }
+    val at = p +% i
+    if (at < mem.len) { mem[at] = ((v >> ((i *% 8u64) & 63u64)) & 0xFFu64).truncU8() }
+  }
+}
+
+@noabort(strict)
+fun cmCopy(dst: &mut Slice<U8>, dp: U64, src: &Slice<U8>, sp: U64, n: U64) {
+  if (!checkRangeBounds(dp, n, dst.len) || !checkRangeBounds(sp, n, src.len)) { return }
+  var i = 0u64
+  while (i < n) decreases (n - i) {
+    val d = dp +% i
+    val s = sp +% i
+    if (d < dst.len && s < src.len) { dst[d] = src[s] }
+    i = i +% 1u64
+  }
+}
+
+// ============================================================================
+// Decoder
+// ============================================================================
+
+data CmDec(
+  val pos: U64,
+  val ir: U64,                          // words written
+  val err: U32,
+  val scopes: U32,
+  val frames: U32,
+  val values: U32,                      // live entries of `consumed`
+  // per scope: 16 counters, plus the base of its type kinds and value flags
+  val cnt: Array<U32, 1024>,
+  val kindBase: Array<U32, 64>,
+  val valueBase: Array<U32, 64>,
+  val scopeKind: Array<U8, 64>,         // 0 component, 1 component type, 2 instance type
+  val lastImport: Array<U64, 64>,
+  val lastExport: Array<U64, 64>,
+  val named: Array<U32, 64>,
+  val consumed: Array<U8, 1024>,
+  // parse frames
+  val fKind: Array<U8, 256>,            // 0 component body, 1 section items, 2 type declarators
+  val fArg: Array<U8, 256>,             // section id
+  val fLeft: Array<U32, 256>,
+  val fEnd: Array<U64, 256>,
+  val fRec: Array<U64, 256>             // IR word of the record to close
+)
+
+@noabort(strict)
+fun cmDecInit(): CmDec = CmDec(
+  0u64, 0u64, 0u32, 0u32, 0u32, 0u32,
+  [0u32; 1024], [0u32; 64], [0u32; 64], [0u8; 64], [0u64; 64], [0u64; 64], [0u32; 64], [0u8; 1024],
+  [0u8; 256], [0u8; 256], [0u32; 256], [0u64; 256], [0u64; 256]
+)
+
+// The first error wins; parsing helpers become no-ops after it.
+@noabort(strict)
+fun cmFail(st: &mut CmDec, e: U32) {
+  if (st.err == 0u32) { st.err = e }
+}
+
+@noabort(strict)
+fun cmByte(st: &mut CmDec, buf: &Slice<U8>, end: U64): U8 {
+  if (st.err != 0u32) { return 0u8 }
+  val p = st.pos
+  if (p >= end || p >= buf.len) { cmFail(st, CM_E_TRUNCATED); return 0u8 }
+  st.pos = p +% 1u64
+  buf[p]
+}
+
+@noabort(strict)
+fun cmU32(st: &mut CmDec, buf: &Slice<U8>, end: U64): U32 {
+  if (st.err != 0u32) { return 0u32 }
+  val (v, p, ok) = decodeU32(buf, st.pos, end)
+  if (!ok) { cmFail(st, CM_E_LEB); return 0u32 }
+  st.pos = p
+  v
+}
+
+// Vector length, bounded so that no vector can claim more items than bytes remain.
+@noabort(strict)
+fun cmCount(st: &mut CmDec, buf: &Slice<U8>, end: U64, cap: U32): U32 {
+  val n = cmU32(st, buf, end)
+  if (st.err != 0u32) { return 0u32 }
+  if (st.pos > end || n.toU64() > end -% st.pos) { cmFail(st, CM_E_TRUNCATED); return 0u32 }
+  if (n > cap) { cmFail(st, CM_E_CAPACITY); return 0u32 }
+  n
+}
+
+// UTF-8 string as offset | length << 32.
+@noabort(strict)
+fun cmName(st: &mut CmDec, buf: &Slice<U8>, end: U64): U64 {
+  val n = cmU32(st, buf, end).toU64()
+  if (st.err != 0u32) { return 0u64 }
+  if (end > buf.len || !checkRangeBounds(st.pos, n, end)) { cmFail(st, CM_E_TRUNCATED); return 0u64 }
+  if (!validateUtf8Slice(buf, st.pos, n)) { cmFail(st, CM_E_UTF8); return 0u64 }
+  val s = st.pos | (n << 32u64)
+  st.pos = st.pos +% n
+  s
+}
+
+@noabort(strict)
+fun cmEmit(st: &mut CmDec, ir: &mut Slice<U64>, w: U64) {
+  val at = st.ir
+  if (at >= ir.len) { cmFail(st, CM_E_CAPACITY); return }
+  ir[at] = w
+  st.ir = at +% 1u64
+}
+
+// Open a record: returns the index of its header word.
+@noabort(strict)
+fun cmOpen(st: &mut CmDec, ir: &mut Slice<U64>, op: U64): U64 {
+  val at = st.ir
+  cmEmit(st, ir, op)
+  at
+}
+
+@noabort(strict)
+fun cmClose(st: &CmDec, ir: &mut Slice<U64>, at: U64) {
+  if (at < ir.len && st.ir >= at) { ir[at] = (ir[at] & 0xFFFF_FFFFu64) | ((st.ir -% at) << 32u64) }
+}
+
+@noabort(strict)
+fun cmSet(ir: &mut Slice<U64>, at: U64, v: U64) {
+  if (at < ir.len) { ir[at] = v }
+}
+
+@noabort(strict)
+fun cmGet(s: &Slice<U64>, at: U64): U64 = if (at < s.len) { s[at] } else { 0u64 }
+
+// ---- Scopes and index spaces ----
+
+@noabort(strict)
+fun cmSlot(scope: U32, space: U32): U64 = ((scope.toU64() & 63u64) << 4u64) | (space.toU64() & 15u64)
+
+@noabort(strict)
+fun cmTop(st: &CmDec): U32 = if (st.scopes > 0u32) { st.scopes -% 1u32 } else { 0u32 }
+
+@noabort(strict)
+fun cmSpaceLen(st: &CmDec, space: U32): U32 = st.cnt[cmSlot(cmTop(st), space) & 1023u64]
+
+@noabort(strict)
+fun cmPushScope(st: &mut CmDec, kind: U8) {
+  if (st.scopes >= CM_SCOPE_CAP) { cmFail(st, CM_E_NESTING); return }
+  val s = st.scopes
+  var base = 0u32
+  if (s > 0u32) {
+    val p = s -% 1u32
+    base = st.kindBase[p.toU64() & 63u64] +% st.cnt[cmSlot(p, CMX_TYPE) & 1023u64]
+  }
+  for (k in 0u32 until 16u32) { st.cnt[cmSlot(s, k) & 1023u64] = 0u32 }
+  st.kindBase[s.toU64() & 63u64] = base
+  st.valueBase[s.toU64() & 63u64] = st.values
+  st.scopeKind[s.toU64() & 63u64] = kind
+  st.lastImport[s.toU64() & 63u64] = 0u64
+  st.lastExport[s.toU64() & 63u64] = 0u64
+  st.named[s.toU64() & 63u64] = 0u32
+  st.scopes = s +% 1u32
+}
+
+// Leaving a scope: every value defined in it must have been consumed exactly once.
+@noabort(strict)
+fun cmPopScope(st: &mut CmDec) {
+  val s = cmTop(st)
+  val base = st.valueBase[s.toU64() & 63u64]
+  if (st.scopeKind[s.toU64() & 63u64] == 0u8) {
+    for (i in base until st.values) {
+      if (i < 1024u32 && st.consumed[i.toU64() & 1023u64] == 0u8) { cmFail(st, CM_E_VALUE); break }
+    }
+  }
+  st.values = base
+  if (st.scopes > 0u32) { st.scopes = st.scopes -% 1u32 }
+}
+
+@noabort(strict)
+fun cmDefine(st: &mut CmDec, space: U32) {
+  if (space == CMX_VALUE) {
+    if (st.values >= 1024u32) { cmFail(st, CM_E_CAPACITY); return }
+    st.consumed[st.values.toU64() & 1023u64] = 0u8
+    st.values = st.values +% 1u32
+  }
+  val at = cmSlot(cmTop(st), space) & 1023u64
+  st.cnt[at] = st.cnt[at] +% 1u32
+}
+
+// Type definitions also record their static kind.
+@noabort(strict)
+fun cmDefineType(st: &mut CmDec, kinds: &mut Slice<U64>, kind: U64) {
+  val s = cmTop(st)
+  val at = st.kindBase[s.toU64() & 63u64].toU64() +% st.cnt[cmSlot(s, CMX_TYPE) & 1023u64].toU64()
+  if (at >= kinds.len) { cmFail(st, CM_E_CAPACITY); return }
+  kinds[at] = kind
+  cmDefine(st, CMX_TYPE)
+}
+
+@noabort(strict)
+fun cmTypeKindAt(st: &CmDec, kinds: &Slice<U64>, scope: U32, idx: U32): U64 =
+  cmGet(kinds, st.kindBase[scope.toU64() & 63u64].toU64() +% idx.toU64())
+
+@noabort(strict)
+fun cmCheckIndex(st: &mut CmDec, space: U32, idx: U32) {
+  if (idx >= cmSpaceLen(st, space)) { cmFail(st, CM_E_INDEX) }
+}
+
+@noabort(strict)
+fun cmIndex(st: &mut CmDec, buf: &Slice<U8>, end: U64, space: U32): U32 {
+  val i = cmU32(st, buf, end)
+  if (st.err == 0u32) { cmCheckIndex(st, space, i) }
+  i
+}
+
+// Values are linear: every use (export, instantiate argument, start argument) consumes one.
+@noabort(strict)
+fun cmConsume(st: &mut CmDec, idx: U32) {
+  val at = st.valueBase[cmTop(st).toU64() & 63u64] +% idx
+  if (at >= st.values || at >= 1024u32) { cmFail(st, CM_E_INDEX); return }
+  if (st.consumed[at.toU64() & 1023u64] != 0u8) { cmFail(st, CM_E_VALUE); return }
+  st.consumed[at.toU64() & 1023u64] = 1u8
+}
+
+// A type index of the expected kind (statically unknown kinds are checked by the host linker).
+@noabort(strict)
+fun cmTypeIndex(st: &mut CmDec, buf: &Slice<U8>, kinds: &Slice<U64>, end: U64, want: U64): U32 {
+  val i = cmIndex(st, buf, end, CMX_TYPE)
+  if (st.err == 0u32) {
+    val k = cmTypeKindAt(st, kinds, cmTop(st), i)
+    if (k != CMT_UNKNOWN && k != want) { cmFail(st, CM_E_TYPE_KIND) }
+  }
+  i
+}
+
+@noabort(strict)
+fun cmCoreSort(b: U8): U32 =
+  if (b == 0x00u8) { CMX_CFUNC } else if (b == 0x01u8) { CMX_CTABLE } else if (b == 0x02u8) { CMX_CMEM }
+  else if (b == 0x03u8) { CMX_CGLOBAL } else if (b == 0x04u8) { CMX_CTAG } else if (b == 0x10u8) { CMX_CTYPE }
+  else if (b == 0x11u8) { CMX_CMODULE } else if (b == 0x12u8) { CMX_CINSTANCE } else { CMX_NONE }
+
+@noabort(strict)
+fun cmCompSort(b: U8): U32 =
+  if (b == 0x01u8) { CMX_FUNC } else if (b == 0x02u8) { CMX_VALUE } else if (b == 0x03u8) { CMX_TYPE }
+  else if (b == 0x04u8) { CMX_COMPONENT } else if (b == 0x05u8) { CMX_INSTANCE } else { CMX_NONE }
+
+@noabort(strict)
+fun cmSort(st: &mut CmDec, buf: &Slice<U8>, end: U64): U32 {
+  val b = cmByte(st, buf, end)
+  val s = if (b == 0x00u8) { cmCoreSort(cmByte(st, buf, end)) } else { cmCompSort(b) }
+  if (s == CMX_NONE) { cmFail(st, CM_E_SORT) }
+  s
+}
+
+// ---- Names and labels ----
+
+@noabort(strict)
+fun cmIsLower(b: U8): Bool = b >= 0x61u8 && b <= 0x7Au8
+@noabort(strict)
+fun cmIsUpper(b: U8): Bool = b >= 0x41u8 && b <= 0x5Au8
+@noabort(strict)
+fun cmIsDigit(b: U8): Bool = b >= 0x30u8 && b <= 0x39u8
+@noabort(strict)
+fun cmLower(b: U8): U8 = if (cmIsUpper(b)) { b +% 32u8 } else { b }
+
+@noabort(strict)
+fun cmAt(buf: &Slice<U8>, p: U64): U8 = if (p < buf.len) { buf[p] } else { 0u8 }
+
+// Kebab-case label: '-'-separated words, each all-lowercase or all-uppercase with digits, the first
+// starting with a letter.
+@noabort(strict)
+fun cmLabelOk(buf: &Slice<U8>, off: U64, len: U64): Bool {
+  if (len == 0u64 || !checkRangeBounds(off, len, buf.len)) { return false }
+  var wordStart = true
+  var case = 0u8                        // 0 undecided, 1 lower, 2 upper
+  var i = 0u64
+  while (i < len) decreases (len - i) {
+    val b = cmAt(buf, off +% i)
+    if (b == 0x2Du8) {
+      if (wordStart) { return false }
+      wordStart = true
+      case = 0u8
+    } else {
+      if (cmIsDigit(b)) {
+        if (i == 0u64) { return false }
+      } else if (cmIsLower(b)) {
+        if (case == 2u8) { return false }
+        case = 1u8
+      } else if (cmIsUpper(b)) {
+        if (case == 1u8) { return false }
+        case = 2u8
+      } else { return false }
+      wordStart = false
+    }
+    i = i +% 1u64
+  }
+  !wordStart
+}
+
+@noabort(strict)
+fun cmFind(buf: &Slice<U8>, off: U64, len: U64, b: U8): U64 {
+  for (i in 0u64 until len) {
+    if (cmAt(buf, off +% i) == b) { return i }
+  }
+  len
+}
+
+// `namespace:package/interface(@version)?` with lowercase kebab words.
+@noabort(strict)
+fun cmInterfaceOk(buf: &Slice<U8>, off: U64, len: U64): Bool {
+  val colon = cmFind(buf, off, len, 0x3Au8)
+  val slash = cmFind(buf, off, len, 0x2Fu8)
+  val ver = cmFind(buf, off, len, 0x40u8)
+  if (colon >= slash || slash >= ver || slash >= len) { return false }
+  if (!cmLabelOk(buf, off, colon)) { return false }
+  if (!cmLabelOk(buf, off +% colon +% 1u64, slash -% colon -% 1u64)) { return false }
+  if (!cmLabelOk(buf, off +% slash +% 1u64, ver -% slash -% 1u64)) { return false }
+  if (ver == len) { return true }
+  if (ver +% 1u64 >= len || !cmIsDigit(cmAt(buf, off +% ver +% 1u64))) { return false }
+  var dots = 0u32
+  for (i in (ver +% 1u64) until len) {
+    val b = cmAt(buf, off +% i)
+    if (b == 0x2Eu8) { dots = dots +% 1u32 }
+    else if (!(cmIsDigit(b) || cmIsLower(b) || cmIsUpper(b) || b == 0x2Du8 || b == 0x2Bu8)) { return false }
+  }
+  dots >= 2u32
+}
+
+// "[constructor]" = 13, "[method]" = 8, "[static]" = 8 bytes; 0 when absent.
+@noabort(strict)
+fun cmAnnotation(buf: &Slice<U8>, off: U64, len: U64): U64 {
+  val w = cmLoad(buf, off, 3u32)
+  // "[constru" .. "tructor]", "[method]", "[static]" as little-endian words
+  if (len > 13u64 && w == 0x757274736E6F635Bu64 && cmLoad(buf, off +% 5u64, 3u32) == 0x5D726F7463757274u64) { return 13u64 }
+  if (len > 8u64 && (w == 0x5D646F6874656D5Bu64 || w == 0x5D6369746174735Bu64)) { return 8u64 }
+  0u64
+}
+
+// extern name: plain label, annotated function name, interface name or a dependency name.
+@noabort(strict)
+fun cmExternNameOk(buf: &Slice<U8>, off: U64, len: U64): Bool {
+  if (len == 0u64 || !checkRangeBounds(off, len, buf.len)) { return false }
+  if (cmAt(buf, off) == 0x5Bu8) {
+    val a = cmAnnotation(buf, off, len)
+    if (a == 0u64) { return false }
+    val rest = len -% a
+    if (a == 13u64) { return cmLabelOk(buf, off +% a, rest) }
+    val dot = cmFind(buf, off +% a, rest, 0x2Eu8)
+    return dot < rest && cmLabelOk(buf, off +% a, dot) &&
+      cmLabelOk(buf, off +% a +% dot +% 1u64, rest -% dot -% 1u64)
+  }
+  // url=<...>, integrity=<...>, locked-dep=<...>, unlocked-dep=<...>
+  val eq = cmFind(buf, off, len, 0x3Du8)
+  if (eq < len) { return cmLabelOk(buf, off, eq) && cmAt(buf, off +% eq +% 1u64) == 0x3Cu8 && cmAt(buf, off +% len -% 1u64) == 0x3Eu8 }
+  if (cmFind(buf, off, len, 0x3Au8) < len) { return cmInterfaceOk(buf, off, len) }
+  cmLabelOk(buf, off, len)
+}
+
+// Case-insensitive FNV-1a hash and equality: names must be unique regardless of case.
+@noabort(strict)
+fun cmNameHash(buf: &Slice<U8>, s: U64): U64 {
+  val off = s & 0xFFFF_FFFFu64
+  val len = s >> 32u64
+  var h = 0xCBF2_9CE4_8422_2325u64
+  for (i in 0u64 until len) { h = (h ^ cmLower(cmAt(buf, off +% i)).toU64()) *% 0x100_0000_01B3u64 }
+  h
+}
+
+@noabort(strict)
+fun cmNameEqual(buf: &Slice<U8>, a: U64, b: U64): Bool {
+  if ((a >> 32u64) != (b >> 32u64)) { return false }
+  for (i in 0u64 until (a >> 32u64)) {
+    if (cmLower(cmAt(buf, (a & 0xFFFF_FFFFu64) +% i)) != cmLower(cmAt(buf, (b & 0xFFFF_FFFFu64) +% i))) { return false }
+  }
+  true
+}
+
+// Pairwise distinct names among `n` records of `stride` words starting at `first`.
+@noabort(strict)
+fun cmUnique(st: &mut CmDec, buf: &Slice<U8>, ir: &Slice<U64>, first: U64, n: U32, stride: U64) {
+  if (st.err != 0u32) { return }
+  if (n > CM_LABEL_CAP) { cmFail(st, CM_E_CAPACITY); return }
+  var hashes: Array<U32, 2048> = [0u32; 2048]
+  for (i in 0u32 until n) {
+    val s = cmGet(ir, first +% i.toU64() *% stride)
+    val h = (cmNameHash(buf, s) & 0xFFFF_FFFFu64).truncU32()
+    for (j in 0u32 until i) {
+      if (hashes[j.toU64() & 2047u64] == h && cmNameEqual(buf, s, cmGet(ir, first +% j.toU64() *% stride))) {
+        cmFail(st, CM_E_DUP)
+        return
+      }
+    }
+    hashes[i.toU64() & 2047u64] = h
+  }
+}
+
+@noabort(strict)
+fun cmLabel(st: &mut CmDec, buf: &Slice<U8>, end: U64): U64 {
+  val s = cmName(st, buf, end)
+  if (st.err == 0u32 && !cmLabelOk(buf, s & 0xFFFF_FFFFu64, s >> 32u64)) { cmFail(st, CM_E_LABEL) }
+  s
+}
+
+// nameattributes: 0x00 / 0x01 name, 0x02 name + attributes (which never affect linking here).
+@noabort(strict)
+fun cmExternName(st: &mut CmDec, buf: &Slice<U8>, end: U64): U64 {
+  val tag = cmByte(st, buf, end)
+  if (tag > 0x02u8) { cmFail(st, CM_E_NAME) }
+  val s = cmName(st, buf, end)
+  if (st.err == 0u32 && !cmExternNameOk(buf, s & 0xFFFF_FFFFu64, s >> 32u64)) { cmFail(st, CM_E_NAME) }
+  if (tag == 0x02u8) {
+    val n = cmCount(st, buf, end, 8u32)
+    for (i in 0u32 until n) {
+      if (cmByte(st, buf, end) > 0x02u8) { cmFail(st, CM_E_NAME) }
+      val _n1 = cmName(st, buf, end)
+    }
+  }
+  s
+}
+
+// ---- Value types ----
+
+@noabort(strict)
+fun cmPrimKind(b: U8): U32 =
+  if (b == 0x7Fu8) { CMK_BOOL } else if (b == 0x7Eu8) { CMK_S8 } else if (b == 0x7Du8) { CMK_U8 }
+  else if (b == 0x7Cu8) { CMK_S16 } else if (b == 0x7Bu8) { CMK_U16 } else if (b == 0x7Au8) { CMK_S32 }
+  else if (b == 0x79u8) { CMK_U32 } else if (b == 0x78u8) { CMK_S64 } else if (b == 0x77u8) { CMK_U64 }
+  else if (b == 0x76u8) { CMK_F32 } else if (b == 0x75u8) { CMK_F64 } else if (b == 0x74u8) { CMK_CHAR }
+  else if (b == 0x73u8) { CMK_STRING } else { 0u32 }
+
+// valtype: a primitive (one negative SLEB128 byte) or a nonnegative s33 type index.
+@noabort(strict)
+fun cmValType(st: &mut CmDec, buf: &Slice<U8>, kinds: &Slice<U64>, end: U64): U64 {
+  if (st.err != 0u32) { return CMV_NONE }
+  val at = st.pos
+  if (at >= end || at >= buf.len) { cmFail(st, CM_E_TRUNCATED); return CMV_NONE }
+  val b = buf[at]
+  if ((b & 0xC0u8) == 0x40u8) {
+    st.pos = st.pos +% 1u64
+    val k = cmPrimKind(b)
+    if (k == 0u32) { cmFail(st, if (b == 0x64u8) { CM_E_UNSUPPORTED } else { CM_E_TYPE }) }
+    return CMV_PRIM | k.toU64()
+  }
+  val (v, p, ok) = decodeS33(buf, st.pos, end)
+  if (!ok || v < 0i64) { cmFail(st, CM_E_LEB); return CMV_NONE }
+  st.pos = p
+  val idx = (v.truncU64() & 0xFFFF_FFFFu64).truncU32()
+  cmCheckIndex(st, CMX_TYPE, idx)
+  if (st.err == 0u32) {
+    val k = cmTypeKindAt(st, kinds, cmTop(st), idx)
+    if (k != CMT_UNKNOWN && k != CMT_VALUE) { cmFail(st, CM_E_TYPE_KIND) }
+  }
+  idx.toU64()
+}
+
+@noabort(strict)
+fun cmOptValType(st: &mut CmDec, buf: &Slice<U8>, kinds: &Slice<U64>, end: U64): U64 {
+  val b = cmByte(st, buf, end)
+  if (b == 0x00u8) { return CMV_NONE }
+  if (b != 0x01u8) { cmFail(st, CM_E_TYPE); return CMV_NONE }
+  cmValType(st, buf, kinds, end)
+}
+
+@noabort(strict)
+fun cmLabeledTypes(st: &mut CmDec, buf: &Slice<U8>, ir: &mut Slice<U64>, kinds: &Slice<U64>, end: U64, n: U32) {
+  val first = st.ir
+  for (i in 0u32 until n) {
+    if (st.err != 0u32) { break }
+    val l = cmLabel(st, buf, end)
+    cmEmit(st, ir, l)
+    val t = cmValType(st, buf, kinds, end)
+    cmEmit(st, ir, t)
+  }
+  cmUnique(st, buf, ir, first, n, 2u64)
+}
+
+// Parse a defvaltype whose first byte `b` is already consumed.
+@noabort(strict)
+fun cmDefValType(st: &mut CmDec, buf: &Slice<U8>, ir: &mut Slice<U64>, kinds: &Slice<U64>, end: U64, b: U8) {
+  val at = cmOpen(st, ir, CMOP_TYPE_VALUE)
+  val prim = cmPrimKind(b)
+  if (prim != 0u32) {
+    cmEmit(st, ir, prim.toU64()); cmEmit(st, ir, 0u64); cmEmit(st, ir, 0u64)
+  } else if (b == 0x72u8) {
+    val n = cmCount(st, buf, end, CM_LABEL_CAP)
+    if (n == 0u32) { cmFail(st, CM_E_EMPTY) }
+    cmEmit(st, ir, CMK_RECORD.toU64()); cmEmit(st, ir, n.toU64()); cmEmit(st, ir, 0u64)
+    cmLabeledTypes(st, buf, ir, kinds, end, n)
+  } else if (b == 0x71u8) {
+    val n = cmCount(st, buf, end, CM_LABEL_CAP)
+    if (n == 0u32) { cmFail(st, CM_E_EMPTY) }
+    cmEmit(st, ir, CMK_VARIANT.toU64()); cmEmit(st, ir, n.toU64()); cmEmit(st, ir, 0u64)
+    val first = st.ir
+    for (i in 0u32 until n) {
+      if (st.err != 0u32) { break }
+      val l = cmLabel(st, buf, end)
+      cmEmit(st, ir, l)
+      val t = cmOptValType(st, buf, kinds, end)
+      cmEmit(st, ir, t)
+      if (cmByte(st, buf, end) != 0x00u8) { cmFail(st, CM_E_TYPE) }
+    }
+    cmUnique(st, buf, ir, first, n, 2u64)
+  } else if (b == 0x70u8) {
+    val t = cmValType(st, buf, kinds, end)
+    cmEmit(st, ir, CMK_LIST.toU64()); cmEmit(st, ir, 0u64); cmEmit(st, ir, t)
+  } else if (b == 0x6Fu8) {
+    val n = cmCount(st, buf, end, CM_LABEL_CAP)
+    if (n == 0u32) { cmFail(st, CM_E_EMPTY) }
+    cmEmit(st, ir, CMK_TUPLE.toU64()); cmEmit(st, ir, n.toU64()); cmEmit(st, ir, 0u64)
+    for (i in 0u32 until n) {
+      if (st.err != 0u32) { break }
+      val t = cmValType(st, buf, kinds, end)
+      cmEmit(st, ir, t)
+    }
+  } else if (b == 0x6Eu8 || b == 0x6Du8) {
+    val n = cmCount(st, buf, end, CM_LABEL_CAP)
+    if (n == 0u32) { cmFail(st, CM_E_EMPTY) }
+    if (b == 0x6Eu8 && n > 32u32) { cmFail(st, CM_E_FLAGS) }
+    cmEmit(st, ir, (if (b == 0x6Eu8) { CMK_FLAGS } else { CMK_ENUM }).toU64())
+    cmEmit(st, ir, n.toU64()); cmEmit(st, ir, 0u64)
+    val first = st.ir
+    for (i in 0u32 until n) {
+      if (st.err != 0u32) { break }
+      val l = cmLabel(st, buf, end)
+      cmEmit(st, ir, l)
+    }
+    cmUnique(st, buf, ir, first, n, 1u64)
+  } else if (b == 0x6Bu8) {
+    val t = cmValType(st, buf, kinds, end)
+    cmEmit(st, ir, CMK_OPTION.toU64()); cmEmit(st, ir, 0u64); cmEmit(st, ir, t)
+  } else if (b == 0x6Au8) {
+    val ok = cmOptValType(st, buf, kinds, end)
+    val er = cmOptValType(st, buf, kinds, end)
+    cmEmit(st, ir, CMK_RESULT.toU64()); cmEmit(st, ir, 0u64); cmEmit(st, ir, ok); cmEmit(st, ir, er)
+  } else if (b == 0x69u8 || b == 0x68u8) {
+    val t = cmTypeIndex(st, buf, kinds, end, CMT_RESOURCE)
+    cmEmit(st, ir, (if (b == 0x69u8) { CMK_OWN } else { CMK_BORROW }).toU64())
+    cmEmit(st, ir, 0u64); cmEmit(st, ir, t.toU64())
+  } else {
+    // fixed-size lists, maps, streams, futures and error-context are not part of WASI 0.2
+    cmFail(st, if (b >= 0x62u8 && b <= 0x67u8) { CM_E_UNSUPPORTED } else { CM_E_TYPE })
+  }
+  cmClose(st, ir, at)
+}
+
+@noabort(strict)
+fun cmFuncType(st: &mut CmDec, buf: &Slice<U8>, ir: &mut Slice<U64>, kinds: &Slice<U64>, end: U64) {
+  val at = cmOpen(st, ir, CMOP_TYPE_FUNC)
+  val n = cmCount(st, buf, end, 1000u32)
+  cmEmit(st, ir, n.toU64())
+  val resAt = st.ir
+  cmEmit(st, ir, CMV_NONE)
+  cmLabeledTypes(st, buf, ir, kinds, end, n)
+  val tag = cmByte(st, buf, end)
+  if (tag == 0x00u8) {
+    val t = cmValType(st, buf, kinds, end)
+    if (st.err == 0u32) { cmSet(ir, resAt, t) }
+  } else if (tag == 0x01u8) {
+    if (cmByte(st, buf, end) != 0x00u8) { cmFail(st, CM_E_TYPE) }
+  } else { cmFail(st, CM_E_TYPE) }
+  cmClose(st, ir, at)
+}
+
+// ---- Core types ----
+
+@noabort(strict)
+fun cmCoreVals(st: &mut CmDec, buf: &Slice<U8>, end: U64) {
+  val n = cmCount(st, buf, end, 1000u32)
+  for (i in 0u32 until n) {
+    if (st.err != 0u32) { break }
+    if (!isValType(cmByte(st, buf, end))) { cmFail(st, CM_E_TYPE) }
+  }
+}
+
+@noabort(strict)
+fun cmCoreLimits(st: &mut CmDec, buf: &Slice<U8>, end: U64) {
+  if (st.err != 0u32) { return }
+  val (_, _, _, _, p, e) = readMemLimits(buf, st.pos, end)
+  if (e != WASM_OK) { cmFail(st, CM_E_TYPE); return }
+  st.pos = p
+}
+
+@noabort(strict)
+fun cmCoreExtern(st: &mut CmDec, buf: &Slice<U8>, end: U64, types: U32) {
+  val k = cmByte(st, buf, end)
+  if (k == 0x00u8) {
+    if (cmU32(st, buf, end) >= types) { cmFail(st, CM_E_INDEX) }
+  } else if (k == 0x01u8) {
+    if (!isRefType(cmByte(st, buf, end))) { cmFail(st, CM_E_TYPE) }
+    cmCoreLimits(st, buf, end)
+  } else if (k == 0x02u8) {
+    cmCoreLimits(st, buf, end)
+  } else if (k == 0x03u8) {
+    if (!isValType(cmByte(st, buf, end))) { cmFail(st, CM_E_TYPE) }
+    if (cmByte(st, buf, end) > 0x01u8) { cmFail(st, CM_E_TYPE) }
+  } else { cmFail(st, CM_E_UNSUPPORTED) }
+}
+
+@noabort(strict)
+fun cmCoreType(st: &mut CmDec, buf: &Slice<U8>, ir: &mut Slice<U64>, end: U64) {
+  val start = st.pos
+  val b = cmByte(st, buf, end)
+  if (b == 0x60u8) {
+    cmCoreVals(st, buf, end)
+    cmCoreVals(st, buf, end)
+  } else if (b == 0x50u8) {
+    val n = cmCount(st, buf, end, CM_ITEM_CAP)
+    var types = 0u32
+    for (i in 0u32 until n) {
+      if (st.err != 0u32) { break }
+      val d = cmByte(st, buf, end)
+      if (d == 0x00u8) {
+        val _n2 = cmName(st, buf, end)
+        val _n3 = cmName(st, buf, end)
+        cmCoreExtern(st, buf, end, types)
+      } else if (d == 0x01u8) {
+        if (cmByte(st, buf, end) != 0x60u8) { cmFail(st, CM_E_UNSUPPORTED) }
+        cmCoreVals(st, buf, end)
+        cmCoreVals(st, buf, end)
+        types = types +% 1u32
+      } else if (d == 0x02u8) {
+        if (cmByte(st, buf, end) != 0x10u8 || cmByte(st, buf, end) != 0x01u8) { cmFail(st, CM_E_ALIAS) }
+        // the module type is scope 0, so the enclosing component scope is scope 1
+        val ct = cmU32(st, buf, end)
+        val idx = cmU32(st, buf, end)
+        if (ct == 0u32) {
+          if (idx >= types) { cmFail(st, CM_E_INDEX) }
+        } else if (ct > st.scopes) { cmFail(st, CM_E_ALIAS) }
+        else if (idx >= st.cnt[cmSlot(st.scopes -% ct, CMX_CTYPE) & 1023u64]) { cmFail(st, CM_E_INDEX) }
+        types = types +% 1u32
+      } else if (d == 0x03u8) {
+        val _n4 = cmName(st, buf, end)
+        cmCoreExtern(st, buf, end, types)
+      } else { cmFail(st, CM_E_TYPE) }
+    }
+  } else { cmFail(st, if (b == 0x00u8 || b == 0x4Eu8) { CM_E_UNSUPPORTED } else { CM_E_TYPE }) }
+  val at = cmOpen(st, ir, CMOP_CORE_TYPE)
+  cmEmit(st, ir, start)
+  cmEmit(st, ir, st.pos -% start)
+  cmClose(st, ir, at)
+  cmDefine(st, CMX_CTYPE)
+}
+
+// ---- Instances ----
+
+@noabort(strict)
+fun cmCoreInstance(st: &mut CmDec, buf: &Slice<U8>, ir: &mut Slice<U64>, end: U64) {
+  val form = cmByte(st, buf, end)
+  if (form == 0x00u8) {
+    val at = cmOpen(st, ir, CMOP_CORE_INSTANTIATE)
+    val m = cmIndex(st, buf, end, CMX_CMODULE)
+    val n = cmCount(st, buf, end, CM_LABEL_CAP)
+    cmEmit(st, ir, m.toU64()); cmEmit(st, ir, n.toU64())
+    val first = st.ir
+    for (i in 0u32 until n) {
+      if (st.err != 0u32) { break }
+      val s = cmName(st, buf, end)
+      cmEmit(st, ir, s)
+      if (cmByte(st, buf, end) != 0x12u8) { cmFail(st, CM_E_SORT) }
+      val x = cmIndex(st, buf, end, CMX_CINSTANCE)
+      cmEmit(st, ir, x.toU64())
+    }
+    cmCoreUnique(st, buf, ir, first, n)
+    cmClose(st, ir, at)
+  } else if (form == 0x01u8) {
+    val at = cmOpen(st, ir, CMOP_CORE_EXPORTS)
+    val n = cmCount(st, buf, end, CM_LABEL_CAP)
+    cmEmit(st, ir, n.toU64())
+    val first = st.ir
+    for (i in 0u32 until n) {
+      if (st.err != 0u32) { break }
+      val s = cmName(st, buf, end)
+      cmEmit(st, ir, s)
+      val sort = cmCoreSort(cmByte(st, buf, end))
+      // types, modules and instances cannot be core instance exports
+      if (sort == CMX_NONE || (sort > CMX_CGLOBAL && sort != CMX_CTAG)) { cmFail(st, CM_E_SORT) }
+      val x = cmIndex(st, buf, end, sort)
+      cmEmit(st, ir, sort.toU64() | (x.toU64() << 32u64))
+    }
+    cmCoreUnique(st, buf, ir, first, n)
+    cmClose(st, ir, at)
+  } else { cmFail(st, CM_E_OPCODE) }
+  cmDefine(st, CMX_CINSTANCE)
+}
+
+// Core names are compared exactly (case-sensitively).
+@noabort(strict)
+fun cmCoreUnique(st: &mut CmDec, buf: &Slice<U8>, ir: &Slice<U64>, first: U64, n: U32) {
+  if (st.err != 0u32) { return }
+  for (i in 0u32 until n) {
+    val a = cmGet(ir, first +% i.toU64() *% 2u64)
+    for (j in 0u32 until i) {
+      val b = cmGet(ir, first +% j.toU64() *% 2u64)
+      if ((a >> 32u64) == (b >> 32u64) &&
+          slicesEqualInBuf(buf, a & 0xFFFF_FFFFu64, a >> 32u64, b & 0xFFFF_FFFFu64, b >> 32u64)) {
+        cmFail(st, CM_E_DUP)
+        return
+      }
+    }
+  }
+}
+
+// sortidx: checks the index and consumes values.
+@noabort(strict)
+fun cmSortIdx(st: &mut CmDec, buf: &Slice<U8>, end: U64): U64 {
+  val sort = cmSort(st, buf, end)
+  val x = cmIndex(st, buf, end, sort)
+  if (st.err != 0u32) { return 0u64 }
+  // of the core sorts only modules have an extern type
+  if (sort >= CMX_CFUNC && sort != CMX_CMODULE) { cmFail(st, CM_E_SORT) }
+  if (sort == CMX_VALUE) { cmConsume(st, x) }
+  sort.toU64() | (x.toU64() << 32u64)
+}
+
+@noabort(strict)
+fun cmInstance(st: &mut CmDec, buf: &Slice<U8>, ir: &mut Slice<U64>, end: U64) {
+  val form = cmByte(st, buf, end)
+  if (form > 0x01u8) { cmFail(st, CM_E_OPCODE) }
+  val at = cmOpen(st, ir, if (form == 0x00u8) { CMOP_INSTANTIATE } else { CMOP_EXPORTS })
+  if (form == 0x00u8) {
+    val c = cmIndex(st, buf, end, CMX_COMPONENT)
+    cmEmit(st, ir, c.toU64())
+  }
+  val n = cmCount(st, buf, end, CM_LABEL_CAP)
+  cmEmit(st, ir, n.toU64())
+  val first = st.ir
+  for (i in 0u32 until n) {
+    if (st.err != 0u32) { break }
+    val s = if (form == 0x00u8) { cmName(st, buf, end) } else { cmExternName(st, buf, end) }
+    cmEmit(st, ir, s)
+    val x = cmSortIdx(st, buf, end)
+    cmEmit(st, ir, x)
+  }
+  cmUnique(st, buf, ir, first, n, 2u64)
+  cmClose(st, ir, at)
+  cmDefine(st, CMX_INSTANCE)
+}
+
+// ---- Aliases ----
+
+// `decl`: inside a component / instance type only instance and type exports and outer types are allowed.
+@noabort(strict)
+fun cmAlias(st: &mut CmDec, buf: &Slice<U8>, ir: &mut Slice<U64>, kinds: &mut Slice<U64>, end: U64, decl: Bool) {
+  val sort = cmSort(st, buf, end)
+  val target = cmByte(st, buf, end)
+  if (st.err != 0u32) { return }
+  if (target == 0x00u8) {
+    if (sort >= CMX_CFUNC && sort != CMX_CMODULE) { cmFail(st, CM_E_ALIAS) }
+    if (decl && sort != CMX_INSTANCE && sort != CMX_TYPE) { cmFail(st, CM_E_ALIAS) }
+    val at = cmOpen(st, ir, CMOP_ALIAS_EXPORT)
+    val x = cmIndex(st, buf, end, CMX_INSTANCE)
+    val s = cmName(st, buf, end)
+    cmEmit(st, ir, sort.toU64()); cmEmit(st, ir, x.toU64()); cmEmit(st, ir, s)
+    cmClose(st, ir, at)
+    if (sort == CMX_TYPE) { cmDefineType(st, kinds, CMT_UNKNOWN) } else { cmDefine(st, sort) }
+  } else if (target == 0x01u8) {
+    if (decl || sort < CMX_CFUNC || (sort > CMX_CGLOBAL && sort != CMX_CTAG)) { cmFail(st, CM_E_ALIAS) }
+    val at = cmOpen(st, ir, CMOP_ALIAS_CORE)
+    val x = cmIndex(st, buf, end, CMX_CINSTANCE)
+    val s = cmName(st, buf, end)
+    cmEmit(st, ir, sort.toU64()); cmEmit(st, ir, x.toU64()); cmEmit(st, ir, s)
+    cmClose(st, ir, at)
+    cmDefine(st, sort)
+  } else if (target == 0x02u8) {
+    val ct = cmU32(st, buf, end)
+    val x = cmU32(st, buf, end)
+    if (st.err != 0u32) { return }
+    val typeSort = sort == CMX_TYPE || sort == CMX_CTYPE
+    if (!(typeSort || (!decl && (sort == CMX_COMPONENT || sort == CMX_CMODULE)))) { cmFail(st, CM_E_ALIAS); return }
+    if (ct >= st.scopes) { cmFail(st, CM_E_ALIAS); return }
+    val scope = cmTop(st) -% ct
+    if (x >= st.cnt[cmSlot(scope, sort) & 1023u64]) { cmFail(st, CM_E_INDEX); return }
+    val at = cmOpen(st, ir, CMOP_ALIAS_OUTER)
+    cmEmit(st, ir, sort.toU64()); cmEmit(st, ir, ct.toU64()); cmEmit(st, ir, x.toU64())
+    cmClose(st, ir, at)
+    if (sort == CMX_TYPE) {
+      val k = cmTypeKindAt(st, kinds, scope, x)
+      cmDefineType(st, kinds, k)
+    } else { cmDefine(st, sort) }
+  } else { cmFail(st, CM_E_ALIAS) }
+}
+
+// ---- Imports and exports ----
+
+@noabort(strict)
+fun cmDescSpace(d: U64): U32 =
+  if (d == CMD_CORE_MODULE) { CMX_CMODULE } else if (d == CMD_FUNC) { CMX_FUNC }
+  else if (d == CMD_VALUE || d == CMD_VALUE_EQ) { CMX_VALUE }
+  else if (d == CMD_TYPE_EQ || d == CMD_TYPE_SUB) { CMX_TYPE }
+  else if (d == CMD_COMPONENT) { CMX_COMPONENT } else { CMX_INSTANCE }
+
+// externtype: returns (descriptor, argument, static type kind).
+@noabort(strict)
+fun cmExternType(st: &mut CmDec, buf: &Slice<U8>, kinds: &Slice<U64>, end: U64): (U64, U64, U64) {
+  val b = cmByte(st, buf, end)
+  if (b == 0x00u8) {
+    if (cmByte(st, buf, end) != 0x11u8) { cmFail(st, CM_E_SORT) }
+    val i = cmIndex(st, buf, end, CMX_CTYPE)
+    return (CMD_CORE_MODULE, i.toU64(), CMT_UNKNOWN)
+  }
+  if (b == 0x01u8) { return (CMD_FUNC, cmTypeIndex(st, buf, kinds, end, CMT_FUNC).toU64(), CMT_UNKNOWN) }
+  if (b == 0x02u8) {
+    val v = cmByte(st, buf, end)
+    if (v == 0x00u8) { return (CMD_VALUE_EQ, cmIndex(st, buf, end, CMX_VALUE).toU64(), CMT_UNKNOWN) }
+    if (v == 0x01u8) { return (CMD_VALUE, cmValType(st, buf, kinds, end), CMT_UNKNOWN) }
+  } else if (b == 0x03u8) {
+    val v = cmByte(st, buf, end)
+    if (v == 0x00u8) {
+      val i = cmIndex(st, buf, end, CMX_TYPE)
+      val k = cmTypeKindAt(st, kinds, cmTop(st), i)
+      return (CMD_TYPE_EQ, i.toU64(), k)
+    }
+    if (v == 0x01u8) { return (CMD_TYPE_SUB, 0u64, CMT_RESOURCE) }
+  } else if (b == 0x04u8) {
+    return (CMD_COMPONENT, cmTypeIndex(st, buf, kinds, end, CMT_COMPONENT).toU64(), CMT_UNKNOWN)
+  } else if (b == 0x05u8) {
+    return (CMD_INSTANCE, cmTypeIndex(st, buf, kinds, end, CMT_INSTANCE).toU64(), CMT_UNKNOWN)
+  }
+  cmFail(st, CM_E_TYPE)
+  (0u64, 0u64, CMT_UNKNOWN)
+}
+
+// Link a named import / export record into its scope's chain and reject duplicates.
+@noabort(strict)
+fun cmChain(st: &mut CmDec, buf: &Slice<U8>, ir: &Slice<U64>, name: U64, hash: U64, last: U64) {
+  if (st.err != 0u32) { return }
+  val s = cmTop(st).toU64() & 63u64
+  if (st.named[s] >= CM_NAME_CAP) { cmFail(st, CM_E_CAPACITY); return }
+  st.named[s] = st.named[s] +% 1u32
+  var at = last                          // header word index + 1
+  for (k in 0u32 until CM_NAME_CAP) {
+    if (at == 0u64) { break }
+    if (cmGet(ir, at +% 3u64) == hash && cmNameEqual(buf, cmGet(ir, at), name)) { cmFail(st, CM_E_DUP); return }
+    at = cmGet(ir, at +% 4u64)
+  }
+}
+
+@noabort(strict)
+fun cmDefineExtern(st: &mut CmDec, kinds: &mut Slice<U64>, desc: U64, kind: U64) {
+  if (st.err != 0u32) { return }
+  val space = cmDescSpace(desc)
+  if (space == CMX_TYPE) { cmDefineType(st, kinds, kind) } else { cmDefine(st, space) }
+}
+
+@noabort(strict)
+fun cmImport(st: &mut CmDec, buf: &Slice<U8>, ir: &mut Slice<U64>, kinds: &mut Slice<U64>, end: U64) {
+  val name = cmExternName(st, buf, end)
+  val (d, a, k) = cmExternType(st, buf, kinds, end)
+  if (st.err != 0u32) { return }
+  val s = cmTop(st).toU64() & 63u64
+  val h = cmNameHash(buf, name)
+  cmChain(st, buf, ir, name, h, st.lastImport[s])
+  val at = cmOpen(st, ir, CMOP_IMPORT)
+  cmEmit(st, ir, name); cmEmit(st, ir, d); cmEmit(st, ir, a); cmEmit(st, ir, h); cmEmit(st, ir, st.lastImport[s])
+  cmClose(st, ir, at)
+  st.lastImport[s] = at +% 1u64
+  cmDefineExtern(st, kinds, d, k)
+}
+
+// Export declaration inside a type.
+@noabort(strict)
+fun cmExportDecl(st: &mut CmDec, buf: &Slice<U8>, ir: &mut Slice<U64>, kinds: &mut Slice<U64>, end: U64) {
+  val name = cmExternName(st, buf, end)
+  val (d, a, k) = cmExternType(st, buf, kinds, end)
+  if (st.err != 0u32) { return }
+  val s = cmTop(st).toU64() & 63u64
+  val h = cmNameHash(buf, name)
+  cmChain(st, buf, ir, name, h, st.lastExport[s])
+  val at = cmOpen(st, ir, CMOP_EXPORT)
+  cmEmit(st, ir, name); cmEmit(st, ir, d); cmEmit(st, ir, a); cmEmit(st, ir, h); cmEmit(st, ir, st.lastExport[s])
+  cmEmit(st, ir, CMX_NONE.toU64())
+  cmClose(st, ir, at)
+  st.lastExport[s] = at +% 1u64
+  cmDefineExtern(st, kinds, d, k)
+}
+
+@noabort(strict)
+fun cmExport(st: &mut CmDec, buf: &Slice<U8>, ir: &mut Slice<U64>, kinds: &mut Slice<U64>, end: U64) {
+  val name = cmExternName(st, buf, end)
+  val x = cmSortIdx(st, buf, end)
+  if (st.err != 0u32) { return }
+  val space = (x & 0xFFFF_FFFFu64).truncU32()
+  var kind = CMT_UNKNOWN
+  if (space == CMX_TYPE) { kind = cmTypeKindAt(st, kinds, cmTop(st), (x >> 32u64).truncU32()) }
+  var d = 0u64
+  var a = 0u64
+  val has = cmByte(st, buf, end)
+  if (has == 0x01u8) {
+    val (d1, a1, k1) = cmExternType(st, buf, kinds, end)
+    d = d1
+    a = a1
+    if (st.err == 0u32 && cmDescSpace(d) != space) { cmFail(st, CM_E_SORT) }
+    if (kind == CMT_UNKNOWN) { kind = k1 }
+  } else if (has != 0x00u8) { cmFail(st, CM_E_OPCODE) }
+  if (st.err != 0u32) { return }
+  val s = cmTop(st).toU64() & 63u64
+  val h = cmNameHash(buf, name)
+  cmChain(st, buf, ir, name, h, st.lastExport[s])
+  val at = cmOpen(st, ir, CMOP_EXPORT)
+  cmEmit(st, ir, name); cmEmit(st, ir, d); cmEmit(st, ir, a); cmEmit(st, ir, h); cmEmit(st, ir, st.lastExport[s])
+  cmEmit(st, ir, x)
+  cmClose(st, ir, at)
+  st.lastExport[s] = at +% 1u64
+  // The export is a new index of the same sort. A re-exported value counts as consumed.
+  if (space == CMX_TYPE) { cmDefineType(st, kinds, kind) } else { cmDefine(st, space) }
+  if (space == CMX_VALUE && st.values > 0u32) { st.consumed[(st.values -% 1u32).toU64() & 1023u64] = 1u8 }
+}
+
+// ---- Canonical definitions ----
+
+// Canonical options. Returns (encoding, memory + 1, realloc + 1, post-return + 1).
+@noabort(strict)
+fun cmCanonOpts(st: &mut CmDec, buf: &Slice<U8>, end: U64): (U64, U64, U64, U64) {
+  var enc = 0u64
+  var seen = 0u32
+  var memory = 0u64
+  var realloc = 0u64
+  var post = 0u64
+  val n = cmCount(st, buf, end, 16u32)
+  for (i in 0u32 until n) {
+    if (st.err != 0u32) { break }
+    val o = cmByte(st, buf, end)
+    if (o <= 0x02u8) {
+      if ((seen & 1u32) != 0u32) { cmFail(st, CM_E_OPTION) }
+      seen = seen | 1u32
+      enc = o.toU64()
+    } else if (o == 0x03u8) {
+      if (memory != 0u64) { cmFail(st, CM_E_OPTION) }
+      memory = cmIndex(st, buf, end, CMX_CMEM).toU64() +% 1u64
+    } else if (o == 0x04u8) {
+      if (realloc != 0u64) { cmFail(st, CM_E_OPTION) }
+      realloc = cmIndex(st, buf, end, CMX_CFUNC).toU64() +% 1u64
+    } else if (o == 0x05u8) {
+      if (post != 0u64) { cmFail(st, CM_E_OPTION) }
+      post = cmIndex(st, buf, end, CMX_CFUNC).toU64() +% 1u64
+    } else { cmFail(st, if (o <= 0x07u8) { CM_E_UNSUPPORTED } else { CM_E_OPTION }) }
+  }
+  if (realloc != 0u64 && memory == 0u64) { cmFail(st, CM_E_OPTION) }
+  (enc, memory, realloc, post)
+}
+
+@noabort(strict)
+fun cmCanon(st: &mut CmDec, buf: &Slice<U8>, ir: &mut Slice<U64>, kinds: &Slice<U64>, end: U64) {
+  val op = cmByte(st, buf, end)
+  if (op == 0x00u8) {
+    if (cmByte(st, buf, end) != 0x00u8) { cmFail(st, CM_E_CANON) }
+    val f = cmIndex(st, buf, end, CMX_CFUNC)
+    val (enc, memory, realloc, post) = cmCanonOpts(st, buf, end)
+    val t = cmTypeIndex(st, buf, kinds, end, CMT_FUNC)
+    val at = cmOpen(st, ir, CMOP_LIFT)
+    cmEmit(st, ir, f.toU64()); cmEmit(st, ir, t.toU64()); cmEmit(st, ir, enc)
+    cmEmit(st, ir, memory); cmEmit(st, ir, realloc); cmEmit(st, ir, post)
+    cmClose(st, ir, at)
+    cmDefine(st, CMX_FUNC)
+  } else if (op == 0x01u8) {
+    if (cmByte(st, buf, end) != 0x00u8) { cmFail(st, CM_E_CANON) }
+    val f = cmIndex(st, buf, end, CMX_FUNC)
+    val (enc, memory, realloc, post) = cmCanonOpts(st, buf, end)
+    if (post != 0u64) { cmFail(st, CM_E_OPTION) }
+    val at = cmOpen(st, ir, CMOP_LOWER)
+    cmEmit(st, ir, f.toU64()); cmEmit(st, ir, enc); cmEmit(st, ir, memory); cmEmit(st, ir, realloc)
+    cmClose(st, ir, at)
+    cmDefine(st, CMX_CFUNC)
+  } else if (op >= 0x02u8 && op <= 0x04u8) {
+    val t = cmTypeIndex(st, buf, kinds, end, CMT_RESOURCE)
+    val at = cmOpen(st, ir, if (op == 0x02u8) { CMOP_RESOURCE_NEW }
+                            else if (op == 0x03u8) { CMOP_RESOURCE_DROP } else { CMOP_RESOURCE_REP })
+    cmEmit(st, ir, t.toU64())
+    cmClose(st, ir, at)
+    cmDefine(st, CMX_CFUNC)
+  } else {
+    // task, stream, future, thread, context and error-context built-ins belong to WASI 0.3
+    cmFail(st, if (op <= 0x42u8) { CM_E_UNSUPPORTED } else { CM_E_CANON })
+  }
+}
+
+@noabort(strict)
+fun cmStart(st: &mut CmDec, buf: &Slice<U8>, ir: &mut Slice<U64>, end: U64) {
+  val f = cmIndex(st, buf, end, CMX_FUNC)
+  val n = cmCount(st, buf, end, 1000u32)
+  val at = cmOpen(st, ir, CMOP_START)
+  cmEmit(st, ir, f.toU64())
+  val resAt = st.ir
+  cmEmit(st, ir, 0u64); cmEmit(st, ir, n.toU64())
+  for (i in 0u32 until n) {
+    if (st.err != 0u32) { break }
+    val v = cmU32(st, buf, end)
+    cmConsume(st, v)
+    cmEmit(st, ir, v.toU64())
+  }
+  val r = cmU32(st, buf, end)
+  if (r > 1u32) { cmFail(st, CM_E_VALUE) }
+  if (st.err == 0u32) { cmSet(ir, resAt, r.toU64()) }
+  cmClose(st, ir, at)
+  if (r == 1u32) { cmDefine(st, CMX_VALUE) }
+}
+
+// ---- Parse frames ----
+
+@noabort(strict)
+fun cmPushFrame(st: &mut CmDec, kind: U8, arg: U8, left: U32, end: U64, rec: U64) {
+  if (st.err != 0u32) { return }
+  if (st.frames >= CM_FRAME_CAP) { cmFail(st, CM_E_NESTING); return }
+  val f = st.frames.toU64() & 255u64
+  st.fKind[f] = kind
+  st.fArg[f] = arg
+  st.fLeft[f] = left
+  st.fEnd[f] = end
+  st.fRec[f] = rec
+  st.frames = st.frames +% 1u32
+}
+
+// One deftype. Component and instance types push a declarator frame and define their index when it closes.
+@noabort(strict)
+fun cmType(st: &mut CmDec, buf: &Slice<U8>, ir: &mut Slice<U64>, kinds: &mut Slice<U64>, end: U64) {
+  val b = cmByte(st, buf, end)
+  if (st.err != 0u32) { return }
+  if (b == 0x40u8) {
+    cmFuncType(st, buf, ir, kinds, end)
+    cmDefineType(st, kinds, CMT_FUNC)
+  } else if (b == 0x41u8 || b == 0x42u8) {
+    val n = cmCount(st, buf, end, CM_ITEM_CAP)
+    val at = cmOpen(st, ir, if (b == 0x41u8) { CMOP_TYPE_COMPONENT } else { CMOP_TYPE_INSTANCE })
+    cmEmit(st, ir, 0u64)
+    cmClose(st, ir, at)
+    cmPushFrame(st, 2u8, b, n, end, at)
+    cmPushScope(st, if (b == 0x41u8) { 1u8 } else { 2u8 })
+  } else if (b == 0x3Fu8) {
+    if (st.scopeKind[cmTop(st).toU64() & 63u64] != 0u8) { cmFail(st, CM_E_RESOURCE) }
+    if (cmByte(st, buf, end) != 0x7Fu8) { cmFail(st, CM_E_RESOURCE) }
+    var dtor = 0u64
+    val has = cmByte(st, buf, end)
+    if (has == 0x01u8) { dtor = cmIndex(st, buf, end, CMX_CFUNC).toU64() +% 1u64 }
+    else if (has != 0x00u8) { cmFail(st, CM_E_RESOURCE) }
+    val at = cmOpen(st, ir, CMOP_TYPE_RESOURCE)
+    cmEmit(st, ir, dtor)
+    cmClose(st, ir, at)
+    cmDefineType(st, kinds, CMT_RESOURCE)
+  } else if (b == 0x43u8 || b == 0x3Eu8) {
+    cmFail(st, CM_E_UNSUPPORTED)        // async functions and async destructors
+  } else {
+    cmDefValType(st, buf, ir, kinds, end, b)
+    cmDefineType(st, kinds, CMT_VALUE)
+  }
+}
+
+// One declarator of a component or instance type.
+@noabort(strict)
+fun cmDecl(st: &mut CmDec, buf: &Slice<U8>, ir: &mut Slice<U64>, kinds: &mut Slice<U64>, end: U64, owner: U8) {
+  val b = cmByte(st, buf, end)
+  if (b == 0x00u8) { cmCoreType(st, buf, ir, end) }
+  else if (b == 0x01u8) { cmType(st, buf, ir, kinds, end) }
+  else if (b == 0x02u8) { cmAlias(st, buf, ir, kinds, end, true) }
+  else if (b == 0x03u8 && owner == 0x41u8) { cmImport(st, buf, ir, kinds, end) }
+  else if (b == 0x04u8) { cmExportDecl(st, buf, ir, kinds, end) }
+  else { cmFail(st, CM_E_TYPE) }
+}
+
+@noabort(strict)
+fun cmHeaderAt(buf: &Slice<U8>, p: U64): Bool =
+  checkRangeBounds(p, 8u64, buf.len) &&
+    cmHeaderOk(cmAt(buf, p), cmAt(buf, p +% 1u64), cmAt(buf, p +% 2u64), cmAt(buf, p +% 3u64),
+               cmAt(buf, p +% 4u64), cmAt(buf, p +% 5u64), cmAt(buf, p +% 6u64), cmAt(buf, p +% 7u64))
+
+// Next section of the component body on top of the frame stack.
+@noabort(strict)
+fun cmSection(st: &mut CmDec, buf: &Slice<U8>, ir: &mut Slice<U64>, end: U64) {
+  val id = cmByte(st, buf, end)
+  val size = cmU32(st, buf, end).toU64()
+  if (st.err != 0u32) { return }
+  if (!checkRangeBounds(st.pos, size, end)) { cmFail(st, CM_E_TRUNCATED); return }
+  val start = st.pos
+  val secEnd = start +% size
+  if (id == 0u8) {
+    val _n5 = cmName(st, buf, secEnd)
+    st.pos = secEnd
+  } else if (id == 1u8) {
+    val at = cmOpen(st, ir, CMOP_CORE_MODULE)
+    cmEmit(st, ir, start); cmEmit(st, ir, size)
+    cmClose(st, ir, at)
+    cmDefine(st, CMX_CMODULE)
+    st.pos = secEnd
+  } else if (id == 4u8) {
+    if (size < 8u64 || !cmHeaderAt(buf, start)) { cmFail(st, CM_E_HEADER); return }
+    st.pos = start +% 8u64
+    val at = cmOpen(st, ir, CMOP_COMPONENT)
+    cmEmit(st, ir, 0u64)
+    cmClose(st, ir, at)
+    cmPushFrame(st, 0u8, 0u8, 0u32, secEnd, at)
+    cmPushScope(st, 0u8)
+  } else if (id == 9u8) {
+    cmPushFrame(st, 1u8, id, 1u32, secEnd, 0u64)
+  } else if (id <= 11u8) {
+    val n = cmCount(st, buf, secEnd, CM_ITEM_CAP)
+    cmPushFrame(st, 1u8, id, n, secEnd, 0u64)
+  } else { cmFail(st, if (id == 12u8) { CM_E_UNSUPPORTED } else { CM_E_SECTION }) }
+}
+
+@noabort(strict)
+fun cmItem(st: &mut CmDec, buf: &Slice<U8>, ir: &mut Slice<U64>, kinds: &mut Slice<U64>, end: U64, id: U8) {
+  if (id == 2u8) { cmCoreInstance(st, buf, ir, end) }
+  else if (id == 3u8) { cmCoreType(st, buf, ir, end) }
+  else if (id == 5u8) { cmInstance(st, buf, ir, end) }
+  else if (id == 6u8) { cmAlias(st, buf, ir, kinds, end, false) }
+  else if (id == 7u8) { cmType(st, buf, ir, kinds, end) }
+  else if (id == 8u8) { cmCanon(st, buf, ir, kinds, end) }
+  else if (id == 9u8) { cmStart(st, buf, ir, end) }
+  else if (id == 10u8) { cmImport(st, buf, ir, kinds, end) }
+  else if (id == 11u8) { cmExport(st, buf, ir, kinds, end) }
+  else { cmFail(st, CM_E_SECTION) }
+}
+
+// Emit the END record of the scope opened at `rec` and leave the scope.
+@noabort(strict)
+fun cmEndScope(st: &mut CmDec, ir: &mut Slice<U64>, rec: U64) {
+  val at = cmOpen(st, ir, CMOP_END)
+  cmClose(st, ir, at)
+  cmSet(ir, rec +% 1u64, at)
+  cmPopScope(st)
+}
+
+@noabort(strict)
+fun cmDecodeBody(st: &mut CmDec, buf: &Slice<U8>, ir: &mut Slice<U64>, kinds: &mut Slice<U64>) {
+  // Every step consumes a byte, an item of a counted vector (at most one per remaining byte) or a frame.
+  var fuel = buf.len *% 4u64 +% 16u64
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel -% 1u64
+    if (st.err != 0u32 || st.frames == 0u32) { break }
+    val f = (st.frames -% 1u32).toU64() & 255u64
+    val end = st.fEnd[f]
+    val kind = st.fKind[f]
+    if (st.pos > end) { cmFail(st, CM_E_SIZE) }
+    else if (kind == 0u8) {
+      if (st.pos == end) {
+        st.frames = st.frames -% 1u32
+        cmEndScope(st, ir, st.fRec[f])
+        if (st.scopes > 0u32) { cmDefine(st, CMX_COMPONENT) }
+      } else { cmSection(st, buf, ir, end) }
+    } else if (st.fLeft[f] == 0u32) {
+      st.frames = st.frames -% 1u32
+      if (kind == 1u8) {
+        if (st.pos != end) { cmFail(st, CM_E_SIZE) }
+      } else {
+        cmEndScope(st, ir, st.fRec[f])
+        cmDefineType(st, kinds, if (st.fArg[f] == 0x41u8) { CMT_COMPONENT } else { CMT_INSTANCE })
+      }
+    } else {
+      st.fLeft[f] = st.fLeft[f] -% 1u32
+      if (kind == 1u8) { cmItem(st, buf, ir, kinds, end, st.fArg[f]) }
+      else { cmDecl(st, buf, ir, kinds, end, st.fArg[f]) }
+    }
+  }
+  if (st.err == 0u32 && st.frames != 0u32) { cmFail(st, CM_E_CAPACITY) }
+}
+
+// ============================================================================
+// Type arena
+// ============================================================================
+// Word 0: words used; words 1..256: hash buckets; nodes from CMA_FIRST. A node is
+//   +0 packed header, +1 size in bytes, +2 next node in the bucket, +3 a
+//   (list element, variant payload offset, resource type id, function result),
+//   then n children (type | field offset << 32; 0 = no payload), then n labels.
+
+const CMA_FIRST: U64 = 264u64
+
+@noabort(strict)
+fun cmTyHead(ty: &Slice<U64>, t: U32): U64 = cmGet(ty, t.toU64())
+@noabort(strict)
+fun cmTySize(ty: &Slice<U64>, t: U32): U64 = cmGet(ty, t.toU64() +% 1u64)
+@noabort(strict)
+fun cmTyA(ty: &Slice<U64>, t: U32): U64 = cmGet(ty, t.toU64() +% 3u64)
+@noabort(strict)
+fun cmTyKid(ty: &Slice<U64>, t: U32, i: U32): U64 = cmGet(ty, t.toU64() +% 4u64 +% i.toU64())
+
+// log2 size (= alignment) of a fixed-size leaf kind.
+@noabort(strict)
+fun cmLeafLog2(kind: U32): U32 =
+  if (kind <= CMK_U8) { 0u32 } else if (kind == CMK_S16 || kind == CMK_U16) { 1u32 }
+  else if (kind == CMK_S64 || kind == CMK_U64 || kind == CMK_F64) { 3u32 } else { 2u32 }
+
+@noabort(strict)
+fun cmLeafFlat(kind: U32): U8 =
+  if (kind == CMK_S64 || kind == CMK_U64) { CM_FLAT_I64 } else if (kind == CMK_F32) { CM_FLAT_F32 }
+  else if (kind == CMK_F64) { CM_FLAT_F64 } else { CM_FLAT_I32 }
+
+@noabort(strict)
+fun cmMax(a: U32, b: U32): U32 = if (a >= b) { a } else { b }
+
+@noabort(strict)
+fun cmNodesEqual(ty: &Slice<U64>, x: U64, y: U64): Bool {
+  if (cmGet(ty, x) != cmGet(ty, y) || cmGet(ty, x +% 3u64) != cmGet(ty, y +% 3u64)) { return false }
+  for (i in 0u64 until cmNodeN(cmGet(ty, x)).toU64() *% 2u64) {
+    if (cmGet(ty, x +% 4u64 +% i) != cmGet(ty, y +% 4u64 +% i)) { return false }
+  }
+  true
+}
+
+// Add (or find) a type. `kids` are node ids (0 = case without payload), `labels` host-interned name ids.
+// Returns the node id, or 0 for an ill-formed type or a full arena.
+@noabort(strict)
+fun cmTypeAdd(ty: &mut Slice<U64>, kind: U32, a: U64, n: U32, kids: &Slice<U64>, labels: &Slice<U64>): U32 {
+  val used = cmGet(ty, 0u64)
+  if (used < CMA_FIRST || used >= 0x4000_0000u64 || n > 4096u32 || kind == 0u32 || kind > CMK_FUNC) { return 0u32 }
+  val words = 4u64 +% n.toU64() *% 2u64
+  if (!checkRangeBounds(used, words, ty.len)) { return 0u32 }
+  var size = 0u64
+  var lg = 0u32
+  var flat = 0u32
+  var disc = 0u32
+  var flags = 0u64
+  var depth = 1u32
+  var arg = a
+  // children: alignment, flags, depth and the fold for records (sum) or variants (max)
+  val variant = kind >= CMK_VARIANT && kind <= CMK_RESULT
+  var maxSize = 0u64
+  var maxFlat = 0u32
+  for (i in 0u32 until n) {
+    val k = cmGet(kids, i.toU64())
+    val label = cmGet(labels, i.toU64())
+    var off = 0u64
+    if (k != 0u64) {
+      if (k < CMA_FIRST || k >= used) { return 0u32 }
+      val kt = (k & 0xFFFF_FFFFu64).truncU32()
+      val h = cmTyHead(ty, kt)
+      if (cmNodeKind(h) == CMK_FUNC) { return 0u32 }
+      val klg = cmNodeLg(h)
+      lg = cmMax(lg, klg)
+      flags = flags | cmNodeFlags(h)
+      depth = cmMax(depth, cmNodeDepth(h) +% 1u32)
+      val ks = cmTySize(ty, kt)
+      if (ks > maxSize) { maxSize = ks }
+      maxFlat = cmMax(maxFlat, cmNodeFlat(h))
+      if (!variant) {
+        off = cmAlignUp(size, klg)
+        size = off +% ks
+        flat = flat +% cmNodeFlat(h)
+        if (flat > 255u32) { flat = 255u32 }
+        if (size > CM_MAX_BYTES) { return 0u32 }
+      }
+    } else if (!variant && kind != CMK_FLAGS) { return 0u32 }
+    cmSet(ty, used +% 4u64 +% i.toU64(), k | (off << 32u64))
+    cmSet(ty, used +% 4u64 +% n.toU64() +% i.toU64(), label)
+  }
+  if (variant) {
+    if (n == 0u32) { return 0u32 }
+    disc = cmDiscLog2(n)
+    val payload = cmAlignUp(1u64 << (disc.toU64() & 3u64), lg)
+    arg = payload
+    lg = cmMax(lg, disc)
+    size = cmAlignUp(payload +% maxSize, lg)
+    flat = 1u32 +% maxFlat
+  } else if (kind == CMK_RECORD || kind == CMK_TUPLE) {
+    if (n == 0u32 && a == 0u64) { return 0u32 }
+    arg = 0u64                          // an empty parameter list is requested with a != 0
+    size = cmAlignUp(size, lg)
+  } else if (kind == CMK_FLAGS) {
+    if (n == 0u32 || n > 32u32) { return 0u32 }
+    lg = cmFlagsLog2(n)
+    size = 1u64 << (lg.toU64() & 3u64)
+    flat = 1u32
+  } else if (kind == CMK_STRING || kind == CMK_LIST) {
+    if (n != 0u32) { return 0u32 }
+    if (kind == CMK_LIST) {
+      if (a < CMA_FIRST || a >= used) { return 0u32 }
+      val h = cmTyHead(ty, (a & 0xFFFF_FFFFu64).truncU32())
+      if (cmNodeKind(h) == CMK_FUNC) { return 0u32 }
+      flags = cmNodeFlags(h)
+      depth = cmNodeDepth(h) +% 1u32
+    }
+    flags = flags | CMN_PTR
+    lg = 2u32
+    size = 8u64
+    flat = 2u32
+  } else if (kind == CMK_FUNC) {
+    // kids[0] = parameter record, a = result type or 0; a result may not contain a borrow
+    if (n != 1u32) { return 0u32 }
+    if (a != 0u64) {
+      if (a < CMA_FIRST || a >= used) { return 0u32 }
+      val h = cmTyHead(ty, (a & 0xFFFF_FFFFu64).truncU32())
+      if (cmNodeKind(h) == CMK_FUNC || (cmNodeFlags(h) & CMN_BORROW) != 0u64) { return 0u32 }
+      depth = cmMax(depth, cmNodeDepth(h) +% 1u32)
+    }
+  } else {
+    if (n != 0u32) { return 0u32 }
+    lg = cmLeafLog2(kind)
+    size = 1u64 << (lg.toU64() & 3u64)
+    flat = 1u32
+    if (kind == CMK_OWN) { flags = CMN_HANDLE }
+    if (kind == CMK_BORROW) { flags = CMN_HANDLE | CMN_BORROW }
+  }
+  if (size > CM_MAX_BYTES || depth > CM_TYPE_DEPTH) { return 0u32 }
+  cmSet(ty, used, cmNodePack(kind, cmMin255(flat), lg, disc, flags, depth, n))
+  cmSet(ty, used +% 1u64, size)
+  cmSet(ty, used +% 3u64, arg)
+  var h = 0xCBF2_9CE4_8422_2325u64
+  for (i in 0u64 until words) {
+    if (i != 2u64) { h = (h ^ cmGet(ty, used +% i)) *% 0x100_0000_01B3u64; h = h ^ (h >> 29u64) }
+  }
+  val bucket = 1u64 +% (h & 255u64)
+  var x = cmGet(ty, bucket)
+  var fuel = used
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel -% 1u64
+    if (x == 0u64) { break }
+    if (cmNodesEqual(ty, x, used)) { return (x & 0xFFFF_FFFFu64).truncU32() }
+    x = cmGet(ty, x +% 2u64)
+  }
+  cmSet(ty, used +% 2u64, cmGet(ty, bucket))
+  cmSet(ty, bucket, used)
+  cmSet(ty, 0u64, used +% words)
+  (used & 0xFFFF_FFFFu64).truncU32()
+}
+
+@noabort(strict)
+fun cmMin255(x: U32): U32 = if (x < 255u32) { x } else { 255u32 }
+
+// ============================================================================
+// Type-directed walks: explicit stacks, no recursion
+// ============================================================================
+
+data CmWalk(
+  val sp: U32,
+  val node: Array<U32, 128>,
+  val idx: Array<U32, 128>,
+  val count: Array<U32, 128>,
+  val addr: Array<U64, 128>,            // base address (memory mode) or flat cursor to restore (variants)
+  val inMem: Array<U8, 128>,
+  val cur: U32,                         // next flat slot
+  val out: U64,                         // stream cursor
+  val handles: U32,
+  val allocs: U32
+)
+
+@noabort(strict)
+fun cmWalkInit(): CmWalk = CmWalk(0u32, [0u32; 128], [0u32; 128], [0u32; 128], [0u64; 128], [0u8; 128],
+                                 0u32, 0u64, 0u32, 0u32)
+
+@noabort(strict)
+fun cmWalkPush(w: &mut CmWalk, node: U32, count: U32, addr: U64, inMem: Bool): Bool {
+  if (w.sp >= CM_WALK_CAP) { return false }
+  val f = w.sp.toU64() & 127u64
+  w.node[f] = node
+  w.idx[f] = 0u32
+  w.count[f] = count
+  w.addr[f] = addr
+  w.inMem[f] = if (inMem) { 1u8 } else { 0u8 }
+  w.sp = w.sp +% 1u32
+  true
+}
+
+// Advance the innermost aggregate. Returns (more, type to visit or 0, address, in memory).
+@noabort(strict)
+fun cmWalkNext(w: &mut CmWalk, ty: &Slice<U64>): (Bool, U32, U64, Bool) {
+  if (w.sp == 0u32) { return (false, 0u32, 0u64, false) }
+  val f = (w.sp -% 1u32).toU64() & 127u64
+  val node = w.node[f]
+  val i = w.idx[f]
+  val kind = cmNodeKind(cmTyHead(ty, node))
+  if (i >= w.count[f]) {
+    // a variant in flat mode skips the slots its case did not use
+    if (kind >= CMK_VARIANT && kind <= CMK_RESULT && w.inMem[f] == 0u8) { w.cur = (w.addr[f] & 0xFFFF_FFFFu64).truncU32() }
+    w.sp = w.sp -% 1u32
+    return (true, 0u32, 0u64, false)
+  }
+  w.idx[f] = i +% 1u32
+  val inMem = w.inMem[f] != 0u8
+  if (kind == CMK_LIST) {
+    val elem = (cmTyA(ty, node) & 0xFFFF_FFFFu64).truncU32()
+    return (true, elem, cmElemAddr(w.addr[f], i, cmTySize(ty, elem)), true)
+  }
+  if (kind == CMK_RECORD || kind == CMK_TUPLE) {
+    val k = cmTyKid(ty, node, i)
+    return (true, (k & 0xFFFF_FFFFu64).truncU32(), w.addr[f] +% (k >> 32u64), inMem)
+  }
+  // variants are pushed with count 0 (their payload is visited directly), so they never get here
+  (true, 0u32, 0u64, false)
+}
+
+// ---- Flat signature ----
+
+// Core types of `t` flattened (ASCII, see CM_FLAT_*) into out[start..]. Returns the number of slots.
+@noabort(strict)
+fun cmFlatten(ty: &Slice<U64>, t: U32, out: &mut Slice<U8>): U32 {
+  var sNode: Array<U32, 128> = [0u32; 128]
+  var sIdx: Array<U32, 128> = [0u32; 128]
+  var sBase: Array<U32, 128> = [0u32; 128]
+  var sp = 0u32
+  var cur = 0u32
+  var visit = t
+  for (i in 0u64 until out.len) { out[i] = 0u8 }
+  var fuel = 1_000_000u32
+  while (fuel > 0u32) decreases (fuel) {
+    fuel = fuel -% 1u32
+    if (visit != 0u32) {
+      val h = cmTyHead(ty, visit)
+      val kind = cmNodeKind(h)
+      val aggregate = kind == CMK_RECORD || kind == CMK_TUPLE || (kind >= CMK_VARIANT && kind <= CMK_RESULT)
+      if (aggregate) {
+        if (sp >= CM_WALK_CAP) { return 0xFFFF_FFFFu32 }
+        val variant = kind >= CMK_VARIANT
+        if (variant) {
+          val at = cur.toU64()
+          if (at < out.len) { out[at] = cmJoin(out[at], CM_FLAT_I32) }
+          cur = cur +% 1u32
+        }
+        val f = sp.toU64() & 127u64
+        sNode[f] = visit
+        sIdx[f] = 0u32
+        sBase[f] = cur
+        sp = sp +% 1u32
+      } else {
+        val slots = if (kind == CMK_STRING || kind == CMK_LIST) { 2u32 } else { 1u32 }
+        for (k in 0u32 until slots) {
+          val at = cur.toU64()
+          if (at < out.len) { out[at] = cmJoin(out[at], cmLeafFlat(kind)) }
+          cur = cur +% 1u32
+        }
+      }
+      visit = 0u32
+    } else if (sp == 0u32) { return cur }
+    else {
+      val f = (sp -% 1u32).toU64() & 127u64
+      val node = sNode[f]
+      val h = cmTyHead(ty, node)
+      val variant = cmNodeKind(h) >= CMK_VARIANT
+      if (sIdx[f] >= cmNodeN(h)) {
+        if (variant) { cur = sBase[f] +% cmNodeFlat(h) -% 1u32 }
+        sp = sp -% 1u32
+      } else {
+        if (variant) { cur = sBase[f] }
+        visit = (cmTyKid(ty, node, sIdx[f]) & 0xFFFF_FFFFu64).truncU32()
+        sIdx[f] = sIdx[f] +% 1u32
+      }
+    }
+  }
+  0xFFFF_FFFFu32
+}
+
+// ---- Strings ----
+
+@noabort(strict)
+fun cmUnit16(mem: &Slice<U8>, p: U64): U32 = (cmLoad(mem, p, 1u32) & 0xFFFFu64).truncU32()
+
+// Next code point of `units` UTF-16 code units at p. Returns (code point, units used), 0 units = unpaired surrogate.
+@noabort(strict)
+fun cmNext16(mem: &Slice<U8>, p: U64, i: U64, units: U64): (U32, U64) {
+  val u = cmUnit16(mem, p +% i *% 2u64)
+  if (cmIsHighSurrogate(u)) {
+    if (i +% 1u64 >= units) { return (0u32, 0u64) }
+    val lo = cmUnit16(mem, p +% i *% 2u64 +% 2u64)
+    if (!cmIsLowSurrogate(lo)) { return (0u32, 0u64) }
+    return (cmSurrogatePair(u, lo), 2u64)
+  }
+  if (cmIsLowSurrogate(u)) { return (0u32, 0u64) }
+  (u, 1u64)
+}
+
+// Write the UTF-8 form of `c` at `at` (counting only when it does not fit). Returns its length.
+@noabort(strict)
+fun cmPutUtf8(out: &mut Slice<U8>, at: U64, c: U32): U64 {
+  val n = cmUtf8Len(c)
+  val bytes = cmUtf8Pack(c).toU64()
+  for (i in 0u64 until 4u64) {
+    if (i >= n.toU64()) { break }
+    val p = at +% i
+    if (p < out.len) { out[p] = ((bytes >> ((i *% 8u64) & 63u64)) & 0xFFu64).truncU8() }
+  }
+  n.toU64()
+}
+
+// Lift a string: validates range, alignment and encoding, appends u32 length + UTF-8 to the stream.
+@noabort(strict)
+fun cmLiftString(w: &mut CmWalk, mem: &Slice<U8>, ptr: U64, len: U32, enc: U32, out: &mut Slice<U8>): U32 {
+  val wide = enc == CM_UTF16 || (enc == CM_LATIN1 && (len & 0x8000_0000u32) != 0u32)
+  val units = (if (enc == CM_LATIN1) { len & 0x7FFF_FFFFu32 } else { len }).toU64()
+  val bytes = if (wide) { units *% 2u64 } else { units }
+  if (bytes > CM_MAX_BYTES) { return CM_T_LENGTH }
+  if (!cmAligned(ptr, if (enc == CM_UTF8) { 0u32 } else { 1u32 })) { return CM_T_ALIGN }
+  if (!checkRangeBounds(ptr, bytes, mem.len)) { return CM_T_OOB }
+  val at = w.out
+  var q = at +% 4u64
+  if (enc == CM_UTF8) {
+    if (!validateUtf8Slice(mem, ptr, bytes)) { return CM_T_UTF8 }
+    cmCopy(out, q, mem, ptr, bytes)
+    q = q +% bytes
+  } else if (wide) {
+    var i = 0u64
+    var fuel = units
+    while (fuel > 0u64) decreases (fuel) {
+      fuel = fuel -% 1u64
+      if (i >= units) { break }
+      val (c, used) = cmNext16(mem, ptr, i, units)
+      if (used == 0u64) { return CM_T_UTF16 }
+      q = q +% cmPutUtf8(out, q, c)
+      i = i +% used
+    }
+  } else {
+    for (i in 0u64 until units) { q = q +% cmPutUtf8(out, q, cmAt(mem, ptr +% i).toU32()) }
+  }
+  cmStore(out, at, q -% at -% 4u64, 2u32)
+  w.out = q
+  WASM_OK
+}
+
+// ============================================================================
+// Lift: guest -> stream
+// ============================================================================
+
+// A fixed-size leaf whose every bit pattern is a value, so a list of them is copied bytewise.
+@noabort(strict)
+fun cmPlainKind(kind: U32): Bool = kind >= CMK_S8 && kind <= CMK_U64
+
+// Convert the raw bits of a leaf to its stream value, or trap.
+@noabort(strict)
+fun cmLiftLeaf(kind: U32, v: U64, n: U32): (U64, U32) =
+  if (kind == CMK_BOOL) { (if (v != 0u64) { 1u64 } else { 0u64 }, WASM_OK) }
+  else if (kind == CMK_CHAR) { (v, if (cmCharOk(v)) { WASM_OK } else { CM_T_CHAR }) }
+  else if (kind == CMK_F32) { (cmCanonF32(v), WASM_OK) }
+  else if (kind == CMK_F64) { (cmCanonF64(v), WASM_OK) }
+  else if (kind == CMK_FLAGS) { (cmFlagsMask(v, n), WASM_OK) }
+  else { (v, WASM_OK) }
+
+// Lift one value of type `t`. Source: memory at src[0] (`fromMem`), else the flat values src[0..].
+// Appends to `out`; handles are written as guest indices and recorded in `hj` as
+// (stream offset | own << 63, resource type) for cw_cm_lift_handles. When `out` or `hj` is too
+// small nothing past the end is written and ret[0] (bytes) / ret[1] (handles) give the needed size.
+@noabort(strict)
+fun cmLift(ty: &Slice<U64>, t: U32, mem: &Slice<U8>, src: &Slice<U64>, fromMem: Bool, enc: U32,
+           limit: U64, out: &mut Slice<U8>, hj: &mut Slice<U64>, ret: &mut Slice<U64>): U32 {
+  var w = cmWalkInit()
+  var visit = t
+  var addr = 0u64
+  var inMem = fromMem
+  if (fromMem) {
+    addr = cmGet(src, 0u64)
+    val h = cmTyHead(ty, t)
+    if (!cmAligned(addr, cmNodeLg(h))) { return CM_T_ALIGN }
+    if (!checkRangeBounds(addr, cmTySize(ty, t), mem.len)) { return CM_T_OOB }
+  }
+  var fuel = 0x100_0000_0000u64
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel -% 1u64
+    if (w.out > limit) { return CM_T_BUDGET }
+    if (visit == 0u32) {
+      val (more, v, a, m) = cmWalkNext(w, ty)
+      if (!more) {
+        cmSet(ret, 0u64, w.out)
+        cmSet(ret, 1u64, w.handles.toU64())
+        return WASM_OK
+      }
+      visit = v
+      addr = a
+      inMem = m
+    } else {
+      val node = visit
+      visit = 0u32
+      val h = cmTyHead(ty, node)
+      val kind = cmNodeKind(h)
+      val n = cmNodeN(h)
+      if (kind == CMK_RECORD || kind == CMK_TUPLE) {
+        if (!cmWalkPush(w, node, n, addr, inMem)) { return CM_T_BUDGET }
+      } else if (kind == CMK_STRING || kind == CMK_LIST) {
+        var ptr = 0u64
+        var len = 0u32
+        if (inMem) {
+          ptr = cmLoad(mem, addr, 2u32)
+          len = (cmLoad(mem, addr +% 4u64, 2u32) & 0xFFFF_FFFFu64).truncU32()
+        } else {
+          ptr = cmGet(src, w.cur.toU64()) & 0xFFFF_FFFFu64
+          len = (cmGet(src, w.cur.toU64() +% 1u64) & 0xFFFF_FFFFu64).truncU32()
+          w.cur = w.cur +% 2u32
+        }
+        if (kind == CMK_STRING) {
+          val e = cmLiftString(w, mem, ptr, len, enc, out)
+          if (e != WASM_OK) { return e }
+        } else {
+          val elem = (cmTyA(ty, node) & 0xFFFF_FFFFu64).truncU32()
+          val eh = cmTyHead(ty, elem)
+          val es = cmTySize(ty, elem)
+          if (cmListBytes(len, es) > CM_MAX_BYTES) { return CM_T_LENGTH }
+          if (!cmAligned(ptr, cmNodeLg(eh))) { return CM_T_ALIGN }
+          if (!cmListOk(ptr, len, es, cmNodeLg(eh), mem.len)) { return CM_T_OOB }
+          cmStore(out, w.out, len.toU64(), 2u32)
+          w.out = w.out +% 4u64
+          if (cmPlainKind(cmNodeKind(eh))) {
+            val bytes = cmListBytes(len, es)
+            cmCopy(out, w.out, mem, ptr, bytes)
+            w.out = w.out +% bytes
+          } else if (len != 0u32) {
+            if (!cmWalkPush(w, node, len, ptr, true)) { return CM_T_BUDGET }
+          }
+        }
+      } else if (kind >= CMK_VARIANT && kind <= CMK_RESULT) {
+        val start = w.cur
+        var c = 0u32
+        if (inMem) { c = (cmLoad(mem, addr, cmNodeDisc(h)) & 0xFFFF_FFFFu64).truncU32() }
+        else {
+          c = (cmGet(src, start.toU64()) & 0xFFFF_FFFFu64).truncU32()
+          w.cur = start +% 1u32
+        }
+        if (c >= n) { return CM_T_CASE }
+        cmStore(out, w.out, c.toU64(), 2u32)
+        w.out = w.out +% 4u64
+        val a = if (inMem) { addr +% cmTyA(ty, node) } else { start.toU64() +% cmNodeFlat(h).toU64() }
+        if (!cmWalkPush(w, node, 0u32, a, inMem)) { return CM_T_BUDGET }
+        visit = (cmTyKid(ty, node, c) & 0xFFFF_FFFFu64).truncU32()
+        addr = a
+      } else {
+        // leaf
+        val lg = cmNodeLg(h)
+        var raw = 0u64
+        if (inMem) { raw = cmLoad(mem, addr, lg) }
+        else {
+          raw = cmGet(src, w.cur.toU64())
+          w.cur = w.cur +% 1u32
+          // a joined i64 slot or a sign-extended narrow integer keeps only the value's own bits
+          if (kind == CMK_BOOL || lg == 2u32 || kind == CMK_FLAGS) { raw = raw & 0xFFFF_FFFFu64 }
+          else if (lg == 0u32) { raw = raw & 0xFFu64 }
+          else if (lg == 1u32) { raw = raw & 0xFFFFu64 }
+        }
+        val (v, e) = cmLiftLeaf(kind, raw, n)
+        if (e != WASM_OK) { return e }
+        val olg = if (kind == CMK_FLAGS) { 2u32 } else { lg }
+        if (kind == CMK_OWN || kind == CMK_BORROW) {
+          val j = w.handles.toU64() *% 2u64
+          cmSet(hj, j, w.out | (if (kind == CMK_OWN) { 0x8000_0000_0000_0000u64 } else { 0u64 }))
+          cmSet(hj, j +% 1u64, cmTyA(ty, node))
+          w.handles = w.handles +% 1u32
+        }
+        cmStore(out, w.out, v, olg)
+        w.out = w.out +% (1u64 << (olg.toU64() & 3u64))
+      }
+    }
+  }
+  CM_T_BUDGET
+}
+
+// ============================================================================
+// Handle tables
+// ============================================================================
+// Word 0: next fresh index, 1: free list head (0 = none), 2: instance id, 3: live borrows of the
+// current call, 4: live handles. Entry i (1-based) is at CMH_FIRST + 2 i: packed state, then the
+// representation (or the next free index).
+
+const CMH_FIRST: U64 = 8u64
+
+@noabort(strict)
+fun cmHandleAt(i: U32): U64 = CMH_FIRST +% i.toU64() *% 2u64
+
+// Index `i` of the table names a live handle of resource type `rt`.
+@noabort(strict)
+fun cmHandleCheck(ht: &Slice<U64>, i: U32, rt: U32): U32 {
+  if (i == 0u32 || i.toU64() >= cmGet(ht, 0u64)) { return CM_T_HANDLE }
+  val e = cmGet(ht, cmHandleAt(i))
+  if (cmHandleState(e) == 0u64) { return CM_T_HANDLE }
+  if (cmHandleRt(e) != rt) { return CM_T_HANDLE_TYPE }
+  WASM_OK
+}
+
+// Free handles available without growing the table.
+@noabort(strict)
+fun cmHandleRoom(ht: &Slice<U64>): U64 {
+  val fresh = cmGet(ht, 0u64)
+  if (ht.len <= CMH_FIRST) { return 0u64 }
+  val cap = (ht.len -% CMH_FIRST) / 2u64
+  if (fresh < cap) { cap -% fresh } else { 0u64 }
+}
+
+@noabort(strict)
+fun cmHandleAdd(ht: &mut Slice<U64>, rt: U32, rep: U64, own: Bool): U32 {
+  var i = (cmGet(ht, 1u64) & 0xFFFF_FFFFu64).truncU32()
+  if (i != 0u32) { cmSet(ht, 1u64, cmGet(ht, cmHandleAt(i) +% 1u64)) }
+  else {
+    if (cmHandleRoom(ht) == 0u64) { return 0u32 }
+    i = (cmGet(ht, 0u64) & 0xFFFF_FFFFu64).truncU32()
+    cmSet(ht, 0u64, i.toU64() +% 1u64)
+  }
+  cmSet(ht, cmHandleAt(i), cmHandlePack(if (own) { CMH_OWN } else { CMH_BORROW }, rt))
+  cmSet(ht, cmHandleAt(i) +% 1u64, rep)
+  if (!own) { cmSet(ht, 3u64, cmGet(ht, 3u64) +% 1u64) }
+  cmSet(ht, 4u64, cmGet(ht, 4u64) +% 1u64)
+  i
+}
+
+@noabort(strict)
+fun cmHandleFree(ht: &mut Slice<U64>, i: U32) {
+  cmSet(ht, cmHandleAt(i), 0u64)
+  cmSet(ht, cmHandleAt(i) +% 1u64, cmGet(ht, 1u64))
+  cmSet(ht, 1u64, i.toU64())
+  cmSet(ht, 4u64, cmGet(ht, 4u64) -% 1u64)
+}
+
+// Replace the guest handle indices recorded by cmLift with representations: `own` moves the handle
+// out of the table, `borrow` lends it. A handle lent earlier in the same call cannot be moved.
+@noabort(strict)
+fun cmLiftHandles(ht: &mut Slice<U64>, hj: &Slice<U64>, n: U32, out: &mut Slice<U8>): U32 {
+  var err = WASM_OK
+  for (k in 0u32 until n) {
+    val w0 = cmGet(hj, k.toU64() *% 2u64)
+    val rt = (cmGet(hj, k.toU64() *% 2u64 +% 1u64) & 0xFFFF_FFFFu64).truncU32()
+    val at = w0 & 0x7FFF_FFFF_FFFF_FFFFu64
+    val i = (cmLoad(out, at, 2u32) & 0xFFFF_FFFFu64).truncU32()
+    err = cmHandleCheck(ht, i, rt)
+    if (err != WASM_OK) { break }
+    val e = cmGet(ht, cmHandleAt(i))
+    val rep = cmGet(ht, cmHandleAt(i) +% 1u64)
+    if ((w0 >> 63u64) != 0u64) {
+      if (cmHandleState(e) != CMH_OWN) { err = CM_T_NOT_OWNED; break }
+      if ((e & CMH_LENT) != 0u64) { err = CM_T_LENT; break }
+      cmHandleFree(ht, i)
+    } else { cmSet(ht, cmHandleAt(i), e | CMH_LENT) }
+    cmStore(out, at, (i.toU64() << 32u64) | (rep & 0xFFFF_FFFFu64), 2u32)
+  }
+  // The host and callee instances cannot re-enter this instance during the call, so the lent marks
+  // only have to survive this pass.
+  for (i in 1u64 until cmGet(ht, 0u64)) {
+    val p = CMH_FIRST +% i *% 2u64
+    if (p >= ht.len || n == 0u32) { break }
+    val e = cmGet(ht, p)
+    if ((e & CMH_LENT) != 0u64) { cmSet(ht, p, e ^ CMH_LENT) }
+  }
+  err
+}
+
+// ============================================================================
+// Lower: stream -> guest
+// ============================================================================
+
+const CML_PLAN: U32  = 0u32
+const CML_STORE: U32 = 1u32
+
+// Read `1 << lg` bytes of the stream, or fail.
+@noabort(strict)
+fun cmTake(w: &mut CmWalk, stream: &Slice<U8>, lg: U32): (U64, Bool) {
+  val n = 1u64 << (lg.toU64() & 3u64)
+  if (!checkRangeBounds(w.out, n, stream.len)) { return (0u64, false) }
+  val v = cmLoad(stream, w.out, lg)
+  w.out = w.out +% n
+  (v, true)
+}
+
+// Record (plan) or fetch (store) the next allocation. Returns (pointer, status).
+@noabort(strict)
+fun cmAllocate(w: &mut CmWalk, mode: U32, allocs: &mut Slice<U64>, memLen: U64, size: U64, lg: U32): (U64, U32) {
+  val at = w.allocs.toU64() *% 2u64
+  w.allocs = w.allocs +% 1u32
+  if (mode == CML_PLAN) {
+    cmSet(allocs, at, size | (lg.toU64() << 32u64))
+    return (0u64, WASM_OK)
+  }
+  val ptr = cmGet(allocs, at +% 1u64)
+  if (at +% 1u64 >= allocs.len || !cmAllocOk(ptr, size, lg, memLen)) { return (0u64, CM_T_REALLOC) }
+  (ptr, WASM_OK)
+}
+
+// Size of a valid UTF-8 string in UTF-16 code units, and whether it fits Latin-1.
+@noabort(strict)
+fun cmMeasure(s: &Slice<U8>, p: U64, n: U64): (U64, Bool) {
+  var units = 0u64
+  var latin = true
+  var i = 0u64
+  var fuel = n
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel -% 1u64
+    if (i >= n) { break }
+    val b = cmAt(s, p +% i)
+    val width = cmUtf8Width(b)
+    units = units +% (if (width == 4u32) { 2u64 } else { 1u64 })
+    if (b > 0xC3u8) { latin = false }
+    i = i +% width.toU64()
+  }
+  (units, latin)
+}
+
+@noabort(strict)
+fun cmStoreString(stream: &Slice<U8>, p: U64, n: U64, mem: &mut Slice<U8>, ptr: U64, wide: Bool) {
+  var i = 0u64
+  var q = ptr
+  var fuel = n
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel -% 1u64
+    if (i >= n) { break }
+    val at = p +% i
+    val b = cmAt(stream, at)
+    val c = cmUtf8Unpack(b, cmAt(stream, at +% 1u64), cmAt(stream, at +% 2u64), cmAt(stream, at +% 3u64))
+    if (!wide) { cmStore(mem, q, c.toU64(), 0u32); q = q +% 1u64 }
+    else if (c < 0x1_0000u32) { cmStore(mem, q, c.toU64(), 1u32); q = q +% 2u64 }
+    else {
+      cmStore(mem, q, cmHighOf(c).toU64() | (cmLowOf(c).toU64() << 16u64), 2u32)
+      q = q +% 4u64
+    }
+    i = i +% cmUtf8Width(b).toU64()
+  }
+}
+
+// Lower the string at the stream cursor. Returns (pointer, guest length, status).
+@noabort(strict)
+fun cmLowerString(w: &mut CmWalk, mode: U32, stream: &Slice<U8>, mem: &mut Slice<U8>,
+                  allocs: &mut Slice<U64>, enc: U32): (U64, U64, U32) {
+  val (n, ok) = cmTake(w, stream, 2u32)
+  if (!ok || !checkRangeBounds(w.out, n, stream.len)) { return (0u64, 0u64, CM_T_STREAM) }
+  val p = w.out
+  if (!validateUtf8Slice(stream, p, n)) { return (0u64, 0u64, CM_T_STREAM) }
+  w.out = p +% n
+  var bytes = n
+  var len = n
+  var wide = false
+  if (enc != CM_UTF8) {
+    val (units, latin) = cmMeasure(stream, p, n)
+    wide = enc == CM_UTF16 || !latin
+    bytes = if (wide) { units *% 2u64 } else { units }
+    len = if (enc == CM_LATIN1 && wide) { units | 0x8000_0000u64 } else { units }
+  }
+  if (bytes > CM_MAX_BYTES) { return (0u64, 0u64, CM_T_LENGTH) }
+  val (ptr, e) = cmAllocate(w, mode, allocs, mem.len, bytes, if (enc == CM_UTF8) { 0u32 } else { 1u32 })
+  if (e != WASM_OK) { return (0u64, 0u64, e) }
+  if (mode == CML_STORE) {
+    if (enc == CM_UTF8) { cmCopy(mem, ptr, stream, p, n) }
+    else { cmStoreString(stream, p, n, mem, ptr, wide) }
+  }
+  (ptr, len, WASM_OK)
+}
+
+// Put a leaf or pointer half: memory at `addr`, or the next flat slot.
+@noabort(strict)
+fun cmPut(w: &mut CmWalk, mode: U32, mem: &mut Slice<U8>, flat: &mut Slice<U64>, inMem: Bool, addr: U64, lg: U32, v: U64) {
+  if (inMem) {
+    if (mode == CML_STORE) { cmStore(mem, addr, v, lg) }
+  } else {
+    cmSet(flat, w.cur.toU64(), v)
+    w.cur = w.cur +% 1u32
+  }
+}
+
+// Lower one value of type `t` from `stream` into memory at `dst` (`toMem`) or flat[0..].
+// `ht` is the destination instance's handle table. ret[0] = allocations, ret[1] = handles created,
+// ret[2] = stream bytes consumed. CML_PLAN touches neither memory nor handles.
+@noabort(strict)
+fun cmLowerValue(ty: &Slice<U64>, t: U32, stream: &Slice<U8>, mode: U32, toMem: Bool, dst: U64, enc: U32,
+                 mem: &mut Slice<U8>, flat: &mut Slice<U64>, allocs: &mut Slice<U64>, ht: &mut Slice<U64>,
+                 ret: &mut Slice<U64>): U32 {
+  var w = cmWalkInit()
+  val self = (cmGet(ht, 2u64) & 0xFFFF_FFFFu64).truncU32()
+  var visit = t
+  var addr = dst
+  var inMem = toMem
+  if (toMem && mode == CML_STORE) {
+    val h = cmTyHead(ty, t)
+    if (!cmAligned(dst, cmNodeLg(h))) { return CM_T_ALIGN }
+    if (!checkRangeBounds(dst, cmTySize(ty, t), mem.len)) { return CM_T_OOB }
+  }
+  if (!toMem) { for (i in 0u64 until flat.len) { flat[i] = 0u64 } }
+  var fuel = 0x100_0000_0000u64
+  while (fuel > 0u64) decreases (fuel) {
+    fuel = fuel -% 1u64
+    if (visit == 0u32) {
+      val (more, v, a, m) = cmWalkNext(w, ty)
+      if (!more) {
+        cmSet(ret, 0u64, w.allocs.toU64())
+        cmSet(ret, 1u64, w.handles.toU64())
+        cmSet(ret, 2u64, w.out)
+        return WASM_OK
+      }
+      visit = v
+      addr = a
+      inMem = m
+    } else {
+      val node = visit
+      visit = 0u32
+      val h = cmTyHead(ty, node)
+      val kind = cmNodeKind(h)
+      val n = cmNodeN(h)
+      if (kind == CMK_RECORD || kind == CMK_TUPLE) {
+        if (!cmWalkPush(w, node, n, addr, inMem)) { return CM_T_BUDGET }
+      } else if (kind == CMK_STRING) {
+        val (ptr, len, e) = cmLowerString(w, mode, stream, mem, allocs, enc)
+        if (e != WASM_OK) { return e }
+        cmPut(w, mode, mem, flat, inMem, addr, 2u32, ptr)
+        cmPut(w, mode, mem, flat, inMem, addr +% 4u64, 2u32, len)
+      } else if (kind == CMK_LIST) {
+        val (cnt, ok) = cmTake(w, stream, 2u32)
+        if (!ok) { return CM_T_STREAM }
+        val len = (cnt & 0xFFFF_FFFFu64).truncU32()
+        val elem = (cmTyA(ty, node) & 0xFFFF_FFFFu64).truncU32()
+        val eh = cmTyHead(ty, elem)
+        val bytes = cmListBytes(len, cmTySize(ty, elem))
+        if (bytes > CM_MAX_BYTES) { return CM_T_LENGTH }
+        val (ptr, e) = cmAllocate(w, mode, allocs, mem.len, bytes, cmNodeLg(eh))
+        if (e != WASM_OK) { return e }
+        cmPut(w, mode, mem, flat, inMem, addr, 2u32, ptr)
+        cmPut(w, mode, mem, flat, inMem, addr +% 4u64, 2u32, len.toU64())
+        if (cmPlainKind(cmNodeKind(eh))) {
+          if (!checkRangeBounds(w.out, bytes, stream.len)) { return CM_T_STREAM }
+          if (mode == CML_STORE) { cmCopy(mem, ptr, stream, w.out, bytes) }
+          w.out = w.out +% bytes
+        } else if (len != 0u32) {
+          if (!cmWalkPush(w, node, len, ptr, true)) { return CM_T_BUDGET }
+        }
+      } else if (kind >= CMK_VARIANT && kind <= CMK_RESULT) {
+        val (cv, ok) = cmTake(w, stream, 2u32)
+        if (!ok || cv >= n.toU64()) { return CM_T_STREAM }
+        val start = w.cur
+        cmPut(w, mode, mem, flat, inMem, addr, cmNodeDisc(h), cv)
+        val a = if (inMem) { addr +% cmTyA(ty, node) } else { start.toU64() +% cmNodeFlat(h).toU64() }
+        if (!cmWalkPush(w, node, 0u32, a, inMem)) { return CM_T_BUDGET }
+        visit = (cmTyKid(ty, node, (cv & 0xFFFF_FFFFu64).truncU32()) & 0xFFFF_FFFFu64).truncU32()
+        addr = a
+      } else {
+        // leaf
+        val lg = cmNodeLg(h)
+        val (raw, ok) = cmTake(w, stream, if (kind == CMK_FLAGS) { 2u32 } else { lg })
+        if (!ok) { return CM_T_STREAM }
+        val (v0, e) = cmLiftLeaf(kind, raw, n)
+        if (e != WASM_OK) { return CM_T_STREAM }
+        var v = v0
+        if (kind == CMK_OWN || kind == CMK_BORROW) {
+          val rt = (cmTyA(ty, node) & 0xFFFF_FFFFu64).truncU32()
+          if (kind == CMK_OWN || cmRtOwner(rt) != self) {
+            w.handles = w.handles +% 1u32
+            if (mode == CML_STORE) {
+              val i = cmHandleAdd(ht, rt, v, kind == CMK_OWN)
+              if (i == 0u32) { return CM_T_TABLE_FULL }
+              v = i.toU64()
+            }
+          }
+        } else if (!inMem && (kind == CMK_S8 || kind == CMK_S16)) { v = cmSignFlat(v, lg) }
+        cmPut(w, mode, mem, flat, inMem, addr, lg, v)
+      }
+    }
+  }
+  CM_T_BUDGET
+}
+
+// ============================================================================
+// C entry points (own translation unit: `clever c src/component_model.clvr --require-noabort`)
+// ============================================================================
+
+@noabort(strict)
+export fun cw_cm_is_component(bytes: &Slice<U8>): U32 =
+  if (cmHeaderAt(bytes, 0u64)) { 1u32 } else { 0u32 }
+
+// Decode and statically validate a component. `ir` receives the records, `kinds` is scratch for type
+// kinds. ret[0] = IR words used, ret[1] = byte offset reached (the error position on failure).
+@noabort(strict)
+export fun cw_cm_decode(bytes: &Slice<U8>, ir: &mut Slice<U64>, kinds: &mut Slice<U64>, ret: &mut Slice<U64>): U32 {
+  if (bytes.len >= 0x8000_0000u64) { return CM_E_CAPACITY }
+  if (!cmHeaderAt(bytes, 0u64)) { return CM_E_HEADER }
+  var st = cmDecInit()
+  st.pos = 8u64
+  val at = cmOpen(st, ir, CMOP_COMPONENT)
+  cmEmit(st, ir, 0u64)
+  cmClose(st, ir, at)
+  cmPushFrame(st, 0u8, 0u8, 0u32, bytes.len, at)
+  cmPushScope(st, 0u8)
+  cmDecodeBody(st, bytes, ir, kinds)
+  cmSet(ret, 0u64, st.ir)
+  cmSet(ret, 1u64, st.pos)
+  st.err
+}
+
+@noabort(strict)
+export fun cw_cm_type_init(ty: &mut Slice<U64>): U32 {
+  if (ty.len < CMA_FIRST) { return CM_E_CAPACITY }
+  for (i in 0u64 until CMA_FIRST) { cmSet(ty, i, 0u64) }
+  cmSet(ty, 0u64, CMA_FIRST)
+  WASM_OK
+}
+
+@noabort(strict)
+export fun cw_cm_type_add(ty: &mut Slice<U64>, kind: U32, a: U64, n: U32, kids: &Slice<U64>, labels: &Slice<U64>): U32 =
+  cmTypeAdd(ty, kind, a, n, kids, labels)
+
+@noabort(strict)
+export fun cw_cm_flatten(ty: &Slice<U64>, t: U32, out: &mut Slice<U8>): U32 = cmFlatten(ty, t, out)
+
+@noabort(strict)
+export fun cw_cm_lift(ty: &Slice<U64>, t: U32, mem: &Slice<U8>, src: &Slice<U64>, fromMem: U32, enc: U32,
+                      limit: U64, out: &mut Slice<U8>, hj: &mut Slice<U64>, ret: &mut Slice<U64>): U32 =
+  cmLift(ty, t, mem, src, fromMem != 0u32, enc, limit, out, hj, ret)
+
+@noabort(strict)
+export fun cw_cm_lift_handles(ht: &mut Slice<U64>, hj: &Slice<U64>, n: U32, out: &mut Slice<U8>): U32 =
+  cmLiftHandles(ht, hj, n, out)
+
+@noabort(strict)
+export fun cw_cm_lower(ty: &Slice<U64>, t: U32, stream: &Slice<U8>, mode: U32, toMem: U32, dst: U64, enc: U32,
+                       mem: &mut Slice<U8>, flat: &mut Slice<U64>, allocs: &mut Slice<U64>, ht: &mut Slice<U64>,
+                       ret: &mut Slice<U64>): U32 =
+  cmLowerValue(ty, t, stream, mode, toMem != 0u32, dst, enc, mem, flat, allocs, ht, ret)
+
+@noabort(strict)
+export fun cw_cm_alloc_ok(ptr: U64, size: U64, lg: U32, memLen: U64): U32 =
+  if (cmAllocOk(ptr, size, lg, memLen)) { 1u32 } else { 0u32 }
+
+@noabort(strict)
+export fun cw_cm_handle_init(ht: &mut Slice<U64>, instance: U32): U32 {
+  if (ht.len < CMH_FIRST +% 4u64) { return CM_E_CAPACITY }
+  for (i in 0u64 until CMH_FIRST) { cmSet(ht, i, 0u64) }
+  cmSet(ht, 0u64, 1u64)
+  cmSet(ht, 2u64, instance.toU64())
+  WASM_OK
+}
+
+@noabort(strict)
+export fun cw_cm_handle_room(ht: &Slice<U64>): U64 = cmHandleRoom(ht)
+
+// resource.new: a new owned handle, or 0 when the table is full.
+@noabort(strict)
+export fun cw_cm_handle_add(ht: &mut Slice<U64>, rt: U32, rep: U32): U32 =
+  cmHandleAdd(ht, rt, rep.toU64(), true)
+
+// resource.rep
+@noabort(strict)
+export fun cw_cm_handle_rep(ht: &Slice<U64>, i: U32, rt: U32, ret: &mut Slice<U64>): U32 {
+  val e = cmHandleCheck(ht, i, rt)
+  if (e == WASM_OK) { cmSet(ret, 0u64, cmGet(ht, cmHandleAt(i) +% 1u64)) }
+  e
+}
+
+// resource.drop. ret[0] = representation, ret[1] = 1 when the handle was owned (run the destructor).
+@noabort(strict)
+export fun cw_cm_handle_drop(ht: &mut Slice<U64>, i: U32, rt: U32, ret: &mut Slice<U64>): U32 {
+  val e = cmHandleCheck(ht, i, rt)
+  if (e != WASM_OK) { return e }
+  val own = cmHandleState(cmGet(ht, cmHandleAt(i))) == CMH_OWN
+  cmSet(ret, 0u64, cmGet(ht, cmHandleAt(i) +% 1u64))
+  cmSet(ret, 1u64, if (own) { 1u64 } else { 0u64 })
+  if (!own) {
+    val b = cmGet(ht, 3u64)
+    cmSet(ht, 3u64, if (b > 0u64) { b -% 1u64 } else { 0u64 })
+  }
+  cmHandleFree(ht, i)
+  WASM_OK
+}

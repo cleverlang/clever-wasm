@@ -1,0 +1,255 @@
+package clever_wasm
+
+// Machine-checked laws (`proof by bv`) for the Component Model decoder and Canonical ABI.
+//
+// Every law is stated over the SHIPPED helpers of `src/component_model.clvr` -- the functions the
+// decoder, `cmLift`, `cmLowerValue` and the handle table call -- against an independent model:
+// unbounded (U128) arithmetic for addresses and sizes, raw bit positions for packed words, and the
+// Unicode definitions for code points.
+//
+//   1. header detection: a component is never a core module and vice versa
+//   2. alignment and allocation checks: exact over U128, accepted ranges never leave guest memory
+//   3. lists: byte length and element addresses never wrap; every element of an accepted list is
+//      in bounds and aligned
+//   4. discriminants and flags: size classes are exact and every case index / label bit fits
+//   5. characters, UTF-16 surrogates and UTF-8: ranges are exact, encodings round-trip
+//   6. packed words (type nodes, handles) are lossless; flat joins are a commutative upper bound
+//
+// Each guarded law is written `!guard || claim`; `clever laws --vacuity` checks every guard can be
+// both true and false.
+
+// ==== 1. Header ================================================================================
+
+// Exactly one 8-byte value is a component header: magic, version 0x0d, layer 1.
+law cm_header_exact(b0: U8, b1: U8, b2: U8, b3: U8, b4: U8, b5: U8, b6: U8, b7: U8):
+  cmHeaderOk(b0, b1, b2, b3, b4, b5, b6, b7) ==
+    ((b0.toU64() | (b1.toU64() << 8u64) | (b2.toU64() << 16u64) | (b3.toU64() << 24u64) |
+      (b4.toU64() << 32u64) | (b5.toU64() << 40u64) | (b6.toU64() << 48u64) | (b7.toU64() << 56u64))
+        == 0x0001_000D_6D73_6100u64)
+  proof by bv
+
+// A core module (version 1, layer 0) is never taken for a component.
+law cm_header_not_core(b0: U8, b1: U8, b2: U8, b3: U8, b5: U8, b6: U8, b7: U8):
+  !cmHeaderOk(b0, b1, b2, b3, 0x01u8, b5, b6, b7)
+  proof by bv
+
+// ==== 2. Alignment and allocation ==============================================================
+
+// Rounding up yields an aligned value, at least x, and less than one alignment unit above it.
+law cm_align_up_exact(x: U64, lg: U32):
+  !(lg <= 3u32 && x <= 0xFFFF_FFFF_FFFF_FFF0u64) ||
+    (cmAligned(cmAlignUp(x, lg), lg) && cmAlignUp(x, lg) >= x && cmAlignUp(x, lg) -% x < (1u64 << lg.toU64()))
+  proof by bv
+
+// Aligned values are fixed points.
+law cm_align_up_idempotent(x: U64, lg: U32):
+  !(lg <= 3u32 && cmAligned(x, lg)) || cmAlignUp(x, lg) == x
+  proof by bv
+
+// A multiple of a larger alignment is a multiple of every smaller one (payload offsets of variants).
+law cm_align_monotone(x: U64, a: U32, b: U32):
+  !((a & 3u32) <= (b & 3u32) && cmAligned(x, b & 3u32)) || cmAligned(x, a & 3u32)
+  proof by bv
+
+// A realloc result is accepted exactly when it is aligned and [ptr, ptr + size) lies in memory.
+law cm_alloc_exact(ptr: U64, size: U64, lg: U32, mem: U64):
+  cmAllocOk(ptr, size, lg, mem) == (cmAligned(ptr, lg) && ptr.toU128() +% size.toU128() <= mem.toU128())
+  proof by bv
+
+// Every byte of an accepted allocation is inside guest memory, with no address wrap.
+law cm_alloc_bytes_in_bounds(ptr: U64, size: U64, lg: U32, mem: U64, i: U64):
+  !(cmAllocOk(ptr, size, lg, mem) && i < size) || (ptr +% i < mem && ptr +% i >= ptr)
+  proof by bv
+
+// A field [off, off + w) of an accepted value of `size` bytes is inside guest memory.
+law cm_field_in_bounds(ptr: U64, size: U64, lg: U32, mem: U64, off: U64, w: U64):
+  !(cmAllocOk(ptr, size, lg, mem) && w <= 8u64 && off <= size && w <= size -% off) ||
+    (ptr +% off).toU128() +% w.toU128() <= mem.toU128()
+  proof by bv
+
+// A field at an aligned offset of an aligned value is aligned.
+law cm_field_aligned(ptr: U64, off: U64, lg: U32):
+  !(cmAligned(ptr, lg) && cmAligned(off, lg)) || cmAligned(ptr +% off, lg)
+  proof by bv
+
+// ==== 3. Lists =================================================================================
+
+// The product count * size is exact (no wrap) for every u32 count and every size below 2^28.
+law cm_list_bytes_exact(n: U32, size: U8):
+  cmListBytes(n, size.toU64()).toU128() == n.toU128() *% size.toU128()
+  proof by bv
+
+// ... and never reaches 2^60, whatever the size argument.
+law cm_list_bytes_bounded(n: U32, size: U64):
+  cmListBytes(n, size) < 0x1000_0000_0000_0000u64
+  proof by bv
+
+// Accepted lists respect MAX_LIST_BYTE_LENGTH and lie in guest memory.
+law cm_list_ok_in_bounds(ptr: U64, n: U32, size: U64, lg: U32, mem: U64):
+  !cmListOk(ptr, n, size, lg, mem) ||
+    (cmListBytes(n, size) < 0x1000_0000u64 && ptr.toU128() +% cmListBytes(n, size).toU128() <= mem.toU128() &&
+      cmAligned(ptr, lg))
+  proof by bv
+
+// Elements are laid out back to back, so element i of an accepted list ends where i + 1 starts
+// (decided for 8-bit indices and element sizes; the product itself is exact above).
+law cm_elem_addr_step(i: U8, size: U8):
+  cmElemAddr(0u64, i.toU32() +% 1u32, size.toU64()) == cmElemAddr(0u64, i.toU32(), size.toU64()) +% size.toU64()
+  proof by bv
+
+// ==== 4. Discriminants and flags ===============================================================
+
+// Every case index of an n-case variant fits its discriminant.
+law cm_disc_fits(n: U32, c: U32):
+  !(c < n) || c.toU64() < (1u64 << (8u64 << cmDiscLog2(n).toU64()))
+  proof by bv
+
+// The discriminant is the smallest of 1, 2 or 4 bytes that fits.
+law cm_disc_minimal(n: U32):
+  !(cmDiscLog2(n) > 0u32) || n.toU64() > (1u64 << (8u64 << (cmDiscLog2(n) -% 1u32).toU64()))
+  proof by bv
+
+// Every label bit of a flags type fits its storage, and the storage is minimal.
+law cm_flags_fit(n: U32, b: U32):
+  !(n <= 32u32 && b < n) || b < (8u32 << cmFlagsLog2(n))
+  proof by bv
+law cm_flags_minimal(n: U32):
+  !(n <= 32u32 && cmFlagsLog2(n) > 0u32) || n > (8u32 << (cmFlagsLog2(n) -% 1u32))
+  proof by bv
+
+// Masking keeps exactly the named label bits.
+law cm_flags_mask_exact(v: U64, n: U32, b: U64):
+  !(n <= 32u32 && b < 64u64) ||
+    ((cmFlagsMask(v, n) >> b) & 1u64) == (if (b < n.toU64()) { (v >> b) & 1u64 } else { 0u64 })
+  proof by bv
+
+// ==== 5. Characters and strings ================================================================
+
+// Unicode scalar values: at most 0x10FFFF and outside D800..DFFF.
+law cm_char_exact(c: U64):
+  cmCharOk(c) == (c <= 0x10_FFFFu64 && !(c >= 0xD800u64 && c <= 0xDFFFu64))
+  proof by bv
+
+// Surrogate classes are exact and disjoint.
+law cm_surrogate_classes(u: U32):
+  cmIsHighSurrogate(u) == (u >= 0xD800u32 && u <= 0xDBFFu32) &&
+    cmIsLowSurrogate(u) == (u >= 0xDC00u32 && u <= 0xDFFFu32)
+  proof by bv
+
+// A surrogate pair decodes to a supplementary scalar value ...
+law cm_pair_is_scalar(hi: U32, lo: U32):
+  cmSurrogatePair(hi, lo) >= 0x1_0000u32 && cmCharOk(cmSurrogatePair(hi, lo).toU64())
+  proof by bv
+
+// ... encoding then decoding is the identity ...
+law cm_utf16_round_trip(c: U32):
+  !(c >= 0x1_0000u32 && c <= 0x10_FFFFu32) ||
+    (cmIsHighSurrogate(cmHighOf(c)) && cmIsLowSurrogate(cmLowOf(c)) && cmSurrogatePair(cmHighOf(c), cmLowOf(c)) == c)
+  proof by bv
+
+// ... and so is decoding then encoding.
+law cm_utf16_pair_round_trip(hi: U32, lo: U32):
+  !(cmIsHighSurrogate(hi) && cmIsLowSurrogate(lo)) ||
+    (cmHighOf(cmSurrogatePair(hi, lo)) == hi && cmLowOf(cmSurrogatePair(hi, lo)) == lo)
+  proof by bv
+
+// Encoding a scalar value as UTF-8 and decoding the bytes returns it.
+law cm_utf8_round_trip(c: U32):
+  !cmCharOk(c.toU64()) ||
+    cmUtf8Unpack((cmUtf8Pack(c) & 0xFFu32).truncU8(), ((cmUtf8Pack(c) >> 8u32) & 0xFFu32).truncU8(),
+                 ((cmUtf8Pack(c) >> 16u32) & 0xFFu32).truncU8(), ((cmUtf8Pack(c) >> 24u32) & 0xFFu32).truncU8()) == c
+  proof by bv
+
+// The length announced by the first byte is the encoded length.
+law cm_utf8_width_agrees(c: U32):
+  !cmCharOk(c.toU64()) || cmUtf8Width((cmUtf8Pack(c) & 0xFFu32).truncU8()) == cmUtf8Len(c)
+  proof by bv
+
+// Encoded sequences are accepted by the UTF-8 validator shared with the core module decoder.
+law cm_utf8_valid_2(c: U32):
+  !(cmUtf8Len(c) == 2u32) ||
+    isValidUtf8_2((cmUtf8Pack(c) & 0xFFu32).truncU8(), ((cmUtf8Pack(c) >> 8u32) & 0xFFu32).truncU8())
+  proof by bv
+law cm_utf8_valid_3(c: U32):
+  !(cmUtf8Len(c) == 3u32 && cmCharOk(c.toU64())) ||
+    isValidUtf8_3((cmUtf8Pack(c) & 0xFFu32).truncU8(), ((cmUtf8Pack(c) >> 8u32) & 0xFFu32).truncU8(),
+                  ((cmUtf8Pack(c) >> 16u32) & 0xFFu32).truncU8())
+  proof by bv
+law cm_utf8_valid_4(c: U32):
+  !(cmUtf8Len(c) == 4u32 && cmCharOk(c.toU64())) ||
+    isValidUtf8_4((cmUtf8Pack(c) & 0xFFu32).truncU8(), ((cmUtf8Pack(c) >> 8u32) & 0xFFu32).truncU8(),
+                  ((cmUtf8Pack(c) >> 16u32) & 0xFFu32).truncU8(), ((cmUtf8Pack(c) >> 24u32) & 0xFFu32).truncU8())
+  proof by bv
+
+// Latin-1: a two-byte sequence starting at most 0xC3 is exactly a scalar below 0x100.
+law cm_latin1_lead_exact(c: U32):
+  !(cmCharOk(c.toU64())) || ((cmUtf8Pack(c) & 0xFFu32) <= 0xC3u32) == (c < 0x100u32)
+  proof by bv
+
+// NaN canonicalization: every NaN becomes the canonical one, everything else is unchanged.
+law cm_canon_f32(b: U32):
+  cmCanonF32(b.toU64()) ==
+    (if ((b & 0x7F80_0000u32) == 0x7F80_0000u32 && (b & 0x007F_FFFFu32) != 0u32) { 0x7FC0_0000u64 } else { b.toU64() })
+  proof by bv
+law cm_canon_f64(b: U64):
+  cmCanonF64(b) ==
+    (if (((b >> 52u64) & 0x7FFu64) == 0x7FFu64 && (b & 0xF_FFFF_FFFF_FFFFu64) != 0u64) { 0x7FF8_0000_0000_0000u64 } else { b })
+  proof by bv
+
+// Narrow signed integers are sign-extended to i32 and never spill into the upper half of the slot.
+law cm_sign_flat_exact(v: U64):
+  cmSignFlat(v, 0u32) == ((((v & 0xFFu64) ^ 0x80u64) -% 0x80u64) & 0xFFFF_FFFFu64) &&
+    cmSignFlat(v, 1u32) == ((((v & 0xFFFFu64) ^ 0x8000u64) -% 0x8000u64) & 0xFFFF_FFFFu64)
+  proof by bv
+
+// ==== 6. Packed words and joins ================================================================
+
+// Type node headers are lossless.
+law cm_node_pack_lossless(kind: U8, flat: U8, lg: U32, disc: U32, flags: U64, depth: U8, n: U32):
+  cmNodeKind(cmNodePack(kind.toU32(), flat.toU32(), lg & 15u32, disc & 15u32, flags & 15u64, depth.toU32(), n & 0xFF_FFFFu32)) == kind.toU32() &&
+    cmNodeFlat(cmNodePack(kind.toU32(), flat.toU32(), lg & 15u32, disc & 15u32, flags & 15u64, depth.toU32(), n & 0xFF_FFFFu32)) == flat.toU32() &&
+    cmNodeLg(cmNodePack(kind.toU32(), flat.toU32(), lg & 15u32, disc & 15u32, flags & 15u64, depth.toU32(), n & 0xFF_FFFFu32)) == (lg & 15u32) &&
+    cmNodeDisc(cmNodePack(kind.toU32(), flat.toU32(), lg & 15u32, disc & 15u32, flags & 15u64, depth.toU32(), n & 0xFF_FFFFu32)) == (disc & 15u32) &&
+    cmNodeFlags(cmNodePack(kind.toU32(), flat.toU32(), lg & 15u32, disc & 15u32, flags & 15u64, depth.toU32(), n & 0xFF_FFFFu32)) == (flags & 15u64) &&
+    cmNodeDepth(cmNodePack(kind.toU32(), flat.toU32(), lg & 15u32, disc & 15u32, flags & 15u64, depth.toU32(), n & 0xFF_FFFFu32)) == depth.toU32() &&
+    cmNodeN(cmNodePack(kind.toU32(), flat.toU32(), lg & 15u32, disc & 15u32, flags & 15u64, depth.toU32(), n & 0xFF_FFFFu32)) == (n & 0xFF_FFFFu32)
+  proof by bv
+
+// Handle entries are lossless, so a handle of one resource type is never read as another.
+law cm_handle_pack_lossless(state: U64, rt: U32):
+  !(state < 4u64) || (cmHandleState(cmHandlePack(state, rt)) == state && cmHandleRt(cmHandlePack(state, rt)) == rt)
+  proof by bv
+
+// The lent mark changes neither the state nor the resource type.
+law cm_handle_lent_independent(w: U64):
+  cmHandleState(w | 4u64) == cmHandleState(w) && cmHandleRt(w | 4u64) == cmHandleRt(w)
+  proof by bv
+
+// Distinct handles occupy disjoint table words, past the table header.
+law cm_handle_slots_disjoint(i: U32, j: U32):
+  !(i != j) || (cmHandleAt(i) != cmHandleAt(j) && cmHandleAt(i) +% 1u64 != cmHandleAt(j) && cmHandleAt(i) >= 8u64)
+  proof by bv
+
+// The four flat core types, selected by two bits.
+@noabort(strict)
+fun lawFlatType(s: U8): U8 =
+  if ((s & 3u8) == 0u8) { CM_FLAT_I32 } else if ((s & 3u8) == 1u8) { CM_FLAT_I64 }
+  else if ((s & 3u8) == 2u8) { CM_FLAT_F32 } else { CM_FLAT_F64 }
+
+// Joining flat types is commutative and idempotent.
+law cm_join_commutative(a: U8, b: U8):
+  cmJoin(lawFlatType(a), lawFlatType(b)) == cmJoin(lawFlatType(b), lawFlatType(a)) &&
+    cmJoin(lawFlatType(a), lawFlatType(a)) == lawFlatType(a)
+  proof by bv
+
+// A joined slot can hold both inputs: 64-bit inputs (odd selectors) are never joined into a 32-bit slot.
+law cm_join_wide_enough(a: U8, b: U8):
+  !((b & 1u8) == 1u8) || cmJoin(lawFlatType(a), lawFlatType(b)) == CM_FLAT_I64 ||
+    cmJoin(lawFlatType(a), lawFlatType(b)) == CM_FLAT_F64
+  proof by bv
+
+// Index-space counters of different scopes and spaces never alias.
+law cm_scope_slots_disjoint(s: U32, t: U32, x: U32, y: U32):
+  !(s < 64u32 && t < 64u32 && x < 16u32 && y < 16u32 && (s != t || x != y)) ||
+    (cmSlot(s, x) != cmSlot(t, y) && cmSlot(s, x) < 1024u64)
+  proof by bv

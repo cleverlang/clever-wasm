@@ -24,7 +24,7 @@ mkdir -p "$OUT"
 if [[ $# -gt 0 ]]; then
   files=("$@")
 else
-  files=(src/laws.clvr src/jit_laws.clvr src/jit_x86_64_laws.clvr src/ir_laws.clvr src/formal_fortress_laws.clvr)
+  files=(src/laws.clvr src/jit_laws.clvr src/jit_x86_64_laws.clvr src/ir_laws.clvr src/formal_fortress_laws.clvr src/component_laws.clvr)
 fi
 
 cache_args=()
