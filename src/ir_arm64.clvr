@@ -60,7 +60,7 @@ private fun irMove(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, dst
   } else if (src >= IRC_CONST) {
     val bits = irImm(w, src -% IRC_CONST)
     if (dst < 32u64) { irRematBits(code, st, dst, bits) }
-    else { jMovImm(code, st, JR_S1, bits); jEmit(code, st, jitEncFmovToFp(wide, dst, JR_S1)) }
+    else { irEmitFpConst(code, st, wide, dst -% 32u64, bits) }
   } else if (src >= IRC_SLOT) {
     val ctx = src >= IRC_CTX
     val slot = if (ctx) { (JCTX_XARGS >> (3u64 & 63u64)) +% src -% IRC_CTX } else { src -% IRC_SLOT }
@@ -388,10 +388,75 @@ private fun irCompare(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, 
   cc
 }
 
+// Flags for which cond holds (want) or fails. ccmp installs them when its
+// own condition fails, so a chain short-circuits to the right outcome.
+fun irCcmpNzcv(cond: U64, want: Bool): U64 {
+  val base = cond & 14u64
+  // Flags under which the even condition (EQ HS MI VS HI GE GT) holds or fails.
+  val holds = if (base == 0u64) { 4u64 } else if (base == 2u64 || base == 8u64) { 2u64 }
+              else if (base == 4u64) { 8u64 } else if (base == 6u64) { 1u64 } else { 0u64 }
+  val fails = if (base == 10u64) { 8u64 } else if (base == 12u64) { 4u64 } else { 0u64 }
+  // Each odd condition is the negation of its even partner.
+  if (want == ((cond & 1u64) == 0u64)) { holds } else { fails }
+}
+
+// A conditional compare of one leaf, executed only while the chain is undecided.
+private fun irCcmp(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, leaf: U64, prev: U64, isOr: Bool): U64 {
+  val eqz = irOp(w, leaf) == IR_UNOP
+  val c = irC(w, leaf)
+  val wide = irWide(w, irA(w, leaf))
+  val swap = !eqz && irOp(w, irA(w, leaf)) == IR_CONST
+  val lhs = if (swap) { irB(w, leaf) } else { irA(w, leaf) }
+  val cc = if (eqz) { JC_EQ } else if (swap) { jitSwapCond(jitCondFor(c)) } else { jitCondFor(c) }
+  val a = irReadG(code, w, st, lhs, JR_S0)
+  val nzcv = irCcmpNzcv(cc, isOr)
+  val gate = if (isOr) { jitInvertCond(prev) } else { prev }
+  if (eqz) {
+    jEmit(code, st, jitEncCcmpImm(JO_CCMP_I, wide, a, 0u64, nzcv, gate))
+    return cc
+  }
+  val rhs = if (swap) { irA(w, leaf) } else { irB(w, leaf) }
+  if (irOp(w, rhs) == IR_CONST) {
+    val x = irImm(w, rhs) & irIntMask(wide)
+    val neg = (0u64 -% x) & irIntMask(wide)
+    if (x < 32u64) { jEmit(code, st, jitEncCcmpImm(JO_CCMP_I, wide, a, x, nzcv, gate)); return cc }
+    if (neg < 32u64) { jEmit(code, st, jitEncCcmpImm(JO_CCMN_I, wide, a, neg, nzcv, gate)); return cc }
+  }
+  val r = irReadG(code, w, st, rhs, JR_S1)
+  jEmit(code, st, jitEncCcmpImm(JO_CCMP_R, wide, a, r, nzcv, gate))
+  cc
+}
+
+// Flags for a fused condition: a single compare or a linear and/or chain.
+private fun irCond(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, v: U64): U64 {
+  if (!irIsChain(w, v)) { return irCompare(code, w, st, v) }
+  var nodes: Array<U16, 16> = [0u16; 16]
+  var n = 0u64
+  var x = v
+  for (k in 0u64 until 16u64) {
+    nodes[k & 15u64] = x.truncU16()
+    n = k +% 1u64
+    val a = irA(w, x)
+    val z = irB(w, x)
+    if (irChainOp(w, a) && irIsChain(w, a)) { x = a } else if (irChainOp(w, z) && irIsChain(w, z)) { x = z } else { break }
+  }
+  val bottom = nodes[(n -% 1u64) & 15u64].toU64()
+  var cc = irCompare(code, w, st, irA(w, bottom))
+  cc = irCcmp(code, w, st, irB(w, bottom), cc, irC(w, bottom) == 0x72u64)
+  for (k in 1u64 until 16u64) {
+    if (k >= n) { break }
+    val node = nodes[(n -% 1u64 -% k) & 15u64].toU64()
+    val below = nodes[(n -% k) & 15u64].toU64()
+    val leaf = if (irA(w, node) == below) { irB(w, node) } else { irA(w, node) }
+    cc = irCcmp(code, w, st, leaf, cc, irC(w, node) == 0x72u64)
+  }
+  cc
+}
+
 private fun irSelect(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, i: U64, d: U64) {
   val c = irC(w, i)
   var cc = JC_NE
-  if (irFused(w, c)) { cc = irCompare(code, w, st, c) }
+  if (irFused(w, c)) { cc = irCond(code, w, st, c) }
   else {
     val r = irReadG(code, w, st, c, JR_S0)
     jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, r, 0u64, false))
@@ -545,7 +610,9 @@ private fun irFpImmediate(wide: Bool, bits: U64): Bool {
 // resolution the imm19 field holds a pool index. Oversize functions
 // and excess literals use the regular wide-move sequence.
 private fun irFpPoolLoad(code: &mut Slice<U32>, st: &mut JitState, wide: Bool, r: U64, bits: U64): Bool {
-  if (st.literalUses >= 256u64 || st.codeLen > 4096u64) { return false }
+  // Tier 2 bodies stay well inside LDR-literal reach; jFpPool still
+  // rejects (and Tier 1 recompiles) any site whose displacement does not fit.
+  if (st.literalUses >= 256u64 || st.codeLen > IR_MAX_BC) { return false }
   var idx = st.literalCount
   for (k in 0u64 until 64u64) {
     if (k >= st.literalCount) { break }
@@ -857,6 +924,9 @@ private fun irEmitInst(code: &mut Slice<U32>, w: &mut Slice<U32>, vm: &Slice<U64
   } else if (op == IR_CMP || (op == IR_UNOP && (c == 0x45u64 || c == 0x50u64))) {
     val cc = irCompare(code, w, st, i)
     jEmit(code, st, jitEncCsel(JO_CSINC, false, d, JR_ZR, JR_ZR, jitInvertCond(cc)))
+  } else if (op == IR_BINOP && irIsChain(w, i)) {
+    val cc = irCond(code, w, st, i)
+    jEmit(code, st, jitEncCsel(JO_CSINC, false, d, JR_ZR, JR_ZR, jitInvertCond(cc)))
   } else if (op == IR_SELECT) { irSelect(code, w, st, i, d) }
   else if (op == IR_UNOP) { irUnaryArm(code, w, st, ir, i, d) }
   else if (op == IR_BINOP && fp) { irFpBinary(code, w, st, i, d) }
@@ -974,6 +1044,7 @@ private fun irTable(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState
 
 private fun irBranchWord(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, c: U64): U64 {
   if (!irFused(w, c)) { return jitEncCbz(true, false, irReadG(code, w, st, c, JR_S0)) }
+  if (irIsChain(w, c)) { return jitEncBcond(irCond(code, w, st, c)) }
   if (irOp(w, c) == IR_UNOP) {
     return jitEncCbz(false, irC(w, c) == 0x50u64, irReadG(code, w, st, irA(w, c), JR_S0))
   }
@@ -1186,6 +1257,10 @@ fun irEmitArm64(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>
   if (st.failed != 0u64 || st.fnFailed != 0u64) {
     st.pos = startPos
     st.nCallPatches = startCalls
+    // Tier 1 recompiles from here: drop literal sites that point into the
+    // abandoned Tier 2 code so jFpPool never patches its words.
+    st.literalCount = 0u64
+    st.literalUses = 0u64
     st.failed = 0u64
     return false
   }

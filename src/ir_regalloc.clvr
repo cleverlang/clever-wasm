@@ -5,7 +5,8 @@ const IR_REG_REMAT: U64 = 254u64
 const IR_GCALLER: U64 = 0x7FFFu64
 const IR_GSAVE_CALLER: U64 = 0x7FF0u64
 const IR_FSAVE_CALLER: U64 = 0xFFFF_0000u64
-const IR_GSAVED: U64 = 0x07F8_0000u64
+// x19..x26 and x29. jFrame preserves every used one through savedRegs.
+const IR_GSAVED: U64 = 0x27F8_0000u64
 const IR_FCALLER: U64 = 0xFFFF_007Fu64
 const IR_FSAVED: U64 = 0xFF00u64
 
@@ -70,8 +71,69 @@ private fun irFuse(w: &mut Slice<U32>, b: U64, v: U64, branch: Bool) {
   val op = irOp(w, v)
   val c = irC(w, v)
   if (op == IR_CMP || (op == IR_UNOP && (c == 0x45u64 || c == 0x50u64)) ||
-      (branch && op == IR_BINOP && (c == 0x71u64 || c == 0x83u64))) {
+      (branch && op == IR_BINOP && (c == 0x71u64 || c == 0x83u64)) || irIsChain(w, v)) {
     irSetAFlags(w, v, irAFlags(w, v) | IRA_FUSED)
+  }
+}
+
+// Boolean leaves a conditional-compare chain can test: integer compares and eqz.
+inline fun irCondLeaf(w: &Slice<U32>, v: U64): Bool {
+  val op = irOp(w, v)
+  val c = irC(w, v)
+  (op == IR_CMP && c < 0x5Bu64) || (op == IR_UNOP && (c == 0x45u64 || c == 0x50u64))
+}
+
+inline fun irChainOp(w: &Slice<U32>, v: U64): Bool =
+  irOp(w, v) == IR_BINOP && irTy(w, v) == IR_TY_I32 && (irC(w, v) == 0x71u64 || irC(w, v) == 0x72u64)
+
+// i32.and/or of two absorbed 0/1 conditions, at most one of them a chain.
+// Only chain construction fuses an and/or operand of another and/or.
+inline fun irIsChain(w: &Slice<U32>, v: U64): Bool {
+  val a = irA(w, v)
+  val z = irB(w, v)
+  irChainOp(w, v) && a != z && irFused(w, a) && irFused(w, z) &&
+    (irCondLeaf(w, a) || irChainOp(w, a)) && (irCondLeaf(w, z) || irChainOp(w, z)) &&
+    !(irChainOp(w, a) && irChainOp(w, z))
+}
+
+// Chain links below v, bounded so emission can buffer the whole chain.
+private fun irChainDepth(w: &Slice<U32>, v: U64): U64 {
+  var x = v
+  for (d in 0u64 until 16u64) {
+    if (!irIsChain(w, x)) { return d }
+    x = if (irChainOp(w, irA(w, x))) { irA(w, x) } else if (irChainOp(w, irB(w, x))) { irB(w, x) } else { IR_NONE }
+    if (x == IR_NONE) { return d +% 1u64 }
+  }
+  16u64
+}
+
+// 1: claimable leaf, 2: claimable chain, 0: neither.
+private fun irChainable(w: &Slice<U32>, b: U64, v: U64): U64 {
+  if (!irSingle(w, b, v) || irFused(w, v)) { return 0u64 }
+  if (irCondLeaf(w, v)) { return 1u64 }
+  if (irIsChain(w, v) && irChainDepth(w, v) < 12u64) { return 2u64 }
+  0u64
+}
+
+// Forward order builds chains bottom-up: a linear and/or tree of compares
+// lowers to one compare, conditional compares and a single flag consumer.
+private fun irClaimChains(w: &mut Slice<U32>, b: U64) {
+  var i = irFirst(w, b)
+  for (j in 0u64 until IR_MAX_INSTS) {
+    if (i == IR_NONE) { break }
+    if (irChainOp(w, i) && irA(w, i) != irB(w, i)) {
+      val ka = irChainable(w, b, irA(w, i))
+      val kz = irChainable(w, b, irB(w, i))
+      if (ka != 0u64 && kz != 0u64 && (ka == 1u64 || kz == 1u64)) {
+        irMarkFused(w, irA(w, i))
+        irMarkFused(w, irB(w, i))
+      }
+    }
+    i = irNext(w, i)
+  }
+  if (irTermKind(w, b) == TERM_BR_IF) {
+    val c = irCondVal(w, b)
+    if (c < IR_MAX_INSTS && irSingle(w, b, c) && irIsChain(w, c)) { irMarkFused(w, c) }
   }
 }
 
@@ -79,9 +141,6 @@ private fun irFuse(w: &mut Slice<U32>, b: U64, v: U64, branch: Bool) {
 // 15360 words cover all instruction and terminator ordinals plus zero.
 private inline fun irCallCostAt(w: &Slice<U32>, ord: U64): U64 =
   jwRead(w, IRW_BCBLK +% IR_MAX_BLOCKS +% ord)
-
-private inline fun irWeight(depth: U64): U64 =
-  1u64 << ((if (depth > 4u64) { 4u64 } else { depth }) & 63u64)
 
 private fun irFuseCarry(w: &mut Slice<U32>, b: U64) {
   var i = irFirst(w, b)
@@ -204,6 +263,7 @@ private fun irNumber(w: &mut Slice<U32>, ir: &mut IrState) {
     val first = ord +% 1u64
     irSetBlockStart(w, b, first)
     if (irTermKind(w, b) == TERM_BR_IF) { irFuse(w, b, irCondVal(w, b), true) }
+    irClaimChains(w, b)
     // Match consumers first so an absorbed producer cannot claim another input.
     var i = irLast(w, b)
     for (j in 0u64 until IR_MAX_INSTS) {
@@ -223,7 +283,7 @@ private fun irNumber(w: &mut Slice<U32>, ir: &mut IrState) {
       if ((irFlags(w, i) & IR_CALL_FLAG) != 0u64) {
         if (cold) { coldCall = ord }
         else if (op == IR_MEM_GROW) { calls = calls +% 1u64 }
-        else { calls = calls +% 2u64 *% irWeight(irLoopDepth(w, b)) }
+        else { calls = calls +% 2u64 *% irMemWeight(irLoopDepth(w, b)) }
       }
       jwWrite(w, IRW_BCBLK +% IR_MAX_BLOCKS +% ord, calls)
       irSetOrd(w, i, ord)
@@ -244,6 +304,10 @@ private fun irNumber(w: &mut Slice<U32>, ir: &mut IrState) {
   ir.nTotalOrd = ord
 }
 
+// Tier 1's locality weight: 4^depth, saturating like jitAnalyze's.
+inline fun irMemWeight(depth: U64): U64 =
+  1u64 << (if (depth > 6u64) { 12u64 } else { (depth *% 2u64) & 63u64 })
+
 private inline fun irExtend(w: &mut Slice<U32>, v: U64, at: U64) {
   if (v < IR_MAX_INSTS && irEndOrd(w, v) < at) { irSetEndOrd(w, v, at) }
 }
@@ -255,7 +319,7 @@ inline fun irUseDepth(w: &Slice<U32>, v: U64): U64 =
 private fun irLiveUse(w: &mut Slice<U32>, v: U64, at: U64, depth: U64) {
   if (v >= IR_MAX_INSTS) { return }
   irExtend(w, v, at)
-  val weight = jwRead(w, IRW_GVN +% v) +% irWeight(depth)
+  val weight = jwRead(w, IRW_GVN +% v) +% irMemWeight(depth)
   jwWrite(w, IRW_GVN +% v, if (weight > 0x3FFF_FFFFu64) { 0x3FFF_FFFFu64 } else { weight })
   if (depth > irUseDepth(w, v)) {
     irSetScratch(w, 32768u64 +% v, irPair(irScratch(w, 32768u64 +% v), depth))
@@ -476,12 +540,13 @@ private fun irScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U16, 5
     var extra = clobCaller
     var keep = 0u64
     var victim = IR_NONE
-    var far = irEndOrd(w, i)
     val useW = jwRead(w, IRW_GVN +% i)
-    var minDepth = irUseDepth(w, i)
-    var minW = useW
     val alias = irSafeAlias(w, i)
     val start = irStartOrd(w, i)
+    // Evict the lowest spill density: 4^depth-weighted uses per remaining
+    // ordinal (cross-multiplied). Long, rarely used values yield to hot ones.
+    var bestW = useW
+    var bestL = irEndOrd(w, i) -% start +% 1u64
     for (j in 0u64 until 32u64) {
       if (j >= n) { break }
       val v = active[j & 31u64].toU64()
@@ -491,14 +556,12 @@ private fun irScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U16, 5
         extra = extra & (bit ^ 0xFFFF_FFFFu64)
         free = free & (bit ^ 0xFFFF_FFFFu64)
         active[keep & 31u64] = v.truncU16()
-        val depth = irUseDepth(w, v)
         val vw = jwRead(w, IRW_GVN +% v)
-        if ((pool & bit) != 0u64 &&
-            (depth < minDepth || (depth == minDepth && (vw < minW || (vw == minW && end > far))))) {
+        val vl = end -% start +% 1u64
+        if ((pool & bit) != 0u64 && vw *% bestL < bestW *% vl) {
           victim = keep
-          far = end
-          minDepth = depth
-          minW = vw
+          bestW = vw
+          bestL = vl
         }
         keep = keep +% 1u64
       }
