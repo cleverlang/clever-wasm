@@ -10,13 +10,14 @@ Every release build of `clever-wasm` clears mechanical, formal, and differential
 |---|---|---|
 | **Zero-Trap Compilation** (`--require-noabort`) | `src/jit_api.clvr` (ARM64) & `src/jit_x86_64_api.clvr` (x86_64) | **PASS** — `0` trap sites (`0` Flow instructions), `@noabort(strict)` |
 | **Zero `unsafe` & Zero Heap** (`tools/jit_gate.py`) | CleverLang sources + linked C | **PASS** — `unsafe=0`, `heap=0`, `__builtin_trap/abort/exit/malloc/calloc/realloc/free = 0` |
-| **Formal Proofs (Empty Cache)** | `src/jit_laws.clvr` (102) + `src/jit_x86_64_laws.clvr` (18) + `src/laws.clvr` (128) | **248 / 248 PROVEN** (`0` failed, `0` vacuous) |
+| **Formal Proofs (Empty Cache)** | `tools/verify_all_proofs.sh`: all 18 `src/*laws.clvr` files | **1,155 / 1,155 PROVEN** (1,143 by `bv`, 12 by Lean; `0` failed, `0` vacuous), see [Proof inventory](#proof-inventory) |
 | **ARM64 Differential Conformance** (`--fuzz 1000`) | Bit-exact status, results, memory, globals vs verified interpreter | **59,181 / 59,181 PASS** (`0` disagreements) |
 | **x86_64 Differential Conformance** (`--fuzz 1000`) | Bit-exact status, results, memory, globals vs verified interpreter | **59,181 / 59,181 PASS** (`0` disagreements) |
 | **Freestanding C11 Audit** | `clang -std=c11 -ffreestanding -nostdlib -fno-builtin -O2 -Wall -Wextra -Werror -c dist/clever_wasm.c` | **PASS** — `0` warnings, `0` undefined symbols |
 | **Validation & Execution Conformance** | 389 valid & adversarial `.wasm` modules vs `wabt` & V8 + interpreter + AOT-C | **100% PASS** (`385/385` vs `wabt`, `385/385` vs V8, `94/94` interp, `27/27` AOT-C) |
 | **Wasm-in-Wasm Self-Host** (`tests/wasm/test.mjs`) | `dist/clever_wasm.wasm` (`0` imports) validating itself & running guest Wasm | **PASS** |
 | **ASan + UBSan Fuzzing** (`tests/fuzz/fuzz_wasm.c`) | 300,000 mutated, structured, and random `.wasm` inputs | **PASS** — `0` crashes, `0` sanitizer errors, `0` leaks |
+| **`wasm-smith` Differential Fuzzing** (`tools/wasm_smith_fuzz.py`, ARM64) | 250,000 random valid modules: validator, interpreter, JIT, V8, ASan + UBSan | **PASS** — `0` disagreements in 3,293,344 calls, `0` crashes, `0` sanitizer errors |
 | **Mutation Testing** (`tests/mutants.json`) | 30 planted validator & runtime security bypasses | **30 / 30 KILLED (100%)** |
 
 ---
@@ -36,6 +37,94 @@ Run identically on both Apple M5 Max (ARM64) and AMD EPYC Zen 5 (x86_64) (`--fuz
 
 ---
 
+## Proof inventory
+
+`tools/verify_all_proofs.sh` proves every `src/*laws.clvr` from an empty cache with the CleverLang 0.3.1 `flow-switch` build (it
+prints `clever 0.3.0`) and then runs `clever laws --vacuity`. Result of the run on this tree:
+**1,155 / 1,155 laws proven in 18 files: 1,143 by `bv`** (CaDiCaL refutation, LRAT certificate re-checked by the Clever kernel) **and 12 by
+Lean 4**; `0` failed, `0` vacuous, `0` guards that are never true. Certificates are next to the sources (`src/*.proofs.json`).
+
+| Law file | Laws | by `bv` | About |
+|---|---:|---:|---|
+| `src/component_laws.clvr` | 39 | 39 | Component Model canonical ABI |
+| `src/formal_fortress_laws.clvr` | 156 | 156 | format edges, float bits, machine models, layout |
+| `src/fortress_1000_laws.clvr` | 379 | 379 | coverage gaps of every other area, 17 sections |
+| `src/ir_laws.clvr` | 65 | 65 | SSA IR, optimizer, allocator (ARM64) |
+| `src/ir_x86_64_laws.clvr` | 36 | 36 | SSA IR and allocator (x86_64) |
+| `src/jit_laws.clvr` | 121 | 114 | ARM64 encoders and lowering |
+| `src/jit_x86_64_avx512_laws.clvr` | 15 | 15 | AVX-512 encoders |
+| `src/jit_x86_64_laws.clvr` | 57 | 57 | x86_64 encoders, RFLAGS, register banks |
+| `src/laws.clvr` | 128 | 126 | Wasm integer ops, LEB128, bounds, fuel, UTF-8, sections |
+| `src/wasm3_cont_laws.clvr` | 11 | 11 | continuations |
+| `src/wasm3_eh_threads_laws.clvr` | 36 | 36 | exceptions, atomics |
+| `src/wasm3_gc_laws.clvr` | 13 | 13 | GC values and packed storage |
+| `src/wasm3_laws.clvr` | 27 | 25 | wide arithmetic, pages, SIMD lanes |
+| `src/wasm3_legacy_eh_laws.clvr` | 7 | 7 | legacy exceptions |
+| `src/wasm3_mem64_laws.clvr` | 20 | 20 | memory64, multi-memory |
+| `src/wasm3_relaxed_laws.clvr` | 8 | 8 | relaxed SIMD |
+| `src/wasm3_types_laws.clvr` | 15 | 15 | GC type lattice |
+| `src/webgpu_laws.clvr` | 22 | 21 | WebGPU state, WGSL layout |
+| **Total** | **1,155** | **1,143** | |
+
+`src/fortress_1000_laws.clvr` adds 379 laws. They name 319 shipped functions and are the first laws about 56 of them (scalar FP
+encoders, FP condition mapping, atomic opcode decoding, GC element codes, Component Model sorts and leaf layouts, WGSL type classes).
+The expected side is a decoder or execution model written from the Arm ARM, the Intel SDM or the Wasm specification. 14 of the 379
+call no shipped function: they are identities of those models that other laws or slice-based emitters depend on.
+
+What the laws do not show: `bv` reads expression functions over machine words. The emitters, the validator's control-flow walk and
+the interpreter loop work on slices and loops, so they are covered by the differential gates, not by these laws. A `bv` law fails if
+the SAT solver needs more than 60 s, so the gate wants an idle machine.
+
+Two statements had to change. `ff_ir_saved_masks_aapcs64` was false after x29 became allocatable and now says x19..x26 and x29.
+`w3_relaxed_dot_lane_spec` is true but its 32-bit form timed out with this compiler; it is now stated in 64 bits for all operand bits,
+with `w3_relaxed_dot_product_is_extend_mul` linking each product to the 32-bit Wasm operations.
+
+## `wasm-smith` differential fuzzing (ARM64)
+
+`tools/wasm_smith_fuzz.py` generates valid Wasm 1.0 / 2.0 / 3.0 modules with `wasm-tools smith`, deterministically from a seed and an
+index, and compares the validator, the verified interpreter, the ARM64 JIT and V8. Receipt (wasm-tools 1.264.0, V8 13.6.233.17-node.44, Apple
+Silicon, 1854 s):
+
+```
+tools/build_jit_bin.sh
+tools/wasm_smith_fuzz.py --count 250000        # seed cleverwasm-1, indices 0..249999; --continuous to keep going
+```
+
+| Check | Amount | Failures |
+|---|---:|---:|
+| Valid modules accepted by the validator | 250,000 | **0** |
+| Interpreter vs ARM64 JIT host: status, results, memory, pages, all globals | 3,293,344 calls | **0** |
+| of which the called function had native code (entered directly with up to 8 parameters and 8 results) | 1,504,648 calls | **0** |
+| Interpreter vs V8: trap class, results, memory 0, pages, exported numeric globals | 2,781,721 calls | **0** |
+| Instantiation vs V8 (start functions, segments, constant expressions) | 234,832 | **0** |
+| Validity of mutated modules vs V8 / `wasm-tools validate` | 249,184 (31,280 still valid) | **0** |
+| ASan + UBSan build of the generated C and the JIT host, same modules and calls | all of the above | **0** reports, **0** crashes |
+
+Modules per profile: `mvp` 114,869, `wasm2` 34,910, `gc` 30,317, `imports` 29,810, `memory64` 17,335, `preview` 12,751, `threads` 10,008. `mvp` and `imports` (Wasm 1.0 plus multi-value, bulk memory, sign extension and
+saturating truncation) are the main input of the JIT: 589,094 of all 872,617 functions were native. `wasm2` is SIMD, reference types and
+tail calls; `gc` adds GC and exceptions; `memory64` has up to three 32- and 64-bit memories; `preview` is relaxed SIMD, wide arithmetic
+and custom page sizes. Modules that use later features are refused by the JIT (status 24) and the comparison covers its interpreter fallback only.
+
+**Does it find bugs?** Ten single-instruction errors were planted in the generated JIT C, 10,000 modules each. Nine were reported: CLZ/RBIT
+(475 modules), ADD/SUB immediate (4,861), CSEL/CSINC (18), FMIN/FMAX (17), FSUB/FADD (14), SDIV/UDIV (13), RORV/LSRV (10), FRINTN/FRINTZ (3),
+ASRV/LSRV (1). LDRSB/LDRB in the register-offset form was not, so rare instructions are weakly covered here and rest on the opcode matrix
+above. An early version let most random functions trap early and missed both bugs planted then; 70 % of modules are now generated with
+`--disallow-traps`.
+
+**Differences that are not failures**, with their counts: 946 V8 comparisons differed only in the unspecified NaN payload of
+demote and promote instructions, scalar or vector (each re-run with those results canonicalized, then equal); 50 mutants where V8 and
+`wasm-tools validate` disagree and cleverWASM sides with the latter; 1 mutant that mixes legacy and standard exception handling, which
+cleverWASM refuses by design (status 154) and V8 accepts; 795 mutants over a capacity limit.
+A first run over the same indices reported five differences from V8; all five were errors of the
+harness (vector promote missing from that NaN rule, and V8's combined "null function or function signature mismatch" message), and this receipt is the
+complete re-run after correcting them.
+**Not compared:** 99,647 calls that hit a resource limit of one engine, 6,154 with types JavaScript cannot pass, V8 for v128 signatures and the
+`preview` profile, and 101,357 calls on modules whose instantiation trapped. Wasmtime was not installed. x86_64 was not fuzzed.
+
+No cleverWASM bug was found, so `tests/conformance/fuzz_repros/` does not exist; the tool copies failing modules to `out/fuzz/findings/`.
+
+---
+
 ## Wasm 3.0 `multi-memory` + `memory64`
 
 Interpreter-backed support for any number of memories (up to `16` per instance, `256` per validated module) and 64-bit memories,
@@ -48,7 +137,7 @@ falls back) and by AOT-C. See `src/wasm3_mem.clvr` (helpers and decoders) and `s
 |---|---|---|
 | **Zero-trap compilation** | `clever c src/api.clvr --require-noabort` and `src/jit_api.clvr` (CleverLang 0.3.1 `flow-switch` build; prints `clever 0.3.0`, sha256 in `META.txt`) | **PASS** — `0` sites / `0` Flow instructions on both TUs; linked C byte-identical to the `--require-noabort` output |
 | **Zero `unsafe`, zero heap** | `tools/jit_gate.py safety` | **PASS** — `0` / `0` over every `src/*.clvr`, no trap/abort/exit/allocator call in generated C |
-| **Formal proofs** | `clever prove src/wasm3_mem64_laws.clvr` (empty cache) + `clever laws --vacuity` + `clever test` | **19 / 19 PROVEN** (`proof by bv`, CaDiCaL + LRAT kernel check), `0` failed, `0` vacuous, `19/19` tested |
+| **Formal proofs** | `clever prove src/wasm3_mem64_laws.clvr` (empty cache) + `clever laws --vacuity` + `clever test` | **20 / 20 PROVEN** (`proof by bv`, CaDiCaL + LRAT kernel check), `0` failed, `0` vacuous, `19/19` tested when added |
 | **Official spec suite** | `python3 tests/conformance/run_wasm3_spec.py` (WebAssembly/spec `c92c47a`, `wast2json` 1.0.42) | **`multi-memory` 626 pass / 0 fail / 142 skipped**, **`memory64` 6,169 pass / 0 fail / 1,169 skipped** (+173 out-of-scope `table64`), `core` 17,966 pass (209 fail, identical at the parent commit); `0` interpreter/JIT disagreements |
 | **Differential (ARM64)** | `python3 tests/conformance/run_jit_diff.py --fuzz 100 --seed 21` | **57,820 / 57,820** (`0` disagreements; `30` new Wasm 3.0 calls verify JIT refusal + bit-exact host fallback) |
 | **Validation & execution vs wabt / V8** | `python3 tests/conformance/run_conformance.py` | **385/385** vs wabt 1.0.42, **385/385** vs Node 24 V8, **94/94** execution vs V8 (`+27` validation, `+30` execution cases for multi-memory / memory64) |
@@ -77,14 +166,14 @@ cross-module linking (`register` + imports from other modules, and assertions on
 `spectest.memory` imports are bound to a fresh instance of its type (i32, 1..2 pages). `wast2json --enable-all` is deliberately not
 used: it turns on wabt's non-standard compact-import encoding.
 
-### `src/wasm3_mem64_laws.clvr` (19 laws, all `proof by bv`)
+### `src/wasm3_mem64_laws.clvr` (20 laws, all `proof by bv`)
 
 | § | Laws |
 |---|---|
 | memarg flags | `w3_memarg_flags_split_exact`, `w3_memarg_flags_malformed_exact`, `w3_memarg_legacy_compat`, `w3_memarg_idx_select`, `w3_memarg_offset_range_exact` |
 | 64-bit effective address | `w3_mx_ea_exact_u128`, `w3_mx_ea_carry_rejected`, `w3_mx_ea_no_wrap`, `w3_mx_ea_i32_legacy_equiv`, `w3_mx_addr_type_exact` |
 | multi-memory isolation | `w3_mx_slot_isolation`, `w3_mx_idx_bound_exact`, `w3_mx_meta_in_table`, `w3_mx_meta_disjoint` |
-| grow / limits / types | `w3_mx_grow_exact`, `w3_mx_grow_fail_value`, `w3_mem_limits_flag_exact`, `w3_mem_limits_i32_legacy_equiv`, `w3_mem64_limit_exact` |
+| grow / limits / types | `w3_mx_grow_exact`, `w3_mx_grow_fail_value`, `w3_mem_limits_flag_exact`, `w3_mem_limits_i32_legacy_equiv`, `w3_mem64_limit_exact`, `w3_mem_limits_page_size_exact` |
 
 Every law is stated over the helper the validator / loader / interpreter actually calls (`mxEaOk`, `mxGrowOk`, `mxMetaWord`,
 `decodeMemArg`'s `memarg*` predicates, `memLimitsOk`, ...) against an independent U128 / bit-position model.
