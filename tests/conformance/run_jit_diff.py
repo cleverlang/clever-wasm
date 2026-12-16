@@ -3172,7 +3172,7 @@ def adv_ir_arena():
 def adv_ir_positions():
     # Exceed 16-bit allocation positions (each block also needs an entry
     # and an exit) while keeping the instruction IDs representable.
-    diamonds = "local.get 0 if i32.const 22 i32.load drop end " * 2000
+    diamonds = " ".join(f"local.get 0 if i32.const {4*k} i32.load drop end" for k in range(2000))
     chain = "i32.clz " * 59000
     # The biased parallel-copy source for the final constant exceeds 65535.
     high = "i32.const 9 i32.rotl i32.const 17 i32.xor " * 16375
@@ -3187,6 +3187,29 @@ def adv_ir_positions():
         (func (export "reads") (param i32) (result i32)
           {once} {reads} i32.const 19))""", [
         (name, [arg], "ok") for name in ("positions", "high", "reads") for arg in (0, M32)]
+
+
+def adv_ir_long_edges():
+    # The short bit-test form reaches at most 8191 instructions ahead.
+    # Both paths are observable, including an inverted high-bit test.
+    chain = "i32.clz " * 10000
+    repeated = "i32.const 3 i32.rotl i32.const 5 i32.xor " * 20000
+    return f"""(module
+        (func (export "far") (param i32) (result i32)
+          loop i32.const 0 br_if 0 end
+          local.get 0 i32.const 8 i32.and if
+            local.get 0 {chain} local.set 0
+          end local.get 0)
+        (func (export "sign") (param i64) (result i32)
+          loop i32.const 0 br_if 0 end
+          local.get 0 i64.const 0 i64.lt_s if (result i32)
+            local.get 0 i32.wrap_i64 {chain}
+          else i32.const 13 end)
+        (func (export "repeated") (param i32) (result i32)
+          loop i32.const 0 br_if 0 end
+          local.get 0 {repeated}))""", [
+        (name, [n], "ok") for name in ("far", "repeated") for n in (0, 8, M32)] + [
+        ("sign", [n], "ok") for n in (0, 1 << 63, M64)]
 
 
 def adv_ir_rebuild():
@@ -3594,6 +3617,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("ir_loops", adv_ir_loops, True), ("ir_arena", adv_ir_arena, True),
                              ("ir_positions", adv_ir_positions, True),
                              ("ir_rebuild", adv_ir_rebuild, True),
+                             ("ir_long_edges", adv_ir_long_edges, True),
                              ("frame_restore", adv_frame_restore, True), ("cinc_wrap", adv_cinc_wrap, True),
                              ("const_uses", adv_const_uses, True)):
         wat, calls = fn()

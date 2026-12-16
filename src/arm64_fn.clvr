@@ -1574,24 +1574,20 @@ private fun jGlobalEffects(work: &Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitSt
   for (k in 0u64 until 4u64) { st.globalWritten[k] = written[k] }
 }
 
-// Return bit 0 if the function has a loop or self-recursion, bit 1 if it has
-// non-trivial FP arithmetic (8+ ops), and bit 2 if FP arithmetic dominates
-// (>= 12.5% of bytecode, where Tier-2's 31-reg FP SSA allocator shines).
-private fun jTier2Kind(vm: &Slice<U64>, st: &JitState): U64 {
-  var hasLoop = 0u64
+// Loops, recursive calls and non-trivial FP arithmetic enter SSA.
+private fun jWantsSSA(vm: &Slice<U64>, st: &JitState): Bool {
   var fpOps = 0u64
   for (i in 0u64 until IR_MAX_BC) {
     if (i >= st.codeLen) { break }
     val pc = st.codeStart +% i
     val op = jInsnW0(vm, pc) & 255u64
-    if (hasLoop == 0u64 && ((op == 0x10u64 && jInsnW1(vm, pc) == st.curFn) || irBackTarget(vm, pc, op) <= pc)) {
-      hasLoop = 1u64
+    if ((op == 0x10u64 && jInsnW1(vm, pc) == st.curFn) || irBackTarget(vm, pc, op) <= pc) { return true }
+    if (op >= 0x8Bu64 && op <= 0xA6u64) {
+      fpOps = fpOps +% 1u64
+      if (fpOps >= 8u64) { return true }
     }
-    if (op >= 0x8Bu64 && op <= 0xA6u64) { fpOps = fpOps +% 1u64 }
   }
-  val hasFp = if (fpOps >= 8u64) { 2u64 } else { 0u64 }
-  val fpDense = if (fpOps >= 8u64 && fpOps *% 8u64 >= st.codeLen) { 4u64 } else { 0u64 }
-  hasLoop | hasFp | fpDense
+  false
 }
 
 // Inlined helpers have their own full save area. Unknown targets,
@@ -1649,18 +1645,15 @@ private fun jCompileFunction(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf
     val assigned = jAssignLocals(st)
     hasSimd = assigned && jHasSimdLoop(code, work, vmBuf, st)
     val tre = st.nParams == 1u64 && st.nLocals == 1u64 && st.nResults == 1u64 && st.codeLen <= 16u64
-    val t2Kind = if ((!tre || irTailKind(vmBuf, work, st) != 0u64) && st.codeLen <= IR_MAX_BC && st.nLocals +% st.maxDepth <= IR_MAX_VARS) {
-      jTier2Kind(vmBuf, st)
-    } else { 0u64 }
-    val t2FpDense = (t2Kind & 4u64) != 0u64
-    if (t2Kind != 0u64) {
+    if ((!tre || irTailKind(vmBuf, work, st) != 0u64) && st.codeLen <= IR_MAX_BC &&
+        st.nLocals +% st.maxDepth <= IR_MAX_VARS && jWantsSSA(vmBuf, st)) {
       val saved = st.savedRegs
       val pairs = st.fpPairs
       val slots = st.nSlots
       val tail = st.hasTailCall
       val leaf = st.leaf
       val calls = st.hasCalls
-      if (irCompileFnArm64(code, work, vmBuf, st, f, t2FpDense, hasSimd)) {
+      if (irCompileFnArm64(code, work, vmBuf, st, f, hasSimd)) {
         st.funcEntry[f & 32767u64] = startPos
         st.funcNative[f & 32767u64] = 1u8
         return

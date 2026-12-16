@@ -1620,7 +1620,18 @@ private fun irTable(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState
   }
 }
 
-private fun irBranchWord(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, c: U64): U64 {
+// TBZ/TBNZ have only 14 signed displacement bits. TST followed by
+// B.cond reaches the same labels as a compare branch, preserving both
+// the tested bit and the sense of an inverted edge.
+private fun irBitTest(code: &mut Slice<U32>, st: &mut JitState, set: Bool, r: U64, bit: U64, relax: Bool): U64 {
+  if (!relax) { return jitBitBranch(set, r, bit) }
+  val wide = bit >= 32u64
+  val mask = jLogicalMask(1u64 << (bit & 63u64), irIntSize(wide))
+  jEmit(code, st, 0x7200_0000u64 | jitSf(wide) | mask | (r << 5u64) | JR_ZR)
+  jitEncBcond(if (set) { JC_NE } else { JC_EQ })
+}
+
+private fun irBranchWord(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, c: U64, relax: Bool): U64 {
   if (!irFused(w, c)) { return jitEncCbz(true, false, irReadG(code, w, st, c, JR_S0)) }
   if (irIsChain(w, c)) { return jitEncBcond(irCond(code, w, st, c)) }
   if (irOp(w, c) == IR_UNOP) {
@@ -1634,7 +1645,8 @@ private fun irBranchWord(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitStat
       return jitEncCbz(cc == JC_NE || cc == JC_HI, wide, irReadG(code, w, st, irA(w, c), JR_S0))
     }
     if (cc == JC_LT || cc == JC_GE) {
-      return jitBitBranch(cc == JC_LT, irReadG(code, w, st, irA(w, c), JR_S0), irIntSize(wide) -% 1u64)
+      val reg = irReadG(code, w, st, irA(w, c), JR_S0)
+      return irBitTest(code, st, cc == JC_LT, reg, irIntSize(wide) -% 1u64, relax)
     }
   }
   if (irOp(w, c) == IR_BINOP && irOp(w, irB(w, c)) == IR_CONST) {
@@ -1642,7 +1654,7 @@ private fun irBranchWord(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitStat
     if (x != 0u64 && (x & (x -% 1u64)) == 0u64) {
       val bit = i64Ctz(x)
       val r = irReadG(code, w, st, irA(w, c), JR_S0)
-      return jitBitBranch(true, r, bit)
+      return irBitTest(code, st, true, r, bit, relax)
     }
   }
   jitEncBcond(irCompare(code, w, st, c))
@@ -1656,14 +1668,14 @@ private inline fun irStaysInLoop(w: &Slice<U32>, b: U64, hot: U64, exit: U64): B
 private fun irTerm(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState,
                    b: U64, fall: U64, resSig: U64,
                    stubAt: &mut Array<U32, 128>, stubFrom: &mut Array<U16, 128>, stubTo: &mut Array<U16, 128>,
-                   nStubs: U64): U64 {
+                   nStubs: U64, relax: Bool): U64 {
   val t = irTermKind(w, b)
   val s0 = irSucc0(w, b)
   val s1 = irSucc1(w, b)
   if (t == TERM_JMP) { irJumpEdge(code, w, st, ir, b, s0, fall) }
   else if (t == TERM_BR_IF) {
     val c = irCondVal(w, b)
-    val word = irBranchWord(code, w, st, c)
+    val word = irBranchWord(code, w, st, c, relax)
     if (s1 == fall && irEdge(w, st, b, s0) == 0u64) {
       irBranch(code, w, st, ir, jInvertBranch(word), JP_LABEL, s0)
       irJumpEdge(code, w, st, ir, b, s1, fall)
@@ -1768,11 +1780,12 @@ private fun irPrologue(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitSt
   }
 }
 
-@noabort(strict)
-fun irEmitArm64(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState, ir: &mut IrState): Bool {
+private fun irEmitPass(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState,
+                       ir: &mut IrState, relax: Bool): (Bool, Bool) {
+  var retry = false
   val startPos = st.pos
   val startCalls = st.nCallPatches
-  if (st.failed != 0u64 || ir.failed != 0u64) { return false }
+  if (st.failed != 0u64 || ir.failed != 0u64) { return (false, false) }
   st.memPBlk = JNOLOCAL
   st.lastStPos = 0u64
   jClearSlots(st)
@@ -1877,11 +1890,13 @@ fun irEmitArm64(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>
       i = irNext(work, i)
     }
     val fall = if (idx +% 1u64 < ir.nBlocks) { irBcBlk(work, idx +% 1u64) } else { IR_NO_BLK }
-    nStubs = irTerm(code, work, st, ir, b, fall, resSig, stubAt, stubFrom, stubTo, nStubs)
+    nStubs = irTerm(code, work, st, ir, b, fall, resSig, stubAt, stubFrom, stubTo, nStubs, relax)
   }
   for (k in 0u64 until 128u64) {
     if (k >= nStubs || st.fnFailed != 0u64 || st.failed != 0u64) { break }
-    jPatchAt(code, st, stubAt[k & 127u64].toU64(), st.pos)
+    val at = stubAt[k & 127u64].toU64()
+    jPatchAt(code, st, at, st.pos)
+    if (st.fnFailed != 0u64 && jitBranchClass(jwRead(code, at)) == 3u64) { retry = true; break }
     st.immValid = 0u64
     irJumpEdge(code, work, st, ir, stubFrom[k & 127u64].toU64(), stubTo[k & 127u64].toU64(), IR_NO_BLK)
   }
@@ -1902,18 +1917,20 @@ fun irEmitArm64(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>
       if (kind == JP_TAB32) {
         val table = at -% (t >> IR_BLOCK_BITS)
         jwWrite(code, at, (irBlockPos(work, t & IR_BLOCK_MASK) -% table) *% 4u64)
-      } else { jPatchAt(code, st, at, target) }
+      } else {
+        jPatchAt(code, st, at, target)
+        if (st.fnFailed != 0u64 && jitBranchClass(jwRead(code, at)) == 3u64) { retry = true }
+      }
     }
   }
   if (st.failed != 0u64 || st.fnFailed != 0u64) {
     st.pos = startPos
     st.nCallPatches = startCalls
-    // Tier 1 recompiles from here: drop literal sites that point into the
-    // abandoned Tier 2 code so jFpPool never patches its words.
+    // No subsequent pass may patch abandoned literal sites.
     st.literalCount = 0u64
     st.literalUses = 0u64
     st.failed = 0u64
-    return false
+    return (false, retry)
   }
   st.callerRegMask = ir.usedCallerGpr
   st.baseClobber = 0u64
@@ -1922,7 +1939,17 @@ fun irEmitArm64(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>
   if (ir.inlined == 0u64) { st.maxH = ir.maxH }
   for (k in 0u64 until 4u64) { st.globalWritten[k & 3u64] = ir.globalWritten[k & 3u64] }
   jPublishLeaf(work, st, st.curFn)
-  true
+  (true, false)
+}
+
+@noabort(strict)
+fun irEmitArm64(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState, ir: &mut IrState): Bool {
+  val (ok, retry) = irEmitPass(code, work, vmBuf, st, ir, false)
+  if (ok || !retry) { return ok }
+  // Only re-emit on an actual out-of-range bit test. No repeated SSA
+  // construction, optimization or register allocation.
+  val (done, _) = irEmitPass(code, work, vmBuf, st, ir, true)
+  done
 }
 
 // Only use registers left completely idle by the allocator. A loop's
@@ -2183,7 +2210,7 @@ private fun armIfConvert(w: &mut Slice<U32>, ir: &mut IrState) {
 }
 
 @noabort(strict)
-fun irCompileFnArm64(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState, f: U64, fpHeavy: Bool, hasSimd: Bool): Bool {
+fun irCompileFnArm64(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState, f: U64, hasSimd: Bool): Bool {
   var ir = irInitState()
   if (st.curFn != f) { return false }
   // Do not duplicate a recursive body into its own call sites.
@@ -2197,62 +2224,6 @@ fun irCompileFnArm64(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice
   if (ir.failed == 0u64 && ir.hasLoops != 0u64) { armIfConvert(work, ir) }
   if (ir.failed == 0u64) { armSelectInputs(work, ir) }
   if (ir.failed != 0u64 || !irRegAlloc(work, vmBuf, st, ir)) { return false }
-  // Compare Tier-2's actual spilled values (excluding call-save regs) against
-  // Tier-1's memory-homed locals, rejecting hot-loop spills when Tier-1 kept
-  // loop locals in registers. FP-heavy functions benefit strongly from Tier-2's
-  // 31-reg FP allocator whenever Tier-2 spill slots stay within Tier-1's count.
-  var t1Mem = 0u64
-  var t1HotMem = 0u64
-  var t1Cost = 0u64
-  for (x in 0u64 until JIT_MAX_LOCALS) {
-    if (x >= st.nLocals) { break }
-    val xi = x & 1023u64
-    if (st.localHome[xi] == LH_MEM) {
-      t1Mem = t1Mem +% 1u64
-      t1Cost = t1Cost +% st.localW[xi].toU64()
-      if (st.localW[xi].toU64() > 4u64) { t1HotMem = t1HotMem +% 1u64 }
-    }
-  }
-  var t2Spills = 0u64
-  var t2LoopSpills = 0u64
-  var t2Cost = 0u64
-  var indirect = 0u64
-  var callCost = 0u64
-  for (i in 0u64 until IR_MAX_INSTS) {
-    if (i >= ir.nInsts) { break }
-    if (irIsCall(irOp(work, i)) && (irAFlags(work, i) & IRA_DEAD) == 0u64) {
-      if (irOp(work, i) == IR_CALL_IND) { indirect = indirect +% 1u64 }
-      callCost = callCost +% irMemWeight(irLoopDepth(work, irBlock(work, i)))
-    }
-    if (irTy(work, i) != IR_TY_VOID && (irAFlags(work, i) & (IRA_DEAD | IRA_FUSED)) == 0u64 &&
-        irReg(work, i) == IR_REG_NONE) {
-      t2Spills = t2Spills +% 1u64
-      t2Cost = t2Cost +% jwRead(work, IRW_GVN +% i) +% irMemWeight(irLoopDepth(work, irBlock(work, i)))
-      if (irUseDepth(work, i) > 0u64) { t2LoopSpills = t2LoopSpills +% 1u64 }
-    }
-  }
-  // Repeated indirect dispatch clobbers both caller banks. Give extra
-  // headroom to direct inlining when calls dominate weighted memory traffic.
-  val cheaper = ir.nSpills <= st.nSlots && t2Cost *% 2u64 <= t1Cost
-  if (t2Spills != 0u64 && (ir.hasLoops == 0u64 || indirect > 1u64)) { return false }
-  val callHeavy = ir.inlined != 0u64 && indirect == 0u64 && st.callW > t1Cost &&
-    callCost <= st.callW *% 2u64 && t2Cost <= st.callW
-  if (ir.inlined != 0u64 && t2Spills != 0u64) {
-    if (ir.nSpills >= st.nSlots && ir.hasCalls == 0u64) { return false }
-    if (!callHeavy && ir.hasCalls != 0u64 && t2LoopSpills > 3u64 &&
-        t2Cost *% 2u64 > t1Cost && t2Cost > 64u64) { return false }
-  }
-  // Compare weighted stores plus uses. One Tier-1 home may split
-  // across multiple disjoint SSA ranges. Retain a frame-size bound to
-  // avoid buying cheap reloads with excessive call saves.
-  if (fpHeavy) {
-    if (ir.nSpills > t1Mem +% 4u64 || t2Spills > t1Mem *% 2u64 +% 4u64 ||
-        (t2LoopSpills > 4u64 && t2Cost > t1Cost)) { return false }
-  } else if (callHeavy || cheaper) {
-    if (ir.nSpills > st.nSlots +% 8u64 || t2Spills > t1Mem *% 4u64 +% 8u64) { return false }
-  } else if (ir.nSpills > st.nSlots +% 4u64 +% (t1Mem >> 2u64) ||
-             t2LoopSpills > t1HotMem *% 2u64 +% 4u64 || t2Spills > t1Mem *% 3u64 +% 8u64 ||
-             t2Cost > t1Cost +% 32u64) { return false }
   irPinLeafConstants(work, ir)
   irEmitArm64(code, work, vmBuf, st, ir)
 }
