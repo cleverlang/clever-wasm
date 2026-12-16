@@ -247,8 +247,8 @@ int cw_jit_image_build(CwJitImage *img, const uint8_t *wasm, size_t len, const u
     }
     nohugepage(work, work_bytes);
     fp_types(wasm, len, work + CW_JIT_TYPE_BASE);
-    work[CW_JIT_AVX512] = !!__builtin_cpu_supports("avx512f");
-    work[CW_JIT_AVX512VL] = __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512bw") &&
+    work[CW_JIT_AVX512] = __builtin_cpu_supports("avx512f") && !getenv("CW_JIT_NO_AVX512");
+    work[CW_JIT_AVX512VL] = work[CW_JIT_AVX512] && __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512bw") &&
                             __builtin_cpu_supports("avx512dq") && !getenv("CW_JIT_NO_AVX512VL");
     uint32_t rc = clever_wasm_jit_x86_64_compile(wasm, len, vm, vm_words, (uint8_t *)map, bytes, img->meta,
                                                  CW_JIT_META_WORDS, work, CW_JIT_WORK_WORDS);

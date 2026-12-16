@@ -1,0 +1,66 @@
+package clever_wasm
+
+// Bottom-up packing starts at ordered stores. A tuple holds two or
+// four scalar SSA IDs. Use an explicit, bounded worklist and visit it in
+// reverse to number children before parents. The same construction works
+// on pairs of adjacent iterations unrolled by the producer. A load may
+// feed more than one tuple, as in sliding windows.
+data IvTiles(
+  val n: U64, val ids: Array<U64, 64>, val idsA: Array<U64, 64>,
+  val idsB: Array<U64, 64>, val op: Array<U64, 64>, val value: Array<U64, 64>
+)
+
+fun ivInitTiles(): IvTiles =
+  IvTiles(0u64, [0u64; 64], [0u64; 64], [0u64; 64], [0u64; 64], [0u64; 64])
+
+inline fun ivMember(ids: U64, lane: U64): U64 =
+  (ids >> ((16u64 *% lane) & 63u64)) & IR_NONE
+
+inline fun ivInsert(ids: U64, lane: U64, v: U64): U64 =
+  ids | ((v & IR_NONE) << ((16u64 *% lane) & 63u64))
+
+fun ivTileGraph(w: &Slice<U32>, t: &mut IvTiles, root: U64, lanes: U64, width: U64, loop: Bool): Bool {
+  t.n = 1u64
+  t.ids[1] = root
+  for (k in 1u64 until 64u64) {
+    if (k > t.n) { break }
+    val ids = t.ids[k]
+    val first = ids & IR_NONE
+    val kind = irOp(w, first)
+    val op = if (kind == IR_SELECT) { ivMinMax(w, first) } else { irC(w, first) }
+    var same = true
+    var a = 0u64
+    var b = 0u64
+    for (j in 0u64 until 4u64) {
+      if (j >= lanes) { break }
+      val v = ivMember(ids, j)
+      if (v != first) {
+        if (irOp(w, v) != kind || irTy(w, v) != irTy(w, first)) { return false }
+        if (kind == IR_CONST) {
+          if (irImm(w, v) != irImm(w, first)) { return false }
+        } else {
+          if ((if (kind == IR_SELECT) { ivMinMax(w, v) } else { irC(w, v) }) != op) { return false }
+          same = false
+        }
+      }
+      a = ivInsert(a, j, irA(w, v))
+      b = ivInsert(b, j, irB(w, v))
+    }
+    if (same && (!loop || kind == IR_CONST || kind == IR_VGET)) { t.op[k] = IV_SPLAT }
+    else if (kind == IR_LOAD && ivLaneWidth(op) == width) { t.op[k] = IV_READ }
+    else {
+      val select = kind == IR_SELECT && op != 0u64 && loop && width == 4u64
+      if (t.n >= 62u64 || (!select && ((kind != IR_BINOP && kind != IR_UNOP) || !ivLaneMath(op, width)))) { return false }
+      t.op[k] = op
+      t.n = t.n +% 1u64
+      t.ids[t.n & 63u64] = a
+      t.idsA[k] = t.n
+      if (kind != IR_UNOP) {
+        t.n = t.n +% 1u64
+        t.ids[t.n & 63u64] = b
+        t.idsB[k] = t.n
+      }
+    }
+  }
+  true
+}

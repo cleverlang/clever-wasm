@@ -1,0 +1,327 @@
+package clever_wasm
+
+// AVX2 / AVX-512 lowering of the same IR_RUN plans as NEON. Keep
+// byte and halfword broadcasts on AVX2 even on AVX-512F-only hosts.
+private fun ivAvxSave(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, v: &IvRun, restore: Bool) {
+  var mask = v.saves
+  for (k in 0u64 until 32u64) {
+    if (mask == 0u64) { break }
+    val r = i64Ctz(mask)
+    if (restore) { irxMove(code, w, st, r, v.base +% k, true) }
+    else { irxMove(code, w, st, v.base +% k, r, true) }
+    mask = mask & (mask -% 1u64)
+  }
+}
+
+private fun ivAvxHorizontal(code: &mut Slice<U8>, st: &mut JitState, full: Bool, r: U64) {
+  val t = IRX_FP_SCRATCH
+  if (full) {
+    xEvexRR(code, st, true, 3u64, 1u64, 0x1Bu64, r, 0u64, t)
+    xB(code, st, 1u64)
+    xAvxRR(code, st, true, 1u64, 1u64, 0xFEu64, r, r, t)
+  }
+  xAvxRR(code, st, true, 3u64, 1u64, 0x19u64, r, 0u64, t)
+  xB(code, st, 1u64)
+  xAvxRR(code, st, false, 1u64, 1u64, 0xFEu64, r, r, t)
+  xAvxRR(code, st, false, 2u64, 1u64, 0x02u64, r, r, r)
+  xAvxRR(code, st, false, 2u64, 1u64, 0x02u64, r, r, r)
+}
+
+// Normalize once at the arithmetic result. Raw vector copies, including
+// NaN payloads and the signs of zeros, never pass through this step.
+private inline fun ivAvxNaN(v: &IvRun): U64 =
+  v.fp[(v.regs +% v.folds +% (if (v.folds == 0u64) { 0u64 } else { 1u64 })) & 15u64]
+
+private fun ivAvxCanonical(code: &mut Slice<U8>, st: &mut JitState, wide: Bool, full: Bool, r: U64, nan: U64): U64 {
+  val d = IRX_FP_SCRATCH
+  val pp = if (wide) { 1u64 } else { 0u64 }
+  if (full) {
+    // vcmpunordp{s,d} k1, r, r then vblendmp{s,d} d{k1}, r, nan.
+    xEvexRR(code, st, wide, 1u64, pp, 0xC2u64, 1u64, r, r)
+    xB(code, st, 3u64)
+    xB(code, st, 0x62u64)
+    xB(code, st, xjitEvexP0(d, 0u64, nan, 2u64))
+    xB(code, st, xjitEvexP1(wide, r, 1u64))
+    xB(code, st, xjitEvexP2(2u64) | 1u64)
+    xB(code, st, 0x65u64)
+    xB(code, st, xjitModRM(3u64, d, nan))
+  } else {
+    xAvxRR(code, st, true, 1u64, pp, 0xC2u64, d, r, r)
+    xB(code, st, 3u64)
+    xAvxRR(code, st, true, 3u64, 1u64, if (wide) { 0x4Bu64 } else { 0x4Au64 }, d, r, nan)
+    xB(code, st, d << 4u64)
+  }
+  d
+}
+
+private fun ivAvxFolds(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, v: &IvRun,
+                       i: U64, phase: U64, full: Bool) {
+  val wide = v.width == 8u64
+  val pp = if (wide) { 3u64 } else { 2u64 }
+  for (k in 0u64 until 4u64) {
+    if (k >= v.folds) { break }
+    val f = ivFold(w, v, k)
+    val src = ivA(f)
+    val r = v.fp[(v.regs +% k) & 15u64]
+    val slot = v.base +% i64Popcnt(v.saves) +% k
+    if (phase == 2u64 && ivOp(f) == 0x6Au64) { ivAvxHorizontal(code, st, full, r) }
+    if (phase == 2u64 && ivOp(f) != 0x6Au64) {
+      xVexRR(code, st, false, 1u64, if (wide) { 1u64 } else { 0u64 }, 0x2Eu64, r, 0u64, r)
+      val ordered = xJccRel(code, st, 11u64)
+      xMovImm(code, st, XR_S0, if (wide) { F64_CANON_NAN } else { F32_CANON_NAN.toU64() })
+      xVmovGpr(code, st, wide, true, r, XR_S0)
+      xPatchRel32(code, st, ordered, st.pos)
+    }
+    if (src >= 8u64) {
+      if (phase == 0u64) {
+        val arg = ivArg(w, i, src -% 8u64)
+        irxMove(code, w, st, slot, irxHome(w, arg), wide)
+      } else if (phase == 1u64) { irxMove(code, w, st, r +% 32u64, slot, wide) }
+      else if (ivOp(f) == 0x6Au64) {
+        xVmovGpr(code, st, false, false, r, XR_S0)
+        irxMove(code, w, st, slot, XR_S0, true)
+      } else { irxMove(code, w, st, slot, r +% 32u64, true) }
+    } else if (phase != 0u64) {
+      xVexMemDisp(code, st, false, 1u64, pp, if (phase == 1u64) { 0x10u64 } else { 0x11u64 },
+                  r, 0u64, v.gp[src & 15u64], 0u64)
+    }
+  }
+}
+
+private fun ivAvxSetup(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, v: &IvRun, i: U64, full: Bool) {
+  val wide = v.width == 8u64
+  if (v.numeric != 0u64) {
+    val nan = ivAvxNaN(v)
+    xMovImm(code, st, XR_S0, if (wide) { F64_CANON_NAN } else { F32_CANON_NAN.toU64() })
+    xVmovGpr(code, st, wide, true, nan, XR_S0)
+    xVectorBroadcast(code, st, full, wide, nan, nan)
+  }
+  val narrow = if (v.width == 1u64) { 0x78u64 } else { 0x79u64 }
+  for (k in 0u64 until 64u64) {
+    if (k >= v.nodes) { break }
+    val key = ivInst(w, v, k)
+    val op = ivOp(key)
+    val d = v.fp[ivD(key) & 15u64]
+    if (op == IV_FIXED) {
+      val ptr = v.gp[ivA(key) & 15u64]
+      if (v.width < 4u64) { xAvxMemDisp(code, st, true, 2u64, 1u64, narrow, d, 0u64, ptr, 0u64) }
+      else {
+        xVexMemDisp(code, st, false, 1u64, if (wide) { 3u64 } else { 2u64 }, 0x10u64, d, 0u64, ptr, 0u64)
+        xVectorBroadcast(code, st, full, wide, d, d)
+      }
+    } else if (op == IV_SPLAT) {
+      val x = ivArg(w, i, ivA(key))
+      val home = ivHome(v, irxHome(w, x))
+      if (irOp(w, x) == IR_CONST && irImm(w, x) == 0u64) { xVectorZero(code, st, full, d) }
+      else {
+        val r = if (home >= 32u64 && home < 64u64) { home -% 32u64 } else { d }
+        irxMove(code, w, st, r +% 32u64, home, wide)
+        if (v.width < 4u64) { xVpbroadcast(code, st, narrow, d, r) }
+        else { xVectorBroadcast(code, st, full, wide, d, r) }
+      }
+    }
+  }
+}
+
+// With AVX-512F, a last group can cover just the remaining words.
+// k2 masks both loads and stores. Inactive lanes never touch memory.
+// k1 remains available to canonicalize active arithmetic results.
+private fun ivAvxMasked(code: &mut Slice<U8>, st: &mut JitState, wide: Bool, load: Bool, r: U64, p: U64) {
+  xB(code, st, 0x62u64)
+  xB(code, st, xjitEvexP0(r, 0u64, p, 1u64))
+  xB(code, st, xjitEvexP1(wide, 0u64, 2u64))
+  xB(code, st, xjitEvexP2(2u64) | (if (load) { 0x82u64 } else { 2u64 }))
+  xB(code, st, if (load) { 0x6Fu64 } else { 0x7Fu64 })
+  xEvexMemDisp64(code, st, r, p, 0u64)
+}
+
+private fun ivAvxBody(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, v: &IvRun, full: Bool, off: U64, probe: Bool, masked: Bool) {
+  for (k in 0u64 until 64u64) {
+    if (k >= v.nodes) { break }
+    val key = ivInst(w, v, k)
+    val op = ivOp(key)
+    val d = v.fp[ivD(key) & 15u64]
+    val a = ivA(key) & 15u64
+    if (op == IV_READ) {
+      val reg = v.gp[a]
+      if (probe) {
+        xLeaSib(code, st, true, XR_S1, reg, XR_S0, 0u64, 0u64)
+        xVexMemDisp(code, st, false, 1u64, 2u64, 0x10u64, d, 0u64, XR_S1, 0u64)
+      } else if (masked) { ivAvxMasked(code, st, v.width == 8u64, true, d, reg) }
+      else if (full) { xEvexLoad512(code, st, false, false, d, reg, off) }
+      else { xVmovdquDisp(code, st, true, true, d, reg, off) }
+    } else if (op > IV_FIXED) {
+      val b = if (op == 0x91u64 || op == 0x9Fu64) { v.fp[a] } else { v.fp[ivB(key) & 15u64] }
+      if (probe) {
+        val (m, pp, inst, src) = xAvxVecFields(op, v.fp[a])
+        xAvxRR(code, st, false, m, pp, inst, d, src, b)
+      } else if (full) { xEvexEmitVecOp(code, st, op, d, v.fp[a], b) }
+      else { xAvxEmitVecOp(code, st, op, d, v.fp[a], b) }
+    }
+  }
+  if (probe) { return }
+  for (k in 0u64 until 8u64) {
+    if (k >= v.count) { break }
+    if (jFpBit(v.moving & v.writes, k)) {
+      val src = ivStore(w, v, k)
+      val d = if (jFpBit(v.numeric, k)) { ivAvxCanonical(code, st, v.width == 8u64, full, src, ivAvxNaN(v)) }
+              else { src }
+      if (masked) { ivAvxMasked(code, st, v.width == 8u64, false, d, v.gp[k]) }
+      else if (full) { xEvexStore512(code, st, false, false, d, v.gp[k], off) }
+      else { xVmovdquDisp(code, st, true, false, d, v.gp[k], off) }
+    }
+  }
+  for (k in 0u64 until 4u64) {
+    if (k >= v.folds) { break }
+    val f = ivFold(w, v, k)
+    val acc = v.fp[(v.regs +% k) & 15u64]
+    val vec = v.fp[ivD(f) & 15u64]
+    val tmp = v.fp[(v.regs +% v.folds) & 15u64]
+    if (ivOp(f) == 0x6Au64) {
+      if (full) { xEvexEmitVecOp(code, st, 0x6Au64, acc, acc, vec) }
+      else { xAvxEmitVecOp(code, st, 0x6Au64, acc, acc, vec) }
+    } else if (full) { xEvexReduceInOrder(code, st, v.width == 8u64, acc, vec, IRX_FP_SCRATCH, tmp) }
+    else { xAvxReduceInOrder(code, st, v.width == 8u64, acc, vec, IRX_FP_SCRATCH, tmp) }
+  }
+}
+
+private fun ivAvxOverlap(code: &mut Slice<U8>, st: &mut JitState, v: &IvRun, k: U64, j: U64, bytes: U64) {
+  val km = jFpBit(v.moving, k)
+  val jm = jFpBit(v.moving, j)
+  val a = v.gp[(if (km) { j } else { k }) & 15u64]
+  val b = v.gp[(if (km) { k } else { j }) & 15u64]
+  if (km && jm) {
+    xLeaSib(code, st, true, XR_S0, a, bytes, 0u64, 0u64)
+    xAluRR(code, st, true, 0x29u64, XR_S0, b)
+    xLeaSib(code, st, true, XR_S1, bytes, bytes, 0u64, 0u64)
+    xAluRR(code, st, true, 0x39u64, XR_S0, XR_S1)
+  } else {
+    xLeaDisp(code, st, true, XR_S0, a, v.width -% 1u64)
+    xAluRR(code, st, true, 0x29u64, XR_S0, b)
+    if (km || jm) {
+      xLeaDisp(code, st, true, XR_S1, bytes, v.width -% 1u64)
+      xAluRR(code, st, true, 0x39u64, XR_S0, XR_S1)
+    } else { xAluRI(code, st, true, 7u64, XR_S0, 2u64 *% v.width -% 1u64) }
+  }
+}
+
+fun ivAvx(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, i: U64, d: U64) {
+  val v = ivOpen(w, i)
+  val probe = ivCanProbe(w, v)
+  val full = v.width >= 4u64 && jwRead(w, JW_WORDS +% 512u64) == 1u64
+  val tail = full && v.folds == 0u64 && v.nodes <= 32u64
+  val log = if (full || (v.nodes <= 2u64 && v.folds == 0u64)) { 6u64 } else { 5u64 }
+  val bytes = v.gp[v.count & 15u64]
+  val chunk = 1u64 << (log & 63u64)
+  var slow = [0u64; 64]
+  var n = 0u64
+  if (v.folds != 0u64 || v.numeric != 0u64) { st.fpPairs = st.fpPairs | 0x200u64 }
+  ivAvxSave(code, w, st, v, false)
+  ivAvxFolds(code, w, st, v, i, 0u64, full)
+  val down = (v.mode & 2u64) != 0u64
+  irxMove(code, w, st, bytes, ivHome(v, irxHome(w, ivArg(w, i, if (down) { 0u64 } else { 1u64 }))), false)
+  irxMove(code, w, st, XR_S0, ivHome(v, irxHome(w, ivArg(w, i, if (down) { 1u64 } else { 0u64 }))), false)
+  xAluRR(code, st, false, 0x29u64, bytes, XR_S0)
+  if ((v.mode & 1u64) != 0u64) {
+    slow[0] = xJccRel(code, st, XC_BE)
+    n = 1u64
+  }
+  xAluRI(code, st, false, 5u64, bytes, 1u64)
+  if (tail) {
+    if (v.step != 0u64) { xShiftImm(code, st, false, 5u64, bytes, v.step) }
+    xShiftImm(code, st, true, 4u64, bytes, v.shift)
+    xAluRI(code, st, true, 7u64, bytes, 16u64)
+    slow[n & 63u64] = xJccRel(code, st, XC_B)
+  } else {
+    xShiftImm(code, st, false, 5u64, bytes, v.step +% log -% v.shift)
+    slow[n & 63u64] = xJccRel(code, st, XC_E)
+    xShiftImm(code, st, true, 4u64, bytes, log)
+  }
+  n = n +% 1u64
+  for (k in 0u64 until 8u64) {
+    if (k >= v.count) { break }
+    val p = v.gp[k]
+    val off = ivOffset(w, v, k)
+    val x = ivHome(v, irxHome(w, ivArg(w, i, 2u64 +% k)))
+    irxMove(code, w, st, p, x, false)
+    if (off != 0u64) { xAluRI(code, st, true, 0u64, p, off) }
+    if (jFpBit(v.moving, k)) { xLeaSib(code, st, true, XR_S0, p, bytes, 0u64, 0u64 -% 8u64) }
+    else { xLeaDisp(code, st, true, XR_S0, p, v.width -% 8u64) }
+    // MEMLIM is the signed length minus eight. Both effective
+    // address addition and the exclusive end use full 64-bit arithmetic.
+    xCmpRM(code, st, true, XR_S0, XR_CTX, JCTX_MEMLIM)
+    slow[n & 63u64] = xJccRel(code, st, XC_G)
+    n = n +% 1u64
+    for (j in 0u64 until k) {
+      if ((jFpBit(v.writes, k) || jFpBit(v.writes, j)) &&
+          (!probe || (jFpBit(v.moving, k) && jFpBit(v.moving, j)))) {
+        ivAvxOverlap(code, st, v, k, j, bytes)
+        slow[n & 63u64] = xJccRel(code, st, XC_B)
+        n = n +% 1u64
+      }
+    }
+  }
+  for (k in 0u64 until 8u64) {
+    if (k >= v.count) { break }
+    xAluRR(code, st, true, 0x01u64, v.gp[k], XR_MEMBASE)
+  }
+  ivAvxFolds(code, w, st, v, i, 1u64, full)
+  ivAvxSetup(code, w, st, v, i, full)
+  if (probe) {
+    val src = i64Ctz(~v.moving)
+    val dst = i64Ctz(v.writes)
+    ivAvxOverlap(code, st, v, src, dst, bytes)
+    val apart = xJccRel(code, st, XC_AE)
+    xAluRI(code, st, true, 5u64, XR_S0, 3u64)
+    xTestRI(code, st, false, XR_S0, 3u64)
+    slow[n & 63u64] = xJccRel(code, st, XC_NE)
+    n = n +% 1u64
+    ivAvxBody(code, w, st, v, false, 0u64, true, false)
+    xVmovGpr(code, st, false, false, ivStore(w, v, dst), XR_S0)
+    xCmpRM(code, st, false, XR_S0, v.gp[src & 15u64], 0u64)
+    slow[n & 63u64] = xJccRel(code, st, XC_NE)
+    n = n +% 1u64
+    xPatchRel32(code, st, apart, st.pos)
+  }
+  xMov64(code, st, XR_S1, bytes)
+  var small = 0u64
+  if (tail) {
+    xAluRI(code, st, true, 5u64, XR_S1, chunk)
+    small = xJccRel(code, st, XC_B)
+  }
+  val top = st.pos
+  ivAvxBody(code, w, st, v, full, 0u64, false, false)
+  if (!full && log == 6u64) { ivAvxBody(code, w, st, v, false, 32u64, false, false) }
+  for (k in 0u64 until 8u64) {
+    if (k >= v.count) { break }
+    if (jFpBit(v.moving, k)) { xAluRI(code, st, true, 0u64, v.gp[k], chunk) }
+  }
+  xAluRI(code, st, true, 5u64, XR_S1, chunk)
+  val back = xJccRel(code, st, if (tail) { XC_AE } else { XC_NE })
+  xPatchRel32(code, st, back, top)
+  if (tail) {
+    xPatchRel32(code, st, small, st.pos)
+    xAluRI(code, st, false, 4u64, XR_S1, 63u64)
+    val complete = xJccRel(code, st, XC_E)
+    xShiftImm(code, st, false, 5u64, XR_S1, i64Ctz(v.width))
+    xMovImm(code, st, XR_S0, 65535u64)
+    // BZHI with the lane count, then KMOVW into k2.
+    xAvxRR(code, st, false, 2u64, 0u64, 0xF5u64, XR_S0, XR_S1, XR_S0)
+    xAvxRR(code, st, false, 1u64, 0u64, 0x92u64, 2u64, 0u64, XR_S0)
+    ivAvxBody(code, w, st, v, true, 0u64, false, true)
+    xPatchRel32(code, st, complete, st.pos)
+  }
+  ivAvxFolds(code, w, st, v, i, 2u64, full)
+  xVzeroupper(code, st)
+  xMov64(code, st, XR_S1, bytes)
+  if (v.shift != 0u64) { xShiftImm(code, st, true, 5u64, XR_S1, v.shift) }
+  val done = xJmpRel(code, st)
+  for (q in 0u64 until 64u64) {
+    if (q >= n) { break }
+    xPatchRel32(code, st, slow[q], st.pos)
+  }
+  xMovImm(code, st, XR_S1, 0u64)
+  xPatchRel32(code, st, done, st.pos)
+  ivAvxSave(code, w, st, v, true)
+  xMov32(code, st, d, XR_S1)
+}

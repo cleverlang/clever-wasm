@@ -1,0 +1,778 @@
+package clever_wasm
+
+// Counted loops are planned on the IR graph between rotation and phi
+// placement. At this point a virtual slot has an explicit incoming VGET
+// and outgoing VSET. Temporary assignments already name their producers.
+// Split the header on success. Renaming turns every operand of the new
+// prefix and the remaining scalar loop into ordinary SSA uses.
+//
+// The prefix executes zero or more complete groups. It guards *every*
+// address and dependence before its first memory operation. At least
+// one original iteration remains to produce all live-outs and traps.
+// No call, volatile access, or unchecked trapping ALU op may be skipped.
+const IV_READ: U64 = 1u64
+const IV_SPLAT: U64 = 2u64
+const IV_FIXED: U64 = 3u64
+const IV_UNKNOWN: U64 = 0x1_0000_0000u64
+
+// Node zero is invalid. Use bounded local numbering instead of touching
+// an arena-wide table on every candidate. A stride is modulo 2^32, while
+// the memory immediate is added to an already zero-extended address.
+data IvGraph(
+  val n: U64, val width: U64, val stride: U64, val start: U64, val bound: U64,
+  val step: U64, val ordered: U64, val down: U64,
+  val inst: Array<U64, 128>, val left: Array<U64, 128>, val right: Array<U64, 128>,
+  val next: Array<U64, 128>, val delta: Array<U64, 128>, val stem: Array<U64, 128>,
+  val disp: Array<U64, 128>, val value: Array<U64, 128>, val duplicate: Array<U64, 128>
+)
+
+private fun ivInitGraph(): IvGraph =
+  IvGraph(0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+          [IR_NONE; 128], [0u64; 128], [0u64; 128], [0u64; 128],
+          [IV_UNKNOWN; 128], [0u64; 128], [0u64; 128], [0u64; 128], [0u64; 128])
+
+inline fun ivLaneWidth(op: U64): U64 =
+  if (op == 0x28u64 || op == 0x2Au64 || op == 0x36u64 || op == 0x38u64) { 4u64 }
+  else if (op == 0x29u64 || op == 0x2Bu64 || op == 0x37u64 || op == 0x39u64) { 8u64 }
+  else if (op == 0x2Du64 || op == 0x3Au64) { 1u64 }
+  else if (op == 0x2Fu64 || op == 0x3Bu64) { 2u64 } else { 0u64 }
+
+inline fun ivLaneMath(op: U64, width: U64): Bool =
+  (width == 4u64 && ((op >= 0x6Au64 && op <= 0x6Cu64) ||
+    (op >= 0x71u64 && op <= 0x73u64) || (op >= 0x91u64 && op <= 0x95u64))) ||
+  (width == 8u64 && op >= 0x9Fu64 && op <= 0xA3u64)
+
+// A select and its comparison must test the very same values.
+// The four encodings are signed/unsigned min and max, respectively.
+inline fun ivMinMax(w: &Slice<U32>, i: U64): U64 {
+  val c = irC(w, i)
+  if (irOp(w, c) != IR_CMP || irC(w, c) < 0x48u64 || irC(w, c) > 0x4Fu64) { return 0u64 }
+  val a = irA(w, i)
+  val b = irB(w, i)
+  val x = irA(w, c)
+  val y = irB(w, c)
+  val rev = a == y && b == x
+  if (!rev && (a != x || b != y)) { return 0u64 }
+  xjitMinMaxD(irC(w, c), rev)
+}
+
+private inline fun ivSrc(w: &Slice<U32>, g: &IvGraph, v: U64): U64 {
+  val k = irScratch(w, v)
+  if (v < IR_MAX_INSTS && k > 0u64 && k <= g.n && g.inst[k & 127u64] == v) { k } else { 0u64 }
+}
+
+private fun ivReadGraph(w: &mut Slice<U32>, h: U64, g: &mut IvGraph): Bool {
+  var input = [0u8; 512]
+  var output = [0u8; 512]
+  var i = irFirst(w, h)
+  for (k in 1u64 until 128u64) {
+    if (i == IR_NONE) { break }
+    val op = irOp(w, i)
+    val c = irC(w, i)
+    if (op == IR_LOAD || op == IR_STORE) {
+      val width = ivLaneWidth(c)
+      if (width == 0u64 || (g.width != 0u64 && g.width != width) || irImm(w, i) > 0x7FFF_FFFFu64) { return false }
+      g.width = width
+    } else if (op == IR_VGET) {
+      if (c >= 512u64 || input[c & 511u64] != 0u8 || output[c & 511u64] != 0u8) { return false }
+      input[c & 511u64] = k.truncU8()
+    } else if (op == IR_VSET) {
+      if (c >= 512u64 || output[c & 511u64] != 0u8) { return false }
+      output[c & 511u64] = k.truncU8()
+    } else if ((irFlags(w, i) & IR_TRAP) != 0u64 ||
+               (op != IR_CONST && op != IR_UNOP && op != IR_BINOP && op != IR_CMP && op != IR_SELECT)) { return false }
+    if (irHasA(op)) {
+      val a = ivSrc(w, g, irA(w, i))
+      if (a == 0u64) { return false }
+      g.left[k] = a
+    }
+    if (irHasB(op)) {
+      val b = ivSrc(w, g, irB(w, i))
+      if (b == 0u64) { return false }
+      g.right[k] = b
+    }
+    g.inst[k] = i
+    g.n = k
+    irSetScratch(w, i, k)
+    i = irNext(w, i)
+  }
+  if (i != IR_NONE || g.width == 0u64) { return false }
+  for (k in 1u64 until 128u64) {
+    if (k > g.n) { break }
+    val v = g.inst[k]
+    val c = irC(w, v)
+    val op = irOp(w, v)
+    g.stem[k] = k
+    if (op == IR_CONST) {
+      g.delta[k] = 0u64
+      g.stem[k] = 0u64
+      g.disp[k] = irImmLo(w, v)
+    } else if (op == IR_VGET) {
+      val set = output[c & 511u64].toU64()
+      if (set == 0u64) { g.delta[k] = 0u64 }
+      else {
+        val update = g.left[set & 127u64] & 127u64
+        val u = g.inst[update]
+        val kind = irC(w, u)
+        val a = g.left[update]
+        val b = g.right[update]
+        if (irOp(w, u) != IR_BINOP || (a != k && b != k) || a == b) { return false }
+        g.next[k] = update
+        val other = g.inst[(if (a == k) { b } else { a }) & 127u64]
+        if ((kind == 0x6Au64 || (kind == 0x6Bu64 && a == k)) && irOp(w, other) == IR_CONST) {
+          val inc = irImmLo(w, other)
+          g.delta[k] = if (kind == 0x6Au64) { inc } else { (0u64 -% inc) & 0xFFFF_FFFFu64 }
+        } else if (kind != 0x92u64 && kind != 0xA0u64 && kind != 0x6Au64) { return false }
+      }
+    } else if (op == IR_BINOP && (c == 0x6Au64 || c == 0x6Bu64 || c == 0x74u64)) {
+      val a = g.left[k] & 127u64
+      val b = g.right[k] & 127u64
+      if (g.delta[a] != IV_UNKNOWN && g.delta[b] != IV_UNKNOWN) {
+        if (c == 0x74u64) {
+          if (irOp(w, g.inst[b]) == IR_CONST) { g.delta[k] = (g.delta[a] << (g.disp[b] & 31u64)) & 0xFFFF_FFFFu64 }
+        } else {
+          val sub = c == 0x6Bu64
+          g.delta[k] = (if (sub) { g.delta[a] -% g.delta[b] } else { g.delta[a] +% g.delta[b] }) & 0xFFFF_FFFFu64
+          if (g.stem[b] == 0u64 || (g.stem[a] == 0u64 && !sub)) {
+            g.stem[k] = g.stem[a] | g.stem[b]
+            g.disp[k] = (if (sub) { g.disp[a] -% g.disp[b] } else { g.disp[a] +% g.disp[b] }) & 0xFFFF_FFFFu64
+          }
+        }
+      }
+    }
+  }
+  val test = irCondVal(w, h)
+  val cmp = if (irOp(w, test) == IR_CMP) { irC(w, test) } else { 0u64 }
+  if (cmp != 0u64 && cmp != 0x47u64 && cmp != 0x49u64 && cmp != 0x4Bu64) { return false }
+  for (k in 1u64 until 128u64) {
+    if (k > g.n) { break }
+    val u = g.inst[g.next[k] & 127u64]
+    if (u != IR_NONE && g.delta[k] != IV_UNKNOWN && g.delta[k] != 0u64 &&
+        (if (cmp == 0u64) { u == test } else { u == irA(w, test) || u == irB(w, test) })) {
+      val reverse = cmp != 0u64 && u == irB(w, test)
+      val other = if (reverse) { irA(w, test) } else { irB(w, test) }
+      val bound = if (cmp == 0u64) { 0u64 } else { ivSrc(w, g, other) }
+      if (cmp != 0u64 && (bound == 0u64 || g.delta[bound & 127u64] != 0u64)) { return false }
+      val down = g.delta[k] >= 0x8000_0000u64
+      val step = if (down) { IV_UNKNOWN -% g.delta[k] } else { g.delta[k] }
+      if (step > 64u64 || (step & (step -% 1u64)) != 0u64) { return false }
+      if (cmp == 0x49u64 || cmp == 0x4Bu64) {
+        if (down != (reverse != (cmp == 0x4Bu64))) { return false }
+        g.ordered = 1u64
+      }
+      g.start = k
+      g.bound = bound
+      g.step = i64Ctz(step)
+      g.down = if (down) { 1u64 } else { 0u64 }
+      return true
+    }
+  }
+  false
+}
+
+// One stream is a contiguous range, or a stationary scalar cell.
+// Two adjacent, unrolled components may share a single range. Later
+// value numbering proves that their dataflow is lane-isomorphic.
+data IvPlan(
+  val count: U64, val moving: U64, val writes: U64, val folds: U64,
+  val nodes: U64, val regs: U64, val inputs: U64, val locals: U64,
+  val base: Array<U64, 8>, val offset: Array<U64, 8>,
+  val load: Array<U64, 16>, val store: Array<U64, 16>,
+  val acc: Array<U64, 4>, val term: Array<U64, 4>, val dest: Array<U64, 4>,
+  val key: Array<U64, 64>, val input: Array<U64, 64>,
+  val reg: Array<U64, 64>, val last: Array<U64, 64>
+)
+
+private fun ivInitPlan(): IvPlan =
+  IvPlan(0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, [0u64; 8], [0u64; 8],
+         [0u64; 16], [0u64; 16], [0u64; 4], [0u64; 4], [0u64; 4],
+         [0u64; 64], [0u64; 64], [0u64; 64], [0u64; 64])
+
+private fun ivStreams(w: &Slice<U32>, g: &mut IvGraph, p: &mut IvPlan): Bool {
+  for (k in 1u64 until 128u64) {
+    if (k > g.n) { break }
+    val i = g.inst[k]
+    val op = irOp(w, i)
+    if (op == IR_LOAD || op == IR_STORE) {
+      val addr = g.left[k] & 127u64
+      val step = g.delta[addr]
+      val pair = step == 2u64 *% g.width
+      if (step != 0u64) {
+        if ((!pair && step != g.width) || (g.stride != 0u64 && step != g.stride)) { return false }
+        g.stride = step
+      }
+      val off = irImmLo(w, i)
+      var slot = p.count
+      var high = 0u64
+      for (j in 0u64 until 8u64) {
+        if (j >= p.count) { break }
+        val prev = p.base[j] & 127u64
+        if (g.stem[prev] == g.stem[addr] && g.delta[prev] == step &&
+            (off == p.offset[j] || g.disp[prev] == g.disp[addr])) {
+          val delta = if (off == p.offset[j]) { (g.disp[addr] -% g.disp[prev]) & 0xFFFF_FFFFu64 }
+                      else { (off -% p.offset[j]) & 0xFFFF_FFFFu64 }
+          if (delta == 0u64 || (pair && (delta == g.width || delta == IV_UNKNOWN -% g.width))) {
+            slot = j
+            if (delta == g.width) { high = 8u64 }
+            if (delta > g.width) {
+              if (p.load[j +% 8u64] != 0u64 || p.store[j +% 8u64] != 0u64) { return false }
+              p.load[j +% 8u64] = p.load[j]
+              p.store[j +% 8u64] = p.store[j]
+              p.load[j] = 0u64
+              p.store[j] = 0u64
+              p.base[j] = addr
+              p.offset[j] = off
+            }
+            break
+          }
+        }
+      }
+      if (slot >= 8u64) { return false }
+      val at = (slot +% high) & 15u64
+      if (slot == p.count) {
+        p.count = p.count +% 1u64
+        p.base[slot & 7u64] = addr
+        p.offset[slot & 7u64] = off
+        if (step != 0u64) { p.moving = p.moving | (1u64 << (slot & 7u64)) }
+      }
+      if (p.store[at] != 0u64) { return false }
+      if (op == IR_LOAD) {
+        // A second read is identical, unless another stream aliases it.
+        // Cross-stream guards exclude all such writes before entry.
+        if (p.load[at] == 0u64) { p.load[at] = k }
+        else { g.duplicate[k] = p.load[at] }
+      } else {
+        p.writes = p.writes | (1u64 << (slot & 7u64))
+        p.store[at] = g.right[k]
+      }
+    }
+  }
+  if (p.moving == 0u64) { return false }
+  p.inputs = 2u64 +% p.count
+  p.input[0] = g.start
+  p.input[1] = g.bound
+  for (j in 0u64 until 8u64) {
+    if (j >= p.count) { break }
+    p.input[j +% 2u64] = p.base[j]
+    if (jFpBit(p.moving, j) && g.stride > g.width &&
+        (p.store[j] != 0u64) != (p.store[j +% 8u64] != 0u64)) { return false }
+  }
+  true
+}
+
+inline fun ivKey(op: U64, a: U64, b: U64): U64 = op | (a << 8u64) | (b << 16u64)
+inline fun ivOp(key: U64): U64 = key & 255u64
+inline fun ivA(key: U64): U64 = (key >> 8u64) & 255u64
+inline fun ivB(key: U64): U64 = (key >> 16u64) & 255u64
+inline fun ivD(key: U64): U64 = key >> 24u64
+
+private fun ivNode(p: &mut IvPlan, key: U64): U64 {
+  for (k in 1u64 until 64u64) {
+    if (k > p.nodes) { break }
+    if (p.key[k] == key) { return k }
+  }
+  if (p.nodes >= 63u64) { return 0u64 }
+  p.nodes = p.nodes +% 1u64
+  p.key[p.nodes & 63u64] = key
+  p.nodes
+}
+
+// Accept an ordered add recurrence only when its incoming value is
+// unavailable to the vector DAG. This also excludes transitive uses of
+// the running sum in addresses, stores, or other reductions.
+private fun ivReduce(w: &Slice<U32>, g: &IvGraph, p: &mut IvPlan, old: U64, sum: U64, cell: U64): Bool {
+  if (p.folds >= 4u64 || old == 0u64 || sum == 0u64 || g.stride != g.width) { return false }
+  val i = g.inst[sum & 127u64]
+  val op = irC(w, i)
+  val a = g.left[sum & 127u64]
+  val b = g.right[sum & 127u64]
+  if (irOp(w, i) != IR_BINOP || (a != old && b != old) ||
+      (op != 0x92u64 && op != 0xA0u64 && op != 0x6Au64) || !ivLaneMath(op, g.width)) { return false }
+  val term = g.value[(if (a == old) { b } else { a }) & 127u64]
+  if (term == 0u64 || g.value[old & 127u64] != 0u64) { return false }
+  val f = p.folds & 3u64
+  p.folds = p.folds +% 1u64
+  p.term[f] = term
+  p.last[term & 63u64] = 64u64
+  var source = cell
+  if (cell == IR_NONE) {
+    if (p.inputs >= 64u64) { return false }
+    source = p.inputs +% 8u64
+    p.input[p.inputs & 63u64] = old
+    p.inputs = p.inputs +% 1u64
+    p.dest[f] = irC(w, g.inst[old & 127u64])
+    p.locals = p.locals +% 1u64
+  }
+  p.acc[f] = ivKey(op, source, if (a == old) { 0u64 } else { 1u64 })
+  true
+}
+
+private fun ivSplat(w: &Slice<U32>, g: &IvGraph, p: &mut IvPlan, k: U64): U64 {
+  val i = g.inst[k & 127u64]
+  if (irOp(w, i) == IR_CONST) {
+    for (j in 1u64 until 128u64) {
+      if (j >= k) { break }
+      val prev = g.inst[j]
+      if (irOp(w, prev) == IR_CONST && irTy(w, prev) == irTy(w, i) && irImm(w, prev) == irImm(w, i)) {
+        return ivNode(p, ivKey(IV_SPLAT, j, 0u64))
+      }
+    }
+  }
+  ivNode(p, ivKey(IV_SPLAT, k, 0u64))
+}
+
+// A paired expression can read the high component of one address
+// followed by the low component of the next. Give that window its own
+// guarded stream, without requiring a single permanent lane per load.
+private fun ivReadPair(w: &Slice<U32>, g: &IvGraph, p: &mut IvPlan, lo: U64, hi: U64): U64 {
+  val a = ivSrc(w, g, irA(w, lo)) & 127u64
+  val b = ivSrc(w, g, irA(w, hi)) & 127u64
+  val off = irImmLo(w, lo)
+  val end = irImmLo(w, hi)
+  if (a == 0u64 || b == 0u64 || g.stem[a] != g.stem[b] || g.delta[a] != g.delta[b]) { return 0u64 }
+  val fixed = g.delta[a] == 0u64
+  if (fixed) {
+    if (off != end || g.disp[a] != g.disp[b]) { return 0u64 }
+  } else if (!((off == end && ((g.disp[b] -% g.disp[a]) & 0xFFFF_FFFFu64) == g.width) ||
+               (g.disp[a] == g.disp[b] && end == off +% g.width))) { return 0u64 }
+  var stream = p.count
+  for (j in 0u64 until 8u64) {
+    if (j >= p.count) { break }
+    val base = p.base[j] & 127u64
+    if (g.stem[a] == g.stem[base] && g.delta[a] == g.delta[base] &&
+        g.disp[a] == g.disp[base] && off == p.offset[j]) {
+      stream = j
+      break
+    }
+  }
+  if (stream >= 8u64) { return 0u64 }
+  if (stream == p.count) {
+    if (fixed) { return 0u64 }
+    p.base[stream & 7u64] = a
+    p.offset[stream & 7u64] = off
+    p.moving = p.moving | (1u64 << (stream & 7u64))
+    p.input[p.inputs & 63u64] = a
+    p.inputs = p.inputs +% 1u64
+    p.count = p.count +% 1u64
+  }
+  ivNode(p, ivKey(if (fixed) { IV_FIXED } else { IV_READ }, stream, 0u64))
+}
+
+private fun ivPairs(w: &Slice<U32>, g: &IvGraph, p: &mut IvPlan): Bool {
+  if (p.writes == 0u64 || (p.writes & ~p.moving) != 0u64) { return false }
+  for (k in 1u64 until 128u64) {
+    if (k > g.n) { break }
+    if (g.next[k] != 0u64 && g.delta[k] == IV_UNKNOWN) { return false }
+  }
+  val count = p.count
+  for (j in 0u64 until 8u64) {
+    if (j >= count) { break }
+    if (jFpBit(p.writes, j)) {
+      val low = g.inst[p.store[j] & 127u64]
+      val high = g.inst[p.store[j +% 8u64] & 127u64]
+      var t = ivInitTiles()
+      if (!ivTileGraph(w, t, irPair(low, high), 2u64, g.width, true)) { return false }
+      for (q in 0u64 until 64u64) {
+        if (q >= t.n) { break }
+        val k = (t.n -% q) & 63u64
+        val op = t.op[k]
+        val x = t.ids[k] & IR_NONE
+        var n = 0u64
+        if (op == IV_READ) { n = ivReadPair(w, g, p, x, ivMember(t.ids[k], 1u64)) }
+        else if (op == IV_SPLAT) {
+          val s = ivSrc(w, g, x)
+          if (s == 0u64 || g.next[s & 127u64] != 0u64) { return false }
+          n = ivSplat(w, g, p, s)
+        } else {
+          n = ivNode(p, ivKey(op, t.value[t.idsA[k] & 63u64], t.value[t.idsB[k] & 63u64]))
+        }
+        if (n == 0u64) { return false }
+        t.value[k] = n
+      }
+      p.store[j] = t.value[1]
+      p.last[t.value[1] & 63u64] = 64u64
+    }
+  }
+  true
+}
+
+private fun ivValues(w: &Slice<U32>, g: &mut IvGraph, p: &mut IvPlan): Bool {
+  for (j in 0u64 until 8u64) {
+    if (j >= p.count) { break }
+    val moving = jFpBit(p.moving, j)
+    if (p.load[j] != 0u64 && (moving || !jFpBit(p.writes, j))) {
+      val n = ivNode(p, ivKey(if (moving) { IV_READ } else { IV_FIXED }, j, 0u64))
+      val low = p.load[j] & 127u64
+      g.value[low] = n
+    }
+  }
+  for (k in 1u64 until 128u64) {
+    if (k > g.n) { break }
+    val i = g.inst[k]
+    val op = irOp(w, i)
+    val c = irC(w, i)
+    if (op == IR_CONST || (op == IR_VGET && g.next[k] == 0u64)) {
+      g.value[k] = ivSplat(w, g, p, k)
+    } else if (op == IR_LOAD && g.duplicate[k] != 0u64) {
+      g.value[k] = g.value[g.duplicate[k] & 127u64]
+    } else if (op == IR_SELECT && g.width == 4u64) {
+      val a = g.left[k] & 127u64
+      val b = g.right[k] & 127u64
+      val select = ivMinMax(w, i)
+      if (select != 0u64 && g.value[a] != 0u64 && g.value[b] != 0u64) {
+        g.value[k] = ivNode(p, ivKey(select, g.value[a], g.value[b]))
+      }
+    } else if ((op == IR_BINOP || op == IR_UNOP) && ivLaneMath(c, g.width)) {
+      val a = g.left[k] & 127u64
+      val b = g.right[k] & 127u64
+      if (g.value[a] != 0u64 && (op == IR_UNOP || g.value[b] != 0u64)) {
+        g.value[k] = ivNode(p, ivKey(c, g.value[a], g.value[b]))
+      }
+    }
+  }
+  for (j in 0u64 until 8u64) {
+    if (j >= p.count) { break }
+    val lo = p.store[j] & 127u64
+    if (lo != 0u64) {
+      if (!jFpBit(p.moving, j)) {
+        if (!ivReduce(w, g, p, p.load[j], lo, j)) { return false }
+      } else {
+        val n = g.value[lo]
+        if (n == 0u64) { return false }
+        p.store[j] = n
+        p.last[n & 63u64] = 64u64
+      }
+    }
+  }
+  for (k in 1u64 until 128u64) {
+    if (k > g.n) { break }
+    if (g.next[k] != 0u64 && g.delta[k] == IV_UNKNOWN && !ivReduce(w, g, p, k, g.next[k], IR_NONE)) { return false }
+  }
+  p.writes != 0u64 || p.folds != 0u64
+}
+
+// Color the small, straight-line DAG. Invariant broadcasts and the
+// scalar accumulators span the backedge. A last use in a binary op
+// can donate its register to the result on both target ISAs.
+private fun ivColor(p: &mut IvPlan, x86: Bool): Bool {
+  val capacity = if (x86) { 15u64 } else { 23u64 }
+  // The AVX register file also houses a fold temporary and, when
+  // storing arithmetic FP results, the canonical NaN splat.
+  var reserved = p.folds
+  if (x86) {
+    if (p.folds != 0u64) { reserved = reserved +% 1u64 }
+    for (k in 0u64 until 8u64) {
+      if (k >= p.count) { break }
+      if (jFpBit(p.moving & p.writes, k) && ivOp(p.key[p.store[k] & 63u64]) >= 0x91u64) {
+        reserved = reserved +% 1u64
+        break
+      }
+    }
+  }
+  for (q in 0u64 until 64u64) {
+    if (q >= p.nodes) { break }
+    val k = (p.nodes -% q) & 63u64
+    val key = p.key[k]
+    if (p.last[k] != 0u64 && ivOp(key) > IV_FIXED) {
+      val a = ivA(key) & 63u64
+      val b = ivB(key) & 63u64
+      if (p.last[a] == 0u64) { p.last[a] = k }
+      if (b != 0u64 && p.last[b] == 0u64) { p.last[b] = k }
+    }
+  }
+  var busy = 0u64
+  for (pass in 0u64 until 2u64) {
+    for (k in 1u64 until 64u64) {
+      if (k > p.nodes) { break }
+      val key = p.key[k]
+      val op = ivOp(key)
+      val fixed = op == IV_SPLAT || op == IV_FIXED
+      if (p.last[k] != 0u64 && fixed == (pass == 0u64)) {
+        var a = ivA(key)
+        var b = ivB(key)
+        if (op > IV_FIXED) {
+          val x = a & 63u64
+          val y = b & 63u64
+          a = p.reg[x]
+          b = p.reg[y]
+          if (p.last[x] == k) { busy = busy & ~(1u64 << (a & 63u64)) }
+          if (p.last[y] == k) { busy = busy & ~(1u64 << (b & 63u64)) }
+        } else if (op == IV_SPLAT) {
+          if (p.inputs >= 64u64) { return false }
+          p.input[p.inputs & 63u64] = a
+          a = p.inputs
+          p.inputs = p.inputs +% 1u64
+        }
+        val r = i64Ctz(~busy)
+        if (r +% reserved >= capacity) { return false }
+        p.reg[k] = r
+        if (r >= p.regs) { p.regs = r +% 1u64 }
+        busy = busy | (1u64 << (r & 63u64))
+        if (fixed) { p.last[k] = 64u64 }
+        p.key[k] = ivKey(op, a, b) | (r << 24u64)
+      }
+    }
+  }
+  true
+}
+
+// The argument list is followed by a bounded immutable plan, made of
+// scalar descriptors and local register numbers. Only the arguments
+// contain SSA references. No extra heap or per-instruction columns.
+const IV_HEADER: U64 = 9u64
+const IV_STREAMS: U64 = IV_HEADER
+const IV_FOLDS: U64 = IV_STREAMS +% 16u64
+const IV_OPS: U64 = IV_FOLDS +% 4u64
+
+private fun ivWritePlan(w: &mut Slice<U32>, ir: &mut IrState, g: &IvGraph, p: &IvPlan, run: U64, at: U64) {
+  irSetArg(w, at, ir.vectorHead)
+  ir.vectorHead = run
+  irSetArg(w, at +% 1u64, ivKey(g.width, i64Ctz(g.stride), g.step) | (g.ordered << 24u64) | (g.down << 25u64))
+  irSetArg(w, at +% 2u64, ivKey(p.count, p.moving, p.writes) | (p.folds << 24u64))
+  var numeric = 0u64
+  for (k in 0u64 until 8u64) {
+    if (k >= p.count) { break }
+    val entry = at +% IV_STREAMS +% k *% 2u64
+    irSetArg(w, entry, p.offset[k])
+    val n = p.store[k] & 63u64
+    irSetArg(w, entry +% 1u64, p.reg[n])
+    if (jFpBit(p.moving & p.writes, k) && ivOp(p.key[n]) >= 0x91u64) {
+      numeric = numeric | (1u64 << (k & 7u64))
+    }
+  }
+  for (k in 0u64 until 4u64) {
+    if (k >= p.folds) { break }
+    irSetArg(w, at +% IV_FOLDS +% k, p.acc[k] | (p.reg[p.term[k] & 63u64] << 24u64))
+  }
+  var n = 0u64
+  for (k in 1u64 until 64u64) {
+    if (k > p.nodes) { break }
+    if (p.last[k] != 0u64) {
+      irSetArg(w, at +% IV_OPS +% n, p.key[k])
+      n = n +% 1u64
+    }
+  }
+  irSetArg(w, at +% 3u64, ivKey(n, p.regs, p.locals) | (numeric << 24u64))
+}
+
+private fun ivCommit(w: &mut Slice<U32>, ir: &mut IrState, h: U64, g: &IvGraph, p: &IvPlan): Bool {
+  var needed = [0u64; 128]
+  var size = 2u64 +% 2u64 *% p.locals
+  for (k in 0u64 until 64u64) {
+    if (k >= p.inputs) { break }
+    needed[p.input[k] & 127u64] = 1u64
+  }
+  for (q in 0u64 until 128u64) {
+    if (q >= g.n) { break }
+    val k = (g.n -% q) & 127u64
+    if (g.next[k] != 0u64 && g.delta[k] != IV_UNKNOWN) { needed[k] = 1u64; size = size +% 4u64 }
+    if (needed[k] != 0u64) {
+      val op = irOp(w, g.inst[k])
+      if (op != IR_CONST && op != IR_VGET && op != IR_BINOP) { return false }
+      size = size +% 1u64
+      needed[g.left[k] & 127u64] = 1u64
+      needed[g.right[k] & 127u64] = 1u64
+    }
+  }
+  val words = p.inputs +% IV_OPS +% p.nodes
+  if (ir.nInsts +% size +% 64u64 > IR_MAX_INSTS || ir.nArgs +% words +% 128u64 > IR_MAX_ARGS ||
+      ir.nBlocks +% 16u64 >= IR_MAX_BLOCKS || ir.nEdges +% 64u64 >= IR_MAX_EDGES) { return false }
+  val body = irNewBlock(w, ir)
+  irSetBlockStart(w, body, irBlockStart(w, h))
+  irSetBlockPos(w, body, irBlockPos(w, h))
+  irSetTerm(w, body, TERM_BR_IF, irCondVal(w, h), irSucc0(w, h), body, 0u64)
+  irSetTerm(w, h, TERM_JMP, IR_NONE, body, IR_NONE, 0u64)
+  var copy = [IR_NONE; 128]
+  if (g.bound == 0u64) {
+    copy[0] = irEmit(w, ir, h, IR_CONST, IR_TY_I32, IR_PURE, IR_NONE, IR_NONE, 0u64, 0u64)
+  }
+  for (k in 1u64 until 128u64) {
+    if (k > g.n) { break }
+    val i = g.inst[k]
+    irUnlinkInst(w, i)
+    irAppendInst(w, body, i)
+    if (needed[k] != 0u64) {
+      val bin = irOp(w, i) == IR_BINOP
+      val a = if (bin) { copy[g.left[k] & 127u64] } else { IR_NONE }
+      val b = if (bin) { copy[g.right[k] & 127u64] } else { IR_NONE }
+      copy[k] = irEmit(w, ir, h, irOp(w, i), irTy(w, i), irFlags(w, i), a, b, irC(w, i), irImm(w, i))
+    }
+  }
+  val args = irReserveArgs(ir, words)
+  for (k in 0u64 until 64u64) {
+    if (k >= p.inputs) { break }
+    irSetArg(w, args +% k, copy[p.input[k] & 127u64])
+  }
+  val plan = args +% p.inputs
+  val run = irEmit(w, ir, h, IR_RUN, IR_TY_I32, IR_MEM_READ | IR_MEM_WRITE,
+                   IR_NONE, IR_NONE, p.inputs, args | (plan << 32u64))
+  ivWritePlan(w, ir, g, p, run, plan)
+  for (k in 0u64 until 4u64) {
+    if (k >= p.folds) { break }
+    if (ivA(p.acc[k]) >= 8u64) {
+      val op = ivOp(p.acc[k])
+      val ty = if (op == 0x6Au64) { IR_TY_I32 } else if (op == 0x92u64) { IR_TY_F32 } else { IR_TY_F64 }
+      val sum = irEmit(w, ir, h, IR_FOLD, ty, 0u64, run, IR_NONE, k, 0u64)
+      irEmit(w, ir, h, IR_VSET, IR_TY_VOID, 0u64, sum, IR_NONE, p.dest[k], 0u64)
+    }
+  }
+  for (k in 1u64 until 128u64) {
+    if (k > g.n) { break }
+    if (g.next[k] != 0u64 && g.delta[k] != IV_UNKNOWN) {
+      val delta = g.delta[k]
+      var advance = run
+      if (delta != 1u64 && delta != 0xFFFF_FFFFu64) {
+        val by = irEmit(w, ir, h, IR_CONST, IR_TY_I32, IR_PURE, IR_NONE, IR_NONE, 0u64, delta)
+        advance = irEmit(w, ir, h, IR_BINOP, IR_TY_I32, IR_PURE, run, by, 0x6Cu64, 0u64)
+      }
+      val op = if (delta == 0xFFFF_FFFFu64) { 0x6Bu64 } else { 0x6Au64 }
+      val value = irEmit(w, ir, h, IR_BINOP, IR_TY_I32, IR_PURE, copy[k], advance, op, 0u64)
+      irEmit(w, ir, h, IR_VSET, IR_TY_VOID, 0u64, value, IR_NONE, irC(w, g.inst[k]), 0u64)
+    }
+  }
+  true
+}
+
+fun irVectorLoop(w: &mut Slice<U32>, ir: &mut IrState, h: U64): Bool {
+  if (ir.vectorHead > IR_NONE || ir.nInsts > IR_EXPAND_LIMIT || h == 0u64) { return false }
+  val test = irCondVal(w, h)
+  val cond = irOp(w, test)
+  if (cond == IR_CMP) {
+    val c = irC(w, test)
+    if ((c != 0x47u64 && c != 0x49u64 && c != 0x4Bu64) ||
+        (irOp(w, irA(w, test)) != IR_BINOP && irOp(w, irB(w, test)) != IR_BINOP)) { return false }
+  } else if (cond != IR_BINOP || (irC(w, test) != 0x6Au64 && irC(w, test) != 0x6Bu64)) { return false }
+  var g = ivInitGraph()
+  if (!ivReadGraph(w, h, g)) { return false }
+  var p = ivInitPlan()
+  if (!ivStreams(w, g, p)) { return false }
+  if (g.stride > g.width) {
+    if (!ivPairs(w, g, p)) { return false }
+  } else if (!ivValues(w, g, p)) { return false }
+  if (!ivColor(p, ir.targetX86) || p.inputs > JIT_MAX_PARAMS) { return false }
+  ivCommit(w, ir, h, g, p)
+}
+
+// A prefix has no calls. Borrow only registers free at its ordinal,
+// saving the intersection of any extra temporaries and live homes in
+// dedicated frame slots. Every plan shares the same scratch suffix.
+// Cap full liveness walks, then use the conservative function mask.
+private fun ivPick(n: U64, available: U64, live: U64): U64 {
+  var mask = 0u64
+  for (k in 0u64 until 32u64) {
+    if (k >= n) { break }
+    val idle = available & ~mask & ~live
+    val bits = if (idle != 0u64) { idle } else { available & ~mask }
+    mask = mask | (bits & (0u64 -% bits))
+  }
+  mask
+}
+
+fun irVectorTemps(w: &mut Slice<U32>, ir: &mut IrState, x86: Bool) {
+  if (ir.vectorHead >= IR_NONE) { return }
+  val gprs = if (x86) { IRX_GCALLER } else { IR_GCALLER }
+  val fprs = if (x86) { IRX_FCALLER } else { IR_FCALLER }
+  val borrowed = if (x86) { IRX_GSAVED | (IRX_FSAVED << 32u64) } else { 0u64 }
+  val possible = ir.usedCallerGpr | (ir.usedCallerFpr << 32u64)
+  var i = ir.vectorHead
+  val base = ir.nSpills
+  for (q in 0u64 until IR_MAX_BLOCKS) {
+    if (i >= IR_NONE) { break }
+    val at = irImmHi(w, i)
+    val desc = irArg(w, at +% 2u64)
+    val req = irArg(w, at +% 3u64)
+    val folds = ivD(desc)
+    val ng = ivOp(desc) +% (if (x86) { 1u64 } else { 0u64 })
+    val nf = ivA(req) +% folds +% (if (x86 && folds != 0u64) { 1u64 } else { 0u64 }) +%
+             (if (x86 && ivD(req) != 0u64) { 1u64 } else { 0u64 })
+    var live = borrowed | possible
+    if (q < 12u64 && ir.nInsts <= IR_EXPAND_LIMIT) {
+      live = borrowed
+      val ord = irOrd(w, i)
+      for (v in 0u64 until IR_MAX_INSTS) {
+        if (v >= ir.nInsts) { break }
+        val r = irReg(w, v)
+        if (r < 32u64 && irStartOrd(w, v) < ord && ord <= irEndOrd(w, v)) {
+          live = live | (1u64 << ((r +% (if (irFp(w, v)) { 32u64 } else { 0u64 })) & 63u64))
+        }
+      }
+    }
+    val gp = ivPick(ng, gprs | (borrowed & 0xFFFF_FFFFu64), live)
+    val fp = ivPick(nf, fprs | (borrowed >> 32u64), live >> 32u64)
+    val saves = live & (gp | (fp << 32u64))
+    val end = base +% i64Popcnt(saves) +% (if (ivB(req) > 0u64) { folds } else { 0u64 })
+    // Static frame offsets must stay below the context-argument bank.
+    if (end > 512u64) { ir.failed = 1u64; return }
+    if (end > ir.nSpills) { ir.nSpills = end }
+    if (x86) { ir.maxCalleeFpr = ir.maxCalleeFpr | (fp & IRX_FSAVED) }
+    ir.usedCallerGpr = ir.usedCallerGpr | (gp & gprs)
+    ir.usedCallerFpr = ir.usedCallerFpr | (fp & fprs)
+    irSetArg(w, at +% 4u64, gp)
+    irSetArg(w, at +% 5u64, fp)
+    irSetArg(w, at +% 6u64, saves & 0xFFFF_FFFFu64)
+    irSetArg(w, at +% 7u64, saves >> 32u64)
+    irSetArg(w, at +% 8u64, base +% 64u64)
+    i = irArg(w, at)
+  }
+}
+
+data IvRun(
+  val plan: U64, val width: U64, val shift: U64, val step: U64, val mode: U64,
+  val count: U64, val moving: U64, val writes: U64, val folds: U64,
+  val nodes: U64, val regs: U64, val numeric: U64, val saves: U64, val base: U64,
+  val gp: Array<U64, 16>, val fp: Array<U64, 32>
+)
+
+inline fun ivSaves(w: &Slice<U32>, at: U64): U64 =
+  irArg(w, at +% 6u64) | (irArg(w, at +% 7u64) << 32u64)
+
+fun ivOpen(w: &Slice<U32>, i: U64): IvRun {
+  val at = irImmHi(w, i)
+  val a = irArg(w, at +% 1u64)
+  val b = irArg(w, at +% 2u64)
+  val c = irArg(w, at +% 3u64)
+  var v = IvRun(at, ivOp(a), ivA(a), ivB(a), ivD(a), ivOp(b), ivA(b), ivB(b), ivD(b),
+                ivOp(c), ivA(c), ivD(c), ivSaves(w, at), irArg(w, at +% 8u64), [0u64; 16], [0u64; 32])
+  var gp = irArg(w, at +% 4u64)
+  var fp = irArg(w, at +% 5u64)
+  for (k in 0u64 until 32u64) {
+    if ((gp | fp) == 0u64) { break }
+    if (k < 16u64) { v.gp[k] = i64Ctz(gp) }
+    v.fp[k] = i64Ctz(fp)
+    gp = gp & (gp -% 1u64)
+    fp = fp & (fp -% 1u64)
+  }
+  v
+}
+
+inline fun ivHome(v: &IvRun, home: U64): U64 =
+  if (home >= 64u64 || (v.saves & (1u64 << (home & 63u64))) == 0u64) { home }
+  else { v.base +% i64Popcnt(v.saves & ((1u64 << (home & 63u64)) -% 1u64)) }
+
+inline fun ivResult(w: &Slice<U32>, i: U64): U64 {
+  val at = irImmHi(w, irA(w, i))
+  irArg(w, at +% 8u64) +% i64Popcnt(ivSaves(w, at)) +% irC(w, i)
+}
+
+inline fun ivArg(w: &Slice<U32>, i: U64, k: U64): U64 = irArg(w, irImmLo(w, i) +% k) & IR_NONE
+inline fun ivOffset(w: &Slice<U32>, v: &IvRun, k: U64): U64 = irArg(w, v.plan +% IV_STREAMS +% k *% 2u64)
+inline fun ivStore(w: &Slice<U32>, v: &IvRun, k: U64): U64 =
+  v.fp[irArg(w, v.plan +% IV_STREAMS +% k *% 2u64 +% 1u64) & 31u64]
+inline fun ivFold(w: &Slice<U32>, v: &IvRun, k: U64): U64 = irArg(w, v.plan +% IV_FOLDS +% k)
+inline fun ivInst(w: &Slice<U32>, v: &IvRun, k: U64): U64 = irArg(w, v.plan +% IV_OPS +% k)
+
+// If a fixed read overlaps a single contiguous i32 destination, it
+// straddles two lanes or coincides with exactly one. In the latter
+// case evaluate that lane before any write. When its new bits equal
+// the fixed word, no iteration can change the broadcast. All moving
+// sources except the destination itself still require disjoint ranges.
+// This proof also covers fixed reads after an earlier scalar store.
+fun ivCanProbe(w: &Slice<U32>, v: &IvRun): Bool {
+  if (v.width != 4u64 || v.folds != 0u64 || (v.writes & ~v.moving) != 0u64 ||
+      i64Popcnt(v.writes) != 1u64 || i64Popcnt(v.moving) +% 1u64 != v.count) { return false }
+  for (k in 0u64 until 64u64) {
+    if (k >= v.nodes) { break }
+    if (ivOp(ivInst(w, v, k)) >= 0x91u64) { return false }
+  }
+  true
+}

@@ -895,7 +895,7 @@ private fun irxFpConst(code: &mut Slice<U8>, st: &mut JitState, wide: Bool, d: U
   xVmovGpr(code, st, wide, true, d, XR_S0)
 }
 
-private inline fun irxHome(w: &Slice<U32>, i: U64): U64 {
+inline fun irxHome(w: &Slice<U32>, i: U64): U64 {
   val r = irReg(w, i)
   if (r == IR_REG_NONE) { IRX_SLOT +% irSpill(w, i) }
   else if (r == IR_REG_REMAT) { IRX_CONST +% i }
@@ -914,7 +914,7 @@ private fun irxReloadGlobal(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitSt
 }
 
 // Only r10 is available for implicit materialization.
-private fun irxMove(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, dst: U64, from: U64, wide: Bool) {
+fun irxMove(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, dst: U64, from: U64, wide: Bool) {
   val held = irxSpillHeld(w, st, from)
   val src = if (held != IR_NONE) { held } else { from }
   if (dst == src) { return }
@@ -1862,9 +1862,10 @@ private fun irxNumericCopy(w: &mut Slice<U32>, ir: &mut IrState, v: U64, b: U64,
 }
 
 private fun irxNumericArg(w: &mut Slice<U32>, ir: &mut IrState, v: U64, before: U64): U64 {
-  if (irOp(w, v) != IR_PARAM || !irFp(w, v)) { return v }
+  if ((irOp(w, v) != IR_PARAM && irOp(w, v) != IR_FOLD) || !irFp(w, v)) { return v }
   val copy = irScratch(w, v)
   if (copy != 0u64) { return copy }
+  if (irOp(w, v) == IR_FOLD) { return irxNumericCopy(w, ir, v, irBlock(w, v), irNext(w, v)) }
   irxNumericCopy(w, ir, v, 0u64, before)
 }
 
@@ -1884,7 +1885,7 @@ private fun irxNumericInputs(w: &mut Slice<U32>, ir: &mut IrState) {
     if (irFp(w, before)) { any = true }
     before = irNext(w, before)
   }
-  if (!any || ir.failed != 0u64) { return }
+  if ((!any && ir.vectorHead >= IR_NONE) || ir.failed != 0u64) { return }
   val count = ir.nInsts
   for (i in 0u64 until IR_MAX_INSTS) {
     if (i >= count) { break }
@@ -1922,7 +1923,7 @@ private fun irxNumericInputs(w: &mut Slice<U32>, ir: &mut IrState) {
         if (k >= irC(w, i)) { break }
         val at = irImmLo(w, i) +% k
         val arg = irArg(w, at)
-        if (irOp(w, arg & IR_NONE) == IR_PARAM) {
+        if (irOp(w, arg & IR_NONE) == IR_PARAM || irOp(w, arg & IR_NONE) == IR_FOLD) {
           if (!numeric) {
             val b = irBlock(w, i)
             var next = irFirst(w, b)
@@ -2550,6 +2551,8 @@ private fun irxEmitInst(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64
   } else if (op == IR_LOAD || op == IR_STORE || op == IR_LOAD_OFF || op == IR_STORE_OFF) { irxMemory(code, w, st, i, d) }
   else if (op == IR_DEPTH) { xLdCtx(code, st, d, XCTX_DEPTH) }
   else if (op == IR_GGET || op == IR_GSET || op == IR_MEM_SIZE) { irxGlobal(code, w, st, i, d) }
+  else if (op == IR_RUN) { ivAvx(code, w, st, i, d) }
+  else if (op == IR_FOLD) { irxMove(code, w, st, irxHome(w, i), ivResult(w, i), irWide(w, i)); return }
   else if (op == IR_MAP || op == IR_PACK) { irxVector(code, w, st, ir, i, d) }
   else if (op == IR_COPY) { irxMove(code, w, st, irxHome(w, i), irxHome(w, irA(w, i)), irWide(w, i)); return }
   else { st.fnFailed = 1u64; return }
@@ -3036,7 +3039,11 @@ fun irCompileFnX64(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U6
   irOptimizeFunc(work, st, ir)
   irxNumericInputs(work, ir)
   if (ir.failed != 0u64 || !irxRegAlloc(work, vmBuf, sig, ir)) { return false }
-  irxEmit(code, work, vmBuf, st, ir, leaf, sig)
+  irVectorTemps(work, ir, true)
+  if (ir.failed != 0u64) { return false }
+  val ok = irxEmit(code, work, vmBuf, st, ir, leaf, sig)
+  if (ok) { st.funcNative[f & 32767u64] = if (ir.vectorHead < IR_NONE) { 3u8 } else { 1u8 } }
+  ok
 }
 
 private fun irxHasLoopOrArith(vm: &Slice<U64>, st: &JitState): Bool {
@@ -3108,7 +3115,7 @@ fun irxTryCompileTier2(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slic
                        leaf: &mut Array<U64, 2048>, f: U64, sig: U64, hasTail: Bool,
                        startPos: U64, startCalls: U64): Bool {
   if (!irxShouldUseTier2(code, work, vmBuf, st, hasTail)) { return false }
-  val hasSimd = irxHasAvx2Loop(code, work, vmBuf, st)
+  val hasSimd = false
   st.fnFailed = 0u64
   // Nothing falls into a function, so INT3 padding puts every Tier-2
   // entry on a 16-byte boundary. Branch and loop placement inside the
@@ -3122,7 +3129,6 @@ fun irxTryCompileTier2(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slic
   jwWrite(work, JW_SLOW +% f, st.pos)
   if (irCompileFnX64(code, work, vmBuf, st, leaf, f, sig, hasSimd)) {
     st.funcEntry[f & 32767u64] = entry
-    st.funcNative[f & 32767u64] = 1u8
     return true
   }
   st.pos = startPos

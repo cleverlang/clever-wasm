@@ -3454,6 +3454,104 @@ def adv_ir_vectors():
     return f'(module (memory 1) (data (i32.const 0) "{data}") {" ".join(funcs)})', calls
 
 
+def adv_prefixes():
+    """Guarded whole groups, alias direction, live-outs and ordered reductions."""
+    import struct
+    funcs, calls = [], []
+    pages = []
+    for ty, width, fmt in (("f32", 4, "f"), ("f64", 8, "d")):
+        # A reassociated fold, or folding products into the running
+        # sum before rounding, gives a different answer on these data.
+        huge = float(2**(32 if width == 4 else 64))
+        eps = 2**(-23 if width == 4 else -52)
+        for base, values in ((0, (huge, 1., -huge, 2., 1. + eps, -1., .5, -0.)),
+                             (2048, (1., 1., 1., -2., 1. - eps, 1., -.25, -1.))):
+            raw = struct.pack("<" + fmt * 128, *(values * 16))
+            encoded = "".join(f"\\{b:02x}" for b in raw)
+            pages.append(f'(data (i32.const {base + width * 1024}) "{encoded}")')
+        a, b = width * 1024, width * 1024 + 2048
+        funcs.append(f'''(func (export "fold_{ty}") (param i32 i32 i32 i32 i32 {ty})
+          (result {ty} i32 i32 {ty}) (local {ty})
+          (loop $more
+            (local.set 6 ({ty}.mul ({ty}.load (local.get 0)) ({ty}.load (local.get 1))))
+            (local.set 5 ({ty}.add (local.get 5) (local.get 6)))
+            ({ty}.store (local.get 2) ({ty}.add (local.get 6) ({ty}.load (local.get 2))))
+            ({ty}.store (local.get 3) ({ty}.sub ({ty}.load (local.get 0)) (local.get 6)))
+            (local.set 0 (i32.add (local.get 0) (i32.const {width})))
+            (local.set 1 (i32.add (local.get 1) (i32.const {width})))
+            (local.set 3 (i32.add (local.get 3) (i32.const {width})))
+            (br_if $more (local.tee 4 (i32.add (local.get 4) (i32.const -1)))))
+          (local.get 5) (local.get 0) (local.get 3) (local.get 6))''')
+        for n in (1, 3, 4, 5, 8, 9, 16, 17, 31, 32, 33, 64, 65, 127):
+            for cell, dst in ((32, 128), (a, 128), (128, 128), (32, a), (32, a + width),
+                              (32, b - width), (32, 65536 - 10 * width), (65535, 128)):
+                calls.append((f"fold_{ty}", [a, b, cell, dst, n, 1], None))
+        for stride in (1, 2):
+            name = f"pair_{ty}_{stride}"
+            lanes = []
+            for lane in reversed(range(stride)):
+                d = width * lane
+                lanes.append(f'''({ty}.store offset={d} (local.get 0)
+                  ({ty}.add ({ty}.mul ({ty}.load offset={d} (local.get 1)) (local.get 3))
+                            ({ty}.load offset={d} (local.get 0))))''')
+            funcs.append(f'''(func (export "{name}") (param i32 i32 i32 {ty}) (result i32 {ty})
+              (loop $more {" ".join(lanes)}
+                (local.set 1 (i32.add (local.get 1) (i32.const {stride * width})))
+                (br_if $more (i32.ne (local.get 2)
+                  (local.tee 0 (i32.add (local.get 0) (i32.const {stride * width}))))))
+              (local.get 0) (local.get 3))''')
+            for n in (1, 4, 7, 8, 9, 31, 32, 33, 61):
+                for dst in (64, a, a + width, b, 65488, M32 - 3):
+                    for bits in ([0x3f800001, 0x80000000, 0x7f800081] if width == 4 else
+                                 [0x3ff0000000000001, 1 << 63, 0x7ff0000000000081]):
+                        calls.append((name, [dst, a, (dst + n * stride * width) & M32, bits], None))
+    # Include partial byte overlaps and a trapping extra load after a
+    # store. Only the interpreter's prefix of the writes may be visible.
+    for ty, load, store, width in (("i32", "load8_u", "store8", 1), ("i32", "load16_u", "store16", 2),
+                                   ("i32", "load", "store", 4), ("i64", "load", "store", 8)):
+        name = f"stream_{width}"
+        funcs.append(f'''(func (export "{name}") (param i32 i32 i32 i32) (result i32 i32)
+          (loop $more
+            ({ty}.{store} offset=13 (local.get 0) ({ty}.{load} offset=7 (local.get 1)))
+            (drop ({ty}.{load} (local.get 2)))
+            (local.set 0 (i32.add (local.get 0) (i32.const {width})))
+            (local.set 1 (i32.add (local.get 1) (i32.const {width})))
+            (local.set 2 (i32.add (local.get 2) (i32.const {width})))
+            (br_if $more (local.tee 3 (i32.sub (local.get 3) (i32.const 1)))))
+          (local.get 0) (local.get 1))''')
+        for n in (1, 9, 17, 33, 64, 65, 129):
+            for dst in (1, 4084, 4085, 4096, 65421, M32 - 8):
+                for guard in (1024, 65532, 65502):
+                    calls.append((name, [dst, 4089, guard, n], None))
+    # A broadcast from inside the destination can be stable, change
+    # part way through, or straddle two *different* output elements.
+    for cmp in ("lt_s", "lt_u", "gt_s", "gt_u", "le_s", "ge_u"):
+        for reverse in (False, True):
+            name = f"pick_{cmp}_{int(reverse)}"
+            x, y = (6, 5) if reverse else (5, 6)
+            funcs.append(f'''(func (export "{name}") (param i32 i32 i32 i32 i32)
+              (result i32 i32 i32) (local i32 i32)
+              (loop $more
+                (local.set 5 (i32.load (local.get 0)))
+                (local.set 6 (i32.add (i32.load (local.get 2))
+                  (i32.xor (i32.load (local.get 1)) (local.get 4))))
+                (i32.store (local.get 0)
+                   (select (local.get {x}) (local.get {y})
+                           (i32.{cmp} (local.get 5) (local.get 6))))
+                (local.set 0 (i32.add (local.get 0) (i32.const 4)))
+                (local.set 1 (i32.add (local.get 1) (i32.const 4)))
+                (br_if $more (local.tee 3 (i32.sub (local.get 3) (i32.const 1)))))
+              (i32.load (local.get 2)) (local.get 5) (local.get 6))''')
+            for offset in (-32, -4, -3, -1, 0, 1, 4, 9, 36, 64, 124, 127, 128, 132):
+                for mask in (0, 1, M32, 0x7fffffff):
+                    calls.append((name, [4096, 6144, 4096 + offset, 33, mask], None))
+            for a, b, cell in ((65504, 4096, 65508), (4096, 65501, 4100),
+                               (4096, 4093, 4112), (4096, 4096, 4104),
+                               (4097, 6145, 4105), (4096, 6144, 65533)):
+                calls.append((name, [a, b, cell, 37, M32], None))
+    return f'(module (memory 1) {" ".join(pages)} {" ".join(funcs)})', calls
+
+
 def adv_ir_groups():
     """Whole unroll groups, nondivisible trips, wrap, and traps on any copy."""
     funcs, calls = [], []
@@ -3789,6 +3887,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("tail_dup", adv_tail_dup, True), ("switch_bits", adv_switch_bits, True),
                              ("exit_arms", adv_exit_arms, True),
                              ("ir_selection", adv_ir_selection, True), ("ir_scaled", adv_ir_scaled, True),
+                             ("prefixes", adv_prefixes, True),
                              ("ir_vectors", adv_ir_vectors, True), ("ir_regions", adv_ir_regions, True),
                              ("ir_groups", adv_ir_groups, True), ("ir_nan_bits", adv_ir_nan_bits, True),
                              ("ir_tail", adv_ir_tail, True), ("ir_memory_edges", adv_ir_memory_edges, True),
