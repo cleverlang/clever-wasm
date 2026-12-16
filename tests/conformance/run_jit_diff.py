@@ -3606,6 +3606,40 @@ def adv_bundles():
     return f'(module (memory 1) {" ".join(pages)} {" ".join(funcs)})', calls
 
 
+def adv_strip_exit():
+    """Exit after the first unrolled component and before the next update."""
+    funcs, calls = [], []
+    for width, ty in ((4, "i32"), (4, "f32"), (8, "f64")):
+        step = width * 2
+        for down in (False, True):
+            op = "sub" if down else "add"
+            bound = 0 if down else 256
+            name = "partial_" + ty + "_" + op
+            def expr(d):
+                return f"({ty}.add ({ty}.load offset={d} (local.get 4)) ({ty}.mul ({ty}.load (local.get 3)) ({ty}.load offset={d} (local.get 5))))"
+            funcs.append(f'''(func (export "{name}") (param i32 i32 i32 i32) (result i32 i32 {ty})
+              (local i32 i32 {ty})
+              (block $done
+                (loop $more
+                  (local.set 4 (i32.add (local.get 0) (local.get 1)))
+                  (local.set 5 (i32.add (local.get 0) (local.get 2)))
+                  ({ty}.store (local.get 4) {expr(0)})
+                  (br_if $done (i32.eq (local.get 0) (i32.const {bound})))
+                  ({ty}.store offset={width} (local.get 4) (local.tee 6 {expr(width)}))
+                  (local.set 0 (i32.{op} (local.get 0) (i32.const {step})))
+                  (br $more)))
+              (local.get 0) (local.get 5) (local.get 6))''')
+            for n in (0, 1, 2, 3, 4, 7, 8, 9, 11, 13, 16):
+                start = bound + (step * n if down else -step * n)
+                for dest, source, cell in [(4096, 2048, 2048), (4096, 4096, 3072),
+                                           (2048 + width, 2048, 2056), (2048, 4096, 2065),
+                                           (65536 - 256, 2048, 4096), (1024, 65264, 65533),
+                                           (1024, 65276, 2048), (M32 - 6, 1024, 4096)]:
+                    calls.append((name, [start, dest, source, cell], None))
+    data = "".join(f"\\{((i * 23 + 113) & 255):02x}" for i in range(512))
+    return f'(module (memory 1) (data (i32.const 2048) "{data}") (data (i32.const 4096) "{data}") {" ".join(funcs)})', calls
+
+
 def adv_ir_groups():
     """Whole unroll groups, nondivisible trips, wrap, and traps on any copy."""
     funcs, calls = [], []
@@ -3942,6 +3976,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("exit_arms", adv_exit_arms, True),
                              ("ir_selection", adv_ir_selection, True), ("ir_scaled", adv_ir_scaled, True),
                              ("prefixes", adv_prefixes, True), ("bundles", adv_bundles, True),
+                             ("strip_exit", adv_strip_exit, True),
                              ("ir_vectors", adv_ir_vectors, True), ("ir_regions", adv_ir_regions, True),
                              ("ir_groups", adv_ir_groups, True), ("ir_nan_bits", adv_ir_nan_bits, True),
                              ("ir_tail", adv_ir_tail, True), ("ir_memory_edges", adv_ir_memory_edges, True),

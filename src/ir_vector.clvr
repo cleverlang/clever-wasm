@@ -142,20 +142,28 @@ private fun ivReadGraph(w: &mut Slice<U32>, h: U64, g: &mut IvGraph): Bool {
     }
   }
   val test = irCondVal(w, h)
-  val cmp = if (irOp(w, test) == IR_CMP) { irC(w, test) } else { 0u64 }
+  val zero = irSucc0(w, h) == h
+  val raw = if (irOp(w, test) == IR_CMP) { irC(w, test) } else { 0u64 }
+  val cmp = if (zero && raw == 0x46u64) { 0x47u64 } else { raw }
+  if (zero && raw != 0x46u64) { return false }
   if (cmp != 0u64 && cmp != 0x47u64 && cmp != 0x49u64 && cmp != 0x4Bu64) { return false }
   for (k in 1u64 until 128u64) {
     if (k > g.n) { break }
     val u = g.inst[g.next[k] & 127u64]
+    val old = cmp == 0x47u64 && (g.inst[k] == irA(w, test) || g.inst[k] == irB(w, test))
     if (u != IR_NONE && g.delta[k] != IV_UNKNOWN && g.delta[k] != 0u64 &&
-        (if (cmp == 0u64) { u == test } else { u == irA(w, test) || u == irB(w, test) })) {
-      val reverse = cmp != 0u64 && u == irB(w, test)
+        (if (cmp == 0u64) { u == test } else { old || u == irA(w, test) || u == irB(w, test) })) {
+      val reverse = cmp != 0u64 && (if (old) { g.inst[k] } else { u }) == irB(w, test)
       val other = if (reverse) { irA(w, test) } else { irB(w, test) }
       val bound = if (cmp == 0u64) { 0u64 } else { ivSrc(w, g, other) }
       if (cmp != 0u64 && (bound == 0u64 || g.delta[bound & 127u64] != 0u64)) { return false }
       val down = g.delta[k] >= 0x8000_0000u64
       val step = if (down) { IV_UNKNOWN -% g.delta[k] } else { g.delta[k] }
       if (step > 64u64 || (step & (step -% 1u64)) != 0u64) { return false }
+      // A test on the old index can exit on the very first visit.
+      // Require a strictly ordered interval. Leaving the group that
+      // reaches the bound also leaves one complete residual iteration.
+      if (old) { g.ordered = 1u64 }
       if (cmp == 0x49u64 || cmp == 0x4Bu64) {
         if (down != (reverse != (cmp == 0x4Bu64))) { return false }
         g.ordered = 1u64
@@ -557,7 +565,7 @@ fun ivWritePlan(w: &mut Slice<U32>, ir: &mut IrState, format: U64, p: &IvPlan, r
   irSetArg(w, at +% 3u64, ivKey(n, p.regs, p.locals) | (numeric << 24u64))
 }
 
-private fun ivCommit(w: &mut Slice<U32>, ir: &mut IrState, h: U64, g: &IvGraph, p: &IvPlan): Bool {
+private fun ivCommit(w: &mut Slice<U32>, ir: &mut IrState, h: U64, g: &IvGraph, p: &IvPlan, residual: U64): Bool {
   var needed = [0u64; 128]
   var size = 2u64 +% 2u64 *% p.locals
   for (k in 0u64 until 64u64) {
@@ -579,10 +587,22 @@ private fun ivCommit(w: &mut Slice<U32>, ir: &mut IrState, h: U64, g: &IvGraph, 
   val words = p.inputs +% IV_OPS +% p.nodes
   if (ir.nInsts +% size +% 64u64 > IR_MAX_INSTS || ir.nArgs +% words +% 128u64 > IR_MAX_ARGS ||
       ir.nBlocks +% 16u64 >= IR_MAX_BLOCKS || ir.nEdges +% 64u64 >= IR_MAX_EDGES) { return false }
-  val body = irNewBlock(w, ir)
-  irSetBlockStart(w, body, irBlockStart(w, h))
-  irSetBlockPos(w, body, irBlockPos(w, h))
-  irSetTerm(w, body, TERM_BR_IF, irCondVal(w, h), irSucc0(w, h), body, 0u64)
+  var body = residual
+  if (residual == IR_NONE) {
+    body = irNewBlock(w, ir)
+    irSetBlockStart(w, body, irBlockStart(w, h))
+    irSetBlockPos(w, body, irBlockPos(w, h))
+    val zero = irSucc0(w, h) == h
+    irSetTerm(w, body, TERM_BR_IF, irCondVal(w, h), if (zero) { body } else { irSucc0(w, h) },
+              if (zero) { irSucc1(w, h) } else { body }, 0u64)
+  } else {
+    // The temporary view occupies the arena suffix. Emit at most one
+    // replacement for each consumed node, so later inputs stay intact.
+    if (g.bound == 0u64) { return false }
+    irSetFirst(w, h, IR_NONE)
+    irSetLast(w, h, IR_NONE)
+    ir.nInsts = g.inst[1]
+  }
   irSetTerm(w, h, TERM_JMP, IR_NONE, body, IR_NONE, 0u64)
   var copy = [IR_NONE; 128]
   if (g.bound == 0u64) {
@@ -591,8 +611,10 @@ private fun ivCommit(w: &mut Slice<U32>, ir: &mut IrState, h: U64, g: &IvGraph, 
   for (k in 1u64 until 128u64) {
     if (k > g.n) { break }
     val i = g.inst[k]
-    irUnlinkInst(w, i)
-    irAppendInst(w, body, i)
+    if (residual == IR_NONE) {
+      irUnlinkInst(w, i)
+      irAppendInst(w, body, i)
+    }
     if (needed[k] != 0u64) {
       val bin = irOp(w, i) == IR_BINOP
       val a = if (bin) { copy[g.left[k] & 127u64] } else { IR_NONE }
@@ -630,20 +652,19 @@ private fun ivCommit(w: &mut Slice<U32>, ir: &mut IrState, h: U64, g: &IvGraph, 
       }
       val op = if (delta == 0xFFFF_FFFFu64) { 0x6Bu64 } else { 0x6Au64 }
       val value = irEmit(w, ir, h, IR_BINOP, IR_TY_I32, IR_PURE, copy[k], advance, op, 0u64)
-      irEmit(w, ir, h, IR_VSET, IR_TY_VOID, 0u64, value, IR_NONE, irC(w, g.inst[k]), 0u64)
+      irEmit(w, ir, h, IR_VSET, IR_TY_VOID, 0u64, value, IR_NONE, irC(w, copy[k]), 0u64)
     }
   }
   true
 }
 
-fun irVectorLoop(w: &mut Slice<U32>, ir: &mut IrState, h: U64): Bool {
+fun irVectorLoop(w: &mut Slice<U32>, ir: &mut IrState, h: U64, residual: U64): Bool {
   if (ir.vectorHead > IR_NONE || ir.nInsts > IR_EXPAND_LIMIT || h == 0u64) { return false }
   val test = irCondVal(w, h)
   val cond = irOp(w, test)
   if (cond == IR_CMP) {
     val c = irC(w, test)
-    if ((c != 0x47u64 && c != 0x49u64 && c != 0x4Bu64) ||
-        (irOp(w, irA(w, test)) != IR_BINOP && irOp(w, irB(w, test)) != IR_BINOP)) { return false }
+    if (c != 0x46u64 && c != 0x47u64 && c != 0x49u64 && c != 0x4Bu64) { return false }
   } else if (cond != IR_BINOP || (irC(w, test) != 0x6Au64 && irC(w, test) != 0x6Bu64)) { return false }
   var g = ivInitGraph()
   if (!ivReadGraph(w, h, g)) { return false }
@@ -653,7 +674,7 @@ fun irVectorLoop(w: &mut Slice<U32>, ir: &mut IrState, h: U64): Bool {
     if (!ivPairs(w, g, p)) { return false }
   } else if (!ivValues(w, g, p)) { return false }
   if (!ivColor(p, ir.targetX86) || p.inputs > JIT_MAX_PARAMS) { return false }
-  ivCommit(w, ir, h, g, p)
+  ivCommit(w, ir, h, g, p, residual)
 }
 
 // A prefix has no calls. Borrow only registers free at its ordinal,
@@ -784,5 +805,106 @@ fun ivCanProbe(w: &Slice<U32>, v: &IvRun): Bool {
     if (k >= v.nodes) { break }
     if (ivOp(ivInst(w, v, k)) >= 0x91u64) { return false }
   }
+  true
+}
+
+// Some producers place the exit between lanes of a partially unrolled
+// loop. View its header followed by its unconditional latch as one
+// iteration. Resolve slot traffic on the internal edge only. No change
+// to the scalar CFG or slot semantics is needed if any check fails.
+private fun ivStripView(w: &mut Slice<U32>, ir: &mut IrState, view: U64, h: U64, tail: U64): Bool {
+  var env = [IR_NONE; 512]
+  var changed = [0u64; 128]
+  var count = 0u64
+  var cond = IR_NONE
+  val start = ir.nInsts
+  for (part in 0u64 until 2u64) {
+    val b = if (part == 0u64) { h } else { tail }
+    var i = irFirst(w, b)
+    for (q in 0u64 until 128u64) {
+      if (i == IR_NONE) { break }
+      val op = irOp(w, i)
+      val c = irC(w, i)
+      if (op == IR_VGET || op == IR_VSET) {
+        if (c >= 512u64) { return false }
+        if (op == IR_VSET) {
+          val a = irScratch(w, irA(w, i))
+          if (irBlock(w, irA(w, i)) != b || a < start || a >= ir.nInsts || count >= 128u64) { return false }
+          env[c & 511u64] = a
+          changed[count & 127u64] = c
+          count = count +% 1u64
+        } else {
+          if (env[c & 511u64] == IR_NONE) {
+            env[c & 511u64] = irEmit(w, ir, view, op, irTy(w, i), irFlags(w, i), IR_NONE, IR_NONE, c, irImm(w, i))
+          }
+          irSetScratch(w, i, env[c & 511u64])
+        }
+      } else {
+        if (op != IR_CONST && op != IR_UNOP && op != IR_BINOP && op != IR_CMP && op != IR_SELECT &&
+            op != IR_LOAD && op != IR_STORE) { return false }
+        var a = IR_NONE
+        var x = IR_NONE
+        var y = c
+        if (irHasA(op)) {
+          a = irScratch(w, irA(w, i))
+          if (irBlock(w, irA(w, i)) != b || a < start || a >= ir.nInsts) { return false }
+        }
+        if (irHasB(op)) {
+          x = irScratch(w, irB(w, i))
+          if (irBlock(w, irB(w, i)) != b || x < start || x >= ir.nInsts) { return false }
+        }
+        if (irHasC(op)) {
+          y = irScratch(w, c)
+          if (irBlock(w, c) != b || y < start || y >= ir.nInsts) { return false }
+        }
+        val v = irEmit(w, ir, view, op, irTy(w, i), irFlags(w, i), a, x, y, irImm(w, i))
+        if (i == irCondVal(w, h)) {
+          cond = if (c == 0x47u64) { v }
+                 else { irEmit(w, ir, view, IR_CMP, IR_TY_I32, IR_PURE, a, x, 0x47u64, 0u64) }
+        }
+        irSetScratch(w, i, v)
+      }
+      i = irNext(w, i)
+    }
+    if (i != IR_NONE) { return false }
+  }
+  if (cond == IR_NONE) { return false }
+  for (q in 0u64 until 128u64) {
+    if (q >= count) { break }
+    val c = changed[q] & 511u64
+    val value = env[c]
+    if (value != IR_NONE) {
+      irEmit(w, ir, view, IR_VSET, IR_TY_VOID, 0u64, value, IR_NONE, c, 0u64)
+      env[c] = IR_NONE
+    }
+  }
+  irSetTerm(w, view, TERM_BR_IF, cond, h, view, 0u64)
+  irVectorLoop(w, ir, view, h)
+}
+
+fun irSplitVectorLoop(w: &mut Slice<U32>, ir: &mut IrState, pre: U64, h: U64, tail: U64): Bool {
+  if (ir.vectorHead > IR_NONE || ir.nInsts +% 512u64 >= IR_EXPAND_LIMIT ||
+      ir.nBlocks +% 32u64 >= IR_MAX_BLOCKS || irTermKind(w, h) != TERM_BR_IF ||
+      irTermKind(w, pre) != TERM_JMP || irSucc0(w, pre) != h ||
+      irTermKind(w, tail) != TERM_JMP || irSucc0(w, tail) != h) { return false }
+  val test = irCondVal(w, h)
+  if (irOp(w, test) != IR_CMP || irSucc0(w, h) == irSucc1(w, h) ||
+      !((irC(w, test) == 0x46u64 && irSucc0(w, h) == tail) ||
+        (irC(w, test) == 0x47u64 && irSucc1(w, h) == tail))) { return false }
+  val a = irOp(w, irA(w, test))
+  val b = irOp(w, irB(w, test))
+  if (!((a == IR_VGET && b == IR_CONST) || (b == IR_VGET && a == IR_CONST))) { return false }
+  // Keep the original comparison for any value uses. The temporary
+  // continuation condition will get its own node when inverting EQ.
+  val base = ir.nInsts
+  val view = irNewBlock(w, ir)
+  irSetBlockStart(w, view, irBlockStart(w, h))
+  irSetBlockPos(w, view, irBlockPos(w, h))
+  if (!ivStripView(w, ir, view, h, tail)) {
+    ir.nInsts = base
+    ir.nBlocks = view
+    return false
+  }
+  irSetSucc0(w, pre, view)
   true
 }
