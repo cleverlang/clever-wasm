@@ -1,0 +1,4267 @@
+package clever_wasm
+
+// WGSL -> Metal Shading Language compiler for CleverBox.
+// Zero `unsafe`, zero heap allocation, 100% `@noabort(strict)`: total on arbitrary guest bytes.
+//
+// Pipeline (every table lives in one caller-owned `&mut Slice<U32>` arena, sizes fixed below):
+//   1. `wgLex`       source bytes -> token table (known names are pre-resolved to keyword ids)
+//   2. `wgCollect`   module-scope declarations in any order -> symbol table
+//   3. `wgResolve`   aliases, constants and structs to a fixpoint (WGSL allows use before
+//                    declaration, MSL does not), with exact WGSL host-shareable layout
+//   4. `wgFunctions` each body: typed expression trees (operator-precedence parser with explicit
+//                    stacks, no recursion), one statement at a time, straight to MSL text
+//   5. `wgEntries`   `[[vertex]]` / `[[fragment]]` / `[[kernel]]` wrappers and reflection
+//
+// Sandbox properties of the emitted MSL (a guest shader is untrusted code on the GPU):
+//   * every non-constant index is clamped to the last element; runtime-sized arrays use the bound
+//     buffer size passed in `cw_sizes` (binding sizes are validated by `src/webgpu_state.clvr`)
+//   * integer division, remainder, shifts, i32 overflow and float-to-int conversion are total
+//   * every loop draws from a finite iteration budget, so no emitted loop is infinite (an infinite
+//     loop without side effects is undefined behaviour in MSL)
+//   * every local, private and workgroup variable is initialised
+//   * user identifiers end in `_` or `_<n>`; no MSL keyword, library name or helper does
+
+// ==== Limits and arena layout (U32 words) ========================================================
+
+const WG_MAX_TOK: U32   = 16384u32
+const WG_MAX_NODE: U32  = 2048u32
+const WG_MAX_TYPE: U32  = 512u32
+const WG_MAX_SYM: U32   = 1024u32
+const WG_MAX_STK: U32   = 512u32
+const WG_MAX_EMIT: U32  = 2048u32
+const WG_MAX_BLK: U32   = 128u32
+const WG_MAX_MEMB: U32  = 1024u32
+const WG_MAX_EDGE: U32  = 2048u32
+const WG_MAX_IO: U32    = 64u32
+const WG_MAX_SLOT: U32  = 16u32
+const WG_MAX_ENTRY: U32 = 8u32
+const WG_MAX_DEPTH: U32 = 16u32
+
+const WG_TOK: U32  = 0u32         // 4 words: kind, offset, length, aux (keyword id or integer value)
+const WG_NODE: U32 = 65536u32     // 12 words
+const WG_TYPE: U32 = 90112u32     // 8 words
+const WG_SYM: U32  = 94208u32     // 16 words
+const WG_OPS: U32  = 110592u32    // 8 words: operator stack of the expression parser
+const WG_VALS: U32 = 114688u32    // 1 word: operand stack
+const WG_EMIT: U32 = 115200u32    // 2 words: emission / conversion work stack
+const WG_BLK: U32  = 119296u32    // 8 words: open statement blocks
+const WG_MEMB: U32 = 120320u32    // 8 words: struct members and function parameters
+const WG_EDGE: U32 = 128512u32    // 2 words: call graph edges
+const WG_TSTK: U32 = 132608u32    // 4 words: type parser stack
+const WG_IO: U32   = 132736u32    // 8 words: flattened entry-point inputs / outputs
+const WG_ARENA_WORDS: U64 = 133248u64
+
+// ---- Reflection (U32 words, read by `src/webgpu_state.clvr` and the Metal shim) ----
+const WR_MAGIC: U32     = 0x57475231u32     // "WGR1"
+const WR_WORDS: U64     = 1024u64
+const WR_H_MAGIC: U32   = 0u32
+const WR_H_MSL_LEN: U32 = 1u32
+const WR_H_NBIND: U32   = 2u32
+const WR_H_NENTRY: U32  = 3u32
+const WR_H_ERR: U32     = 4u32
+const WR_H_LINE: U32    = 5u32
+const WR_H_COL: U32     = 6u32
+const WR_BIND: U32      = 16u32      // 8 words: group, binding, kind, min size, slot, stride (0: fixed size)
+const WR_ENTRY: U32     = 144u32     // 64 words: stage, name offset, name length, x, y, z, slot mask, inputs, outputs
+const WR_ENTRY_IN: U32  = 16u32      // inside an entry: (location, type code) pairs
+const WR_KIND_UNIFORM: U32 = 1u32
+const WR_KIND_STORAGE_RO: U32 = 2u32
+const WR_KIND_STORAGE_RW: U32 = 3u32
+const WG_STAGE_VERTEX: U32 = 1u32
+const WG_STAGE_FRAGMENT: U32 = 2u32
+const WG_STAGE_COMPUTE: U32 = 3u32
+
+// ---- Errors ----
+const WGE_OK: U32           = 0u32
+const WGE_ARENA: U32        = 1u32    // arena or reflection slice too small
+const WGE_LIMIT: U32        = 2u32    // a table above is full
+const WGE_OUTPUT: U32       = 3u32    // MSL buffer too small
+const WGE_CHAR: U32         = 4u32    // character outside WGSL
+const WGE_NUMBER: U32       = 5u32
+const WGE_SYNTAX: U32       = 6u32
+const WGE_NAME: U32         = 7u32    // unknown identifier
+const WGE_REDECLARED: U32   = 8u32
+const WGE_TYPE: U32         = 9u32    // operand or argument types do not fit
+const WGE_NOT_REF: U32      = 10u32   // assignment to / address of something that is not writable memory
+const WGE_UNSUPPORTED: U32  = 11u32   // valid WGSL this compiler does not translate
+const WGE_CONST: U32        = 12u32   // a constant expression was required
+const WGE_INDEX: U32        = 13u32   // constant index out of range
+const WGE_ATTR: U32         = 14u32
+const WGE_LAYOUT: U32       = 15u32   // type has no host-shareable layout, or too large
+const WGE_ENTRY: U32        = 16u32
+const WGE_RECURSION: U32    = 17u32
+const WGE_CYCLE: U32        = 18u32   // declaration depends on itself
+const WGE_PENDING: U32      = 99u32   // internal: retry after another declaration is resolved
+
+// ==== Compile-time text ==========================================================================
+
+comptime fun wgS24(s: Bytes): Array<U8, 24> {
+  var r = [0u8; 24]
+  for (i in 0u64 until s.len) { r[i] = s[i] }
+  r
+}
+
+comptime fun wgS64(s: Bytes): Array<U8, 64> {
+  var r = [0u8; 64]
+  for (i in 0u64 until s.len) { r[i] = s[i] }
+  r
+}
+
+// Every name with a predeclared meaning. A keyword id is its ordinal here (from 1), and the `WK_*`
+// constants below are looked up in this same pool at compile time, so the two cannot disagree.
+// Builtin functions are grouped by typing rule; `wgBuiltin` tests the groups by id range.
+comptime fun wgPoolText(): Bytes =
+  b"fn\0struct\0var\0let\0const\0override\0alias\0return\0if\0else\0for\0while\0loop\0continuing\0break\0continue\0discard\0switch\0case\0default\0true\0false\0enable\0requires\0diagnostic\0const_assert\0_\0bool\0i32\0u32\0f32\0vec2\0vec3\0vec4\0vec2f\0vec3f\0vec4f\0vec2i\0vec3i\0vec4i\0vec2u\0vec3u\0vec4u\0mat2x2\0mat2x3\0mat2x4\0mat3x2\0mat3x3\0mat3x4\0mat4x2\0mat4x3\0mat4x4\0mat2x2f\0mat2x3f\0mat2x4f\0mat3x2f\0mat3x3f\0mat3x4f\0mat4x2f\0mat4x3f\0mat4x4f\0array\0atomic\0ptr\0bitcast\0function\0private\0workgroup\0uniform\0storage\0read\0write\0read_write\0group\0binding\0location\0builtin\0vertex\0fragment\0compute\0workgroup_size\0interpolate\0align\0size\0invariant\0must_use\0flat\0linear\0perspective\0position\0vertex_index\0instance_index\0front_facing\0frag_depth\0global_invocation_id\0local_invocation_id\0local_invocation_index\0workgroup_id\0num_workgroups\0sample_index\0sin\0cos\0tan\0asin\0acos\0atan\0sinh\0cosh\0tanh\0asinh\0acosh\0atanh\0exp\0exp2\0log\0log2\0sqrt\0inverseSqrt\0floor\0ceil\0round\0trunc\0fract\0saturate\0degrees\0radians\0dpdx\0dpdy\0fwidth\0pow\0atan2\0step\0mix\0smoothstep\0fma\0abs\0sign\0min\0max\0clamp\0countOneBits\0reverseBits\0countLeadingZeros\0countTrailingZeros\0length\0distance\0dot\0cross\0normalize\0reflect\0refract\0faceForward\0determinant\0transpose\0all\0any\0select\0pack4x8unorm\0unpack4x8unorm\0arrayLength\0workgroupBarrier\0storageBarrier\0atomicLoad\0atomicStore\0atomicAdd\0atomicSub\0atomicMax\0atomicMin\0atomicAnd\0atomicOr\0atomicXor\0atomicExchange\0"
+
+const WG_POOL_LEN: U64 = 2048u64
+
+comptime fun wgPoolArray(): Array<U8, 2048> {
+  var r = [0u8; 2048]
+  val t = wgPoolText()
+  for (i in 0u64 until t.len) { r[i] = t[i] }
+  r
+}
+
+// Ordinal of `s` in the pool; an unknown name fails the build (index out of range).
+comptime fun wgKw(s: Bytes): U32 {
+  val t = wgPoolText()
+  var start = 0u64
+  var id = 1u32
+  var found = 0u32
+  for (i in 0u64 until t.len) {
+    if (t[i] == 0u8) {
+      if (i - start == s.len) {
+        var same = true
+        for (k in 0u64 until s.len) { if (t[start + k] != s[k]) { same = false } }
+        if (same && found == 0u32) { found = id }
+      }
+      start = i + 1u64
+      id = id + 1u32
+    }
+  }
+  val must = [1u32; 1]
+  found * must[if (found == 0u32) { 1u64 } else { 0u64 }]
+}
+
+const WG_POOL: Array<U8, 2048> = wgPoolArray()
+
+const WK_FN: U32 = wgKw(b"fn")
+const WK_STRUCT: U32 = wgKw(b"struct")
+const WK_VAR: U32 = wgKw(b"var")
+const WK_LET: U32 = wgKw(b"let")
+const WK_CONST: U32 = wgKw(b"const")
+const WK_OVERRIDE: U32 = wgKw(b"override")
+const WK_ALIAS: U32 = wgKw(b"alias")
+const WK_RETURN: U32 = wgKw(b"return")
+const WK_IF: U32 = wgKw(b"if")
+const WK_ELSE: U32 = wgKw(b"else")
+const WK_FOR: U32 = wgKw(b"for")
+const WK_WHILE: U32 = wgKw(b"while")
+const WK_LOOP: U32 = wgKw(b"loop")
+const WK_CONTINUING: U32 = wgKw(b"continuing")
+const WK_BREAK: U32 = wgKw(b"break")
+const WK_CONTINUE: U32 = wgKw(b"continue")
+const WK_DISCARD: U32 = wgKw(b"discard")
+const WK_SWITCH: U32 = wgKw(b"switch")
+const WK_CASE: U32 = wgKw(b"case")
+const WK_DEFAULT: U32 = wgKw(b"default")
+const WK_TRUE: U32 = wgKw(b"true")
+const WK_FALSE: U32 = wgKw(b"false")
+const WK_ENABLE: U32 = wgKw(b"enable")
+const WK_REQUIRES: U32 = wgKw(b"requires")
+const WK_DIAGNOSTIC: U32 = wgKw(b"diagnostic")
+const WK_CONST_ASSERT: U32 = wgKw(b"const_assert")
+const WK_UNDERSCORE: U32 = wgKw(b"_")
+const WK_BOOL: U32 = wgKw(b"bool")
+const WK_F32: U32 = wgKw(b"f32")
+const WK_VEC2: U32 = wgKw(b"vec2")
+const WK_VEC4: U32 = wgKw(b"vec4")
+const WK_VEC2F: U32 = wgKw(b"vec2f")
+const WK_VEC4U: U32 = wgKw(b"vec4u")
+const WK_MAT2X2: U32 = wgKw(b"mat2x2")
+const WK_MAT4X4: U32 = wgKw(b"mat4x4")
+const WK_MAT2X2F: U32 = wgKw(b"mat2x2f")
+const WK_MAT4X4F: U32 = wgKw(b"mat4x4f")
+const WK_ARRAY: U32 = wgKw(b"array")
+const WK_ATOMIC: U32 = wgKw(b"atomic")
+const WK_PTR: U32 = wgKw(b"ptr")
+const WK_BITCAST: U32 = wgKw(b"bitcast")
+const WK_FUNCTION: U32 = wgKw(b"function")
+const WK_STORAGE: U32 = wgKw(b"storage")
+const WK_READ: U32 = wgKw(b"read")
+const WK_WRITE: U32 = wgKw(b"write")
+const WK_READ_WRITE: U32 = wgKw(b"read_write")
+const WK_GROUP: U32 = wgKw(b"group")
+const WK_BINDING: U32 = wgKw(b"binding")
+const WK_LOCATION: U32 = wgKw(b"location")
+const WK_BUILTIN: U32 = wgKw(b"builtin")
+const WK_VERTEX: U32 = wgKw(b"vertex")
+const WK_FRAGMENT: U32 = wgKw(b"fragment")
+const WK_COMPUTE: U32 = wgKw(b"compute")
+const WK_WORKGROUP_SIZE: U32 = wgKw(b"workgroup_size")
+const WK_INTERPOLATE: U32 = wgKw(b"interpolate")
+const WK_ALIGN: U32 = wgKw(b"align")
+const WK_SIZE: U32 = wgKw(b"size")
+const WK_INVARIANT: U32 = wgKw(b"invariant")
+const WK_MUST_USE: U32 = wgKw(b"must_use")
+const WK_FLAT: U32 = wgKw(b"flat")
+const WK_LINEAR: U32 = wgKw(b"linear")
+const WK_POSITION: U32 = wgKw(b"position")
+const WK_VERTEX_INDEX: U32 = wgKw(b"vertex_index")
+const WK_INSTANCE_INDEX: U32 = wgKw(b"instance_index")
+const WK_FRONT_FACING: U32 = wgKw(b"front_facing")
+const WK_FRAG_DEPTH: U32 = wgKw(b"frag_depth")
+const WK_GLOBAL_ID: U32 = wgKw(b"global_invocation_id")
+const WK_LOCAL_ID: U32 = wgKw(b"local_invocation_id")
+const WK_LOCAL_INDEX: U32 = wgKw(b"local_invocation_index")
+const WK_WORKGROUP_ID: U32 = wgKw(b"workgroup_id")
+const WK_NUM_WORKGROUPS: U32 = wgKw(b"num_workgroups")
+const WK_SAMPLE_INDEX: U32 = wgKw(b"sample_index")
+const WK_SIN: U32 = wgKw(b"sin")
+const WK_INVERSE_SQRT: U32 = wgKw(b"inverseSqrt")
+const WK_ROUND: U32 = wgKw(b"round")
+const WK_DEGREES: U32 = wgKw(b"degrees")
+const WK_RADIANS: U32 = wgKw(b"radians")
+const WK_DPDX: U32 = wgKw(b"dpdx")
+const WK_DPDY: U32 = wgKw(b"dpdy")
+const WK_FWIDTH: U32 = wgKw(b"fwidth")
+const WK_POW: U32 = wgKw(b"pow")
+const WK_STEP: U32 = wgKw(b"step")
+const WK_MIX: U32 = wgKw(b"mix")
+const WK_FMA: U32 = wgKw(b"fma")
+const WK_ABS: U32 = wgKw(b"abs")
+const WK_SIGN: U32 = wgKw(b"sign")
+const WK_MIN: U32 = wgKw(b"min")
+const WK_MAX: U32 = wgKw(b"max")
+const WK_CLAMP: U32 = wgKw(b"clamp")
+const WK_COUNT_ONE: U32 = wgKw(b"countOneBits")
+const WK_REVERSE: U32 = wgKw(b"reverseBits")
+const WK_CLZ: U32 = wgKw(b"countLeadingZeros")
+const WK_CTZ: U32 = wgKw(b"countTrailingZeros")
+const WK_LENGTH: U32 = wgKw(b"length")
+const WK_DISTANCE: U32 = wgKw(b"distance")
+const WK_DOT: U32 = wgKw(b"dot")
+const WK_CROSS: U32 = wgKw(b"cross")
+const WK_NORMALIZE: U32 = wgKw(b"normalize")
+const WK_REFLECT: U32 = wgKw(b"reflect")
+const WK_REFRACT: U32 = wgKw(b"refract")
+const WK_FACE_FORWARD: U32 = wgKw(b"faceForward")
+const WK_DETERMINANT: U32 = wgKw(b"determinant")
+const WK_TRANSPOSE: U32 = wgKw(b"transpose")
+const WK_ALL: U32 = wgKw(b"all")
+const WK_ANY: U32 = wgKw(b"any")
+const WK_SELECT: U32 = wgKw(b"select")
+const WK_PACK_UNORM: U32 = wgKw(b"pack4x8unorm")
+const WK_UNPACK_UNORM: U32 = wgKw(b"unpack4x8unorm")
+const WK_ARRAY_LENGTH: U32 = wgKw(b"arrayLength")
+const WK_WG_BARRIER: U32 = wgKw(b"workgroupBarrier")
+const WK_ST_BARRIER: U32 = wgKw(b"storageBarrier")
+const WK_ATOMIC_LOAD: U32 = wgKw(b"atomicLoad")
+const WK_ATOMIC_STORE: U32 = wgKw(b"atomicStore")
+const WK_ATOMIC_ADD: U32 = wgKw(b"atomicAdd")
+const WK_ATOMIC_SUB: U32 = wgKw(b"atomicSub")
+const WK_ATOMIC_MAX: U32 = wgKw(b"atomicMax")
+const WK_ATOMIC_MIN: U32 = wgKw(b"atomicMin")
+const WK_ATOMIC_AND: U32 = wgKw(b"atomicAnd")
+const WK_ATOMIC_OR: U32 = wgKw(b"atomicOr")
+const WK_ATOMIC_XOR: U32 = wgKw(b"atomicXor")
+const WK_ATOMIC_XCHG: U32 = wgKw(b"atomicExchange")
+
+// ---- Token kinds: ASCII code for one-character punctuation, the rest below ----
+const WT_EOF: U32   = 0u32
+const WT_ID: U32    = 1u32
+const WT_AINT: U32  = 2u32
+const WT_INT: U32   = 3u32
+const WT_UINT: U32  = 4u32
+const WT_AFLT: U32  = 5u32
+const WT_FLT: U32   = 6u32
+const WT_EQEQ: U32  = 128u32
+const WT_NE: U32    = 129u32
+const WT_LE: U32    = 130u32
+const WT_ANDAND: U32 = 131u32
+const WT_OROR: U32  = 132u32
+const WT_SHL: U32   = 133u32
+const WT_INC: U32   = 134u32
+const WT_DEC: U32   = 135u32
+const WT_ARROW: U32 = 136u32
+const WT_SHLEQ: U32 = 137u32
+const WT_OPEQ: U32  = 160u32      // + binary operator code, for `+=` ... `^=`
+
+const CH_BANG: U32 = 33u32
+const CH_PCT: U32 = 37u32
+const CH_AMP: U32 = 38u32
+const CH_LP: U32 = 40u32
+const CH_RP: U32 = 41u32
+const CH_STAR: U32 = 42u32
+const CH_PLUS: U32 = 43u32
+const CH_COMMA: U32 = 44u32
+const CH_MINUS: U32 = 45u32
+const CH_DOT: U32 = 46u32
+const CH_SLASH: U32 = 47u32
+const CH_COLON: U32 = 58u32
+const CH_SEMI: U32 = 59u32
+const CH_LT: U32 = 60u32
+const CH_EQ: U32 = 61u32
+const CH_GT: U32 = 62u32
+const CH_AT: U32 = 64u32
+const CH_LB: U32 = 91u32
+const CH_RB: U32 = 93u32
+const CH_CARET: U32 = 94u32
+const CH_LC: U32 = 123u32
+const CH_BAR: U32 = 124u32
+const CH_RC: U32 = 125u32
+const CH_TILDE: U32 = 126u32
+
+// ---- Types: ids 1..6 are the scalars, the rest is interned ----
+const WY_VOID: U32 = 0u32
+const WY_BOOL: U32 = 1u32
+const WY_I32: U32  = 2u32
+const WY_U32: U32  = 3u32
+const WY_F32: U32  = 4u32
+const WY_AINT: U32 = 5u32         // abstract-int
+const WY_AFLT: U32 = 6u32         // abstract-float
+const WY_FIRST: U32 = 8u32
+// type record: kind, a, b, c, size, align, resolved
+const WC_SCALAR: U32 = 0u32
+const WC_VEC: U32    = 1u32       // element (0: inferred), count
+const WC_MAT: U32    = 2u32       // columns, rows
+const WC_ARRAY: U32  = 3u32       // element (0: inferred), count (0: runtime-sized)
+const WC_STRUCT: U32 = 4u32       // symbol
+const WC_PTR: U32    = 5u32       // element, address space, access
+const WC_ATOMIC: U32 = 6u32       // element
+
+const WAS_FUNCTION: U32 = 0u32
+const WAS_PRIVATE: U32 = 1u32
+const WAS_WORKGROUP: U32 = 2u32
+const WAS_UNIFORM: U32 = 3u32
+const WAS_STORAGE: U32 = 4u32
+const WACC_READ: U32 = 1u32
+const WACC_WRITE: U32 = 2u32
+
+// ---- Symbols (16 words) ----
+const WSK_STRUCT: U32 = 1u32
+const WSK_ALIAS: U32 = 2u32
+const WSK_CONST: U32 = 3u32
+const WSK_GVAR: U32 = 4u32
+const WSK_FN: U32 = 5u32
+const WSK_LET: U32 = 6u32
+const WSK_VAR: U32 = 7u32
+const WSK_PARAM: U32 = 8u32
+const WSK_LCONST: U32 = 9u32
+const WS_KIND: U32 = 0u32
+const WS_NAME: U32 = 1u32          // token of the name
+const WS_TYPE: U32 = 2u32          // type; result type of a function
+const WS_SPACE: U32 = 3u32
+const WS_ACC: U32 = 4u32
+const WS_TOK: U32 = 5u32           // token to parse from (after the name / the body)
+const WS_A: U32 = 6u32             // first member or parameter; root variable + 1 of a pointer `let`
+const WS_B: U32 = 7u32             // member or parameter count; byte offset of that pointer
+const WS_CV: U32 = 8u32            // constant value
+const WS_CK: U32 = 9u32            // constant value is known
+const WS_GROUP: U32 = 10u32        // @group + 1; workgroup size x
+const WS_BIND: U32 = 11u32         // @binding + 1; workgroup size y
+const WS_SLOT: U32 = 12u32         // Metal buffer slot + 1; workgroup size z
+const WS_USES: U32 = 13u32         // functions: bit mask of used module variables
+const WS_STATE: U32 = 14u32        // 1 when resolved; stage of an entry point
+const WS_BIT: U32 = 15u32          // module variables: index in use masks; result attribute of a function
+
+// ---- Members and parameters (8 words) ----
+const WM_NAME: U32 = 0u32
+const WM_TYPE: U32 = 1u32
+const WM_OFF: U32 = 2u32
+const WM_IO: U32 = 3u32            // 0 none, 1 + location, or 256 + keyword id of a builtin
+const WM_PAD: U32 = 4u32           // bytes of explicit padding before the member
+const WM_FLAT: U32 = 5u32
+
+// ---- Expression nodes (12 words) ----
+const WN_OP: U32 = 0u32
+const WN_TY: U32 = 1u32
+const WN_A: U32 = 2u32
+const WN_B: U32 = 3u32
+const WN_C: U32 = 4u32
+const WN_NX: U32 = 5u32            // next argument
+const WN_TK: U32 = 6u32
+const WN_FL: U32 = 7u32
+const WN_CV: U32 = 8u32
+const WF_REF: U32 = 1u32
+const WF_WRITE: U32 = 2u32
+const WF_PACK: U32 = 4u32         // vec3 stored as packed_float3 / packed_int3 / packed_uint3
+const WF_LOAD: U32 = 8u32
+const WF_CONST: U32 = 16u32       // WN_CV is the integer value
+const WF_CALL: U32 = 32u32        // contains a user function call
+
+const WO_INT: U32 = 1u32          // integer literal, value in WN_CV
+const WO_FLT: U32 = 2u32          // float literal, token text
+const WO_BOOL: U32 = 3u32
+const WO_SYM: U32 = 4u32          // WN_A symbol
+const WO_MEMBER: U32 = 5u32       // WN_A base, WN_B member
+const WO_SWIZ: U32 = 6u32         // WN_A base, WN_B components (2 bits each), WN_C count
+const WO_INDEX: U32 = 7u32        // WN_A base, WN_B index
+const WO_UN: U32 = 8u32           // WN_B operator character
+const WO_BIN: U32 = 9u32          // WN_A, WN_B, WN_C operator
+const WO_CTOR: U32 = 10u32        // WN_A first argument, WN_B count
+const WO_CALL: U32 = 11u32        // WN_A first argument, WN_B symbol
+const WO_BUILTIN: U32 = 12u32     // WN_A first argument, WN_B keyword id, WN_C argument type
+const WO_ADDR: U32 = 13u32
+const WO_DEREF: U32 = 14u32
+const WO_CAST: U32 = 15u32
+const WO_BITCAST: U32 = 16u32
+const WO_ALEN: U32 = 17u32        // WN_A root variable, WN_B byte offset, WN_C stride
+
+const WB_ADD: U32 = 1u32
+const WB_SUB: U32 = 2u32
+const WB_MUL: U32 = 3u32
+const WB_DIV: U32 = 4u32
+const WB_MOD: U32 = 5u32
+const WB_AND: U32 = 6u32
+const WB_OR: U32 = 7u32
+const WB_XOR: U32 = 8u32
+const WB_SHL: U32 = 9u32
+const WB_SHR: U32 = 10u32
+const WB_LT: U32 = 11u32
+const WB_LE: U32 = 12u32
+const WB_GT: U32 = 13u32
+const WB_GE: U32 = 14u32
+const WB_EQ: U32 = 15u32
+const WB_NE: U32 = 16u32
+const WB_LAND: U32 = 17u32
+const WB_LOR: U32 = 18u32
+
+// ---- Operator stack frames (8 words): kind, p1, p2, operand base, token ----
+const WFR_BIN: U32 = 1u32
+const WFR_UN: U32 = 2u32
+const WFR_PAREN: U32 = 3u32
+const WFR_CALL: U32 = 4u32         // p1: 1 constructor, 2 function, 3 builtin, 4 bitcast; p2 payload
+const WFR_INDEX: U32 = 5u32
+
+// ---- Open blocks (8 words): kind, symbol count, p1, p2 ----
+const WBK_PLAIN: U32 = 1u32
+const WBK_IF: U32 = 2u32
+const WBK_ELSE: U32 = 3u32
+const WBK_LOOP: U32 = 4u32         // p1: 1 if the continuing block was emitted first
+const WBK_ITER: U32 = 5u32         // for / while
+const WBK_SWITCH: U32 = 6u32
+const WBK_CASE: U32 = 7u32
+const WBK_CONT: U32 = 8u32         // p1: token to resume at (0: fall through)
+const WBK_FN: U32 = 9u32
+
+// ==== Compiler state and arena access ============================================================
+
+data WgCx(
+  val err: U32,
+  val errTok: U32,
+  val nTok: U32,
+  val pos: U32,          // token cursor
+  val nNode: U32,
+  val nType: U32,
+  val nSym: U32,         // next free symbol (from 1)
+  val nGlobal: U32,      // first local symbol
+  val nMemb: U32,
+  val nEdge: U32,
+  val nBlk: U32,
+  val nVar: U32,         // module variables with a use bit
+  val nSlot: U32,        // Metal buffer slots handed out
+  val curFn: U32,
+  val uses: U32,
+  val at: U64,           // MSL bytes written
+  val full: Bool,
+  val ind: U32,
+  val uniq: U32,
+  val lastRet: Bool,
+  val spill: U32
+)
+
+@noabort(strict)
+fun wgGet(a: &Slice<U32>, i: U32): U32 {
+  val p = i.toU64()
+  if (p < a.len) { a[p] } else { 0u32 }
+}
+
+@noabort(strict)
+fun wgSet(a: &mut Slice<U32>, i: U32, v: U32) {
+  val p = i.toU64()
+  if (p < a.len) { a[p] = v }
+}
+
+@noabort(strict)
+fun wgErr(c: &mut WgCx, code: U32, tok: U32) {
+  if (c.err == WGE_OK) {
+    c.err = code
+    c.errTok = tok
+  }
+}
+
+@noabort(strict)
+fun wgByte(s: &Slice<U8>, i: U32): U32 {
+  val p = i.toU64()
+  if (p < s.len) { s[p].toU32() } else { 0u32 }
+}
+
+@noabort(strict)
+fun wgSym(a: &Slice<U32>, i: U32, f: U32): U32 = wgGet(a, WG_SYM +% (i & 1023u32) *% 16u32 +% f)
+@noabort(strict)
+fun wgSymSet(a: &mut Slice<U32>, i: U32, f: U32, v: U32) { wgSet(a, WG_SYM +% (i & 1023u32) *% 16u32 +% f, v) }
+@noabort(strict)
+fun wgTy(a: &Slice<U32>, t: U32, f: U32): U32 = wgGet(a, WG_TYPE +% (t & 511u32) *% 8u32 +% f)
+@noabort(strict)
+fun wgTySet(a: &mut Slice<U32>, t: U32, f: U32, v: U32) { wgSet(a, WG_TYPE +% (t & 511u32) *% 8u32 +% f, v) }
+@noabort(strict)
+fun wgN(a: &Slice<U32>, n: U32, f: U32): U32 = wgGet(a, WG_NODE +% (n & 2047u32) *% 12u32 +% f)
+@noabort(strict)
+fun wgNSet(a: &mut Slice<U32>, n: U32, f: U32, v: U32) { wgSet(a, WG_NODE +% (n & 2047u32) *% 12u32 +% f, v) }
+@noabort(strict)
+fun wgM(a: &Slice<U32>, m: U32, f: U32): U32 = wgGet(a, WG_MEMB +% (m & 1023u32) *% 8u32 +% f)
+@noabort(strict)
+fun wgMSet(a: &mut Slice<U32>, m: U32, f: U32, v: U32) { wgSet(a, WG_MEMB +% (m & 1023u32) *% 8u32 +% f, v) }
+@noabort(strict)
+fun wgB(a: &Slice<U32>, b: U32, f: U32): U32 = wgGet(a, WG_BLK +% (b & 127u32) *% 8u32 +% f)
+@noabort(strict)
+fun wgBSet(a: &mut Slice<U32>, b: U32, f: U32, v: U32) { wgSet(a, WG_BLK +% (b & 127u32) *% 8u32 +% f, v) }
+@noabort(strict)
+fun wgO(a: &Slice<U32>, b: U32, f: U32): U32 = wgGet(a, WG_OPS +% (b & 511u32) *% 8u32 +% f)
+@noabort(strict)
+fun wgOSet(a: &mut Slice<U32>, b: U32, f: U32, v: U32) { wgSet(a, WG_OPS +% (b & 511u32) *% 8u32 +% f, v) }
+
+// Token fields; past the end every token is WT_EOF.
+@noabort(strict)
+fun wgTok(a: &Slice<U32>, c: &WgCx, p: U32, f: U32): U32 =
+  if (p < c.nTok) { wgGet(a, WG_TOK +% p *% 4u32 +% f) } else { 0u32 }
+@noabort(strict)
+fun wgCur(a: &Slice<U32>, c: &WgCx): U32 = wgTok(a, c, c.pos, 0u32)
+@noabort(strict)
+fun wgPeek(a: &Slice<U32>, c: &WgCx, k: U32): U32 = wgTok(a, c, c.pos +% k, 0u32)
+// Keyword id of the token at `p` (0 when it is not a known name).
+@noabort(strict)
+fun wgKwAt(a: &Slice<U32>, c: &WgCx, p: U32): U32 =
+  if (wgTok(a, c, p, 0u32) == WT_ID) { wgTok(a, c, p, 3u32) } else { 0u32 }
+@noabort(strict)
+fun wgAdv(c: &mut WgCx) { if (c.pos < c.nTok) { c.pos = c.pos +% 1u32 } }
+
+@noabort(strict)
+fun wgExpect(a: &Slice<U32>, c: &mut WgCx, k: U32) {
+  if (wgCur(a, c) == k) { wgAdv(c) } else { wgErr(c, WGE_SYNTAX, c.pos) }
+}
+
+// Consume `k` if it is next.
+@noabort(strict)
+fun wgTake(a: &Slice<U32>, c: &mut WgCx, k: U32): Bool {
+  if (wgCur(a, c) == k) { wgAdv(c); return true }
+  false
+}
+
+// ==== MSL output =================================================================================
+
+@noabort(strict)
+fun wgO1(o: &mut Slice<U8>, c: &mut WgCx, b: U32) {
+  val p = c.at
+  if (p >= o.len) { c.full = true; return }
+  o[p] = (b & 0xFFu32).truncU8()
+  c.at = p +% 1u64
+}
+
+// NUL-terminated constant text.
+@noabort(strict)
+fun wgP(o: &mut Slice<U8>, c: &mut WgCx, t: &Slice<U8>) {
+  var i = 0u64
+  while (i < t.len) decreases (t.len - i) {
+    val b = t[i]
+    if (b == 0u8) { break }
+    wgO1(o, c, b.toU32())
+    i = i +% 1u64
+  }
+}
+
+@noabort(strict)
+fun wgNum(o: &mut Slice<U8>, c: &mut WgCx, v: U32) {
+  var div = 1000000000u32
+  var k = 0u32
+  var x = v
+  var started = false
+  while (k < 10u32) decreases (10u32 - k) {
+    var d = 0u32
+    while (d < 10u32) decreases (10u32 - d) {
+      if (x < div) { break }
+      x = x -% div
+      d = d +% 1u32
+    }
+    if (d != 0u32 || started || k == 9u32) {
+      wgO1(o, c, 48u32 +% d)
+      started = true
+    }
+    div = div / 10u32
+    if (div == 0u32) { div = 1u32 }
+    k = k +% 1u32
+  }
+}
+
+@noabort(strict)
+fun wgNl(o: &mut Slice<U8>, c: &mut WgCx) {
+  wgO1(o, c, 10u32)
+  var i = 0u32
+  val n = if (c.ind > 32u32) { 32u32 } else { c.ind }
+  while (i < n) decreases (n - i) {
+    wgO1(o, c, 32u32)
+    wgO1(o, c, 32u32)
+    i = i +% 1u32
+  }
+}
+
+// The source text of a token.
+@noabort(strict)
+fun wgText(s: &Slice<U8>, a: &Slice<U32>, c: &mut WgCx, o: &mut Slice<U8>, tok: U32) {
+  val off = wgTok(a, c, tok, 1u32)
+  val len = wgTok(a, c, tok, 2u32)
+  var i = 0u32
+  while (i < len) decreases (len - i) {
+    wgO1(o, c, wgByte(s, off +% i))
+    i = i +% 1u32
+  }
+}
+
+const WX_STRUCT: Array<U8, 24>   = wgS24(b"struct ")
+const WX_ARRAY: Array<U8, 24>    = wgS24(b"array<")
+const WX_BOOL: Array<U8, 24>     = wgS24(b"bool")
+const WX_INT: Array<U8, 24>      = wgS24(b"int")
+const WX_UINT: Array<U8, 24>     = wgS24(b"uint")
+const WX_FLOAT: Array<U8, 24>    = wgS24(b"float")
+const WX_VOID: Array<U8, 24>     = wgS24(b"void")
+const WX_PACKED: Array<U8, 24>   = wgS24(b"packed_")
+const WX_ATOMIC_INT: Array<U8, 24> = wgS24(b"atomic_int")
+const WX_ATOMIC_UINT: Array<U8, 24> = wgS24(b"atomic_uint")
+const WX_THREAD: Array<U8, 24>   = wgS24(b"thread ")
+const WX_TGROUP: Array<U8, 24>   = wgS24(b"threadgroup ")
+const WX_CONSTANT: Array<U8, 24> = wgS24(b"constant ")
+const WX_DEVICE: Array<U8, 24>   = wgS24(b"device ")
+const WX_DEVICE_C: Array<U8, 24> = wgS24(b"device const ")
+const WX_TRUE: Array<U8, 24>     = wgS24(b"true")
+const WX_FALSE: Array<U8, 24>    = wgS24(b"false")
+const WX_DOTF: Array<U8, 24>     = wgS24(b".0f")
+const WX_ZERO: Array<U8, 24>     = wgS24(b" = {};")
+const WX_EQ: Array<U8, 24>       = wgS24(b" = ")
+
+// `name_` for module scope, members and functions; `name_<symbol>` for locals.
+@noabort(strict)
+fun wgName(s: &Slice<U8>, a: &Slice<U32>, c: &mut WgCx, o: &mut Slice<U8>, tok: U32) {
+  wgText(s, a, c, o, tok)
+  wgO1(o, c, 95u32)
+}
+
+@noabort(strict)
+fun wgSymName(s: &Slice<U8>, a: &Slice<U32>, c: &mut WgCx, o: &mut Slice<U8>, y: U32) {
+  wgName(s, a, c, o, wgSym(a, y, WS_NAME))
+  if (wgSym(a, y, WS_KIND) >= WSK_LET) { wgNum(o, c, y) }
+}
+
+// ==== Types ======================================================================================
+
+@noabort(strict)
+fun wgIntern(a: &mut Slice<U32>, c: &mut WgCx, k: U32, x: U32, y: U32, z: U32): U32 {
+  var t = WY_FIRST
+  while (t < c.nType && t < WG_MAX_TYPE) decreases (WG_MAX_TYPE - t) {
+    if (wgTy(a, t, 0u32) == k && wgTy(a, t, 1u32) == x && wgTy(a, t, 2u32) == y && wgTy(a, t, 3u32) == z) { return t }
+    t = t +% 1u32
+  }
+  if (c.nType >= WG_MAX_TYPE) { wgErr(c, WGE_LIMIT, c.pos); return 0u32 }
+  val n = c.nType
+  wgTySet(a, n, 0u32, k)
+  wgTySet(a, n, 1u32, x)
+  wgTySet(a, n, 2u32, y)
+  wgTySet(a, n, 3u32, z)
+  c.nType = n +% 1u32
+  n
+}
+
+@noabort(strict)
+fun wgKind(a: &Slice<U32>, t: U32): U32 = if (t < WY_FIRST) { WC_SCALAR } else { wgTy(a, t, 0u32) }
+@noabort(strict)
+fun wgIsScalar(t: U32): Bool = t >= WY_BOOL && t <= WY_AFLT
+@noabort(strict)
+fun wgIsInt(t: U32): Bool = t == WY_I32 || t == WY_U32 || t == WY_AINT
+@noabort(strict)
+fun wgIsFloat(t: U32): Bool = t == WY_F32 || t == WY_AFLT
+@noabort(strict)
+fun wgIsAbs(t: U32): Bool = t == WY_AINT || t == WY_AFLT
+@noabort(strict)
+fun wgIsVec(a: &Slice<U32>, t: U32): Bool = wgKind(a, t) == WC_VEC
+// Scalar element of a scalar, vector or matrix type, else 0.
+@noabort(strict)
+fun wgElem(a: &Slice<U32>, t: U32): U32 {
+  if (wgIsScalar(t)) { return t }
+  val k = wgKind(a, t)
+  if (k == WC_VEC) { wgTy(a, t, 1u32) } else { if (k == WC_MAT) { WY_F32 } else { 0u32 } }
+}
+// Components: 1 for a scalar, n for a vector, else 0.
+@noabort(strict)
+fun wgWidth(a: &Slice<U32>, t: U32): U32 {
+  if (wgIsScalar(t)) { return 1u32 }
+  if (wgIsVec(a, t)) { wgTy(a, t, 2u32) } else { 0u32 }
+}
+// The scalar or vector type with element `e` and `n` components.
+@noabort(strict)
+fun wgShape(a: &mut Slice<U32>, c: &mut WgCx, e: U32, n: U32): U32 =
+  if (n <= 1u32) { e } else { wgIntern(a, c, WC_VEC, e, n, 0u32) }
+@noabort(strict)
+fun wgIsRuntime(a: &Slice<U32>, t: U32): Bool = wgKind(a, t) == WC_ARRAY && wgTy(a, t, 2u32) == 0u32
+@noabort(strict)
+fun wgIsVec3(a: &Slice<U32>, t: U32): Bool = wgIsVec(a, t) && wgTy(a, t, 2u32) == 3u32 && wgTy(a, t, 1u32) != WY_BOOL
+
+@noabort(strict)
+fun wgConcrete(a: &mut Slice<U32>, c: &mut WgCx, t: U32): U32 {
+  if (t == WY_AINT) { return WY_I32 }
+  if (t == WY_AFLT) { return WY_F32 }
+  if (wgIsVec(a, t)) {
+    val e = wgTy(a, t, 1u32)
+    if (wgIsAbs(e)) { return wgShape(a, c, wgConcrete1(e), wgTy(a, t, 2u32)) }
+  }
+  t
+}
+@noabort(strict)
+fun wgConcrete1(e: U32): U32 = if (e == WY_AINT) { WY_I32 } else { if (e == WY_AFLT) { WY_F32 } else { e } }
+
+// Round `x` up to a multiple of the power of two `al`.
+@noabort(strict)
+fun wgRoundUp(x: U64, al: U64): U64 = (x +% (al -% 1u64)) & ~(al -% 1u64)
+
+// Alignment in a host-shareable layout (a power of two); 0 when the type is not resolved yet.
+@noabort(strict)
+fun wgAlign(a: &Slice<U32>, t0: U32): U64 {
+  var t = t0
+  var d = 0u32
+  while (d < WG_MAX_DEPTH) decreases (WG_MAX_DEPTH - d) {
+    if (wgKind(a, t) != WC_ARRAY) { break }
+    t = wgTy(a, t, 1u32)
+    d = d +% 1u32
+  }
+  if (wgIsScalar(t)) { return 4u64 }
+  val k = wgKind(a, t)
+  if (k == WC_ATOMIC) { return 4u64 }
+  if (k == WC_VEC) { return if (wgTy(a, t, 2u32) == 2u32) { 8u64 } else { 16u64 } }
+  if (k == WC_MAT) { return if (wgTy(a, t, 2u32) == 2u32) { 8u64 } else { 16u64 } }
+  if (k == WC_STRUCT) { return wgTy(a, t, 5u32).toU64() }
+  0u64
+}
+
+// Byte size; a runtime-sized array counts as one element (the minimum binding).
+// Anything above 1 GiB is reported as 2^40, which every caller rejects.
+@noabort(strict)
+fun wgSize(a: &Slice<U32>, t0: U32): U64 {
+  var t = t0
+  var n = 1u64
+  var arr = false
+  var d = 0u32
+  while (d < WG_MAX_DEPTH) decreases (WG_MAX_DEPTH - d) {
+    if (wgKind(a, t) != WC_ARRAY) { break }
+    val cnt = wgTy(a, t, 2u32).toU64()
+    n = n *% (if (cnt == 0u64) { 1u64 } else { cnt })
+    if (n > 0x4000_0000u64) { return 0x100_0000_0000u64 }
+    arr = true
+    t = wgTy(a, t, 1u32)
+    d = d +% 1u32
+  }
+  val k = wgKind(a, t)
+  var sz = 0u64
+  if (wgIsScalar(t) || k == WC_ATOMIC) { sz = 4u64 }
+  else if (k == WC_VEC) { sz = wgTy(a, t, 2u32).toU64() *% 4u64 }
+  else if (k == WC_MAT) {
+    val rows = wgTy(a, t, 2u32).toU64()
+    sz = wgTy(a, t, 1u32).toU64() *% (if (rows == 2u64) { 8u64 } else { 16u64 })
+  }
+  else if (k == WC_STRUCT) { sz = wgTy(a, t, 4u32).toU64() }
+  val one = if (arr) { wgRoundUp(sz, wgAlign(a, t)) } else { sz }
+  if (one > 0x4000_0000u64) { return 0x100_0000_0000u64 }
+  val total = one *% n
+  if (total > 0x4000_0000u64) { 0x100_0000_0000u64 } else { total }
+}
+
+// Distance between elements of an array type.
+@noabort(strict)
+fun wgStride(a: &Slice<U32>, t: U32): U64 {
+  val e = wgTy(a, t, 1u32)
+  wgRoundUp(wgSize(a, e), wgAlign(a, e))
+}
+
+@noabort(strict)
+fun wgScalarName(o: &mut Slice<U8>, c: &mut WgCx, t: U32) {
+  if (t == WY_BOOL) { wgP(o, c, WX_BOOL) }
+  else if (t == WY_I32 || t == WY_AINT) { wgP(o, c, WX_INT) }
+  else if (t == WY_U32) { wgP(o, c, WX_UINT) }
+  else if (t == WY_F32 || t == WY_AFLT) { wgP(o, c, WX_FLOAT) }
+  else { wgP(o, c, WX_VOID) }
+}
+
+@noabort(strict)
+fun wgSpaceName(o: &mut Slice<U8>, c: &mut WgCx, space: U32, acc: U32) {
+  if (space == WAS_WORKGROUP) { wgP(o, c, WX_TGROUP) }
+  else if (space == WAS_UNIFORM) { wgP(o, c, WX_CONSTANT) }
+  else if (space == WAS_STORAGE) { if ((acc & WACC_WRITE) != 0u32) { wgP(o, c, WX_DEVICE) } else { wgP(o, c, WX_DEVICE_C) } }
+  else { wgP(o, c, WX_THREAD) }
+}
+
+// MSL spelling of a type. Arrays nest outermost first, their counts close innermost first.
+@noabort(strict)
+fun wgTypeName(s: &Slice<U8>, a: &Slice<U32>, c: &mut WgCx, o: &mut Slice<U8>, t0: U32) {
+  var t = t0
+  val ptr = wgKind(a, t) == WC_PTR
+  if (ptr) {
+    wgSpaceName(o, c, wgTy(a, t, 2u32), wgTy(a, t, 3u32))
+    t = wgTy(a, t, 1u32)
+    if (wgIsRuntime(a, t)) { t = wgTy(a, t, 1u32) }
+  }
+  val top = t
+  var d = 0u32
+  while (d < WG_MAX_DEPTH) decreases (WG_MAX_DEPTH - d) {
+    if (wgKind(a, t) != WC_ARRAY) { break }
+    wgP(o, c, WX_ARRAY)
+    t = wgTy(a, t, 1u32)
+    d = d +% 1u32
+  }
+  val k = wgKind(a, t)
+  if (k == WC_SCALAR) { wgScalarName(o, c, t) }
+  else if (k == WC_VEC) { wgScalarName(o, c, wgTy(a, t, 1u32)); wgNum(o, c, wgTy(a, t, 2u32)) }
+  else if (k == WC_MAT) {
+    wgP(o, c, WX_FLOAT); wgNum(o, c, wgTy(a, t, 1u32)); wgO1(o, c, 120u32); wgNum(o, c, wgTy(a, t, 2u32))
+  }
+  else if (k == WC_STRUCT) { wgSymName(s, a, c, o, wgTy(a, t, 1u32)) }
+  else if (k == WC_ATOMIC) { if (wgTy(a, t, 1u32) == WY_I32) { wgP(o, c, WX_ATOMIC_INT) } else { wgP(o, c, WX_ATOMIC_UINT) } }
+  while (d > 0u32) decreases (d) {
+    d = d -% 1u32
+    var u = top
+    var j = 0u32
+    while (j < d) decreases (d - j) { u = wgTy(a, u, 1u32); j = j +% 1u32 }
+    wgO1(o, c, CH_COMMA); wgO1(o, c, 32u32); wgNum(o, c, wgTy(a, u, 2u32)); wgO1(o, c, CH_GT)
+  }
+  if (ptr) { wgO1(o, c, CH_STAR) }
+}
+
+// ==== 1. Lexer ===================================================================================
+
+comptime fun wgPoolOffsets(): Array<U32, 256> {
+  var r = [0u32; 256]
+  val t = wgPoolText()
+  var n = 1u64
+  for (i in 0u64 until t.len) {
+    if (t[i] == 0u8) { r[n] = (i + 1u64).truncU32(); n = n + 1u64 }
+  }
+  for (k in n until 256u64) { r[k] = r[n - 1u64] }
+  r
+}
+const WG_POOL_OFF: Array<U32, 256> = wgPoolOffsets()
+
+@noabort(strict)
+fun wgPoolOff(i: U32): U32 {
+  val p = i.toU64()
+  if (p < 256u64) { WG_POOL_OFF[p] } else { 0u32 }
+}
+
+@noabort(strict)
+fun wgPoolByte(i: U32): U32 {
+  val p = i.toU64()
+  if (p < 2048u64) { WG_POOL[p].toU32() } else { 0u32 }
+}
+
+// Keyword id of source bytes [off, off + len), or 0.
+@noabort(strict)
+fun wgLookup(s: &Slice<U8>, off: U32, len: U32): U32 {
+  val c0 = wgByte(s, off)
+  var k = 0u32
+  while (k < 255u32) decreases (255u32 - k) {
+    val p = wgPoolOff(k)
+    val e = wgPoolOff(k +% 1u32)
+    k = k +% 1u32
+    if (e <= p) { break }
+    if (e -% p == len +% 1u32 && wgPoolByte(p) == c0) {
+      var j = 1u32
+      while (j < len) decreases (len - j) {
+        if (wgPoolByte(p +% j) != wgByte(s, off +% j)) { break }
+        j = j +% 1u32
+      }
+      if (j >= len) { return k }
+    }
+  }
+  0u32
+}
+
+@noabort(strict)
+fun wgIsDigit(b: U32): Bool = b >= 48u32 && b <= 57u32
+@noabort(strict)
+fun wgIsAlpha(b: U32): Bool = (b >= 65u32 && b <= 90u32) || (b >= 97u32 && b <= 122u32) || b == 95u32
+@noabort(strict)
+fun wgHexVal(b: U32): U32 {
+  if (wgIsDigit(b)) { return b -% 48u32 }
+  if (b >= 65u32 && b <= 70u32) { return b -% 55u32 }
+  if (b >= 97u32 && b <= 102u32) { return b -% 87u32 }
+  16u32
+}
+
+@noabort(strict)
+fun wgPushTok(a: &mut Slice<U32>, c: &mut WgCx, k: U32, off: U32, len: U32, aux: U32) {
+  if (c.nTok >= WG_MAX_TOK) { wgErr(c, WGE_LIMIT, c.nTok -% 1u32); return }
+  val b = WG_TOK +% c.nTok *% 4u32
+  wgSet(a, b, k)
+  wgSet(a, b +% 1u32, off)
+  wgSet(a, b +% 2u32, len)
+  wgSet(a, b +% 3u32, aux)
+  c.nTok = c.nTok +% 1u32
+}
+
+// First position at or after `i` that is not a decimal digit.
+@noabort(strict)
+fun wgDigitsEnd(s: &Slice<U8>, i: U32, n: U32): U32 {
+  var p = i
+  while (p < n) decreases (n - p) {
+    if (!wgIsDigit(wgByte(s, p))) { break }
+    p = p +% 1u32
+  }
+  p
+}
+
+// Lex a number at `i`; pushes the token and returns its end. The token text of a float excludes
+// the suffix, so it can be copied to MSL.
+@noabort(strict)
+fun wgLexNumber(s: &Slice<U8>, a: &mut Slice<U32>, c: &mut WgCx, i: U32, n: U32): U32 {
+  val b0 = wgByte(s, i)
+  val b1 = wgByte(s, i +% 1u32)
+  var v = 0u64
+  var p = i
+  var float = false
+  var bad = false
+  if (b0 == 48u32 && (b1 == 120u32 || b1 == 88u32)) {
+    p = i +% 2u32
+    while (p < n) decreases (n - p) {
+      val h = wgHexVal(wgByte(s, p))
+      if (h > 15u32) { break }
+      if (v <= 0xFFFF_FFFFu64) { v = (v << 4u64) | h.toU64() }
+      p = p +% 1u32
+    }
+    bad = p == i +% 2u32
+  } else {
+    p = wgDigitsEnd(s, i, n)
+    var q = i
+    while (q < p) decreases (p - q) {
+      if (v <= 0xFFFF_FFFFu64) { v = v *% 10u64 +% (wgByte(s, q) -% 48u32).toU64() }
+      q = q +% 1u32
+    }
+    bad = b0 == 48u32 && p > i +% 1u32
+    if (wgByte(s, p) == 46u32) {
+      float = true
+      bad = false
+      p = wgDigitsEnd(s, p +% 1u32, n)
+    }
+    val e = wgByte(s, p)
+    if (e == 101u32 || e == 69u32) {
+      val sg = wgByte(s, p +% 1u32)
+      val st = if (sg == 43u32 || sg == 45u32) { p +% 2u32 } else { p +% 1u32 }
+      val en = wgDigitsEnd(s, st, n)
+      if (en == st) { bad = true }
+      float = true
+      p = en
+    }
+  }
+  val len = p -% i
+  val x = wgByte(s, p)
+  var k = if (float) { WT_AFLT } else { WT_AINT }
+  if (x == 102u32) { k = WT_FLT; p = p +% 1u32 }                         // f
+  else if (x == 117u32 && !float) { k = WT_UINT; p = p +% 1u32 }         // u
+  else if (x == 105u32 && !float) { k = WT_INT; p = p +% 1u32 }          // i
+  if (wgIsAlpha(wgByte(s, p)) || wgIsDigit(wgByte(s, p))) { bad = true }
+  if (!float && k != WT_FLT && v > 0xFFFF_FFFFu64) { bad = true }        // `1e20` may be spelled out with an f
+  wgPushTok(a, c, k, i, len, (v & 0xFFFF_FFFFu64).truncU32())
+  if (bad) { wgErr(c, WGE_NUMBER, c.nTok -% 1u32) }
+  p
+}
+
+// Operator code of the one-character operators that have a compound assignment.
+@noabort(strict)
+fun wgOpOf(b: U32): U32 = when (b) {
+  43u32 -> WB_ADD
+  45u32 -> WB_SUB
+  42u32 -> WB_MUL
+  47u32 -> WB_DIV
+  37u32 -> WB_MOD
+  38u32 -> WB_AND
+  124u32 -> WB_OR
+  94u32 -> WB_XOR
+  else -> 0u32
+}
+
+// End of a block comment that starts at `i` (they nest).
+@noabort(strict)
+fun wgSkipComment(s: &Slice<U8>, i: U32, n: U32): U32 {
+  var p = i
+  var depth = 0u32
+  while (p < n) decreases (n - p) {
+    val b = wgByte(s, p)
+    val d = wgByte(s, p +% 1u32)
+    var two = false
+    if (b == 47u32 && d == 42u32) { depth = depth +% 1u32; two = true }
+    else if (b == 42u32 && d == 47u32) { depth = depth -% 1u32; two = true }
+    if (two && p +% 1u32 < n) { p = p +% 1u32 }
+    if (p < n) { p = p +% 1u32 }
+    if (two && depth == 0u32) { break }
+  }
+  p
+}
+
+@noabort(strict)
+fun wgLineEnd(s: &Slice<U8>, i: U32, n: U32): U32 {
+  var p = i
+  while (p < n) decreases (n - p) {
+    if (wgByte(s, p) == 10u32) { break }
+    p = p +% 1u32
+  }
+  p
+}
+
+@noabort(strict)
+fun wgIdentEnd(s: &Slice<U8>, i: U32, n: U32): U32 {
+  var p = i
+  while (p < n) decreases (n - p) {
+    val b = wgByte(s, p)
+    if (!wgIsAlpha(b) && !wgIsDigit(b)) { break }
+    p = p +% 1u32
+  }
+  p
+}
+
+@noabort(strict)
+fun wgLex(s: &Slice<U8>, a: &mut Slice<U32>, c: &mut WgCx) {
+  if (s.len > 0x10_0000u64) { wgErr(c, WGE_LIMIT, 0u32); return }
+  val n = (s.len & 0x1F_FFFFu64).truncU32()
+  var i = 0u32
+  var fuel = n
+  while (fuel > 0u32) decreases (fuel) {
+    fuel = fuel -% 1u32
+    if (i >= n || c.err != WGE_OK) { break }
+    val b = wgByte(s, i)
+    val d = wgByte(s, i +% 1u32)
+    if (b == 32u32 || (b >= 9u32 && b <= 13u32)) { i = i +% 1u32 }
+    else if (b == 47u32 && d == 47u32) { i = wgLineEnd(s, i, n) }
+    else if (b == 47u32 && d == 42u32) { i = wgSkipComment(s, i, n) }
+    else if (wgIsAlpha(b)) {
+      val e = wgIdentEnd(s, i, n)
+      wgPushTok(a, c, WT_ID, i, e -% i, wgLookup(s, i, e -% i))
+      i = e
+    }
+    else if (wgIsDigit(b) || (b == 46u32 && wgIsDigit(d))) { i = wgLexNumber(s, a, c, i, n) }
+    else {
+      var k = 0u32
+      var len = 1u32
+      if (d == 61u32 && wgOpOf(b) != 0u32) { k = WT_OPEQ +% wgOpOf(b); len = 2u32 }
+      else if (b == 61u32 && d == 61u32) { k = WT_EQEQ; len = 2u32 }
+      else if (b == 33u32 && d == 61u32) { k = WT_NE; len = 2u32 }
+      else if (b == 60u32 && d == 61u32) { k = WT_LE; len = 2u32 }
+      else if (b == 60u32 && d == 60u32) {
+        if (wgByte(s, i +% 2u32) == 61u32) { k = WT_SHLEQ; len = 3u32 } else { k = WT_SHL; len = 2u32 }
+      }
+      else if (b == 38u32 && d == 38u32) { k = WT_ANDAND; len = 2u32 }
+      else if (b == 124u32 && d == 124u32) { k = WT_OROR; len = 2u32 }
+      else if (b == 43u32 && d == 43u32) { k = WT_INC; len = 2u32 }
+      else if (b == 45u32 && d == 45u32) { k = WT_DEC; len = 2u32 }
+      else if (b == 45u32 && d == 62u32) { k = WT_ARROW; len = 2u32 }
+      else if (wgOpOf(b) != 0u32 || b == CH_BANG || b == CH_LP || b == CH_RP || b == CH_COMMA || b == CH_DOT ||
+               b == CH_COLON || b == CH_SEMI || b == CH_LT || b == CH_EQ || b == CH_GT || b == CH_AT ||
+               b == CH_LB || b == CH_RB || b == CH_LC || b == CH_RC || b == CH_TILDE) { k = b }
+      // `>` is always a token of its own; aux tells whether `>` or `=` follows without a space,
+      // so `>>`, `>=` and `>>=` are only recognised where an operator can stand.
+      val aux = if (b == 62u32 && (d == 62u32 || d == 61u32)) { 1u32 } else { 0u32 }
+      wgPushTok(a, c, k, i, len, aux)
+      if (k == 0u32) { wgErr(c, WGE_CHAR, c.nTok -% 1u32) }
+      i = i +% len
+    }
+  }
+}
+
+// ==== 2. Module-scope declarations ===============================================================
+
+@noabort(strict)
+fun wgSameText(s: &Slice<U8>, a: &Slice<U32>, c: &WgCx, x: U32, y: U32): Bool {
+  val len = wgTok(a, c, x, 2u32)
+  if (len != wgTok(a, c, y, 2u32)) { return false }
+  val ox = wgTok(a, c, x, 1u32)
+  val oy = wgTok(a, c, y, 1u32)
+  var i = 0u32
+  while (i < len) decreases (len - i) {
+    if (wgByte(s, ox +% i) != wgByte(s, oy +% i)) { return false }
+    i = i +% 1u32
+  }
+  true
+}
+
+// Innermost symbol named like token `tok`, or 0.
+@noabort(strict)
+fun wgFind(s: &Slice<U8>, a: &Slice<U32>, c: &WgCx, tok: U32): U32 {
+  var y = if (c.nSym > WG_MAX_SYM) { WG_MAX_SYM } else { c.nSym }
+  while (y > 1u32) decreases (y) {
+    y = y -% 1u32
+    if (wgSameText(s, a, c, wgSym(a, y, WS_NAME), tok)) { return y }
+  }
+  0u32
+}
+
+@noabort(strict)
+fun wgNewSym(a: &mut Slice<U32>, c: &mut WgCx, kind: U32, name: U32, ty: U32): U32 {
+  if (c.nSym >= WG_MAX_SYM) { wgErr(c, WGE_LIMIT, name); return 0u32 }
+  val y = c.nSym
+  var f = 0u32
+  while (f < 16u32) decreases (16u32 - f) { wgSymSet(a, y, f, 0u32); f = f +% 1u32 }
+  wgSymSet(a, y, WS_KIND, kind)
+  wgSymSet(a, y, WS_NAME, name)
+  wgSymSet(a, y, WS_TYPE, ty)
+  c.nSym = y +% 1u32
+  y
+}
+
+// Skip a balanced `(...)`, `{...}` or `[...]` that starts at the cursor.
+@noabort(strict)
+fun wgSkipGroup(a: &Slice<U32>, c: &mut WgCx) {
+  val start = c.pos
+  var depth = 0u32
+  var fuel = WG_MAX_TOK
+  while (fuel > 0u32) decreases (fuel) {
+    fuel = fuel -% 1u32
+    val k = wgCur(a, c)
+    if (k == WT_EOF) { wgErr(c, WGE_SYNTAX, start); break }
+    if (k == CH_LP || k == CH_LC || k == CH_LB) { depth = depth +% 1u32 }
+    if (k == CH_RP || k == CH_RC || k == CH_RB) {
+      depth = depth -% 1u32
+    }
+    wgAdv(c)
+    if (depth == 0u32) { break }
+  }
+}
+
+@noabort(strict)
+fun wgSkipToSemi(a: &Slice<U32>, c: &mut WgCx) {
+  var fuel = WG_MAX_TOK
+  while (fuel > 0u32) decreases (fuel) {
+    fuel = fuel -% 1u32
+    val k = wgCur(a, c)
+    if (k == CH_SEMI) { break }
+    if (k == WT_EOF) { wgErr(c, WGE_SYNTAX, c.pos); break }
+    if (k == CH_LP || k == CH_LC || k == CH_LB) { wgSkipGroup(a, c) } else { wgAdv(c) }
+  }
+  wgExpect(a, c, CH_SEMI)
+}
+
+// Attributes collected in front of a declaration, member or parameter.
+data WgAttr(
+  val group: U32,        // + 1
+  val binding: U32,      // + 1
+  val io: U32,           // see WM_IO
+  val stage: U32,
+  val wx: U32, val wy: U32, val wz: U32,
+  val flat: Bool,
+  val bad: Bool
+)
+
+@noabort(strict)
+fun wgNoAttr(): WgAttr = WgAttr(0u32, 0u32, 0u32, 0u32, 0u32, 1u32, 1u32, false, false)
+
+// An integer attribute argument: a literal or the name of a resolved module constant.
+@noabort(strict)
+fun wgAttrInt(s: &Slice<U8>, a: &Slice<U32>, c: &mut WgCx): U32 {
+  val k = wgCur(a, c)
+  var v = 0u32
+  if (k == WT_AINT || k == WT_INT || k == WT_UINT) { v = wgTok(a, c, c.pos, 3u32) }
+  else {
+    val y = if (k == WT_ID) { wgFind(s, a, c, c.pos) } else { 0u32 }
+    if (y != 0u32 && wgSym(a, y, WS_KIND) == WSK_CONST && wgSym(a, y, WS_CK) == 1u32) { v = wgSym(a, y, WS_CV) }
+    else if (y != 0u32 && wgSym(a, y, WS_KIND) == WSK_CONST && wgSym(a, y, WS_STATE) == 0u32) { wgErr(c, WGE_PENDING, c.pos) }
+    else { wgErr(c, WGE_CONST, c.pos) }
+  }
+  wgAdv(c)
+  v
+}
+
+@noabort(strict)
+fun wgAttrs(s: &Slice<U8>, a: &Slice<U32>, c: &mut WgCx): WgAttr {
+  var r = wgNoAttr()
+  var fuel = 64u32
+  while (fuel > 0u32) decreases (fuel) {
+    fuel = fuel -% 1u32
+    if (c.err != WGE_OK || wgCur(a, c) != CH_AT) { break }
+    val at = c.pos
+    wgAdv(c)
+    val k = wgKwAt(a, c, c.pos)
+    wgAdv(c)
+    if (k == WK_VERTEX) { r.stage = WG_STAGE_VERTEX }
+    else if (k == WK_FRAGMENT) { r.stage = WG_STAGE_FRAGMENT }
+    else if (k == WK_COMPUTE) { r.stage = WG_STAGE_COMPUTE }
+    else if (k == WK_INVARIANT || k == WK_MUST_USE) { }
+    else if (k == WK_DIAGNOSTIC) { wgSkipGroup(a, c) }
+    else if (k == WK_GROUP || k == WK_BINDING || k == WK_LOCATION || k == WK_WORKGROUP_SIZE) {
+      wgExpect(a, c, CH_LP)
+      val v = wgAttrInt(s, a, c)
+      if (k == WK_WORKGROUP_SIZE) {
+        r.wx = v
+        if (wgTake(a, c, CH_COMMA) && wgCur(a, c) != CH_RP) {
+          r.wy = wgAttrInt(s, a, c)
+          if (wgTake(a, c, CH_COMMA) && wgCur(a, c) != CH_RP) { r.wz = wgAttrInt(s, a, c) }
+        }
+        if (r.wx == 0u32 || r.wy == 0u32 || r.wz == 0u32) { wgErr(c, WGE_ATTR, at) }
+      } else {
+        if (v > 255u32) { wgErr(c, WGE_ATTR, at) }
+        val w = (v & 255u32) +% 1u32
+        if (k == WK_GROUP) { r.group = w } else { if (k == WK_BINDING) { r.binding = w } else { r.io = w } }
+      }
+      val _t = wgTake(a, c, CH_COMMA)
+      wgExpect(a, c, CH_RP)
+    }
+    else if (k == WK_BUILTIN) {
+      wgExpect(a, c, CH_LP)
+      val b = wgKwAt(a, c, c.pos)
+      if (b < WK_POSITION || b > WK_SAMPLE_INDEX) { wgErr(c, WGE_ATTR, c.pos) }
+      r.io = 256u32 +% b
+      wgAdv(c)
+      wgExpect(a, c, CH_RP)
+    }
+    else if (k == WK_INTERPOLATE) {
+      if (wgKwAt(a, c, c.pos +% 1u32) == WK_FLAT) { r.flat = true }
+      wgSkipGroup(a, c)
+    }
+    else { wgErr(c, WGE_ATTR, at) }       // includes @align and @size: not translated
+  }
+  r
+}
+
+@noabort(strict)
+fun wgDeclare(s: &Slice<U8>, a: &mut Slice<U32>, c: &mut WgCx, kind: U32): U32 {
+  val name = c.pos
+  if (wgCur(a, c) != WT_ID) { wgErr(c, WGE_SYNTAX, name); return 0u32 }
+  val kw = wgKwAt(a, c, name)
+  if (kw != 0u32 && kw <= WK_FALSE) { wgErr(c, WGE_SYNTAX, name); return 0u32 }
+  if (wgFind(s, a, c, name) != 0u32) { wgErr(c, WGE_REDECLARED, name); return 0u32 }
+  wgAdv(c)
+  wgNewSym(a, c, kind, name, 0u32)
+}
+
+// `var<space, access>`: returns space | access << 8.
+@noabort(strict)
+fun wgVarSpace(a: &Slice<U32>, c: &mut WgCx): U32 {
+  var space = WAS_FUNCTION
+  var acc = WACC_READ | WACC_WRITE
+  if (wgTake(a, c, CH_LT)) {
+    val k = wgKwAt(a, c, c.pos)
+    if (k < WK_FUNCTION || k > WK_STORAGE) { wgErr(c, WGE_SYNTAX, c.pos) }
+    space = (k -% WK_FUNCTION) & 7u32
+    if (space == WAS_UNIFORM || space == WAS_STORAGE) { acc = WACC_READ }
+    wgAdv(c)
+    if (wgTake(a, c, CH_COMMA)) {
+      val m = wgKwAt(a, c, c.pos)
+      if (m == WK_READ) { acc = WACC_READ }
+      else if (m == WK_WRITE || m == WK_READ_WRITE) {
+        acc = WACC_READ | WACC_WRITE
+        if (space == WAS_UNIFORM) { wgErr(c, WGE_TYPE, c.pos) }
+      }
+      else { wgErr(c, WGE_SYNTAX, c.pos) }
+      wgAdv(c)
+    }
+    wgExpect(a, c, CH_GT)
+  }
+  space | (acc << 8u32)
+}
+
+// Register every module-scope name with the token its definition is parsed from later.
+@noabort(strict)
+fun wgCollect(s: &Slice<U8>, a: &mut Slice<U32>, c: &mut WgCx) {
+  var fuel = WG_MAX_TOK
+  while (fuel > 0u32) decreases (fuel) {
+    fuel = fuel -% 1u32
+    if (c.err != WGE_OK || c.pos >= c.nTok) { break }
+    val first = c.pos
+    // attributes are parsed again once constants are known
+    var f2 = 64u32
+    while (f2 > 0u32) decreases (f2) {
+      f2 = f2 -% 1u32
+      if (wgCur(a, c) != CH_AT) { break }
+      wgAdv(c)
+      wgAdv(c)
+      if (wgCur(a, c) == CH_LP) { wgSkipGroup(a, c) }
+    }
+    val k = wgKwAt(a, c, c.pos)
+    if (wgCur(a, c) == CH_SEMI) { wgAdv(c) }
+    else if (k == WK_DIAGNOSTIC || k == WK_CONST_ASSERT) { wgSkipToSemi(a, c) }
+    else if (k == WK_ENABLE || k == WK_REQUIRES) { wgErr(c, WGE_UNSUPPORTED, c.pos) }
+    else if (k == WK_STRUCT) {
+      wgAdv(c)
+      val y = wgDeclare(s, a, c, WSK_STRUCT)
+      wgSymSet(a, y, WS_TOK, c.pos)
+      val st = wgIntern(a, c, WC_STRUCT, y, 0u32, 0u32)
+      wgSymSet(a, y, WS_TYPE, st)
+      wgSkipGroup(a, c)
+    }
+    else if (k == WK_ALIAS || k == WK_CONST || k == WK_OVERRIDE) {
+      wgAdv(c)
+      val y = wgDeclare(s, a, c, if (k == WK_ALIAS) { WSK_ALIAS } else { WSK_CONST })
+      wgSymSet(a, y, WS_TOK, c.pos)
+      wgSkipToSemi(a, c)
+    }
+    else if (k == WK_VAR) {
+      wgAdv(c)
+      val sp = wgVarSpace(a, c)
+      val y = wgDeclare(s, a, c, WSK_GVAR)
+      wgSymSet(a, y, WS_SPACE, sp & 255u32)
+      wgSymSet(a, y, WS_ACC, sp >> 8u32)
+      wgSymSet(a, y, WS_TOK, c.pos)
+      wgSymSet(a, y, WS_A, first)
+      wgSkipToSemi(a, c)
+    }
+    else if (k == WK_FN) {
+      wgAdv(c)
+      val y = wgDeclare(s, a, c, WSK_FN)
+      wgSymSet(a, y, WS_TOK, c.pos)
+      wgSymSet(a, y, WS_A, first)
+      wgSkipGroup(a, c)
+      var f3 = 4096u32
+      while (f3 > 0u32) decreases (f3) {
+        f3 = f3 -% 1u32
+        val t = wgCur(a, c)
+        if (t == CH_LC || t == WT_EOF || t == CH_SEMI) { break }
+        wgAdv(c)
+      }
+      if (wgCur(a, c) == CH_LC) { wgSkipGroup(a, c) } else { wgErr(c, WGE_SYNTAX, c.pos) }
+    }
+    else { wgErr(c, WGE_SYNTAX, c.pos) }
+  }
+  c.nGlobal = c.nSym
+}
+
+// ==== Type parser ================================================================================
+
+@noabort(strict)
+fun wgT(a: &Slice<U32>, d: U32, f: U32): U32 = wgGet(a, WG_TSTK +% (d & 31u32) *% 4u32 +% f)
+@noabort(strict)
+fun wgTPush(a: &mut Slice<U32>, c: &mut WgCx, d: U32, k: U32, x: U32, y: U32): U32 {
+  if (d >= WG_MAX_DEPTH) { wgErr(c, WGE_LIMIT, c.pos); return d }
+  val b = WG_TSTK +% d *% 4u32
+  wgSet(a, b, k)
+  wgSet(a, b +% 1u32, x)
+  wgSet(a, b +% 2u32, y)
+  d +% 1u32
+}
+
+// Does the token at `p` start a type (or a type generator)?
+@noabort(strict)
+fun wgStartsType(s: &Slice<U8>, a: &Slice<U32>, c: &WgCx, p: U32): Bool {
+  if (wgTok(a, c, p, 0u32) != WT_ID) { return false }
+  val y = wgFind(s, a, c, p)
+  if (y != 0u32) {
+    val k = wgSym(a, y, WS_KIND)
+    return k == WSK_STRUCT || k == WSK_ALIAS
+  }
+  val k = wgKwAt(a, c, p)
+  k >= WK_BOOL && k <= WK_PTR
+}
+
+// Array length: a literal or constant name, optionally combined with a second one.
+@noabort(strict)
+fun wgCount(s: &Slice<U8>, a: &Slice<U32>, c: &mut WgCx): U32 {
+  val at = c.pos
+  var v = wgCountTerm(s, a, c).toU64()
+  val op = wgCur(a, c)
+  if (op == CH_STAR || op == CH_PLUS || op == CH_MINUS || op == CH_SLASH) {
+    wgAdv(c)
+    val w = wgCountTerm(s, a, c).toU64()
+    if (op == CH_STAR) { v = v *% w }
+    else if (op == CH_PLUS) { v = v +% w }
+    else if (op == CH_MINUS) { if (w > v) { wgErr(c, WGE_CONST, at) }; v = v -% w }
+    else { if (w == 0u64) { wgErr(c, WGE_CONST, at); v = 0u64 } else { v = v / w } }
+  }
+  if (c.err == WGE_OK && (v == 0u64 || v > 0x1000_0000u64)) { wgErr(c, WGE_CONST, at) }
+  (v & 0xFFFF_FFFFu64).truncU32()
+}
+
+@noabort(strict)
+fun wgCountTerm(s: &Slice<U8>, a: &Slice<U32>, c: &mut WgCx): U32 {
+  val k = wgCur(a, c)
+  var v = 0u32
+  if (k == WT_AINT || k == WT_INT || k == WT_UINT) { v = wgTok(a, c, c.pos, 3u32) }
+  else {
+    val y = if (k == WT_ID) { wgFind(s, a, c, c.pos) } else { 0u32 }
+    val yk = wgSym(a, y, WS_KIND)
+    if (y == 0u32 || (yk != WSK_CONST && yk != WSK_LCONST)) { wgErr(c, WGE_CONST, c.pos) }
+    else if (yk == WSK_CONST && wgSym(a, y, WS_STATE) == 0u32) { wgErr(c, WGE_PENDING, c.pos) }
+    else if (wgSym(a, y, WS_CK) == 0u32) { wgErr(c, WGE_CONST, c.pos) }
+    v = wgSym(a, y, WS_CV)
+  }
+  wgAdv(c)
+  v
+}
+
+// Parse a type at the cursor. A generator without `<...>` gives element 0, which only a
+// constructor accepts (`vec3(...)`, `array(...)`).
+@noabort(strict)
+fun wgType(s: &Slice<U8>, a: &mut Slice<U32>, c: &mut WgCx): U32 {
+  var d = 0u32
+  var t = 0u32
+  var fuel = 256u32
+  var done = false
+  while (fuel > 0u32 && !done) decreases (fuel) {
+    fuel = fuel -% 1u32
+    if (c.err != WGE_OK) { return 0u32 }
+    val at = c.pos
+    val y = if (wgCur(a, c) == WT_ID) { wgFind(s, a, c, at) } else { 0u32 }
+    val k = if (y == 0u32) { wgKwAt(a, c, at) } else { 0u32 }
+    val open = wgPeek(a, c, 1u32) == CH_LT
+    var have = true
+    wgAdv(c)
+    if (y != 0u32) {
+      val yk = wgSym(a, y, WS_KIND)
+      t = wgSym(a, y, WS_TYPE)
+      if (yk != WSK_ALIAS && yk != WSK_STRUCT) { wgErr(c, WGE_TYPE, at) }
+      else if (wgSym(a, y, WS_STATE) == 0u32) { wgErr(c, WGE_PENDING, at) }
+    }
+    else if (k >= WK_BOOL && k <= WK_F32) { t = k -% WK_BOOL +% WY_BOOL }
+    else if (k >= WK_VEC2 && k <= WK_VEC4) {
+      val n = k -% WK_VEC2 +% 2u32
+      if (open) { wgAdv(c); d = wgTPush(a, c, d, WC_VEC, n, 0u32); have = false } else { t = wgIntern(a, c, WC_VEC, 0u32, n, 0u32) }
+    }
+    else if (k >= WK_VEC2F && k <= WK_VEC4U) {
+      var r = k -% WK_VEC2F
+      var e = WY_F32
+      if (r >= 6u32) { r = r -% 6u32; e = WY_U32 } else { if (r >= 3u32) { r = r -% 3u32; e = WY_I32 } }
+      t = wgIntern(a, c, WC_VEC, e, r +% 2u32, 0u32)
+    }
+    else if (k >= WK_MAT2X2 && k <= WK_MAT4X4F) {
+      val short = k >= WK_MAT2X2F
+      val r = if (short) { k -% WK_MAT2X2F } else { k -% WK_MAT2X2 }
+      val cols = if (r >= 6u32) { 4u32 } else { if (r >= 3u32) { 3u32 } else { 2u32 } }
+      val rows = r -% (cols -% 2u32) *% 3u32 +% 2u32
+      if (!short && open) {
+        wgAdv(c)
+        if (wgType1(a, c) != WY_F32) { wgErr(c, WGE_UNSUPPORTED, at) }
+        wgExpect(a, c, CH_GT)
+      }
+      t = wgIntern(a, c, WC_MAT, cols, rows, 0u32)
+    }
+    else if (k == WK_ARRAY) {
+      if (open) { wgAdv(c); d = wgTPush(a, c, d, WC_ARRAY, 0u32, 0u32); have = false } else { t = wgIntern(a, c, WC_ARRAY, 0u32, 1u32, 0u32) }
+    }
+    else if (k == WK_ATOMIC) { wgExpect(a, c, CH_LT); d = wgTPush(a, c, d, WC_ATOMIC, 0u32, 0u32); have = false }
+    else if (k == WK_PTR) {
+      wgExpect(a, c, CH_LT)
+      val sp = wgKwAt(a, c, c.pos)
+      if (sp < WK_FUNCTION || sp > WK_STORAGE) { wgErr(c, WGE_SYNTAX, c.pos) }
+      wgAdv(c)
+      wgExpect(a, c, CH_COMMA)
+      d = wgTPush(a, c, d, WC_PTR, (sp -% WK_FUNCTION) & 7u32, 0u32)
+      have = false
+    }
+    else if (k != 0u32 || wgTok(a, c, at, 0u32) != WT_ID) { wgErr(c, WGE_SYNTAX, at) }
+    else { wgErr(c, WGE_NAME, at) }
+    // close the generators that end here
+    if (have) {
+      var g = WG_MAX_DEPTH
+      while (g > 0u32) decreases (g) {
+        g = g -% 1u32
+        if (d == 0u32 || c.err != WGE_OK) { break }
+        d = d -% 1u32
+        val gk = wgT(a, d, 0u32)
+        val gx = wgT(a, d, 1u32)
+        if (gk == WC_VEC) {
+          if (t < WY_BOOL || t > WY_F32) { wgErr(c, WGE_TYPE, at) }
+          t = wgIntern(a, c, WC_VEC, t, gx, 0u32)
+        }
+        else if (gk == WC_ATOMIC) {
+          if (t != WY_I32 && t != WY_U32) { wgErr(c, WGE_TYPE, at) }
+          t = wgIntern(a, c, WC_ATOMIC, t, 0u32, 0u32)
+        }
+        else if (gk == WC_ARRAY) {
+          val tk = wgKind(a, t)
+          if (t == 0u32 || tk == WC_PTR || wgIsRuntime(a, t) || (wgElem(a, t) == 0u32 && tk == WC_VEC)) { wgErr(c, WGE_TYPE, at) }
+          var n = 0u32
+          if (wgTake(a, c, CH_COMMA) && wgCur(a, c) != CH_GT) { n = wgCount(s, a, c); val _c = wgTake(a, c, CH_COMMA) }
+          t = wgIntern(a, c, WC_ARRAY, t, n, 0u32)
+        }
+        else {
+          var acc = if (gx == WAS_STORAGE || gx == WAS_UNIFORM) { WACC_READ } else { WACC_READ | WACC_WRITE }
+          if (wgTake(a, c, CH_COMMA)) {
+            val m = wgKwAt(a, c, c.pos)
+            if (m == WK_READ_WRITE || m == WK_WRITE) { acc = WACC_READ | WACC_WRITE } else { if (m != WK_READ) { wgErr(c, WGE_SYNTAX, c.pos) } }
+            wgAdv(c)
+          }
+          if (wgKind(a, t) == WC_PTR) { wgErr(c, WGE_TYPE, at) }
+          t = wgIntern(a, c, WC_PTR, t, gx, acc)
+        }
+        wgExpect(a, c, CH_GT)
+      }
+      if (d == 0u32 || c.err != WGE_OK) { done = true }
+    }
+  }
+  if (c.err != WGE_OK) { 0u32 } else { t }
+}
+
+// A scalar type name.
+@noabort(strict)
+fun wgType1(a: &Slice<U32>, c: &mut WgCx): U32 {
+  val k = wgKwAt(a, c, c.pos)
+  wgAdv(c)
+  if (k >= WK_BOOL && k <= WK_F32) { k -% WK_BOOL +% WY_BOOL } else { 0u32 }
+}
+
+// ==== Expression nodes ===========================================================================
+
+@noabort(strict)
+fun wgNode(a: &mut Slice<U32>, c: &mut WgCx, op: U32, ty: U32, x: U32, y: U32, z: U32, tok: U32): U32 {
+  if (c.nNode >= WG_MAX_NODE) { wgErr(c, WGE_LIMIT, tok); return 0u32 }
+  val n = c.nNode
+  wgNSet(a, n, WN_OP, op)
+  wgNSet(a, n, WN_TY, ty)
+  wgNSet(a, n, WN_A, x)
+  wgNSet(a, n, WN_B, y)
+  wgNSet(a, n, WN_C, z)
+  wgNSet(a, n, WN_NX, 0u32)
+  wgNSet(a, n, WN_TK, tok)
+  wgNSet(a, n, WN_FL, 0u32)
+  wgNSet(a, n, WN_CV, 0u32)
+  c.nNode = n +% 1u32
+  n
+}
+
+@noabort(strict)
+fun wgFlag(a: &mut Slice<U32>, n: U32, f: U32) {
+  val v = wgN(a, n, WN_FL) | f
+  wgNSet(a, n, WN_FL, v)
+}
+@noabort(strict)
+fun wgHas(a: &Slice<U32>, n: U32, f: U32): Bool = (wgN(a, n, WN_FL) & f) != 0u32
+@noabort(strict)
+fun wgFlagIf(a: &mut Slice<U32>, n: U32, f: U32, x: U32, y: U32) {
+  val v = (wgN(a, x, WN_FL) | wgN(a, y, WN_FL)) & f
+  wgFlag(a, n, v)
+}
+
+// Use a node as a value: memory is read, packed vectors are widened.
+@noabort(strict)
+fun wgLoad(a: &mut Slice<U32>, c: &mut WgCx, n: U32): U32 {
+  if ((wgN(a, n, WN_FL) & (WF_REF | WF_PACK)) != 0u32) {
+    val t = wgN(a, n, WN_TY)
+    if (wgKind(a, t) == WC_ATOMIC || wgIsRuntime(a, t)) { wgErr(c, WGE_TYPE, wgN(a, n, WN_TK)) }
+    wgFlag(a, n, WF_LOAD)
+  }
+  n
+}
+
+// Give an abstract-typed tree the concrete (or wider abstract) type `ty`.
+@noabort(strict)
+fun wgConv(a: &mut Slice<U32>, c: &mut WgCx, n: U32, ty: U32): U32 {
+  val t = wgN(a, n, WN_TY)
+  if (c.err != WGE_OK || t == ty) { return n }
+  val e = wgElem(a, t)
+  val g = wgElem(a, ty)
+  val ok = wgWidth(a, t) == wgWidth(a, ty) && wgWidth(a, t) != 0u32 &&
+    ((e == WY_AINT && (g == WY_I32 || g == WY_U32 || g == WY_F32 || g == WY_AFLT)) || (e == WY_AFLT && g == WY_F32))
+  if (!ok) { wgErr(c, WGE_TYPE, wgN(a, n, WN_TK)); return n }
+  var sp = 1u32
+  wgSet(a, WG_EMIT, n)
+  var fuel = WG_MAX_NODE
+  while (fuel > 0u32 && sp > 0u32) decreases (fuel) {
+    fuel = fuel -% 1u32
+    sp = sp -% 1u32
+    val x = wgGet(a, WG_EMIT +% sp)
+    val xt = wgN(a, x, WN_TY)
+    if (x != 0u32 && wgIsAbs(wgElem(a, xt))) {
+      val nt = wgShape(a, c, g, wgWidth(a, xt))
+      wgNSet(a, x, WN_TY, nt)
+      val op = wgN(a, x, WN_OP)
+      if (op == WO_INT) {
+        if (g == WY_I32 && wgN(a, x, WN_CV) > 0x8000_0000u32) { wgErr(c, WGE_NUMBER, wgN(a, x, WN_TK)) }
+      }
+      val folded = wgHas(a, x, WF_CONST)        // printed as a literal, the operands are not
+      val div = op == WO_BIN && (wgN(a, x, WN_C) == WB_DIV || wgN(a, x, WN_C) == WB_MOD)
+      if (div && !folded && wgElem(a, xt) == WY_AINT && g != WY_I32 && g != WY_U32) { wgErr(c, WGE_UNSUPPORTED, wgN(a, x, WN_TK)) }
+      if (!folded && (op == WO_UN || op == WO_BIN || op == WO_SWIZ || op == WO_INDEX)) { wgSet(a, WG_EMIT +% sp, wgN(a, x, WN_A)); sp = sp +% 1u32 }
+      if (!folded && op == WO_BIN && wgN(a, x, WN_C) != WB_SHL && wgN(a, x, WN_C) != WB_SHR) { wgSet(a, WG_EMIT +% sp, wgN(a, x, WN_B)); sp = sp +% 1u32 }
+      if (op == WO_CTOR) {
+        var q = wgN(a, x, WN_A)
+        var f2 = 16u32
+        while (f2 > 0u32 && q != 0u32) decreases (f2) {
+          f2 = f2 -% 1u32
+          if (sp < WG_MAX_EMIT) { wgSet(a, WG_EMIT +% sp, q); sp = sp +% 1u32 }
+          q = wgN(a, q, WN_NX)
+        }
+      }
+    }
+    if (sp >= WG_MAX_EMIT -% 4u32) { wgErr(c, WGE_LIMIT, c.pos); break }
+  }
+  n
+}
+
+// Default type of an abstract value.
+@noabort(strict)
+fun wgFix(a: &mut Slice<U32>, c: &mut WgCx, n: U32): U32 {
+  val t = wgConcrete(a, c, wgN(a, n, WN_TY))
+  wgConv(a, c, n, t)
+}
+
+@noabort(strict)
+fun wgConstNode(a: &mut Slice<U32>, n: U32, v: U32) {
+  wgNSet(a, n, WN_CV, v)
+  wgFlag(a, n, WF_CONST)
+}
+
+@noabort(strict)
+fun wgIntLit(a: &mut Slice<U32>, c: &mut WgCx, v: U32, ty: U32, tok: U32): U32 {
+  val n = wgNode(a, c, WO_INT, ty, 0u32, 0u32, 0u32, tok)
+  wgConstNode(a, n, v)
+  n
+}
+
+// Reference to a named value.
+@noabort(strict)
+fun wgSymNode(a: &mut Slice<U32>, c: &mut WgCx, y: U32, tok: U32): U32 {
+  val k = wgSym(a, y, WS_KIND)
+  if (k == WSK_STRUCT || k == WSK_ALIAS || k == WSK_FN || y == 0u32) { wgErr(c, WGE_NAME, tok); return 0u32 }
+  if (k == WSK_CONST && wgSym(a, y, WS_STATE) == 0u32) { wgErr(c, WGE_PENDING, tok); return 0u32 }
+  val n = wgNode(a, c, WO_SYM, wgSym(a, y, WS_TYPE), y, 0u32, 0u32, tok)
+  if (k == WSK_GVAR) {
+    val bit = wgSym(a, y, WS_BIT)
+    c.uses = c.uses | (1u32 << (bit & 31u32))
+    wgFlag(a, n, WF_REF)
+    if ((wgSym(a, y, WS_ACC) & WACC_WRITE) != 0u32) { wgFlag(a, n, WF_WRITE) }
+  }
+  else if (k == WSK_VAR) { wgFlag(a, n, WF_REF | WF_WRITE) }
+  else if (wgSym(a, y, WS_CK) == 1u32) { wgConstNode(a, n, wgSym(a, y, WS_CV)) }
+  n
+}
+
+@noabort(strict)
+fun wgDeref(a: &mut Slice<U32>, c: &mut WgCx, p: U32, tok: U32): U32 {
+  val t = wgN(a, p, WN_TY)
+  if (wgKind(a, t) != WC_PTR) { wgErr(c, WGE_TYPE, tok); return 0u32 }
+  val n = wgNode(a, c, WO_DEREF, wgTy(a, t, 1u32), p, 0u32, 0u32, tok)
+  wgFlag(a, n, WF_REF)
+  if ((wgTy(a, t, 3u32) & WACC_WRITE) != 0u32) { wgFlag(a, n, WF_WRITE) }
+  wgFlagIf(a, n, WF_CALL, p, p)
+  n
+}
+
+// Address space of the memory a reference node denotes: space | access << 8.
+@noabort(strict)
+fun wgSpaceOf(a: &Slice<U32>, n0: U32): U32 {
+  var n = n0
+  var fuel = WG_MAX_NODE
+  while (fuel > 0u32) decreases (fuel) {
+    fuel = fuel -% 1u32
+    val op = wgN(a, n, WN_OP)
+    if (op == WO_SYM) {
+      val y = wgN(a, n, WN_A)
+      if (wgSym(a, y, WS_KIND) == WSK_GVAR) { return wgSym(a, y, WS_SPACE) | (wgSym(a, y, WS_ACC) << 8u32) }
+      return WAS_FUNCTION | ((WACC_READ | WACC_WRITE) << 8u32)
+    }
+    if (op == WO_DEREF) {
+      val pt = wgN(a, wgN(a, n, WN_A), WN_TY)
+      return wgTy(a, pt, 2u32) | (wgTy(a, pt, 3u32) << 8u32)
+    }
+    if (op != WO_MEMBER && op != WO_INDEX && op != WO_SWIZ) { break }
+    n = wgN(a, n, WN_A)
+  }
+  WAS_FUNCTION
+}
+
+@noabort(strict)
+fun wgAddr(a: &mut Slice<U32>, c: &mut WgCx, x: U32, tok: U32): U32 {
+  val op = wgN(a, x, WN_OP)
+  val t = wgN(a, x, WN_TY)
+  if (!wgHas(a, x, WF_REF) || op == WO_SWIZ) { wgErr(c, WGE_NOT_REF, tok); return 0u32 }
+  if (op == WO_INDEX && wgIsVec(a, wgN(a, wgN(a, x, WN_A), WN_TY))) { wgErr(c, WGE_NOT_REF, tok); return 0u32 }
+  if (wgHas(a, x, WF_PACK)) { wgErr(c, WGE_UNSUPPORTED, tok); return 0u32 }
+  val sp = wgSpaceOf(a, x)
+  val pt = wgIntern(a, c, WC_PTR, t, sp & 255u32, sp >> 8u32)
+  val n = wgNode(a, c, WO_ADDR, pt, x, 0u32, 0u32, tok)
+  wgFlagIf(a, n, WF_CALL, x, x)
+  n
+}
+
+// The module variable whose runtime-sized tail `n` denotes, for bounds: symbol, byte offset.
+@noabort(strict)
+fun wgRoot(a: &Slice<U32>, n0: U32): (U32, U32) {
+  var n = n0
+  var off = 0u32
+  var fuel = WG_MAX_NODE
+  while (fuel > 0u32) decreases (fuel) {
+    fuel = fuel -% 1u32
+    val op = wgN(a, n, WN_OP)
+    if (op == WO_SYM) {
+      val y = wgN(a, n, WN_A)
+      val k = wgSym(a, y, WS_KIND)
+      if (k == WSK_GVAR) { return (y, off) }
+      if (k == WSK_LET) { return (wgSym(a, y, WS_A), off +% wgSym(a, y, WS_B)) }
+      return (0u32, 0u32)
+    }
+    if (op == WO_MEMBER) { off = off +% wgM(a, wgN(a, n, WN_B), WM_OFF) }
+    else if (op != WO_ADDR && op != WO_DEREF) { return (0u32, 0u32) }
+    n = wgN(a, n, WN_A)
+  }
+  (0u32, 0u32)
+}
+
+@noabort(strict)
+fun wgMember(s: &Slice<U8>, a: &mut Slice<U32>, c: &mut WgCx, b0: U32, tok: U32): U32 {
+  var b = b0
+  if (wgKind(a, wgN(a, b, WN_TY)) == WC_PTR) { b = wgDeref(a, c, b, tok) }
+  val t = wgN(a, b, WN_TY)
+  val k = wgKind(a, t)
+  if (c.err != WGE_OK) { return 0u32 }
+  if (k == WC_STRUCT) {
+    val y = wgTy(a, t, 1u32)
+    val first = wgSym(a, y, WS_A)
+    val n = wgSym(a, y, WS_B)
+    var i = 0u32
+    while (i < n) decreases (n - i) {
+      val m = first +% i
+      if (wgSameText(s, a, c, wgM(a, m, WM_NAME), tok)) {
+        val mt = wgM(a, m, WM_TYPE)
+        val r = wgNode(a, c, WO_MEMBER, mt, b, m, 0u32, tok)
+        wgFlagIf(a, r, WF_REF | WF_WRITE | WF_CALL, b, b)
+        if (wgIsVec3(a, mt)) { wgFlag(a, r, WF_PACK) }
+        return r
+      }
+      i = i +% 1u32
+    }
+    wgErr(c, WGE_NAME, tok)
+    return 0u32
+  }
+  if (k != WC_VEC) { wgErr(c, WGE_TYPE, tok); return 0u32 }
+  // swizzle: up to four of xyzw or of rgba
+  val off = wgTok(a, c, tok, 1u32)
+  val len = wgTok(a, c, tok, 2u32)
+  val w = wgTy(a, t, 2u32)
+  var comps = 0u32
+  var set = 0u32
+  if (len > 4u32 || len == 0u32) { wgErr(c, WGE_NAME, tok); return 0u32 }
+  var i = 0u32
+  while (i < len && i < 4u32) decreases (4u32 - i) {
+    val ch = wgByte(s, off +% i)
+    var v = 4u32
+    var st = 1u32
+    if (ch == 120u32) { v = 0u32 } else if (ch == 121u32) { v = 1u32 } else if (ch == 122u32) { v = 2u32 } else if (ch == 119u32) { v = 3u32 }
+    else {
+      st = 2u32
+      if (ch == 114u32) { v = 0u32 } else if (ch == 103u32) { v = 1u32 } else if (ch == 98u32) { v = 2u32 } else if (ch == 97u32) { v = 3u32 }
+    }
+    if (v >= w || (set != 0u32 && set != st)) { wgErr(c, WGE_NAME, tok); return 0u32 }
+    set = st
+    comps = comps | (v << ((i *% 2u32) & 31u32))
+    i = i +% 1u32
+  }
+  if (len > 1u32) { b = wgLoad(a, c, b) }
+  val rt = wgShape(a, c, wgTy(a, t, 1u32), len)
+  val r = wgNode(a, c, WO_SWIZ, rt, b, comps, len, tok)
+  wgFlagIf(a, r, WF_CALL, b, b)
+  if (len == 1u32) { wgFlagIf(a, r, WF_REF | WF_WRITE, b, b) }
+  r
+}
+
+@noabort(strict)
+fun wgIndex(a: &mut Slice<U32>, c: &mut WgCx, b0: U32, i0: U32, tok: U32): U32 {
+  var b = b0
+  if (wgKind(a, wgN(a, b, WN_TY)) == WC_PTR) { b = wgDeref(a, c, b, tok) }
+  val i1 = wgLoad(a, c, i0)
+  val i = wgFix(a, c, i1)
+  val t = wgN(a, b, WN_TY)
+  val k = wgKind(a, t)
+  val it = wgN(a, i, WN_TY)
+  if (it != WY_I32 && it != WY_U32) { wgErr(c, WGE_TYPE, wgN(a, i, WN_TK)) }
+  if (c.err != WGE_OK) { return 0u32 }
+  var rt = 0u32
+  var count = 0u32
+  if (k == WC_VEC) { rt = wgTy(a, t, 1u32); count = wgTy(a, t, 2u32) }
+  else if (k == WC_MAT) { rt = wgShape(a, c, WY_F32, wgTy(a, t, 2u32)); count = wgTy(a, t, 1u32) }
+  else if (k == WC_ARRAY) { rt = wgTy(a, t, 1u32); count = wgTy(a, t, 2u32) }
+  else { wgErr(c, WGE_TYPE, tok); return 0u32 }
+  if (k != WC_ARRAY && !wgHas(a, b, WF_REF)) { b = wgLoad(a, c, b) }
+  if (wgHas(a, i, WF_CONST) && count != 0u32 && wgN(a, i, WN_CV) >= count) { wgErr(c, WGE_INDEX, wgN(a, i, WN_TK)) }
+  if (count == 0u32) {
+    val (root, _off) = wgRoot(a, b)
+    if (root == 0u32) { wgErr(c, WGE_UNSUPPORTED, tok) }     // length unknown: refuse, never guess
+    else {
+      val bit = wgSym(a, root, WS_BIT)
+      c.uses = c.uses | (1u32 << (bit & 31u32))
+    }
+  }
+  val n = wgNode(a, c, WO_INDEX, rt, b, i, count, tok)
+  wgFlagIf(a, n, WF_REF | WF_WRITE, b, b)
+  wgFlagIf(a, n, WF_CALL, b, i)
+  n
+}
+
+@noabort(strict)
+fun wgUnary(a: &mut Slice<U32>, c: &mut WgCx, ch: U32, x0: U32, tok: U32): U32 {
+  if (ch == CH_AMP) { return wgAddr(a, c, x0, tok) }
+  if (ch == CH_STAR) { return wgDeref(a, c, x0, tok) }
+  val x = wgLoad(a, c, x0)
+  val t = wgN(a, x, WN_TY)
+  val e = wgElem(a, t)
+  val ok = wgKind(a, t) != WC_MAT &&
+    ((ch == CH_MINUS && (e == WY_I32 || wgIsFloat(e) || e == WY_AINT)) ||
+     (ch == CH_BANG && e == WY_BOOL) || (ch == CH_TILDE && wgIsInt(e)))
+  if (!ok) { wgErr(c, WGE_TYPE, tok); return 0u32 }
+  val n = wgNode(a, c, WO_UN, t, x, ch, 0u32, tok)
+  wgFlagIf(a, n, WF_CALL, x, x)
+  n
+}
+
+// Integer constant folding where the result is exact in the operand type; anything else simply
+// stays an expression.
+@noabort(strict)
+fun wgFold(a: &mut Slice<U32>, n: U32, op: U32, t: U32, l: U32, r: U32) {
+  if (!wgHas(a, l, WF_CONST) || !wgHas(a, r, WF_CONST)) { return }
+  if (t != WY_U32 && t != WY_I32 && t != WY_AINT) { return }
+  val x = wgN(a, l, WN_CV).toU64()
+  val y = wgN(a, r, WN_CV).toU64()
+  if (t != WY_U32 && (x > 0x7FFF_FFFFu64 || y > 0x7FFF_FFFFu64)) { return }
+  var v = 0u64
+  if (op == WB_ADD) { v = x +% y }
+  else if (op == WB_MUL) { v = x *% y }
+  else if (op == WB_SUB) { if (y > x) { return }; v = x -% y }
+  else if (op == WB_DIV) { if (y == 0u64) { return }; v = x / y }
+  else if (op == WB_MOD) { if (y == 0u64) { return }; v = x % y }
+  else if (op == WB_SHL) { if (y > 31u64) { return }; v = x << (y & 63u64) }
+  else if (op == WB_SHR) { if (y > 31u64) { return }; v = x >> (y & 63u64) }
+  else { return }
+  if (v > (if (t == WY_U32) { 0xFFFF_FFFFu64 } else { 0x7FFF_FFFFu64 })) { return }
+  wgConstNode(a, n, (v & 0xFFFF_FFFFu64).truncU32())
+}
+
+// Make the elements of two operands agree; returns the common element type (0 on mismatch).
+@noabort(strict)
+fun wgAgree(a: &mut Slice<U32>, c: &mut WgCx, l: U32, r: U32): U32 {
+  val tl = wgN(a, l, WN_TY)
+  val tr = wgN(a, r, WN_TY)
+  val el = wgElem(a, tl)
+  val er = wgElem(a, tr)
+  if (el == 0u32 || er == 0u32) { return 0u32 }
+  if (el == er) { return el }
+  if (wgIsAbs(el) && (!wgIsAbs(er) || er == WY_AFLT)) {
+    val t = wgShape(a, c, er, wgWidth(a, tl))
+    val _l = wgConv(a, c, l, t)
+    return er
+  }
+  if (wgIsAbs(er)) {
+    val t = wgShape(a, c, el, wgWidth(a, tr))
+    val _r = wgConv(a, c, r, t)
+    return el
+  }
+  0u32
+}
+
+@noabort(strict)
+fun wgBinary(a: &mut Slice<U32>, c: &mut WgCx, op: U32, l0: U32, r0: U32, tok: U32): U32 {
+  val l = wgLoad(a, c, l0)
+  val r = wgLoad(a, c, r0)
+  if (c.err != WGE_OK) { return 0u32 }
+  var ty = 0u32
+  if (op == WB_SHL || op == WB_SHR) {
+    val tl = wgN(a, l, WN_TY)
+    val w = wgWidth(a, tl)
+    val rt = wgShape(a, c, WY_U32, wgWidth(a, wgN(a, r, WN_TY)))
+    val _r = wgConv(a, c, r, rt)
+    // `1 << x` with a run-time x is an i32
+    if (wgIsAbs(wgElem(a, tl)) && !wgHas(a, r, WF_CONST)) { val _l = wgFix(a, c, l) }
+    if (wgIsInt(wgElem(a, tl)) && w != 0u32 && wgElem(a, wgN(a, r, WN_TY)) == WY_U32 && wgWidth(a, rt) == w) { ty = wgN(a, l, WN_TY) }
+  } else {
+    val e = wgAgree(a, c, l, r)
+    val tl = wgN(a, l, WN_TY)
+    val tr = wgN(a, r, WN_TY)
+    val kl = wgKind(a, tl)
+    val kr = wgKind(a, tr)
+    val wl = wgWidth(a, tl)
+    val wr = wgWidth(a, tr)
+    if (e == 0u32) { }
+    else if (op <= WB_MOD) {
+      if (kl == WC_MAT || kr == WC_MAT) {
+        if (op == WB_MUL) {
+          if (kl == WC_MAT && kr == WC_MAT) {
+            if (wgTy(a, tl, 1u32) == wgTy(a, tr, 2u32)) { ty = wgIntern(a, c, WC_MAT, wgTy(a, tr, 1u32), wgTy(a, tl, 2u32), 0u32) }
+          }
+          else if (kl == WC_MAT && wr == 1u32) { ty = tl }
+          else if (kr == WC_MAT && wl == 1u32) { ty = tr }
+          else if (kl == WC_MAT && wr == wgTy(a, tl, 1u32)) { ty = wgShape(a, c, WY_F32, wgTy(a, tl, 2u32)) }
+          else if (kr == WC_MAT && wl == wgTy(a, tr, 2u32)) { ty = wgShape(a, c, WY_F32, wgTy(a, tr, 1u32)) }
+        }
+        else if ((op == WB_ADD || op == WB_SUB) && tl == tr) { ty = tl }
+      }
+      else if (e != WY_BOOL && (wl == wr || wl == 1u32 || wr == 1u32)) { ty = if (wl >= wr) { tl } else { tr } }
+    }
+    else if (wl == wr && wl != 0u32) {
+      if (op == WB_AND || op == WB_OR) { if (wgIsInt(e) || e == WY_BOOL) { ty = tl } }
+      else if (op == WB_XOR) { if (wgIsInt(e)) { ty = tl } }
+      else if (op == WB_LAND || op == WB_LOR) { if (e == WY_BOOL && wl == 1u32) { ty = WY_BOOL } }
+      else if (e != WY_BOOL || op == WB_EQ || op == WB_NE) {
+        // comparisons of two abstract values are done in the default type
+        val _l = wgFix(a, c, l)
+        val _r = wgFix(a, c, r)
+        ty = wgShape(a, c, WY_BOOL, wl)
+      }
+    }
+  }
+  if (ty == 0u32) { wgErr(c, WGE_TYPE, tok); return 0u32 }
+  val n = wgNode(a, c, WO_BIN, ty, l, r, op, tok)
+  wgFlagIf(a, n, WF_CALL, l, r)
+  wgFold(a, n, op, ty, l, r)
+  n
+}
+
+// ==== Constructors, calls and builtin functions ===================================================
+
+@noabort(strict)
+fun wgArg(a: &Slice<U32>, first: U32, i: U32): U32 {
+  var n = first
+  var k = i
+  while (k > 0u32) decreases (k) { k = k -% 1u32; n = wgN(a, n, WN_NX) }
+  n
+}
+
+@noabort(strict)
+fun wgConvArg(a: &mut Slice<U32>, c: &mut WgCx, n: U32, ty: U32) {
+  val l = wgLoad(a, c, n)
+  val _c = wgConv(a, c, l, ty)
+}
+
+// `T(x)` for scalars and vectors of equal width.
+@noabort(strict)
+fun wgCast(a: &mut Slice<U32>, c: &mut WgCx, x0: U32, ty: U32, tok: U32): U32 {
+  val x = wgLoad(a, c, x0)
+  val t = wgN(a, x, WN_TY)
+  if (t == ty) { return x }
+  val e = wgElem(a, t)
+  val g = wgElem(a, ty)
+  if (wgWidth(a, t) != wgWidth(a, ty) || wgWidth(a, t) == 0u32 || g == 0u32) { wgErr(c, WGE_TYPE, tok); return 0u32 }
+  if ((e == WY_AINT && g != WY_BOOL) || (e == WY_AFLT && g == WY_F32)) { return wgConv(a, c, x, ty) }
+  val f = wgFix(a, c, x)
+  val n = wgNode(a, c, WO_CAST, ty, f, 0u32, 0u32, tok)
+  wgFlagIf(a, n, WF_CALL, f, f)
+  n
+}
+
+@noabort(strict)
+fun wgCtor(a: &mut Slice<U32>, c: &mut WgCx, t0: U32, first: U32, n: U32, tok: U32): U32 {
+  var t = t0
+  var calls = 0u32
+  var i = 0u32
+  var q = first
+  while (i < n) decreases (n - i) {
+    val _q = wgLoad(a, c, q)
+    calls = calls | (wgN(a, q, WN_FL) & WF_CALL)
+    q = wgN(a, q, WN_NX)
+    i = i +% 1u32
+  }
+  if (c.err != WGE_OK) { return 0u32 }
+  val k = wgKind(a, t)
+  if (wgIsScalar(t)) {
+    if (n == 1u32) { return wgCast(a, c, first, t, tok) }
+    if (n != 0u32) { wgErr(c, WGE_TYPE, tok); return 0u32 }
+  }
+  else if (k == WC_VEC) {
+    var e = wgTy(a, t, 1u32)
+    val w = wgTy(a, t, 2u32)
+    val inferred = e == 0u32
+    if (inferred) {
+      if (n == 0u32) { wgErr(c, WGE_TYPE, tok); return 0u32 }
+      e = WY_AINT
+      i = 0u32
+      q = first
+      while (i < n) decreases (n - i) {
+        val x = wgElem(a, wgN(a, q, WN_TY))
+        if (x == 0u32) { wgErr(c, WGE_TYPE, tok) }
+        if (!wgIsAbs(x) || (x == WY_AFLT && e == WY_AINT)) { if (wgIsAbs(e)) { e = x } }
+        q = wgN(a, q, WN_NX)
+        i = i +% 1u32
+      }
+      t = wgShape(a, c, e, w)
+    }
+    if (n == 1u32 && wgWidth(a, wgN(a, first, WN_TY)) == w) { return wgCast(a, c, first, t, tok) }
+    var got = 0u32
+    i = 0u32
+    q = first
+    while (i < n) decreases (n - i) {
+      val qt = wgN(a, q, WN_TY)
+      val qw = wgWidth(a, qt)
+      if (wgKind(a, qt) == WC_MAT || qw == 0u32) { wgErr(c, WGE_TYPE, tok) }
+      val want = wgShape(a, c, e, qw)
+      val _q = wgConv(a, c, q, want)
+      got = got +% qw
+      q = wgN(a, q, WN_NX)
+      i = i +% 1u32
+    }
+    if (n != 0u32 && got != w && !(n == 1u32 && got == 1u32)) { wgErr(c, WGE_TYPE, tok) }
+  }
+  else if (k == WC_MAT) {
+    val cols = wgTy(a, t, 1u32)
+    val rows = wgTy(a, t, 2u32)
+    if (n == 1u32 && wgN(a, first, WN_TY) == t) { return first }
+    val want = if (n == cols) { wgShape(a, c, WY_F32, rows) } else { WY_F32 }
+    if (n != 0u32 && n != cols && n != cols *% rows) { wgErr(c, WGE_TYPE, tok) }
+    i = 0u32
+    q = first
+    while (i < n) decreases (n - i) {
+      val _q = wgConv(a, c, q, want)
+      q = wgN(a, q, WN_NX)
+      i = i +% 1u32
+    }
+  }
+  else if (k == WC_ARRAY) {
+    var e = wgTy(a, t, 1u32)
+    if (e == 0u32) {
+      if (n == 0u32) { wgErr(c, WGE_TYPE, tok); return 0u32 }
+      e = wgConcrete(a, c, wgN(a, first, WN_TY))
+      t = wgIntern(a, c, WC_ARRAY, e, n, 0u32)
+    }
+    val ek = wgKind(a, e)
+    if (wgTy(a, t, 2u32) == 0u32 || ek == WC_ATOMIC || (n != 0u32 && n != wgTy(a, t, 2u32))) { wgErr(c, WGE_TYPE, tok) }
+    i = 0u32
+    q = first
+    while (i < n) decreases (n - i) {
+      val _q = wgConv(a, c, q, e)
+      q = wgN(a, q, WN_NX)
+      i = i +% 1u32
+    }
+  }
+  else if (k == WC_STRUCT) {
+    val y = wgTy(a, t, 1u32)
+    val m0 = wgSym(a, y, WS_A)
+    if (n != 0u32 && n != wgSym(a, y, WS_B)) { wgErr(c, WGE_TYPE, tok) }
+    i = 0u32
+    q = first
+    while (i < n) decreases (n - i) {
+      val _q = wgConv(a, c, q, wgM(a, m0 +% i, WM_TYPE))
+      q = wgN(a, q, WN_NX)
+      i = i +% 1u32
+    }
+  }
+  else { wgErr(c, WGE_TYPE, tok) }
+  val r = wgNode(a, c, WO_CTOR, t, first, n, 0u32, tok)
+  wgFlag(a, r, calls)
+  r
+}
+
+@noabort(strict)
+fun wgCallFn(a: &mut Slice<U32>, c: &mut WgCx, y: U32, first: U32, n: U32, tok: U32): U32 {
+  if (wgSym(a, y, WS_KIND) != WSK_FN || c.curFn == 0u32) { wgErr(c, WGE_NAME, tok); return 0u32 }
+  if (wgSym(a, y, WS_STATE) > 1u32) { wgErr(c, WGE_ENTRY, tok); return 0u32 }   // entry points are not callable
+  if (n != wgSym(a, y, WS_B)) { wgErr(c, WGE_TYPE, tok); return 0u32 }
+  val p0 = wgSym(a, y, WS_A)
+  var i = 0u32
+  var q = first
+  while (i < n) decreases (n - i) {
+    wgConvArg(a, c, q, wgM(a, p0 +% i, WM_TYPE))
+    q = wgN(a, q, WN_NX)
+    i = i +% 1u32
+  }
+  if (c.nEdge >= WG_MAX_EDGE) { wgErr(c, WGE_LIMIT, tok); return 0u32 }
+  wgSet(a, WG_EDGE +% c.nEdge *% 2u32, c.curFn)
+  wgSet(a, WG_EDGE +% c.nEdge *% 2u32 +% 1u32, y)
+  c.nEdge = c.nEdge +% 1u32
+  val r = wgNode(a, c, WO_CALL, wgSym(a, y, WS_TYPE), first, y, 0u32, tok)
+  wgFlag(a, r, WF_CALL)
+  r
+}
+
+// Bring all arguments to one element type and one shape (scalars are splatted to vectors).
+// Returns that type, 0 on error. `floats`: integer literals become f32.
+@noabort(strict)
+fun wgUnify(a: &mut Slice<U32>, c: &mut WgCx, first: U32, n: U32, floats: Bool, tok: U32): (U32, U32) {
+  var e = if (floats) { WY_AFLT } else { WY_AINT }
+  var w = 1u32
+  var i = 0u32
+  var q = first
+  while (i < n) decreases (n - i) {
+    val _q = wgLoad(a, c, q)
+    val t = wgN(a, q, WN_TY)
+    val x = wgElem(a, t)
+    val qw = wgWidth(a, t)
+    if (x == 0u32 || qw == 0u32 || wgKind(a, t) == WC_MAT) { wgErr(c, WGE_TYPE, tok); return (0u32, first) }
+    if (wgIsAbs(e) && (!wgIsAbs(x) || x == WY_AFLT)) { e = x }
+    if (qw > w) { w = qw }
+    q = wgN(a, q, WN_NX)
+    i = i +% 1u32
+  }
+  e = wgConcrete1(e)
+  val ty = wgShape(a, c, e, w)
+  var head = first
+  var prev = 0u32
+  i = 0u32
+  q = first
+  while (i < n) decreases (n - i) {
+    val next = wgN(a, q, WN_NX)
+    val qw = wgWidth(a, wgN(a, q, WN_TY))
+    val want = wgShape(a, c, e, qw)
+    val _q = wgConv(a, c, q, want)
+    if (qw != w) {
+      if (qw != 1u32) { wgErr(c, WGE_TYPE, tok) }
+      wgNSet(a, q, WN_NX, 0u32)
+      val sp = wgNode(a, c, WO_CTOR, ty, q, 1u32, 0u32, tok)
+      wgNSet(a, sp, WN_NX, next)
+      wgFlagIf(a, sp, WF_CALL, q, q)
+      if (prev == 0u32) { head = sp } else { wgNSet(a, prev, WN_NX, sp) }
+      prev = sp
+    } else { prev = q }
+    q = next
+    i = i +% 1u32
+  }
+  if (c.err != WGE_OK) { (0u32, head) } else { (ty, head) }
+}
+
+@noabort(strict)
+fun wgBuiltin(a: &mut Slice<U32>, c: &mut WgCx, id: U32, first0: U32, n: U32, tok: U32): U32 {
+  var first = first0
+  var ty = 0u32
+  var argTy = 0u32
+  var want = 1u32
+  if (id == WK_WG_BARRIER || id == WK_ST_BARRIER) { want = 0u32; ty = WY_VOID }
+  else if (id == WK_ARRAY_LENGTH) {
+    if (n != 1u32) { wgErr(c, WGE_TYPE, tok); return 0u32 }
+    val pt = wgN(a, first, WN_TY)
+    val arr = wgTy(a, pt, 1u32)
+    val (root, off) = wgRoot(a, first)
+    if (wgKind(a, pt) != WC_PTR || !wgIsRuntime(a, arr) || root == 0u32) { wgErr(c, WGE_TYPE, tok); return 0u32 }
+    return wgNode(a, c, WO_ALEN, WY_U32, root, off, (wgStride(a, arr) & 0xFFFF_FFFFu64).truncU32(), tok)
+  }
+  else if (id >= WK_ATOMIC_LOAD && id <= WK_ATOMIC_XCHG) {
+    want = if (id == WK_ATOMIC_LOAD) { 1u32 } else { 2u32 }
+    val pt = wgN(a, first, WN_TY)
+    val at = wgTy(a, pt, 1u32)
+    if (n != want || wgKind(a, pt) != WC_PTR || wgKind(a, at) != WC_ATOMIC) { wgErr(c, WGE_TYPE, tok); return 0u32 }
+    if ((wgTy(a, pt, 3u32) & WACC_WRITE) == 0u32) { wgErr(c, WGE_NOT_REF, tok) }
+    ty = wgTy(a, at, 1u32)
+    argTy = ty
+    if (n == 2u32) { wgConvArg(a, c, wgN(a, first, WN_NX), ty) }
+    if (id == WK_ATOMIC_STORE) { ty = WY_VOID }
+  }
+  else if (id == WK_SELECT) {
+    want = 3u32
+    if (n != 3u32) { wgErr(c, WGE_TYPE, tok); return 0u32 }
+    val cond = wgLoad(a, c, wgArg(a, first, 2u32))
+    val snd = wgN(a, first, WN_NX)
+    wgNSet(a, snd, WN_NX, 0u32)
+    val (t, h) = wgUnify(a, c, first, 2u32, false, tok)
+    first = h
+    ty = t
+    argTy = t
+    val cw = wgWidth(a, wgN(a, cond, WN_TY))
+    val tw = wgWidth(a, t)
+    if (wgElem(a, wgN(a, cond, WN_TY)) != WY_BOOL || (cw != tw && cw != 1u32)) { wgErr(c, WGE_TYPE, tok) }
+    var cn = cond
+    if (cw != tw) { val bt = wgShape(a, c, WY_BOOL, tw); cn = wgNode(a, c, WO_CTOR, bt, cond, 1u32, 0u32, tok) }
+    wgNSet(a, wgN(a, first, WN_NX), WN_NX, cn)
+  }
+  else if (id == WK_ALL || id == WK_ANY) {
+    if (n == 1u32) {
+      val x = wgLoad(a, c, first)
+      argTy = wgN(a, x, WN_TY)
+      if (wgElem(a, argTy) == WY_BOOL) { ty = WY_BOOL }
+    }
+  }
+  else if (id == WK_DETERMINANT || id == WK_TRANSPOSE) {
+    if (n == 1u32) {
+      val x = wgLoad(a, c, first)
+      argTy = wgN(a, x, WN_TY)
+      if (wgKind(a, argTy) == WC_MAT) {
+        val cols = wgTy(a, argTy, 1u32)
+        val rows = wgTy(a, argTy, 2u32)
+        if (id == WK_TRANSPOSE) { ty = wgIntern(a, c, WC_MAT, rows, cols, 0u32) } else { if (cols == rows) { ty = WY_F32 } }
+      }
+    }
+  }
+  else if (id == WK_REFRACT) {
+    want = 3u32
+    if (n != 3u32) { wgErr(c, WGE_TYPE, tok); return 0u32 }
+    val eta = wgArg(a, first, 2u32)
+    wgNSet(a, wgN(a, first, WN_NX), WN_NX, 0u32)
+    val (t, h) = wgUnify(a, c, first, 2u32, true, tok)
+    first = h
+    wgConvArg(a, c, eta, WY_F32)
+    wgNSet(a, wgN(a, first, WN_NX), WN_NX, eta)
+    argTy = t
+    if (wgIsVec(a, t) && wgElem(a, t) == WY_F32) { ty = t }
+  }
+  else if (id == WK_PACK_UNORM || id == WK_UNPACK_UNORM) {
+    if (n == 1u32) {
+      val from = if (id == WK_PACK_UNORM) { wgShape(a, c, WY_F32, 4u32) } else { WY_U32 }
+      wgConvArg(a, c, first, from)
+      argTy = from
+      ty = if (id == WK_PACK_UNORM) { WY_U32 } else { wgShape(a, c, WY_F32, 4u32) }
+    }
+  }
+  else {
+    // componentwise and geometric functions over one common type
+    if (id == WK_POW || id == WK_STEP || (id > WK_POW && id < WK_STEP) || id == WK_MIN || id == WK_MAX ||
+        id == WK_DISTANCE || id == WK_DOT || id == WK_CROSS || id == WK_REFLECT) { want = 2u32 }
+    else if ((id >= WK_MIX && id <= WK_FMA) || id == WK_CLAMP || id == WK_FACE_FORWARD) { want = 3u32 }
+    if (n != want) { wgErr(c, WGE_TYPE, tok); return 0u32 }
+    val intOk = (id >= WK_ABS && id <= WK_CTZ) || id == WK_DOT
+    val (t, h) = wgUnify(a, c, first, n, !intOk, tok)
+    first = h
+    argTy = t
+    val e = wgElem(a, t)
+    val w = wgWidth(a, t)
+    if (id >= WK_COUNT_ONE && id <= WK_CTZ) { if (wgIsInt(e)) { ty = t } }
+    else if (e == WY_F32 || (intOk && wgIsInt(e) && !(id == WK_SIGN && e == WY_U32))) {
+      if (id == WK_LENGTH || id == WK_DISTANCE) { ty = e }
+      else if (id == WK_DOT) { if (w > 1u32) { ty = e } }
+      else if (id == WK_CROSS) { if (w == 3u32) { ty = t } }
+      else if (id == WK_NORMALIZE || id == WK_REFLECT || id == WK_FACE_FORWARD) { if (w > 1u32) { ty = t } }
+      else { ty = t }
+    }
+  }
+  if (n != want || (ty == 0u32 && id != WK_ATOMIC_STORE && want != 0u32)) { wgErr(c, WGE_TYPE, tok); return 0u32 }
+  val r = wgNode(a, c, WO_BUILTIN, ty, first, id, argTy, tok)
+  // atomics and barriers are effects, like calls
+  if (id >= WK_ARRAY_LENGTH) { wgFlag(a, r, WF_CALL) }
+  var i = 0u32
+  var q = first
+  while (i < n) decreases (n - i) { wgFlagIf(a, r, WF_CALL, q, q); q = wgN(a, q, WN_NX); i = i +% 1u32 }
+  r
+}
+
+// ==== Expression parser: operator precedence over explicit stacks ==================================
+
+// (operator, precedence, tokens) of the binary operator at the cursor; operator 0 if none.
+@noabort(strict)
+fun wgBinOp(a: &Slice<U32>, c: &WgCx): (U32, U32, U32) {
+  val k = wgCur(a, c)
+  if (k == CH_GT) {
+    val k1 = wgPeek(a, c, 1u32)
+    val near = wgTok(a, c, c.pos, 3u32) == 1u32
+    if (near && k1 == CH_GT) {
+      if (wgTok(a, c, c.pos +% 1u32, 3u32) == 1u32 && wgPeek(a, c, 2u32) == CH_EQ) { return (0u32, 0u32, 0u32) }   // >>=
+      return (WB_SHR, 8u32, 2u32)
+    }
+    if (near && k1 == CH_EQ) { return (WB_GE, 7u32, 2u32) }
+    return (WB_GT, 7u32, 1u32)
+  }
+  when (k) {
+    42u32 -> (WB_MUL, 10u32, 1u32)
+    47u32 -> (WB_DIV, 10u32, 1u32)
+    37u32 -> (WB_MOD, 10u32, 1u32)
+    43u32 -> (WB_ADD, 9u32, 1u32)
+    45u32 -> (WB_SUB, 9u32, 1u32)
+    133u32 -> (WB_SHL, 8u32, 1u32)
+    60u32 -> (WB_LT, 7u32, 1u32)
+    130u32 -> (WB_LE, 7u32, 1u32)
+    128u32 -> (WB_EQ, 6u32, 1u32)
+    129u32 -> (WB_NE, 6u32, 1u32)
+    38u32 -> (WB_AND, 5u32, 1u32)
+    94u32 -> (WB_XOR, 4u32, 1u32)
+    124u32 -> (WB_OR, 3u32, 1u32)
+    131u32 -> (WB_LAND, 2u32, 1u32)
+    132u32 -> (WB_LOR, 1u32, 1u32)
+    else -> (0u32, 0u32, 0u32)
+  }
+}
+
+data WgPx(val nOp: U32, val nVal: U32, val need: Bool)
+
+@noabort(strict)
+fun wgVal(a: &Slice<U32>, i: U32): U32 = wgGet(a, WG_VALS +% (i & 511u32))
+
+@noabort(strict)
+fun wgPushVal(a: &mut Slice<U32>, c: &mut WgCx, p: &mut WgPx, n: U32) {
+  if (p.nVal >= WG_MAX_STK) { wgErr(c, WGE_LIMIT, c.pos); return }
+  wgSet(a, WG_VALS +% p.nVal, n)
+  p.nVal = p.nVal +% 1u32
+}
+
+@noabort(strict)
+fun wgPushOp(a: &mut Slice<U32>, c: &mut WgCx, p: &mut WgPx, k: U32, x: U32, y: U32, tok: U32) {
+  if (p.nOp >= WG_MAX_STK) { wgErr(c, WGE_LIMIT, c.pos); return }
+  val i = p.nOp
+  wgOSet(a, i, 0u32, k)
+  wgOSet(a, i, 1u32, x)
+  wgOSet(a, i, 2u32, y)
+  wgOSet(a, i, 3u32, p.nVal)
+  wgOSet(a, i, 4u32, tok)
+  p.nOp = i +% 1u32
+}
+
+// Apply the pending operators of precedence >= `prec`.
+@noabort(strict)
+fun wgReduce(a: &mut Slice<U32>, c: &mut WgCx, p: &mut WgPx, prec: U32) {
+  var fuel = WG_MAX_STK
+  while (fuel > 0u32) decreases (fuel) {
+    fuel = fuel -% 1u32
+    if (p.nOp == 0u32 || c.err != WGE_OK) { break }
+    val t = p.nOp -% 1u32
+    val k = wgO(a, t, 0u32)
+    val x = wgO(a, t, 1u32)
+    val tok = wgO(a, t, 4u32)
+    if (k == WFR_UN) {
+      if (p.nVal == 0u32) { wgErr(c, WGE_SYNTAX, tok); break }
+      val v = wgVal(a, p.nVal -% 1u32)
+      val n = wgUnary(a, c, x, v, tok)
+      wgSet(a, WG_VALS +% (p.nVal -% 1u32), n)
+      p.nOp = t
+    }
+    else if (k == WFR_BIN && wgO(a, t, 2u32) >= prec) {
+      if (p.nVal < 2u32) { wgErr(c, WGE_SYNTAX, tok); break }
+      val l = wgVal(a, p.nVal -% 2u32)
+      val r = wgVal(a, p.nVal -% 1u32)
+      val n = wgBinary(a, c, x, l, r, tok)
+      p.nVal = p.nVal -% 1u32
+      wgSet(a, WG_VALS +% (p.nVal -% 1u32), n)
+      p.nOp = t
+    }
+    else { break }
+  }
+}
+
+// Close the call frame on top of the operator stack: its operands become the argument list.
+@noabort(strict)
+fun wgCloseCall(a: &mut Slice<U32>, c: &mut WgCx, p: &mut WgPx) {
+  if (p.nOp == 0u32) { return }
+  val t = p.nOp -% 1u32
+  val kind = wgO(a, t, 1u32)
+  val x = wgO(a, t, 2u32)
+  val base = wgO(a, t, 3u32)
+  val tok = wgO(a, t, 4u32)
+  val n = p.nVal -% base
+  if (p.nVal < base || n > WG_MAX_STK) { wgErr(c, WGE_SYNTAX, tok); return }
+  var i = 0u32
+  while (i +% 1u32 < n && i < WG_MAX_STK) decreases (WG_MAX_STK - i) {
+    wgNSet(a, wgVal(a, base +% i), WN_NX, wgVal(a, base +% i +% 1u32))
+    i = i +% 1u32
+  }
+  val first = if (n == 0u32) { 0u32 } else { wgVal(a, base) }
+  if (n != 0u32) { wgNSet(a, wgVal(a, p.nVal -% 1u32), WN_NX, 0u32) }
+  p.nVal = base
+  p.nOp = t
+  var r = 0u32
+  if (kind == 1u32) { r = wgCtor(a, c, x, first, n, tok) }
+  else if (kind == 2u32) { r = wgCallFn(a, c, x, first, n, tok) }
+  else if (kind == 3u32) { r = wgBuiltin(a, c, x, first, n, tok) }
+  else {
+    val v0 = wgLoad(a, c, first)
+    val v = wgFix(a, c, v0)
+    val vt = wgN(a, v, WN_TY)
+    val g = wgElem(a, x)
+    if (n != 1u32 || wgWidth(a, vt) != wgWidth(a, x) || wgWidth(a, x) == 0u32 || g == WY_BOOL || wgElem(a, vt) == WY_BOOL) { wgErr(c, WGE_TYPE, tok) }
+    r = wgNode(a, c, WO_BITCAST, x, v, 0u32, 0u32, tok)
+    wgFlagIf(a, r, WF_CALL, v, v)
+  }
+  // the node takes the place of its first argument in any enclosing list
+  wgPushVal(a, c, p, r)
+}
+
+// One token of an expression. `p.need`: an operand comes next. Returns true at the first token
+// that cannot continue the expression.
+@noabort(strict)
+fun wgExprStep(s: &Slice<U8>, a: &mut Slice<U32>, c: &mut WgCx, p: &mut WgPx): Bool {
+  val at = c.pos
+  val k = wgCur(a, c)
+  val top = if (p.nOp == 0u32) { 0u32 } else { wgO(a, p.nOp -% 1u32, 0u32) }
+  if (p.need) {
+    val w = wgKwAt(a, c, at)
+    if (k == WT_AINT || k == WT_INT || k == WT_UINT) {
+      val v = wgTok(a, c, at, 3u32)
+      val ty = if (k == WT_AINT) { WY_AINT } else { if (k == WT_INT) { WY_I32 } else { WY_U32 } }
+      if (k == WT_INT && v > 0x7FFF_FFFFu32) { wgErr(c, WGE_NUMBER, at) }
+      val n = wgIntLit(a, c, v, ty, at)
+      wgPushVal(a, c, p, n)
+      wgAdv(c)
+      p.need = false
+    }
+    else if (k == WT_AFLT || k == WT_FLT) {
+      val n = wgNode(a, c, WO_FLT, if (k == WT_FLT) { WY_F32 } else { WY_AFLT }, 0u32, 0u32, 0u32, at)
+      wgPushVal(a, c, p, n)
+      wgAdv(c)
+      p.need = false
+    }
+    else if (w == WK_TRUE || w == WK_FALSE) {
+      val n = wgNode(a, c, WO_BOOL, WY_BOOL, if (w == WK_TRUE) { 1u32 } else { 0u32 }, 0u32, 0u32, at)
+      wgPushVal(a, c, p, n)
+      wgAdv(c)
+      p.need = false
+    }
+    else if (k == CH_LP) { wgPushOp(a, c, p, WFR_PAREN, 0u32, 0u32, at); wgAdv(c) }
+    else if (k == CH_MINUS || k == CH_BANG || k == CH_TILDE || k == CH_AMP || k == CH_STAR) {
+      wgPushOp(a, c, p, WFR_UN, k, 0u32, at)
+      wgAdv(c)
+    }
+    else if (k == CH_RP && top == WFR_CALL) { wgAdv(c); wgCloseCall(a, c, p); p.need = false }
+    else if (k == WT_ID) {
+      if (wgStartsType(s, a, c, at)) {
+        val t = wgType(s, a, c)
+        wgExpect(a, c, CH_LP)
+        wgPushOp(a, c, p, WFR_CALL, 1u32, t, at)
+      } else {
+        val y = wgFind(s, a, c, at)
+        if (y == 0u32 && w == WK_BITCAST) {
+          wgAdv(c)
+          wgExpect(a, c, CH_LT)
+          val t = wgType(s, a, c)
+          wgExpect(a, c, CH_GT)
+          wgExpect(a, c, CH_LP)
+          wgPushOp(a, c, p, WFR_CALL, 4u32, t, at)
+        }
+        else if (wgPeek(a, c, 1u32) == CH_LP) {
+          if (y != 0u32) { wgPushOp(a, c, p, WFR_CALL, 2u32, y, at) }
+          else if (w >= WK_SIN && w <= WK_ATOMIC_XCHG) { wgPushOp(a, c, p, WFR_CALL, 3u32, w, at) }
+          else { wgErr(c, WGE_NAME, at) }
+          wgAdv(c)
+          wgAdv(c)
+        }
+        else {
+          val n = wgSymNode(a, c, y, at)
+          wgPushVal(a, c, p, n)
+          wgAdv(c)
+          p.need = false
+        }
+      }
+    }
+    else { wgErr(c, WGE_SYNTAX, at) }
+  }
+  else if (k == CH_DOT && p.nVal != 0u32) {
+    val n = wgMember(s, a, c, wgVal(a, p.nVal -% 1u32), at +% 1u32)
+    if (wgPeek(a, c, 1u32) != WT_ID) { wgErr(c, WGE_SYNTAX, at) }
+    wgSet(a, WG_VALS +% (p.nVal -% 1u32), n)
+    wgAdv(c)
+    wgAdv(c)
+  }
+  else if (k == CH_LB) { wgPushOp(a, c, p, WFR_INDEX, 0u32, 0u32, at); wgAdv(c); p.need = true }
+  else {
+    val (op, prec, len) = wgBinOp(a, c)
+    if (op != 0u32) {
+      wgReduce(a, c, p, prec)
+      wgPushOp(a, c, p, WFR_BIN, op, prec, at)
+      wgAdv(c)
+      if (len == 2u32) { wgAdv(c) }
+      p.need = true
+    } else {
+      wgReduce(a, c, p, 0u32)
+      if (c.err != WGE_OK) { return true }
+      val f = if (p.nOp == 0u32) { 0u32 } else { wgO(a, p.nOp -% 1u32, 0u32) }
+      if (k == CH_RP && f == WFR_PAREN) { p.nOp = p.nOp -% 1u32; wgAdv(c) }
+      else if (k == CH_RP && f == WFR_CALL) { wgAdv(c); wgCloseCall(a, c, p) }
+      else if (k == CH_COMMA && f == WFR_CALL) { wgAdv(c); p.need = true }
+      else if (k == CH_RB && f == WFR_INDEX && p.nVal >= 2u32) {
+        val b = wgVal(a, p.nVal -% 2u32)
+        val i = wgVal(a, p.nVal -% 1u32)
+        val n = wgIndex(a, c, b, i, at)
+        p.nOp = p.nOp -% 1u32
+        p.nVal = p.nVal -% 1u32
+        wgSet(a, WG_VALS +% (p.nVal -% 1u32), n)
+        wgAdv(c)
+      }
+      else {
+        if (f != 0u32 || p.nVal != 1u32) { wgErr(c, WGE_SYNTAX, at) }
+        return true
+      }
+    }
+  }
+  false
+}
+
+// Parse one expression at the cursor; stops at the first token that cannot continue it.
+@noabort(strict)
+fun wgExpr(s: &Slice<U8>, a: &mut Slice<U32>, c: &mut WgCx): U32 {
+  var p = WgPx(0u32, 0u32, true)
+  var fuel = WG_MAX_TOK
+  while (fuel > 0u32) decreases (fuel) {
+    fuel = fuel -% 1u32
+    if (c.err != WGE_OK) { return 0u32 }
+    if (wgExprStep(s, a, c, p)) { return if (c.err != WGE_OK) { 0u32 } else { wgVal(a, 0u32) } }
+  }
+  wgErr(c, WGE_LIMIT, c.pos)
+  0u32
+}
+
+// ==== Expression emission ========================================================================
+
+// Work items: a node, up to four packed characters, a type name, a member or symbol name.
+const WQ_NODE: U32 = 1u32
+const WQ_TEXT: U32 = 2u32
+const WQ_NAME: U32 = 4u32
+const WQ_NUM: U32 = 5u32
+const WQ_SPLAT: U32 = 6u32        // node, preceded by a splat to the type in the next item
+
+@noabort(strict)
+fun wgQ(a: &mut Slice<U32>, c: &mut WgCx, sp: U32, tag: U32, v: U32): U32 {
+  if (sp >= WG_MAX_EMIT) { wgErr(c, WGE_LIMIT, c.pos); return sp }
+  wgSet(a, WG_EMIT +% sp *% 2u32, tag)
+  wgSet(a, WG_EMIT +% sp *% 2u32 +% 1u32, v)
+  sp +% 1u32
+}
+
+const WX_IADD: Array<U8, 24>  = wgS24(b"cw_iadd(")
+const WX_ISUB: Array<U8, 24>  = wgS24(b"cw_isub(")
+const WX_IMUL: Array<U8, 24>  = wgS24(b"cw_imul(")
+const WX_IDIV: Array<U8, 24>  = wgS24(b"cw_idiv(")
+const WX_IMOD: Array<U8, 24>  = wgS24(b"cw_imod(")
+const WX_UDIV: Array<U8, 24>  = wgS24(b"cw_udiv(")
+const WX_UMOD: Array<U8, 24>  = wgS24(b"cw_umod(")
+const WX_FMOD: Array<U8, 24>  = wgS24(b"fmod(")
+const WX_F2I: Array<U8, 24>   = wgS24(b"cw_f2i(")
+const WX_F2U: Array<U8, 24>   = wgS24(b"cw_f2u(")
+const WX_ASTYPE: Array<U8, 24> = wgS24(b"as_type<")
+const WX_MIN: Array<U8, 24>   = wgS24(b"min(")
+const WX_UINT_P: Array<U8, 24> = wgS24(b"uint(")
+const WX_LAST: Array<U8, 24>  = wgS24(b"cw_last(cw_sizes[")
+const WX_COUNT: Array<U8, 24> = wgS24(b"cw_count(cw_sizes[")
+const WX_BOOL_P: Array<U8, 24> = wgS24(b"bool(")
+const WX_RSQRT: Array<U8, 24> = wgS24(b"rsqrt")
+const WX_RINT: Array<U8, 24>  = wgS24(b"rint")
+const WX_CW: Array<U8, 24>    = wgS24(b"cw_")
+const WX_DFDX: Array<U8, 24>  = wgS24(b"dfdx")
+const WX_DFDY: Array<U8, 24>  = wgS24(b"dfdy")
+const WX_POPCNT: Array<U8, 24> = wgS24(b"popcount")
+const WX_REVERSE: Array<U8, 24> = wgS24(b"reverse_bits")
+const WX_CLZ: Array<U8, 24>   = wgS24(b"clz")
+const WX_CTZ: Array<U8, 24>   = wgS24(b"ctz")
+const WX_FACEFWD: Array<U8, 24> = wgS24(b"faceforward")
+const WX_ABS: Array<U8, 24>   = wgS24(b"abs")
+const WX_PACKU: Array<U8, 64> = wgS64(b"pack_float_to_unorm4x8")
+const WX_UNPACKU: Array<U8, 64> = wgS64(b"unpack_unorm4x8_to_float")
+const WX_AT_LOAD: Array<U8, 64> = wgS64(b"atomic_load_explicit")
+const WX_AT_STORE: Array<U8, 64> = wgS64(b"atomic_store_explicit")
+const WX_AT_XCHG: Array<U8, 64> = wgS64(b"atomic_exchange_explicit")
+const WX_AT_FETCH: Array<U8, 24> = wgS24(b"atomic_fetch_")
+const WX_EXPLICIT: Array<U8, 24> = wgS24(b"_explicit")
+const WX_RELAXED: Array<U8, 64> = wgS64(b", memory_order_relaxed)")
+const WX_BAR_TG: Array<U8, 64> = wgS64(b"threadgroup_barrier(mem_flags::mem_threadgroup)")
+const WX_BAR_DEV: Array<U8, 64> = wgS64(b"threadgroup_barrier(mem_flags::mem_device)")
+
+const WC_CLOSE: U32 = 0x29u32                    // ")"
+const WC_COMMA_SP: U32 = 0x202Cu32               // ", "
+const WC_ARROW: U32 = 0x3E2Du32                  // "->"
+
+// Text of a keyword id.
+@noabort(strict)
+fun wgPoolName(o: &mut Slice<U8>, c: &mut WgCx, id: U32, skip: U32) {
+  val b = wgPoolOff(id -% 1u32)
+  var i = skip
+  while (i < 64u32) decreases (64u32 - i) {
+    val ch = wgPoolByte(b +% i)
+    if (ch == 0u32) { break }
+    wgO1(o, c, ch)
+    i = i +% 1u32
+  }
+}
+
+@noabort(strict)
+fun wgIntText(o: &mut Slice<U8>, c: &mut WgCx, v: U32, t: U32) {
+  if (t == WY_I32 && v > 0x7FFF_FFFFu32) {
+    wgP(o, c, WX_INT); wgO1(o, c, CH_LP); wgNum(o, c, v); wgO1(o, c, 117u32); wgO1(o, c, CH_RP)
+    return
+  }
+  wgNum(o, c, v)
+  if (t == WY_U32) { wgO1(o, c, 117u32) }
+  if (wgIsFloat(t)) { wgP(o, c, WX_DOTF) }
+}
+
+// Is this variable held by pointer in the MSL module object?
+@noabort(strict)
+fun wgByPtr(a: &Slice<U32>, y: U32): Bool =
+  wgSym(a, y, WS_KIND) == WSK_GVAR && wgSym(a, y, WS_SPACE) >= WAS_WORKGROUP
+
+@noabort(strict)
+fun wgOpText(o: &mut Slice<U8>, c: &mut WgCx, op: U32) {
+  var x = 0u32
+  when (op) {
+    1u32 -> { x = 43u32 }
+    2u32 -> { x = 45u32 }
+    3u32 -> { x = 42u32 }
+    4u32 -> { x = 47u32 }
+    5u32 -> { x = 37u32 }
+    6u32 -> { x = 38u32 }
+    7u32 -> { x = 124u32 }
+    8u32 -> { x = 94u32 }
+    9u32 -> { x = 0x3C3Cu32 }
+    10u32 -> { x = 0x3E3Eu32 }
+    11u32 -> { x = 60u32 }
+    12u32 -> { x = 0x3D3Cu32 }
+    13u32 -> { x = 62u32 }
+    14u32 -> { x = 0x3D3Eu32 }
+    15u32 -> { x = 0x3D3Du32 }
+    16u32 -> { x = 0x3D21u32 }
+    17u32 -> { x = 0x2626u32 }
+    else -> { x = 0x7C7Cu32 }
+  }
+  wgChars(o, c, x)
+}
+
+@noabort(strict)
+fun wgChars(o: &mut Slice<U8>, c: &mut WgCx, v0: U32) {
+  var v = v0
+  var i = 0u32
+  while (i < 4u32) decreases (4u32 - i) {
+    if (v == 0u32) { break }
+    wgO1(o, c, v & 255u32)
+    v = v >> 8u32
+    i = i +% 1u32
+  }
+}
+
+// MSL name of a builtin function (argument type `t` selects helpers for types MSL lacks).
+@noabort(strict)
+fun wgBuiltinName(a: &Slice<U32>, c: &mut WgCx, o: &mut Slice<U8>, id: U32, t: U32) {
+  val e = wgElem(a, t)
+  if (id == WK_INVERSE_SQRT) { wgP(o, c, WX_RSQRT) }
+  else if (id == WK_ROUND) { wgP(o, c, WX_RINT) }
+  else if (id == WK_DPDX) { wgP(o, c, WX_DFDX) }
+  else if (id == WK_DPDY) { wgP(o, c, WX_DFDY) }
+  else if (id == WK_COUNT_ONE) { wgP(o, c, WX_POPCNT) }
+  else if (id == WK_REVERSE) { wgP(o, c, WX_REVERSE) }
+  else if (id == WK_CLZ) { wgP(o, c, WX_CLZ) }
+  else if (id == WK_CTZ) { wgP(o, c, WX_CTZ) }
+  else if (id == WK_FACE_FORWARD) { wgP(o, c, WX_FACEFWD) }
+  else if (id == WK_PACK_UNORM) { wgP(o, c, WX_PACKU) }
+  else if (id == WK_UNPACK_UNORM) { wgP(o, c, WX_UNPACKU) }
+  else if (id == WK_LENGTH && !wgIsVec(a, t)) { wgP(o, c, WX_ABS) }
+  else {
+    if (id == WK_DEGREES || id == WK_RADIANS || (id == WK_SIGN && e != WY_F32) || (id == WK_DOT && e != WY_F32) ||
+        (id == WK_DISTANCE && !wgIsVec(a, t)) || (id == WK_SELECT && e == WY_BOOL) || (id == WK_ABS && e == WY_I32)) { wgP(o, c, WX_CW) }
+    wgPoolName(o, c, id, 0u32)
+  }
+}
+
+// Push the arguments of a call, separated by commas; `pads`: a struct whose padding members take `{}`.
+@noabort(strict)
+fun wgQArgs(a: &mut Slice<U32>, c: &mut WgCx, sp0: U32, first: U32, n: U32, pads: U32): U32 {
+  var sp = sp0
+  var i = n
+  while (i > 0u32) decreases (i) {
+    i = i -% 1u32
+    sp = wgQ(a, c, sp, WQ_NODE, wgArg(a, first, i))
+    if (pads != 0u32 && wgM(a, pads +% i, WM_PAD) != 0u32) { sp = wgQ(a, c, sp, WQ_TEXT, 0x202C_7D7Bu32) }   // "{}, "
+    if (i != 0u32) { sp = wgQ(a, c, sp, WQ_TEXT, WC_COMMA_SP) }
+    if (c.err != WGE_OK) { return sp }
+  }
+  sp
+}
+
+// Operand `x` widened to the vector type `t` when it is a scalar.
+@noabort(strict)
+fun wgQSplat(a: &mut Slice<U32>, c: &mut WgCx, sp0: U32, x: U32, t: U32): U32 {
+  if (wgIsVec(a, t) && !wgIsVec(a, wgN(a, x, WN_TY))) {
+    val s1 = wgQ(a, c, sp0, WQ_TEXT, WC_CLOSE)
+    val s2 = wgQ(a, c, s1, WQ_NODE, x)
+    return wgQ(a, c, s2, WQ_SPLAT, t)
+  }
+  wgQ(a, c, sp0, WQ_NODE, x)
+}
+
+@noabort(strict)
+fun wgEmitBin(a: &mut Slice<U32>, c: &mut WgCx, o: &mut Slice<U8>, n: U32, sp0: U32): U32 {
+  var sp = sp0
+  val op = wgN(a, n, WN_C)
+  val l = wgN(a, n, WN_A)
+  val r = wgN(a, n, WN_B)
+  val t = wgN(a, n, WN_TY)
+  val e = wgElem(a, wgN(a, l, WN_TY))
+  val known = wgHas(a, r, WF_CONST) && wgN(a, r, WN_CV) != 0u32
+  var call = false
+  if (e == WY_I32 && wgKind(a, t) != WC_MAT) {
+    if (op == WB_ADD) { wgP(o, c, WX_IADD); call = true }
+    else if (op == WB_SUB) { wgP(o, c, WX_ISUB); call = true }
+    else if (op == WB_MUL) { wgP(o, c, WX_IMUL); call = true }
+    else if (op == WB_DIV && !known) { wgP(o, c, WX_IDIV); call = true }
+    else if (op == WB_MOD && !known) { wgP(o, c, WX_IMOD); call = true }
+  }
+  else if (e == WY_U32 && !known) {
+    if (op == WB_DIV) { wgP(o, c, WX_UDIV); call = true } else { if (op == WB_MOD) { wgP(o, c, WX_UMOD); call = true } }
+  }
+  else if (wgIsFloat(e) && op == WB_MOD) { wgP(o, c, WX_FMOD); call = true }
+  if (call) {
+    sp = wgQ(a, c, sp, WQ_TEXT, WC_CLOSE)
+    sp = wgQSplat(a, c, sp, r, t)
+    sp = wgQ(a, c, sp, WQ_TEXT, WC_COMMA_SP)
+    return wgQSplat(a, c, sp, l, t)
+  }
+  val shift = op == WB_SHL || op == WB_SHR
+  val wrap = e == WY_BOOL && (op == WB_AND || op == WB_OR) && !wgIsVec(a, t)
+  if (wrap) { wgP(o, c, WX_BOOL) }
+  // nothing queued: this is the root of the expression and needs no parentheses of its own
+  if (wrap || sp0 != 0u32) {
+    wgO1(o, c, CH_LP)
+    sp = wgQ(a, c, sp, WQ_TEXT, WC_CLOSE)
+  }
+  if (shift && !(known && wgN(a, r, WN_CV) < 32u32)) {
+    sp = wgQ(a, c, sp, WQ_TEXT, 0x2975_3133u32)            // "31u)"
+    sp = wgQ(a, c, sp, WQ_TEXT, 0x2026_20u32)              // " & "
+    sp = wgQ(a, c, sp, WQ_NODE, r)
+    sp = wgQ(a, c, sp, WQ_TEXT, CH_LP)
+  } else { sp = wgQ(a, c, sp, WQ_NODE, r) }
+  val shown = if (e == WY_BOOL && wgIsVec(a, t) && op == WB_AND) { WB_LAND } else { if (e == WY_BOOL && wgIsVec(a, t) && op == WB_OR) { WB_LOR } else { op } }
+  sp = wgQ(a, c, sp, WQ_NUM, shown)
+  wgQ(a, c, sp, WQ_NODE, l)
+}
+
+// One node: text that can be written now is written, the rest is queued.
+@noabort(strict)
+fun wgEmitNode(s: &Slice<U8>, a: &mut Slice<U32>, c: &mut WgCx, o: &mut Slice<U8>, n: U32, sp0: U32): U32 {
+  var sp = sp0
+  val op = wgN(a, n, WN_OP)
+  val t = wgN(a, n, WN_TY)
+  val x = wgN(a, n, WN_A)
+  val y = wgN(a, n, WN_B)
+  val z = wgN(a, n, WN_C)
+  if (wgHas(a, n, WF_CONST) && wgIsScalar(t)) { wgIntText(o, c, wgN(a, n, WN_CV), t); return sp }
+  if (wgHas(a, n, WF_LOAD) && wgHas(a, n, WF_PACK)) {
+    wgTypeName(s, a, c, o, t)
+    wgO1(o, c, CH_LP)
+    sp = wgQ(a, c, sp, WQ_TEXT, WC_CLOSE)
+  }
+  if (op == WO_FLT) {
+    val tok = wgN(a, n, WN_TK)
+    val off = wgTok(a, c, tok, 1u32)
+    val len = wgTok(a, c, tok, 2u32)
+    if (wgByte(s, off) == 46u32) { wgO1(o, c, 48u32) }
+    wgText(s, a, c, o, tok)
+    var dot = false
+    var i = 0u32
+    while (i < len) decreases (len - i) {
+      val b = wgByte(s, off +% i)
+      if (!wgIsDigit(b)) { dot = true }
+      i = i +% 1u32
+    }
+    if (dot) { wgO1(o, c, 102u32) } else { wgP(o, c, WX_DOTF) }
+  }
+  else if (op == WO_BOOL) { if (x != 0u32) { wgP(o, c, WX_TRUE) } else { wgP(o, c, WX_FALSE) } }
+  else if (op == WO_SYM) {
+    if (wgByPtr(a, x) && !wgIsRuntime(a, t)) {
+      wgO1(o, c, CH_LP); wgO1(o, c, CH_STAR); wgSymName(s, a, c, o, x); wgO1(o, c, CH_RP)
+    } else {
+      val k = wgSym(a, x, WS_KIND)
+      val cast = (k == WSK_CONST || k == WSK_LCONST) && wgElem(a, t) == WY_F32 && wgElem(a, wgSym(a, x, WS_TYPE)) == WY_AINT
+      if (cast) { wgTypeName(s, a, c, o, t); wgO1(o, c, CH_LP) }
+      wgSymName(s, a, c, o, x)
+      if (k == WSK_CONST) { wgO1(o, c, CH_LP); wgO1(o, c, CH_RP) }
+      if (cast) { wgO1(o, c, CH_RP) }
+    }
+  }
+  else if (op == WO_MEMBER) {
+    sp = wgQ(a, c, sp, WQ_NAME, wgM(a, y, WM_NAME))
+    val bop = wgN(a, x, WN_OP)
+    if (bop == WO_SYM && wgByPtr(a, wgN(a, x, WN_A))) {
+      wgSymName(s, a, c, o, wgN(a, x, WN_A))
+      sp = wgQ(a, c, sp, WQ_TEXT, WC_ARROW)
+    }
+    else if (bop == WO_DEREF) { sp = wgQ(a, c, sp, WQ_TEXT, WC_ARROW); sp = wgQ(a, c, sp, WQ_NODE, wgN(a, x, WN_A)) }
+    else { sp = wgQ(a, c, sp, WQ_TEXT, CH_DOT); sp = wgQ(a, c, sp, WQ_NODE, x) }
+  }
+  else if (op == WO_SWIZ) {
+    if (z == 1u32 && wgHas(a, x, WF_PACK)) {
+      sp = wgQ(a, c, sp, WQ_TEXT, 0x5D_305Bu32 +% (y << 8u32))       // "[0]" ... "[2]"
+    } else {
+      var txt = 0u32
+      var i = z
+      while (i > 0u32) decreases (i) {
+        i = i -% 1u32
+        val k = (y >> ((i *% 2u32) & 31u32)) & 3u32
+        txt = (txt << 8u32) | (if (k == 3u32) { 119u32 } else { 120u32 +% k })
+      }
+      sp = wgQ(a, c, sp, WQ_TEXT, txt)
+      sp = wgQ(a, c, sp, WQ_TEXT, CH_DOT)
+    }
+    sp = wgQ(a, c, sp, WQ_NODE, x)
+  }
+  else if (op == WO_INDEX) {
+    sp = wgQ(a, c, sp, WQ_TEXT, CH_RB)
+    // the index itself is queued as a pseudo node so that its clamp is written in place
+    sp = wgQ(a, c, sp, WQ_INDEX, n)
+    sp = wgQ(a, c, sp, WQ_TEXT, CH_LB)
+    sp = wgQ(a, c, sp, WQ_NODE, x)
+  }
+  else if (op == WO_UN) {
+    val lit = wgN(a, x, WN_OP) == WO_INT && wgN(a, x, WN_CV) < 0x8000_0000u32
+    if (y == CH_MINUS && wgElem(a, t) == WY_I32 && !lit) {
+      wgP(o, c, WX_ISUB)
+      wgTypeName(s, a, c, o, t)
+      wgO1(o, c, CH_LP); wgO1(o, c, 48u32); wgO1(o, c, CH_RP); wgO1(o, c, CH_COMMA); wgO1(o, c, 32u32)
+    }
+    else { wgO1(o, c, CH_LP); wgO1(o, c, y) }
+    sp = wgQ(a, c, sp, WQ_TEXT, WC_CLOSE)
+    sp = wgQ(a, c, sp, WQ_NODE, x)
+  }
+  else if (op == WO_BIN) { sp = wgEmitBin(a, c, o, n, sp) }
+  else if (op == WO_CTOR) {
+    val k = wgKind(a, t)
+    val brace = k == WC_ARRAY || k == WC_STRUCT
+    wgTypeName(s, a, c, o, t)
+    wgO1(o, c, if (brace) { CH_LC } else { CH_LP })
+    if (y == 0u32 && !brace) { wgO1(o, c, 48u32) }
+    sp = wgQ(a, c, sp, WQ_TEXT, if (brace) { CH_RC } else { CH_RP })
+    val pads = if (k == WC_STRUCT) { wgSym(a, wgTy(a, t, 1u32), WS_A) } else { 0u32 }
+    sp = wgQArgs(a, c, sp, x, y, pads)
+  }
+  else if (op == WO_CALL) {
+    wgSymName(s, a, c, o, y)
+    wgO1(o, c, CH_LP)
+    sp = wgQ(a, c, sp, WQ_TEXT, WC_CLOSE)
+    sp = wgQArgs(a, c, sp, x, wgSym(a, y, WS_B), 0u32)
+  }
+  else if (op == WO_BUILTIN) {
+    if (y == WK_WG_BARRIER) { wgP(o, c, WX_BAR_TG) }
+    else if (y == WK_ST_BARRIER) { wgP(o, c, WX_BAR_DEV) }
+    else if (y >= WK_ATOMIC_LOAD) {
+      if (y == WK_ATOMIC_LOAD) { wgP(o, c, WX_AT_LOAD) }
+      else if (y == WK_ATOMIC_STORE) { wgP(o, c, WX_AT_STORE) }
+      else if (y == WK_ATOMIC_XCHG) { wgP(o, c, WX_AT_XCHG) }
+      else {
+        // atomicAdd -> atomic_fetch_add_explicit
+        wgP(o, c, WX_AT_FETCH)
+        wgO1(o, c, wgPoolByte(wgPoolOff(y -% 1u32) +% 6u32) +% 32u32)
+        wgPoolName(o, c, y, 7u32)
+        wgP(o, c, WX_EXPLICIT)
+      }
+      wgO1(o, c, CH_LP)
+      sp = wgQ(a, c, sp, WQ_RELAXED, 0u32)
+      sp = wgQArgs(a, c, sp, x, if (y == WK_ATOMIC_LOAD) { 1u32 } else { 2u32 }, 0u32)
+    }
+    else {
+      var cnt = 0u32
+      var q = x
+      while (q != 0u32 && cnt < 3u32) decreases (3u32 - cnt) { q = wgN(a, q, WN_NX); cnt = cnt +% 1u32 }
+      if (!((y == WK_ALL || y == WK_ANY) && z == WY_BOOL)) { wgBuiltinName(a, c, o, y, z) }
+      wgO1(o, c, CH_LP)
+      sp = wgQ(a, c, sp, WQ_TEXT, WC_CLOSE)
+      sp = wgQArgs(a, c, sp, x, cnt, 0u32)
+    }
+  }
+  else if (op == WO_ADDR) {
+    if (wgIsRuntime(a, wgN(a, x, WN_TY))) { sp = wgQ(a, c, sp, WQ_NODE, x) }
+    else if (wgN(a, x, WN_OP) == WO_SYM && wgByPtr(a, wgN(a, x, WN_A))) { wgSymName(s, a, c, o, wgN(a, x, WN_A)) }
+    else { wgO1(o, c, CH_LP); wgO1(o, c, CH_AMP); sp = wgQ(a, c, sp, WQ_TEXT, WC_CLOSE); sp = wgQ(a, c, sp, WQ_NODE, x) }
+  }
+  else if (op == WO_DEREF) {
+    if (wgIsRuntime(a, t)) { sp = wgQ(a, c, sp, WQ_NODE, x) }
+    else { wgO1(o, c, CH_LP); wgO1(o, c, CH_STAR); sp = wgQ(a, c, sp, WQ_TEXT, WC_CLOSE); sp = wgQ(a, c, sp, WQ_NODE, x) }
+  }
+  else if (op == WO_CAST) {
+    val from = wgElem(a, wgN(a, x, WN_TY))
+    val to = wgElem(a, t)
+    if (wgIsFloat(from) && to == WY_I32) { wgP(o, c, WX_F2I) }
+    else if (wgIsFloat(from) && to == WY_U32) { wgP(o, c, WX_F2U) }
+    else { wgTypeName(s, a, c, o, t); wgO1(o, c, CH_LP) }
+    sp = wgQ(a, c, sp, WQ_TEXT, WC_CLOSE)
+    sp = wgQ(a, c, sp, WQ_NODE, x)
+  }
+  else if (op == WO_BITCAST) {
+    wgP(o, c, WX_ASTYPE); wgTypeName(s, a, c, o, t); wgO1(o, c, CH_GT); wgO1(o, c, CH_LP)
+    sp = wgQ(a, c, sp, WQ_TEXT, WC_CLOSE)
+    sp = wgQ(a, c, sp, WQ_NODE, x)
+  }
+  else if (op == WO_ALEN) {
+    wgP(o, c, WX_COUNT)
+    wgSizeArgs(a, c, o, x, y, z)
+  }
+  else { wgErr(c, WGE_SYNTAX, wgN(a, n, WN_TK)) }
+  sp
+}
+
+// `slot], offset, stride)` of the runtime-sized tail of variable `y`.
+@noabort(strict)
+fun wgSizeArgs(a: &Slice<U32>, c: &mut WgCx, o: &mut Slice<U8>, y: U32, off: U32, stride: U32) {
+  wgNum(o, c, wgSym(a, y, WS_SLOT) -% 1u32)
+  wgO1(o, c, CH_RB); wgO1(o, c, CH_COMMA); wgO1(o, c, 32u32)
+  wgNum(o, c, off); wgO1(o, c, 117u32); wgO1(o, c, CH_COMMA); wgO1(o, c, 32u32)
+  wgNum(o, c, stride); wgO1(o, c, 117u32); wgO1(o, c, CH_RP)
+}
+
+const WQ_INDEX: U32 = 7u32        // the clamped index of an index node
+const WQ_RELAXED: U32 = 8u32
+
+// `i` when it is a constant in range, else `min(i, last)`.
+@noabort(strict)
+fun wgEmitIndex(a: &mut Slice<U32>, c: &mut WgCx, o: &mut Slice<U8>, n: U32, sp0: U32): U32 {
+  var sp = sp0
+  val i = wgN(a, n, WN_B)
+  val count = wgN(a, n, WN_C)
+  if (count != 0u32 && wgHas(a, i, WF_CONST)) { return wgQ(a, c, sp, WQ_NODE, i) }
+  wgP(o, c, WX_MIN)
+  sp = wgQ(a, c, sp, WQ_BOUND, n)
+  if (wgN(a, i, WN_TY) == WY_U32) { return wgQ(a, c, sp, WQ_NODE, i) }
+  wgP(o, c, WX_UINT_P)
+  sp = wgQ(a, c, sp, WQ_TEXT, WC_CLOSE)
+  wgQ(a, c, sp, WQ_NODE, i)
+}
+
+const WQ_BOUND: U32 = 9u32        // `, last)` of an index node
+
+@noabort(strict)
+fun wgEmitBound(a: &Slice<U32>, c: &mut WgCx, o: &mut Slice<U8>, n: U32) {
+  wgO1(o, c, CH_COMMA); wgO1(o, c, 32u32)
+  val count = wgN(a, n, WN_C)
+  if (count != 0u32) { wgNum(o, c, count -% 1u32); wgO1(o, c, 117u32) }
+  else {
+    val b = wgN(a, n, WN_A)
+    val (root, off) = wgRoot(a, b)
+    if (root == 0u32 || wgSym(a, root, WS_SLOT) == 0u32) { wgErr(c, WGE_UNSUPPORTED, wgN(a, n, WN_TK)) }
+    val st = wgStride(a, wgN(a, b, WN_TY))
+    wgP(o, c, WX_LAST)
+    wgSizeArgs(a, c, o, root, off, (st & 0xFFFF_FFFFu64).truncU32())
+  }
+  wgO1(o, c, CH_RP)
+}
+
+@noabort(strict)
+fun wgEmit(s: &Slice<U8>, a: &mut Slice<U32>, c: &mut WgCx, o: &mut Slice<U8>, root: U32) {
+  var sp = wgQ(a, c, 0u32, WQ_NODE, root)
+  var fuel = 0x10_0000u32
+  while (fuel > 0u32) decreases (fuel) {
+    fuel = fuel -% 1u32
+    if (sp == 0u32 || c.err != WGE_OK || c.full) { break }
+    sp = sp -% 1u32
+    val tag = wgGet(a, WG_EMIT +% sp *% 2u32)
+    val v = wgGet(a, WG_EMIT +% sp *% 2u32 +% 1u32)
+    if (tag == WQ_NODE) { sp = wgEmitNode(s, a, c, o, v, sp) }
+    else if (tag == WQ_TEXT) { wgChars(o, c, v) }
+    else if (tag == WQ_NAME) { wgName(s, a, c, o, v) }
+    else if (tag == WQ_NUM) { wgO1(o, c, 32u32); wgOpText(o, c, v); wgO1(o, c, 32u32) }
+    else if (tag == WQ_SPLAT) { wgTypeName(s, a, c, o, v); wgO1(o, c, CH_LP) }
+    else if (tag == WQ_INDEX) { sp = wgEmitIndex(a, c, o, v, sp) }
+    else if (tag == WQ_BOUND) { wgEmitBound(a, c, o, v) }
+    else { wgP(o, c, WX_RELAXED) }
+  }
+}
+
+// ==== 4. Statements ==============================================================================
+
+const WX_RETURN: Array<U8, 24>  = wgS24(b"return ")
+const WX_RET0: Array<U8, 24>    = wgS24(b"return;")
+const WX_IF: Array<U8, 24>      = wgS24(b"if (")
+const WX_ELSE_IF: Array<U8, 24> = wgS24(b" else if (")
+const WX_ELSE: Array<U8, 24>    = wgS24(b" else {")
+const WX_FOR: Array<U8, 24>     = wgS24(b"for (")
+const WX_WHILE: Array<U8, 24>   = wgS24(b"while (")
+const WX_FOREVER: Array<U8, 24> = wgS24(b"while (true) {")
+const WX_OPEN: Array<U8, 24>    = wgS24(b") {")
+const WX_LOOP: Array<U8, 24>    = wgS24(b"CW_LOOP")
+const WX_BREAK: Array<U8, 24>   = wgS24(b"break;")
+const WX_CONTINUE: Array<U8, 24> = wgS24(b"continue;")
+const WX_IFBREAK: Array<U8, 24> = wgS24(b") { break; }")
+const WX_DISCARD: Array<U8, 24> = wgS24(b"discard_fragment();")
+const WX_SWITCH: Array<U8, 24>  = wgS24(b"switch (")
+const WX_CASE: Array<U8, 24>    = wgS24(b"case ")
+const WX_DEFAULT: Array<U8, 24> = wgS24(b"default: ")
+const WX_VOIDP: Array<U8, 24>   = wgS24(b"(void)(")
+const WX_FIRST: Array<U8, 24>   = wgS24(b"bool cw_first")
+const WX_IF_FIRST: Array<U8, 24> = wgS24(b"if (cw_first")
+const WX_SET_FIRST: Array<U8, 24> = wgS24(b") { cw_first")
+const WX_NOT_FIRST: Array<U8, 24> = wgS24(b" = false; } else {")
+const WX_INIT_TRUE: Array<U8, 24> = wgS24(b" = true;")
+
+@noabort(strict)
+fun wgSemi(o: &mut Slice<U8>, c: &mut WgCx) { wgO1(o, c, CH_SEMI) }
+
+// Parse a value and give it the type `ty` (0: its own, with abstract types defaulted).
+@noabort(strict)
+fun wgValue(s: &Slice<U8>, a: &mut Slice<U32>, c: &mut WgCx, ty: U32): U32 {
+  val n0 = wgExpr(s, a, c)
+  val n = wgLoad(a, c, n0)
+  if (c.err == WGE_OK && wgN(a, n, WN_TY) == WY_VOID) { wgErr(c, WGE_TYPE, wgN(a, n, WN_TK)) }
+  if (ty == 0u32) { wgFix(a, c, n) } else { wgConv(a, c, n, ty) }
+}
+
+// Can a function-scope variable or parameter have this type?
+@noabort(strict)
+fun wgStorable(a: &Slice<U32>, t: U32): Bool {
+  val k = wgKind(a, t)
+  t != 0u32 && k != WC_PTR && k != WC_ATOMIC && !wgIsRuntime(a, t) && (k == WC_SCALAR || wgTy(a, t, 1u32) != 0u32) &&
+    wgTypeFlags(a, t) & 6u32 == 0u32
+}
+
+// `var` / `let` / `const` at function scope, without the final semicolon.
+@noabort(strict)
+fun wgLocal(s: &Slice<U8>, a: &mut Slice<U32>, c: &mut WgCx, o: &mut Slice<U8>, kw: U32) {
+  wgAdv(c)
+  if (kw == WK_VAR && wgCur(a, c) == CH_LT) {
+    val sp = wgVarSpace(a, c)
+    if (sp & 255u32 != WAS_FUNCTION) { wgErr(c, WGE_SYNTAX, c.pos) }
+  }
+  val name = c.pos
+  val nk = wgKwAt(a, c, name)
+  if (wgCur(a, c) != WT_ID || (nk != 0u32 && nk <= WK_FALSE)) { wgErr(c, WGE_SYNTAX, name); return }
+  wgAdv(c)
+  var ty = 0u32
+  if (wgTake(a, c, CH_COLON)) { ty = wgType(s, a, c) }
+  var init = 0u32
+  if (wgTake(a, c, CH_EQ)) {
+    if (kw == WK_CONST && ty == 0u32) { val n0 = wgExpr(s, a, c); init = wgLoad(a, c, n0) } else { init = wgValue(s, a, c, ty) }
+  }
+  else if (kw != WK_VAR || ty == 0u32) { wgErr(c, WGE_SYNTAX, c.pos) }
+  if (c.err != WGE_OK) { return }
+  if (init != 0u32) { ty = wgN(a, init, WN_TY) }
+  if (!wgStorable(a, ty) && !(kw == WK_LET && wgKind(a, ty) == WC_PTR)) { wgErr(c, WGE_TYPE, name); return }
+  // a name may be declared once per scope
+  val dup = wgFind(s, a, c, name)
+  if (dup != 0u32 && c.nBlk != 0u32 && dup >= wgB(a, c.nBlk -% 1u32, 1u32) && dup >= c.nGlobal) { wgErr(c, WGE_REDECLARED, name); return }
+  val y = wgNewSym(a, c, if (kw == WK_VAR) { WSK_VAR } else { if (kw == WK_LET) { WSK_LET } else { WSK_LCONST } }, name, ty)
+  if (kw == WK_CONST) {
+    if (wgHas(a, init, WF_CALL)) { wgErr(c, WGE_CONST, name) }
+    if (wgHas(a, init, WF_CONST)) { wgSymSet(a, y, WS_CV, wgN(a, init, WN_CV)); wgSymSet(a, y, WS_CK, 1u32) }
+  }
+  if (wgKind(a, ty) == WC_PTR && wgIsRuntimeTail(a, wgTy(a, ty, 1u32))) {
+    val (root, off) = wgRoot(a, init)
+    wgSymSet(a, y, WS_A, root)
+    wgSymSet(a, y, WS_B, off)
+  }
+  wgTypeName(s, a, c, o, ty)
+  wgO1(o, c, 32u32)
+  wgSymName(s, a, c, o, y)
+  if (init != 0u32) { wgP(o, c, WX_EQ); wgEmit(s, a, c, o, init) } else { wgPlainZero(o, c) }
+}
+
+@noabort(strict)
+fun wgPlainZero(o: &mut Slice<U8>, c: &mut WgCx) { wgP(o, c, WX_EQ); wgO1(o, c, CH_LC); wgO1(o, c, CH_RC) }
+
+// Is this a runtime-sized array or a struct that ends in one?
+@noabort(strict)
+fun wgIsRuntimeTail(a: &Slice<U32>, t: U32): Bool =
+  wgIsRuntime(a, t) || (wgKind(a, t) == WC_STRUCT && wgTy(a, t, 7u32) & 2u32 != 0u32)
+
+// Assignment, increment or call, without the final semicolon.
+@noabort(strict)
+fun wgSimple(s: &Slice<U8>, a: &mut Slice<U32>, c: &mut WgCx, o: &mut Slice<U8>) {
+  val at = c.pos
+  if (wgKwAt(a, c, at) == WK_UNDERSCORE) {
+    wgAdv(c)
+    wgExpect(a, c, CH_EQ)
+    val v = wgValue(s, a, c, 0u32)
+    if (c.err != WGE_OK) { return }
+    wgP(o, c, WX_VOIDP)
+    wgEmit(s, a, c, o, v)
+    wgO1(o, c, CH_RP)
+    return
+  }
+  val l = wgExpr(s, a, c)
+  if (c.err != WGE_OK) { return }
+  val op = wgN(a, l, WN_OP)
+  val k = wgCur(a, c)
+  if ((op == WO_CALL || op == WO_BUILTIN) && !wgHas(a, l, WF_REF)) {
+    if (!wgHas(a, l, WF_CALL)) { wgErr(c, WGE_SYNTAX, at) }     // a pure builtin is not a statement
+    wgEmit(s, a, c, o, l)
+    return
+  }
+  val t = wgN(a, l, WN_TY)
+  if (!wgHas(a, l, WF_REF) || !wgHas(a, l, WF_WRITE)) { wgErr(c, WGE_NOT_REF, at); return }
+  if (!wgStorable(a, t)) { wgErr(c, WGE_TYPE, at); return }
+  var bop = 0u32
+  var one = false
+  wgAdv(c)
+  if (k == CH_EQ) { }
+  else if (k == WT_INC) { bop = WB_ADD; one = true }
+  else if (k == WT_DEC) { bop = WB_SUB; one = true }
+  else if (k == WT_SHLEQ) { bop = WB_SHL }
+  else if (k > WT_OPEQ && k <= WT_OPEQ +% WB_XOR) { bop = k -% WT_OPEQ }
+  else if (k == CH_GT && wgCur(a, c) == CH_GT && wgPeek(a, c, 1u32) == CH_EQ) { bop = WB_SHR; wgAdv(c); wgAdv(c) }
+  else { wgErr(c, WGE_SYNTAX, c.pos -% 1u32); return }
+  wgEmit(s, a, c, o, l)
+  if (bop == 0u32) {
+    val r = wgValue(s, a, c, t)
+    wgP(o, c, WX_EQ)
+    wgEmit(s, a, c, o, r)
+    return
+  }
+  val r0 = if (one) { wgIntLit(a, c, 1u32, WY_AINT, at) } else { wgExpr(s, a, c) }
+  val r = wgLoad(a, c, r0)
+  if (one && !wgIsInt(wgElem(a, t))) { wgErr(c, WGE_TYPE, at) }
+  val e = wgElem(a, t)
+  val native = !wgHas(a, l, WF_PACK) && wgKind(a, t) != WC_MAT &&
+    ((e == WY_F32 && bop <= WB_DIV) || (e == WY_U32 && (bop <= WB_MUL || (bop >= WB_AND && bop <= WB_XOR))))
+  // the target is evaluated twice below, so it must not have effects
+  if (!native && wgHas(a, l, WF_CALL)) { wgErr(c, WGE_UNSUPPORTED, at) }
+  val b = wgBinary(a, c, bop, l, r, at)
+  if (c.err == WGE_OK && wgN(a, b, WN_TY) != t) { wgErr(c, WGE_TYPE, at) }
+  if (native) {
+    wgO1(o, c, 32u32); wgOpText(o, c, bop); wgP(o, c, WX_EQ1)
+    wgEmit(s, a, c, o, wgN(a, b, WN_B))
+  } else {
+    wgP(o, c, WX_EQ)
+    wgEmit(s, a, c, o, b)
+  }
+}
+const WX_EQ1: Array<U8, 24> = wgS24(b"= ")
+
+@noabort(strict)
+fun wgPushBlk(a: &mut Slice<U32>, c: &mut WgCx, k: U32, syms: U32, x: U32, y: U32) {
+  if (c.nBlk >= WG_MAX_BLK) { wgErr(c, WGE_LIMIT, c.pos); return }
+  val b = c.nBlk
+  wgBSet(a, b, 0u32, k)
+  wgBSet(a, b, 1u32, syms)
+  wgBSet(a, b, 2u32, x)
+  wgBSet(a, b, 3u32, y)
+  c.nBlk = b +% 1u32
+  c.ind = c.ind +% 1u32
+}
+
+// `(cond) {` of if / while: parse, check, emit, open the block.
+@noabort(strict)
+fun wgCond(s: &Slice<U8>, a: &mut Slice<U32>, c: &mut WgCx, o: &mut Slice<U8>, k: U32) {
+  val v = wgValue(s, a, c, WY_BOOL)
+  wgEmit(s, a, c, o, v)
+  wgP(o, c, WX_OPEN)
+  wgExpect(a, c, CH_LC)
+  wgPushBlk(a, c, k, c.nSym, 0u32, 0u32)
+}
+
+// Look ahead through a loop body at the cursor (`{`): (token of `continuing` or 0, has `continue`).
+@noabort(strict)
+fun wgScanLoop(a: &Slice<U32>, c: &WgCx): (U32, Bool) {
+  var p = c.pos
+  var depth = 0u32
+  var cont = 0u32
+  var has = false
+  var inner = 0u32           // depth at which a nested loop body opened, 0: none
+  var pending = false
+  var fuel = WG_MAX_TOK
+  while (fuel > 0u32) decreases (fuel) {
+    fuel = fuel -% 1u32
+    val k = wgTok(a, c, p, 0u32)
+    if (k == WT_EOF) { break }
+    if (k == CH_LC) {
+      depth = depth +% 1u32
+      if (pending && inner == 0u32) { inner = depth }
+      pending = false
+    }
+    else if (k == CH_RC) {
+      if (depth == inner) { inner = 0u32 }
+      depth = depth -% 1u32
+      if (depth == 0u32) { break }
+    }
+    else if (k == WT_ID) {
+      val w = wgTok(a, c, p, 3u32)
+      if (w == WK_FOR || w == WK_WHILE || w == WK_LOOP) { pending = true }
+      if (w == WK_CONTINUE && inner == 0u32) { has = true }
+      if (w == WK_CONTINUING && depth == 1u32) { cont = p }
+    }
+    p = p +% 1u32
+  }
+  (cont, has)
+}
+
+@noabort(strict)
+fun wgForHead(s: &Slice<U8>, a: &mut Slice<U32>, c: &mut WgCx, o: &mut Slice<U8>) {
+  val syms = c.nSym
+  wgAdv(c)
+  wgExpect(a, c, CH_LP)
+  wgP(o, c, WX_FOR)
+  if (wgCur(a, c) != CH_SEMI) {
+    val w = wgKwAt(a, c, c.pos)
+    if (w == WK_VAR || w == WK_LET || w == WK_CONST) { wgLocal(s, a, c, o, w) } else { wgSimple(s, a, c, o) }
+  }
+  wgExpect(a, c, CH_SEMI)
+  wgSemi(o, c)
+  wgO1(o, c, 32u32)
+  if (wgCur(a, c) != CH_SEMI) { val v = wgValue(s, a, c, WY_BOOL); wgEmit(s, a, c, o, v) }
+  wgExpect(a, c, CH_SEMI)
+  wgSemi(o, c)
+  wgO1(o, c, 32u32)
+  if (wgCur(a, c) != CH_RP) { wgSimple(s, a, c, o) }
+  wgExpect(a, c, CH_RP)
+  wgP(o, c, WX_OPEN)
+  wgExpect(a, c, CH_LC)
+  wgPushBlk(a, c, WBK_ITER, syms, 0u32, 0u32)
+  wgNl(o, c)
+  wgP(o, c, WX_LOOP)
+}
+
+@noabort(strict)
+fun wgLoopHead(a: &mut Slice<U32>, c: &mut WgCx, o: &mut Slice<U8>) {
+  wgAdv(c)
+  val (cont, has) = wgScanLoop(a, c)
+  val hoist = cont != 0u32 && has
+  val id = c.uniq
+  if (hoist) {
+    // `continue` must still run the continuing block: emit it first, skipped on the first pass
+    c.uniq = id +% 1u32
+    wgP(o, c, WX_FIRST); wgNum(o, c, id); wgP(o, c, WX_INIT_TRUE)
+    wgNl(o, c)
+  }
+  wgP(o, c, WX_FOREVER)
+  wgExpect(a, c, CH_LC)
+  wgPushBlk(a, c, WBK_LOOP, c.nSym, if (hoist) { 1u32 } else { 0u32 }, 0u32)
+  wgNl(o, c)
+  wgP(o, c, WX_LOOP)
+  if (hoist) {
+    wgNl(o, c)
+    wgP(o, c, WX_IF_FIRST); wgNum(o, c, id); wgP(o, c, WX_SET_FIRST); wgNum(o, c, id); wgP(o, c, WX_NOT_FIRST)
+    val body = c.pos
+    c.pos = cont +% 1u32
+    wgExpect(a, c, CH_LC)
+    wgPushBlk(a, c, WBK_CONT, c.nSym, body, 0u32)
+  }
+}
+
+@noabort(strict)
+fun wgCaseHead(s: &Slice<U8>, a: &mut Slice<U32>, c: &mut WgCx, o: &mut Slice<U8>, ty: U32) {
+  val w = wgKwAt(a, c, c.pos)
+  if (w == WK_DEFAULT) { wgAdv(c); wgP(o, c, WX_DEFAULT) }
+  else if (w == WK_CASE) {
+    wgAdv(c)
+    var fuel = 1024u32
+    while (fuel > 0u32) decreases (fuel) {
+      fuel = fuel -% 1u32
+      if (wgKwAt(a, c, c.pos) == WK_DEFAULT) { wgAdv(c); wgP(o, c, WX_DEFAULT) }
+      else {
+        val v = wgValue(s, a, c, ty)
+        val neg = wgN(a, v, WN_OP) == WO_UN && wgHas(a, wgN(a, v, WN_A), WF_CONST)
+        if (!wgHas(a, v, WF_CONST) && !neg) { wgErr(c, WGE_CONST, c.pos) }
+        wgP(o, c, WX_CASE)
+        if (neg) { wgO1(o, c, CH_MINUS); wgNum(o, c, wgN(a, wgN(a, v, WN_A), WN_CV)) } else { wgEmit(s, a, c, o, v) }
+        wgO1(o, c, CH_COLON); wgO1(o, c, 32u32)
+      }
+      if (c.err != WGE_OK || !wgTake(a, c, CH_COMMA)) { break }
+      if (wgCur(a, c) == CH_COLON || wgCur(a, c) == CH_LC) { break }
+    }
+  }
+  else { wgErr(c, WGE_SYNTAX, c.pos) }
+  val _t = wgTake(a, c, CH_COLON)
+  wgExpect(a, c, CH_LC)
+  wgO1(o, c, CH_LC)
+  wgPushBlk(a, c, WBK_CASE, c.nSym, 0u32, 0u32)
+}
+
+// Close the innermost block at its `}`.
+@noabort(strict)
+fun wgCloseBlk(s: &Slice<U8>, a: &mut Slice<U32>, c: &mut WgCx, o: &mut Slice<U8>, fnTy: U32) {
+  val b = c.nBlk -% 1u32
+  val k = wgB(a, b, 0u32)
+  val p1 = wgB(a, b, 2u32)
+  wgAdv(c)
+  if (k == WBK_FN && fnTy != WY_VOID && !c.lastRet) {
+    // every path returns in valid WGSL; make that true for the MSL compiler too
+    wgNl(o, c)
+    wgP(o, c, WX_RETURN)
+    wgTypeName(s, a, c, o, fnTy)
+    wgO1(o, c, CH_LC); wgO1(o, c, CH_RC)
+    wgSemi(o, c)
+  }
+  if (k == WBK_CASE) { wgNl(o, c); wgP(o, c, WX_BREAK) }
+  c.nSym = wgB(a, b, 1u32)
+  c.nBlk = b
+  c.ind = c.ind -% 1u32
+  c.lastRet = false
+  if (k == WBK_CONT) {
+    if (p1 != 0u32) { wgNl(o, c); wgO1(o, c, CH_RC); c.pos = p1 }
+    else { if (wgCur(a, c) != CH_RC) { wgErr(c, WGE_SYNTAX, c.pos) } }
+    return
+  }
+  wgNl(o, c)
+  wgO1(o, c, CH_RC)
+  if (k == WBK_IF && wgKwAt(a, c, c.pos) == WK_ELSE) {
+    wgAdv(c)
+    if (wgKwAt(a, c, c.pos) == WK_IF) { wgAdv(c); wgP(o, c, WX_ELSE_IF); wgCond(s, a, c, o, WBK_IF) }
+    else { wgExpect(a, c, CH_LC); wgP(o, c, WX_ELSE); wgPushBlk(a, c, WBK_ELSE, c.nSym, 0u32, 0u32) }
+  }
+}
+
+// Is there an enclosing loop (or, for `break`, a loop or switch)?
+@noabort(strict)
+fun wgInLoop(a: &Slice<U32>, c: &WgCx, brk: Bool): Bool {
+  var b = c.nBlk
+  while (b > 0u32) decreases (b) {
+    b = b -% 1u32
+    val k = wgB(a, b, 0u32)
+    if (k == WBK_LOOP || k == WBK_ITER || (brk && k == WBK_CASE)) { return true }
+    if (k == WBK_CONT) { return false }
+  }
+  false
+}
+
+// Statements of a function body whose block is already open.
+@noabort(strict)
+fun wgStmts(s: &Slice<U8>, a: &mut Slice<U32>, c: &mut WgCx, o: &mut Slice<U8>, fnTy: U32) {
+  var fuel = WG_MAX_TOK *% 2u32
+  while (fuel > 0u32) decreases (fuel) {
+    fuel = fuel -% 1u32
+    if (c.err != WGE_OK || c.nBlk == 0u32 || c.full) { break }
+    c.nNode = 1u32
+    val at = c.pos
+    val k = wgCur(a, c)
+    val w = wgKwAt(a, c, at)
+    val bk = wgB(a, c.nBlk -% 1u32, 0u32)
+    if (k == CH_RC) { wgCloseBlk(s, a, c, o, fnTy) }
+    else if (k == WT_EOF) { wgErr(c, WGE_SYNTAX, at) }
+    else if (k == CH_SEMI) { wgAdv(c) }
+    else if (w == WK_CONTINUING) {
+      if (bk != WBK_LOOP) { wgErr(c, WGE_SYNTAX, at) }
+      wgAdv(c)
+      if (wgB(a, c.nBlk -% 1u32, 2u32) == 1u32) { wgSkipGroup(a, c) }
+      else { wgExpect(a, c, CH_LC); wgPushBlk(a, c, WBK_CONT, c.nSym, 0u32, 0u32); c.ind = c.ind -% 1u32 }
+    }
+    else {
+      wgNl(o, c)
+      c.lastRet = false
+      if (bk == WBK_SWITCH) { wgCaseHead(s, a, c, o, wgB(a, c.nBlk -% 1u32, 2u32)) }
+      else if (k == CH_LC) { wgAdv(c); wgO1(o, c, CH_LC); wgPushBlk(a, c, WBK_PLAIN, c.nSym, 0u32, 0u32) }
+      else if (w == WK_VAR || w == WK_LET || w == WK_CONST) { wgLocal(s, a, c, o, w); wgExpect(a, c, CH_SEMI); wgSemi(o, c) }
+      else if (w == WK_RETURN) {
+        wgAdv(c)
+        if (wgCur(a, c) == CH_SEMI) {
+          if (fnTy != WY_VOID) { wgErr(c, WGE_TYPE, at) }
+          wgP(o, c, WX_RET0)
+        } else {
+          if (fnTy == WY_VOID) { wgErr(c, WGE_TYPE, at) }
+          val v = wgValue(s, a, c, fnTy)
+          wgP(o, c, WX_RETURN)
+          wgEmit(s, a, c, o, v)
+          wgSemi(o, c)
+        }
+        wgExpect(a, c, CH_SEMI)
+        c.lastRet = bk == WBK_FN
+      }
+      else if (w == WK_IF) { wgAdv(c); wgP(o, c, WX_IF); wgCond(s, a, c, o, WBK_IF) }
+      else if (w == WK_WHILE) {
+        wgAdv(c)
+        wgP(o, c, WX_WHILE)
+        wgCond(s, a, c, o, WBK_ITER)
+        wgNl(o, c)
+        wgP(o, c, WX_LOOP)
+      }
+      else if (w == WK_FOR) { wgForHead(s, a, c, o) }
+      else if (w == WK_LOOP) { wgLoopHead(a, c, o) }
+      else if (w == WK_BREAK) {
+        wgAdv(c)
+        if (wgKwAt(a, c, c.pos) == WK_IF) {
+          if (bk != WBK_CONT) { wgErr(c, WGE_SYNTAX, at) }
+          wgAdv(c)
+          wgP(o, c, WX_IF)
+          val v = wgValue(s, a, c, WY_BOOL)
+          wgEmit(s, a, c, o, v)
+          wgP(o, c, WX_IFBREAK)
+        } else {
+          if (!wgInLoop(a, c, true)) { wgErr(c, WGE_SYNTAX, at) }
+          wgP(o, c, WX_BREAK)
+        }
+        wgExpect(a, c, CH_SEMI)
+      }
+      else if (w == WK_CONTINUE) {
+        if (!wgInLoop(a, c, false)) { wgErr(c, WGE_SYNTAX, at) }
+        wgAdv(c)
+        wgExpect(a, c, CH_SEMI)
+        wgP(o, c, WX_CONTINUE)
+      }
+      else if (w == WK_DISCARD) { wgAdv(c); wgExpect(a, c, CH_SEMI); wgP(o, c, WX_DISCARD) }
+      else if (w == WK_SWITCH) {
+        wgAdv(c)
+        wgP(o, c, WX_SWITCH)
+        val v = wgValue(s, a, c, 0u32)
+        if (!wgIsInt(wgN(a, v, WN_TY))) { wgErr(c, WGE_TYPE, at) }
+        wgEmit(s, a, c, o, v)
+        wgP(o, c, WX_OPEN)
+        wgExpect(a, c, CH_LC)
+        wgPushBlk(a, c, WBK_SWITCH, c.nSym, wgN(a, v, WN_TY), 0u32)
+      }
+      else if (w == WK_CONST_ASSERT) { wgSkipToSemi(a, c) }
+      else { wgSimple(s, a, c, o); wgExpect(a, c, CH_SEMI); wgSemi(o, c) }
+    }
+  }
+  if (c.full) { wgErr(c, WGE_OUTPUT, c.pos) }
+}
+
+// ==== 3. Resolving aliases, constants and structs ================================================
+
+const WX_PAD: Array<U8, 24>     = wgS24(b"char cw_pad")
+const WX_ASSERT: Array<U8, 24>  = wgS24(b"static_assert(sizeof(")
+const WX_LAYOUT: Array<U8, 24>  = wgS24(b", \"WGSL layout\");")
+
+@noabort(strict)
+fun wgPadText(o: &mut Slice<U8>, c: &mut WgCx, i: U32, bytes: U64) {
+  wgNl(o, c)
+  wgP(o, c, WX_PAD)
+  wgNum(o, c, i)
+  wgO1(o, c, CH_LB)
+  wgNum(o, c, (bytes & 0xFFFF_FFFFu64).truncU32())
+  wgO1(o, c, CH_RB)
+  wgSemi(o, c)
+}
+
+// Struct type record: size, align, resolved, flags (1: contains bool, 2: runtime-sized tail, 4: atomic).
+@noabort(strict)
+fun wgTypeFlags(a: &Slice<U32>, t0: U32): U32 {
+  var t = t0
+  var d = 0u32
+  var f = if (wgIsRuntime(a, t0)) { 2u32 } else { 0u32 }
+  while (d < WG_MAX_DEPTH) decreases (WG_MAX_DEPTH - d) {
+    if (wgKind(a, t) != WC_ARRAY) { break }
+    t = wgTy(a, t, 1u32)
+    d = d +% 1u32
+  }
+  if (wgElem(a, t) == WY_BOOL) { f = f | 1u32 }
+  if (wgKind(a, t) == WC_ATOMIC) { f = f | 4u32 }
+  if (wgKind(a, t) == WC_STRUCT) { f = f | wgTy(a, t, 7u32) }
+  f
+}
+
+@noabort(strict)
+fun wgStruct(s: &Slice<U8>, a: &mut Slice<U32>, c: &mut WgCx, o: &mut Slice<U8>, y: U32) {
+  val first = c.nMemb
+  val t = wgSym(a, y, WS_TYPE)
+  val tail0 = c.pos
+  wgExpect(a, c, CH_LC)
+  var off = 0u64
+  var al = 4u64
+  var flags = 0u32
+  var fuel = WG_MAX_MEMB
+  while (fuel > 0u32) decreases (fuel) {
+    fuel = fuel -% 1u32
+    if (c.err != WGE_OK || wgTake(a, c, CH_RC)) { break }
+    if (flags & 2u32 != 0u32) { wgErr(c, WGE_LAYOUT, c.pos) }             // runtime-sized array must be last
+    val at = wgAttrs(s, a, c)
+    val name = c.pos
+    if (wgCur(a, c) != WT_ID) { wgErr(c, WGE_SYNTAX, name) }
+    var k = first
+    val nMemb = c.nMemb
+    while (k < nMemb) decreases (nMemb - k) {
+      if (wgSameText(s, a, c, wgM(a, k, WM_NAME), name)) { wgErr(c, WGE_REDECLARED, name) }
+      k = k +% 1u32
+    }
+    wgAdv(c)
+    wgExpect(a, c, CH_COLON)
+    val mt = wgType(s, a, c)
+    if (c.err != WGE_OK) { break }
+    if (wgKind(a, mt) == WC_PTR || mt == 0u32 || (wgKind(a, mt) == WC_STRUCT && wgTy(a, mt, 7u32) & 2u32 != 0u32)) { wgErr(c, WGE_LAYOUT, name); break }
+    val ma = wgAlign(a, mt)
+    val ms = wgSize(a, mt)
+    if (ma == 0u64) { wgErr(c, WGE_PENDING, name); break }
+    if (ma > al) { al = ma }
+    val pos = wgRoundUp(off, ma)
+    if (pos +% ms > 0x4000_0000u64) { wgErr(c, WGE_LAYOUT, name); break }
+    if (c.nMemb >= WG_MAX_MEMB) { wgErr(c, WGE_LIMIT, name); break }
+    val m = c.nMemb
+    wgMSet(a, m, WM_NAME, name)
+    wgMSet(a, m, WM_TYPE, mt)
+    wgMSet(a, m, WM_OFF, (pos & 0xFFFF_FFFFu64).truncU32())
+    wgMSet(a, m, WM_IO, at.io)
+    wgMSet(a, m, WM_PAD, ((pos -% off) & 0xFFFF_FFFFu64).truncU32())
+    wgMSet(a, m, WM_FLAT, if (at.flat) { 1u32 } else { 0u32 })
+    c.nMemb = m +% 1u32
+    flags = flags | wgTypeFlags(a, mt)
+    off = pos +% ms
+    if (!wgTake(a, c, CH_COMMA) && wgCur(a, c) != CH_RC) { wgErr(c, WGE_SYNTAX, c.pos) }
+  }
+  val n = c.nMemb -% first
+  if (c.err == WGE_OK && n == 0u32) { wgErr(c, WGE_SYNTAX, tail0) }
+  if (c.err != WGE_OK) { c.nMemb = first; return }
+  val size = wgRoundUp(off, al)
+  wgTySet(a, t, 4u32, (size & 0xFFFF_FFFFu64).truncU32())
+  wgTySet(a, t, 5u32, (al & 0xFFFF_FFFFu64).truncU32())
+  wgTySet(a, t, 7u32, flags)
+  wgSymSet(a, y, WS_A, first)
+  wgSymSet(a, y, WS_B, n)
+  // MSL text: explicit padding puts every member at its WGSL offset
+  wgNl(o, c)
+  wgP(o, c, WX_STRUCT)
+  wgSymName(s, a, c, o, y)
+  wgO1(o, c, 32u32)
+  wgO1(o, c, CH_LC)
+  c.ind = 1u32
+  var i = 0u32
+  while (i < n) decreases (n - i) {
+    val m = first +% i
+    val mt = wgM(a, m, WM_TYPE)
+    val pad = wgM(a, m, WM_PAD)
+    if (pad != 0u32) { wgPadText(o, c, i, pad.toU64()) }
+    wgNl(o, c)
+    if (wgIsVec3(a, mt)) { wgP(o, c, WX_PACKED) }
+    val run = wgIsRuntime(a, mt)
+    wgTypeName(s, a, c, o, if (run) { wgTy(a, mt, 1u32) } else { mt })
+    wgO1(o, c, 32u32)
+    wgName(s, a, c, o, wgM(a, m, WM_NAME))
+    if (run) { wgO1(o, c, CH_LB); wgO1(o, c, 49u32); wgO1(o, c, CH_RB) }
+    wgSemi(o, c)
+    i = i +% 1u32
+  }
+  if (size != off && flags & 2u32 == 0u32) { wgPadText(o, c, n, size -% off) }
+  c.ind = 0u32
+  wgNl(o, c)
+  wgO1(o, c, CH_RC)
+  wgSemi(o, c)
+  if (flags & 3u32 == 0u32) {
+    wgNl(o, c)
+    wgP(o, c, WX_ASSERT)
+    wgSymName(s, a, c, o, y)
+    wgO1(o, c, CH_RP); wgOpText(o, c, WB_EQ)
+    wgNum(o, c, (size & 0xFFFF_FFFFu64).truncU32())
+    wgP(o, c, WX_LAYOUT)
+  }
+}
+
+// `: T = value` of a module constant.
+@noabort(strict)
+fun wgConstDecl(s: &Slice<U8>, a: &mut Slice<U32>, c: &mut WgCx, y: U32): U32 {
+  c.nNode = 1u32
+  var ty = 0u32
+  if (wgTake(a, c, CH_COLON)) { ty = wgType(s, a, c) }
+  wgExpect(a, c, CH_EQ)
+  val uses = c.uses
+  var v = 0u32
+  if (ty != 0u32) { v = wgValue(s, a, c, ty) } else { val n = wgExpr(s, a, c); v = wgLoad(a, c, n) }
+  if (c.err == WGE_OK && (wgHas(a, v, WF_CALL) || !wgStorable(a, wgN(a, v, WN_TY)) || c.uses != uses)) { wgErr(c, WGE_CONST, wgSym(a, y, WS_NAME)) }
+  wgExpect(a, c, CH_SEMI)
+  v
+}
+
+@noabort(strict)
+fun wgResolve(s: &Slice<U8>, a: &mut Slice<U32>, c: &mut WgCx, o: &mut Slice<U8>) {
+  var round = c.nGlobal +% 1u32
+  while (round > 0u32) decreases (round) {
+    round = round -% 1u32
+    var left = 0u32
+    var moved = false
+    var y = 1u32
+    val nGlob = c.nGlobal
+    while (y < nGlob) decreases (nGlob - y) {
+      val k = wgSym(a, y, WS_KIND)
+      if (k <= WSK_CONST && wgSym(a, y, WS_STATE) == 0u32) {
+        c.pos = wgSym(a, y, WS_TOK)
+        if (k == WSK_STRUCT) { wgStruct(s, a, c, o, y) }
+        else if (k == WSK_ALIAS) {
+          wgExpect(a, c, CH_EQ)
+          val t = wgType(s, a, c)
+          wgExpect(a, c, CH_SEMI)
+          wgSymSet(a, y, WS_TYPE, t)
+        }
+        else {
+          val v = wgConstDecl(s, a, c, y)
+          wgSymSet(a, y, WS_TYPE, wgN(a, v, WN_TY))
+          if (wgHas(a, v, WF_CONST)) { wgSymSet(a, y, WS_CV, wgN(a, v, WN_CV)); wgSymSet(a, y, WS_CK, 1u32) }
+        }
+        if (c.err == WGE_OK) { wgSymSet(a, y, WS_STATE, 1u32); moved = true }
+        else if (c.err == WGE_PENDING) { c.err = WGE_OK; left = wgSym(a, y, WS_NAME) +% 1u32 }
+        else { return }
+      }
+      y = y +% 1u32
+    }
+    if (left == 0u32) { return }
+    if (!moved) { wgErr(c, WGE_CYCLE, left -% 1u32); return }
+  }
+}
+
+// ---- Module variables and function signatures ----
+
+@noabort(strict)
+fun wgGlobals(s: &Slice<U8>, a: &mut Slice<U32>, c: &mut WgCx) {
+  var y = 1u32
+  val nGlob = c.nGlobal
+  while (y < nGlob) decreases (nGlob - y) {
+    if (c.err != WGE_OK) { return }
+    if (wgSym(a, y, WS_KIND) == WSK_GVAR) {
+      c.pos = wgSym(a, y, WS_A)
+      val at = wgAttrs(s, a, c)
+      val name = wgSym(a, y, WS_NAME)
+      c.pos = wgSym(a, y, WS_TOK)
+      c.nNode = 1u32
+      val space = wgSym(a, y, WS_SPACE)
+      var t = 0u32
+      if (wgTake(a, c, CH_COLON)) { t = wgType(s, a, c) }
+      else if (space == WAS_PRIVATE) { wgExpect(a, c, CH_EQ); val v = wgValue(s, a, c, 0u32); t = wgN(a, v, WN_TY) }
+      else { wgErr(c, WGE_SYNTAX, c.pos) }
+      wgSymSet(a, y, WS_TYPE, t)
+      wgSymSet(a, y, WS_A, 0u32)
+      val f = wgTypeFlags(a, t)
+      if (space == WAS_FUNCTION) { wgErr(c, WGE_SYNTAX, name) }
+      if (c.nVar >= 32u32) { wgErr(c, WGE_LIMIT, name) }
+      wgSymSet(a, y, WS_BIT, c.nVar & 31u32)
+      c.nVar = c.nVar +% 1u32
+      if (space == WAS_UNIFORM || space == WAS_STORAGE) {
+        if (at.group == 0u32 || at.binding == 0u32) { wgErr(c, WGE_ATTR, name) }
+        if (f & 1u32 != 0u32 || wgSize(a, t) > 0x4000_0000u64 || t == 0u32 || wgKind(a, t) == WC_PTR) { wgErr(c, WGE_LAYOUT, name) }
+        if (space == WAS_UNIFORM && f & 6u32 != 0u32) { wgErr(c, WGE_LAYOUT, name) }
+        if (c.nSlot >= WG_MAX_SLOT) { wgErr(c, WGE_LIMIT, name) }
+        wgSymSet(a, y, WS_GROUP, at.group)
+        wgSymSet(a, y, WS_BIND, at.binding)
+        c.nSlot = c.nSlot +% 1u32
+        wgSymSet(a, y, WS_SLOT, c.nSlot)
+      } else {
+        // workgroup memory is cleared word by word, so it must consist of whole words
+        if (f & 2u32 != 0u32 || wgSize(a, t) > 0x10_0000u64) { wgErr(c, WGE_LAYOUT, name) }
+        if (space == WAS_WORKGROUP && f & 1u32 != 0u32) { wgErr(c, WGE_UNSUPPORTED, name) }
+        if (space == WAS_PRIVATE && !wgStorable(a, t)) { wgErr(c, WGE_TYPE, name) }
+      }
+    }
+    y = y +% 1u32
+  }
+}
+
+@noabort(strict)
+fun wgSignatures(s: &Slice<U8>, a: &mut Slice<U32>, c: &mut WgCx) {
+  var y = 1u32
+  val nGlob = c.nGlobal
+  while (y < nGlob) decreases (nGlob - y) {
+    if (c.err != WGE_OK) { return }
+    if (wgSym(a, y, WS_KIND) == WSK_FN) {
+      c.pos = wgSym(a, y, WS_A)
+      val at = wgAttrs(s, a, c)
+      c.pos = wgSym(a, y, WS_TOK)
+      wgExpect(a, c, CH_LP)
+      val first = c.nMemb
+      var fuel = 64u32
+      while (fuel > 0u32) decreases (fuel) {
+        fuel = fuel -% 1u32
+        if (c.err != WGE_OK || wgTake(a, c, CH_RP)) { break }
+        val pa = wgAttrs(s, a, c)
+        val name = c.pos
+        if (wgCur(a, c) != WT_ID) { wgErr(c, WGE_SYNTAX, name) }
+        wgAdv(c)
+        wgExpect(a, c, CH_COLON)
+        val pt = wgType(s, a, c)
+        if (!wgStorable(a, pt) && wgKind(a, pt) != WC_PTR) { wgErr(c, WGE_TYPE, name) }
+        if (c.nMemb >= WG_MAX_MEMB) { wgErr(c, WGE_LIMIT, name) }
+        wgMSet(a, c.nMemb, WM_NAME, name)
+        wgMSet(a, c.nMemb, WM_TYPE, pt)
+        wgMSet(a, c.nMemb, WM_IO, pa.io)
+        wgMSet(a, c.nMemb, WM_FLAT, if (pa.flat) { 1u32 } else { 0u32 })
+        c.nMemb = c.nMemb +% 1u32
+        if (!wgTake(a, c, CH_COMMA) && wgCur(a, c) != CH_RP) { wgErr(c, WGE_SYNTAX, c.pos) }
+      }
+      wgSymSet(a, y, WS_A, first)
+      wgSymSet(a, y, WS_B, c.nMemb -% first)
+      wgSymSet(a, y, WS_TYPE, WY_VOID)
+      if (wgTake(a, c, WT_ARROW)) {
+        val ra = wgAttrs(s, a, c)
+        val rt = wgType(s, a, c)
+        if (!wgStorable(a, rt)) { wgErr(c, WGE_TYPE, c.pos) }
+        wgSymSet(a, y, WS_TYPE, rt)
+        wgSymSet(a, y, WS_BIT, ra.io)
+      }
+      wgSymSet(a, y, WS_TOK, c.pos)
+      wgSymSet(a, y, WS_STATE, 1u32 +% at.stage)
+      wgSymSet(a, y, WS_GROUP, at.wx)
+      wgSymSet(a, y, WS_BIND, at.wy)
+      wgSymSet(a, y, WS_SLOT, at.wz)
+      if (at.stage == WG_STAGE_COMPUTE && (at.wx > 1024u32 || at.wy > 1024u32 || at.wz > 1024u32 ||
+          at.wx.toU64() *% at.wy.toU64() *% at.wz.toU64() > 1024u64)) { wgErr(c, WGE_ATTR, wgSym(a, y, WS_NAME)) }
+    }
+    y = y +% 1u32
+  }
+}
+
+// ==== MSL module object ==========================================================================
+
+comptime fun wgPreludeText(): Bytes =
+  b"#include <metal_stdlib>\nusing namespace metal;\n\n#define CW_LOOP if (cw_fuel == 0u) { break; } cw_fuel -= 1u;\n#define CW_INT(T, U) static inline T cw_iadd(T a, T b) { return as_type<T>(as_type<U>(a) + as_type<U>(b)); } static inline T cw_isub(T a, T b) { return as_type<T>(as_type<U>(a) - as_type<U>(b)); } static inline T cw_imul(T a, T b) { return as_type<T>(as_type<U>(a) * as_type<U>(b)); } static inline T cw_abs(T x) { return select(x, cw_isub(T(0), x), x < T(0)); } static inline T cw_sign(T x) { return select(select(T(0), T(1), x > T(0)), T(-1), x < T(0)); } static inline T cw_idiv(T a, T b) { return a / select(b, T(1), b == T(0) || (a == T(-2147483647 - 1) && b == T(-1))); } static inline T cw_imod(T a, T b) { return a % select(b, T(1), b == T(0) || (a == T(-2147483647 - 1) && b == T(-1))); } static inline U cw_udiv(U a, U b) { return a / select(b, U(1), b == U(0)); } static inline U cw_umod(U a, U b) { return a % select(b, U(1), b == U(0)); }\nCW_INT(int, uint) CW_INT(int2, uint2) CW_INT(int3, uint3) CW_INT(int4, uint4)\n#define CW_FLT(F, I, U) static inline I cw_f2i(F x) { return I(clamp(x, F(-2147483648.0f), F(2147483520.0f))); } static inline U cw_f2u(F x) { return U(clamp(x, F(0.0f), F(4294967040.0f))); }\nCW_FLT(float, int, uint) CW_FLT(float2, int2, uint2) CW_FLT(float3, int3, uint3) CW_FLT(float4, int4, uint4)\nstatic inline uint cw_dot(uint2 a, uint2 b) { return a.x * b.x + a.y * b.y; }\nstatic inline uint cw_dot(uint3 a, uint3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }\nstatic inline uint cw_dot(uint4 a, uint4 b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }\nstatic inline int cw_dot(int2 a, int2 b) { return as_type<int>(cw_dot(as_type<uint2>(a), as_type<uint2>(b))); }\nstatic inline int cw_dot(int3 a, int3 b) { return as_type<int>(cw_dot(as_type<uint3>(a), as_type<uint3>(b))); }\nstatic inline int cw_dot(int4 a, int4 b) { return as_type<int>(cw_dot(as_type<uint4>(a), as_type<uint4>(b))); }\nstatic inline float cw_distance(float a, float b) { return abs(a - b); }\ntemplate <typename T> static inline T cw_degrees(T x) { return x * 57.295779513082320f; }\ntemplate <typename T> static inline T cw_radians(T x) { return x * 0.017453292519943295f; }\ntemplate <typename T> static inline T cw_select(T f, T t, T c) { return (c && t) || (!c && f); }\nstatic inline uint cw_count(uint size, uint off, uint stride) { return size > off ? (size - off) / stride : 0u; }\nstatic inline uint cw_last(uint size, uint off, uint stride) { uint n = cw_count(size, off, stride); return n == 0u ? 0u : n - 1u; }\n"
+
+comptime fun wgPrelude(): Array<U8, 4096> {
+  var r = [0u8; 4096]
+  val t = wgPreludeText()
+  for (i in 0u64 until t.len) { r[i] = t[i] }
+  r
+}
+const WG_PRELUDE: Array<U8, 4096> = wgPrelude()
+
+const WX_MODULE: Array<U8, 24>  = wgS24(b"struct cw_module {")
+const WX_M_SIZES: Array<U8, 64> = wgS64(b"constant uint* cw_sizes = nullptr;")
+const WX_M_FUEL: Array<U8, 64>  = wgS64(b"uint cw_fuel = 268435455u;")
+const WX_NULL: Array<U8, 24>    = wgS24(b" = nullptr;")
+const WX_FN0: Array<U8, 24>     = wgS24(b"() { return ")
+const WX_FN1: Array<U8, 24>     = wgS24(b"; }")
+
+// `<space> T* name` (or `T name` for private variables).
+@noabort(strict)
+fun wgVarDecl(s: &Slice<U8>, a: &Slice<U32>, c: &mut WgCx, o: &mut Slice<U8>, y: U32) {
+  val t = wgSym(a, y, WS_TYPE)
+  val ptr = wgByPtr(a, y)
+  if (ptr) { wgSpaceName(o, c, wgSym(a, y, WS_SPACE), wgSym(a, y, WS_ACC)) }
+  wgTypeName(s, a, c, o, if (wgIsRuntime(a, t)) { wgTy(a, t, 1u32) } else { t })
+  if (ptr) { wgO1(o, c, CH_STAR) }
+  wgO1(o, c, 32u32)
+}
+
+@noabort(strict)
+fun wgModule(s: &Slice<U8>, a: &mut Slice<U32>, c: &mut WgCx, o: &mut Slice<U8>) {
+  wgNl(o, c)
+  wgP(o, c, WX_MODULE)
+  c.ind = 1u32
+  wgNl(o, c)
+  wgP(o, c, WX_M_SIZES)
+  wgNl(o, c)
+  wgP(o, c, WX_M_FUEL)
+  var y = 1u32
+  val nGlob = c.nGlobal
+  while (y < nGlob) decreases (nGlob - y) {
+    if (c.err != WGE_OK) { return }
+    val k = wgSym(a, y, WS_KIND)
+    if (k == WSK_GVAR) {
+      wgNl(o, c)
+      wgVarDecl(s, a, c, o, y)
+      wgSymName(s, a, c, o, y)
+      if (wgByPtr(a, y)) { wgP(o, c, WX_NULL) }
+      else {
+        c.nNode = 1u32
+        c.pos = wgSym(a, y, WS_TOK)
+        val typed = wgTake(a, c, CH_COLON)
+        if (typed) { val _t = wgType(s, a, c) }
+        if (wgTake(a, c, CH_EQ)) {
+          val v = wgValue(s, a, c, wgSym(a, y, WS_TYPE))
+          if (c.err == WGE_OK && wgHas(a, v, WF_CALL)) { wgErr(c, WGE_CONST, wgSym(a, y, WS_NAME)) }
+          wgP(o, c, WX_EQ)
+          wgEmit(s, a, c, o, v)
+          wgSemi(o, c)
+        } else { wgP(o, c, WX_ZERO) }
+      }
+    }
+    // integer constants are substituted where they are used
+    else if (k == WSK_CONST && wgSym(a, y, WS_CK) == 0u32) {
+      c.pos = wgSym(a, y, WS_TOK)
+      val v = wgConstDecl(s, a, c, y)
+      wgNl(o, c)
+      wgTypeName(s, a, c, o, wgSym(a, y, WS_TYPE))
+      wgO1(o, c, 32u32)
+      wgSymName(s, a, c, o, y)
+      wgP(o, c, WX_FN0)
+      wgEmit(s, a, c, o, v)
+      wgP(o, c, WX_FN1)
+    }
+    y = y +% 1u32
+  }
+  // member functions see each other in any order, as WGSL functions do
+  y = 1u32
+  val nGlob2 = c.nGlobal
+  while (y < nGlob2) decreases (nGlob2 - y) {
+    if (c.err != WGE_OK) { return }
+    if (wgSym(a, y, WS_KIND) == WSK_FN) { wgFunction(s, a, c, o, y) }
+    y = y +% 1u32
+  }
+  c.ind = 0u32
+  wgNl(o, c)
+  wgO1(o, c, CH_RC)
+  wgSemi(o, c)
+}
+
+@noabort(strict)
+fun wgFunction(s: &Slice<U8>, a: &mut Slice<U32>, c: &mut WgCx, o: &mut Slice<U8>, y: U32) {
+  val ty = wgSym(a, y, WS_TYPE)
+  val syms = c.nSym
+  c.curFn = y
+  c.uses = 0u32
+  c.lastRet = false
+  wgNl(o, c)
+  wgTypeName(s, a, c, o, ty)
+  wgO1(o, c, 32u32)
+  wgSymName(s, a, c, o, y)
+  wgO1(o, c, CH_LP)
+  val p0 = wgSym(a, y, WS_A)
+  val n = wgSym(a, y, WS_B)
+  var i = 0u32
+  while (i < n) decreases (n - i) {
+    val name = wgM(a, p0 +% i, WM_NAME)
+    val d = wgFind(s, a, c, name)
+    if (d >= syms) { wgErr(c, WGE_REDECLARED, name) }
+    val t = wgM(a, p0 +% i, WM_TYPE)
+    val p = wgNewSym(a, c, WSK_PARAM, name, t)
+    if (i != 0u32) { wgO1(o, c, CH_COMMA); wgO1(o, c, 32u32) }
+    wgTypeName(s, a, c, o, t)
+    wgO1(o, c, 32u32)
+    wgSymName(s, a, c, o, p)
+    i = i +% 1u32
+  }
+  wgP(o, c, WX_OPEN)
+  c.pos = wgSym(a, y, WS_TOK)
+  wgExpect(a, c, CH_LC)
+  c.nBlk = 0u32
+  wgPushBlk(a, c, WBK_FN, syms, 0u32, 0u32)
+  wgStmts(s, a, c, o, ty)
+  wgSymSet(a, y, WS_USES, c.uses)
+  c.nSym = syms
+  c.curFn = 0u32
+}
+
+// Propagate variable use over the call graph; a cycle means recursion, which WGSL forbids.
+@noabort(strict)
+fun wgUses(a: &mut Slice<U32>, c: &mut WgCx) {
+  // WS_SPACE of a function is its depth below a root caller
+  var round = c.nGlobal +% 1u32
+  var moved = true
+  while (round > 0u32 && moved) decreases (round) {
+    round = round -% 1u32
+    moved = false
+    var e = 0u32
+    val nEdge = c.nEdge
+    while (e < nEdge) decreases (nEdge - e) {
+      val from = wgGet(a, WG_EDGE +% e *% 2u32)
+      val to = wgGet(a, WG_EDGE +% e *% 2u32 +% 1u32)
+      val u = wgSym(a, from, WS_USES) | wgSym(a, to, WS_USES)
+      if (u != wgSym(a, from, WS_USES)) { wgSymSet(a, from, WS_USES, u); moved = true }
+      val d = wgSym(a, from, WS_SPACE) +% 1u32
+      if (wgSym(a, to, WS_SPACE) < d) { wgSymSet(a, to, WS_SPACE, d); moved = true }
+      e = e +% 1u32
+    }
+  }
+  if (moved) { wgErr(c, WGE_RECURSION, 0u32) }
+}
+
+// ==== 5. Entry points ============================================================================
+
+const WX_VERTEX: Array<U8, 24>   = wgS24(b"vertex ")
+const WX_FRAGMENT: Array<U8, 24> = wgS24(b"fragment ")
+const WX_KERNEL: Array<U8, 24>   = wgS24(b"kernel ")
+const WX_EP: Array<U8, 24>       = wgS24(b"ep_")
+const WX_SIN: Array<U8, 24>      = wgS24(b"_in")
+const WX_SOUT: Array<U8, 24>     = wgS24(b"_out")
+const WX_A_POS: Array<U8, 24>    = wgS24(b"[[position]]")
+const WX_A_VID: Array<U8, 24>    = wgS24(b"[[vertex_id]]")
+const WX_A_IID: Array<U8, 24>    = wgS24(b"[[instance_id]]")
+const WX_A_FF: Array<U8, 24>     = wgS24(b"[[front_facing]]")
+const WX_A_SID: Array<U8, 24>    = wgS24(b"[[sample_id]]")
+const WX_A_DEPTH: Array<U8, 24>  = wgS24(b"[[depth(any)]]")
+const WX_A_GID: Array<U8, 64>    = wgS64(b"[[thread_position_in_grid]]")
+const WX_A_LID: Array<U8, 64>    = wgS64(b"[[thread_position_in_threadgroup]]")
+const WX_A_LIX: Array<U8, 64>    = wgS64(b"[[thread_index_in_threadgroup]]")
+const WX_A_WID: Array<U8, 64>    = wgS64(b"[[threadgroup_position_in_grid]]")
+const WX_A_NWG: Array<U8, 64>    = wgS64(b"[[threadgroups_per_grid]]")
+const WX_A_ATTR: Array<U8, 24>   = wgS24(b"[[attribute(")
+const WX_A_USER: Array<U8, 24>   = wgS24(b"[[user(loc")
+const WX_A_COLOR: Array<U8, 24>  = wgS24(b"[[color(")
+const WX_A_BUF: Array<U8, 24>    = wgS24(b" [[buffer(")
+const WX_A_END: Array<U8, 24>    = wgS24(b")]]")
+const WX_A_FLAT: Array<U8, 24>   = wgS24(b"), flat]]")
+const WX_CW_IN: Array<U8, 24>    = wgS24(b" cw_in [[stage_in]]")
+const WX_IN_DOT: Array<U8, 24>   = wgS24(b"cw_in.")
+const WX_SIZES_P: Array<U8, 64>  = wgS64(b"constant uint* cw_sizes [[buffer(30)]]")
+const WX_LI_P: Array<U8, 64>     = wgS64(b"uint cw_li [[thread_index_in_threadgroup]]")
+const WX_M: Array<U8, 24>        = wgS24(b"cw_module cw_m;")
+const WX_M_DOT: Array<U8, 24>    = wgS24(b"cw_m.")
+const WX_M_SZ: Array<U8, 64>     = wgS64(b"cw_m.cw_sizes = cw_sizes;")
+const WX_CW_B: Array<U8, 24>     = wgS24(b"cw_b")
+const WX_CW_A: Array<U8, 24>     = wgS24(b"cw_a")
+const WX_CW_W: Array<U8, 24>     = wgS24(b"cw_w")
+const WX_CW_R: Array<U8, 24>     = wgS24(b" cw_r = ")
+const WX_R: Array<U8, 24>        = wgS24(b"cw_r")
+const WX_OUT: Array<U8, 24>      = wgS24(b" cw_out;")
+const WX_OUT_DOT: Array<U8, 24>  = wgS24(b"cw_out.")
+const WX_RET_OUT: Array<U8, 24>  = wgS24(b"return cw_out;")
+const WX_LI: Array<U8, 24>       = wgS24(b"cw_li")
+const WX_IS_0: Array<U8, 24>     = wgS24(b" == 0u) {")
+const WX_CLEAR0: Array<U8, 64>   = wgS64(b"for (uint i = 0u; i < sizeof(")
+const WX_CLEAR1: Array<U8, 64>   = wgS64(b") / 4u; i++) { ((threadgroup uint*)&cw_w")
+const WX_CLEAR2: Array<U8, 24>   = wgS24(b")[i] = 0u; }")
+
+const IO_TYPE: U32 = 1u32
+const IO_PARAM: U32 = 2u32        // parameter index; 255: the result
+const IO_MEMB: U32 = 3u32         // member + 1; 0: the value itself
+const IO_FLAT: U32 = 4u32
+
+@noabort(strict)
+fun wgIo(a: &Slice<U32>, i: U32, f: U32): U32 = wgGet(a, WG_IO +% (i & 63u32) *% 8u32 +% f)
+
+// Expected type of a builtin value in a stage and direction; 0: not allowed there.
+@noabort(strict)
+fun wgIoType(a: &mut Slice<U32>, c: &mut WgCx, kw: U32, stage: U32, out: Bool): U32 {
+  if (stage == WG_STAGE_VERTEX) {
+    if (out) { return if (kw == WK_POSITION) { wgShape(a, c, WY_F32, 4u32) } else { 0u32 } }
+    return if (kw == WK_VERTEX_INDEX || kw == WK_INSTANCE_INDEX) { WY_U32 } else { 0u32 }
+  }
+  if (stage == WG_STAGE_FRAGMENT) {
+    if (out) { return if (kw == WK_FRAG_DEPTH) { WY_F32 } else { 0u32 } }
+    if (kw == WK_POSITION) { return wgShape(a, c, WY_F32, 4u32) }
+    if (kw == WK_FRONT_FACING) { return WY_BOOL }
+    return if (kw == WK_SAMPLE_INDEX) { WY_U32 } else { 0u32 }
+  }
+  if (out) { return 0u32 }
+  if (kw == WK_LOCAL_INDEX) { return WY_U32 }
+  if (kw == WK_GLOBAL_ID || kw == WK_LOCAL_ID || kw == WK_WORKGROUP_ID || kw == WK_NUM_WORKGROUPS) { return wgShape(a, c, WY_U32, 3u32) }
+  0u32
+}
+
+// Append one input or output after checking it. Returns the new count.
+@noabort(strict)
+fun wgAddIo(a: &mut Slice<U32>, c: &mut WgCx, n: U32, io: U32, t: U32, param: U32, memb: U32, flat: U32, stage: U32, tok: U32): U32 {
+  val out = param == 255u32
+  if (n >= WG_MAX_IO) { wgErr(c, WGE_LIMIT, tok); return n }
+  if (io == 0u32) { wgErr(c, WGE_ENTRY, tok); return n }
+  if (io >= 256u32) {
+    val want = wgIoType(a, c, io -% 256u32, stage, out)
+    if (want == 0u32 || want != t) { wgErr(c, WGE_ENTRY, tok) }
+  } else {
+    val e = wgElem(a, t)
+    val lim = if (stage == WG_STAGE_VERTEX && !out) { 16u32 } else { if (stage == WG_STAGE_FRAGMENT && out) { 8u32 } else { 16u32 } }
+    if (stage == WG_STAGE_COMPUTE || e < WY_I32 || e > WY_F32 || wgWidth(a, t) == 0u32 || io > lim) { wgErr(c, WGE_ENTRY, tok) }
+  }
+  var i = 0u32
+  while (i < n) decreases (n - i) {
+    if (wgIo(a, i, 0u32) == io && (wgIo(a, i, IO_PARAM) == 255u32) == out) { wgErr(c, WGE_ENTRY, tok) }
+    i = i +% 1u32
+  }
+  val b = WG_IO +% n *% 8u32
+  wgSet(a, b, io)
+  wgSet(a, b +% IO_TYPE, t)
+  wgSet(a, b +% IO_PARAM, param)
+  wgSet(a, b +% IO_MEMB, memb)
+  wgSet(a, b +% IO_FLAT, if (flat != 0u32 || wgElem(a, t) != WY_F32) { 1u32 } else { 0u32 })
+  n +% 1u32
+}
+
+@noabort(strict)
+fun wgFlatten(a: &mut Slice<U32>, c: &mut WgCx, n0: U32, io: U32, t: U32, param: U32, flat: U32, stage: U32, tok: U32): U32 {
+  if (io != 0u32 || wgKind(a, t) != WC_STRUCT) { return wgAddIo(a, c, n0, io, t, param, 0u32, flat, stage, tok) }
+  var n = n0
+  val y = wgTy(a, t, 1u32)
+  val first = wgSym(a, y, WS_A)
+  val cnt = wgSym(a, y, WS_B)
+  var i = 0u32
+  while (i < cnt) decreases (cnt - i) {
+    val m = first +% i
+    n = wgAddIo(a, c, n, wgM(a, m, WM_IO), wgM(a, m, WM_TYPE), param, m +% 1u32, wgM(a, m, WM_FLAT), stage, tok)
+    i = i +% 1u32
+  }
+  n
+}
+
+// Name of an interface value: `l<location>` or `b<builtin>`.
+@noabort(strict)
+fun wgIoName(o: &mut Slice<U8>, c: &mut WgCx, io: U32) {
+  if (io >= 256u32) { wgO1(o, c, 98u32); wgNum(o, c, io -% 256u32) } else { wgO1(o, c, 108u32); wgNum(o, c, io -% 1u32) }
+}
+
+// Values that travel in the `[[stage_in]]` structure rather than as separate parameters.
+@noabort(strict)
+fun wgInStruct(io: U32): Bool = io < 256u32 || io == 256u32 +% WK_POSITION
+
+@noabort(strict)
+fun wgIoAttr(o: &mut Slice<U8>, c: &mut WgCx, io: U32, stage: U32, out: Bool, flat: Bool) {
+  wgO1(o, c, 32u32)
+  if (io < 256u32) {
+    if (stage == WG_STAGE_VERTEX && !out) { wgP(o, c, WX_A_ATTR) }
+    else if (stage == WG_STAGE_FRAGMENT && out) { wgP(o, c, WX_A_COLOR) }
+    else { wgP(o, c, WX_A_USER) }
+    wgNum(o, c, io -% 1u32)
+    if (stage == WG_STAGE_FRAGMENT && !out && flat) { wgP(o, c, WX_A_FLAT) } else { wgP(o, c, WX_A_END) }
+    return
+  }
+  val k = io -% 256u32
+  if (k == WK_POSITION) { wgP(o, c, WX_A_POS) }
+  else if (k == WK_VERTEX_INDEX) { wgP(o, c, WX_A_VID) }
+  else if (k == WK_INSTANCE_INDEX) { wgP(o, c, WX_A_IID) }
+  else if (k == WK_FRONT_FACING) { wgP(o, c, WX_A_FF) }
+  else if (k == WK_SAMPLE_INDEX) { wgP(o, c, WX_A_SID) }
+  else if (k == WK_FRAG_DEPTH) { wgP(o, c, WX_A_DEPTH) }
+  else if (k == WK_GLOBAL_ID) { wgP(o, c, WX_A_GID) }
+  else if (k == WK_LOCAL_ID) { wgP(o, c, WX_A_LID) }
+  else if (k == WK_LOCAL_INDEX) { wgP(o, c, WX_A_LIX) }
+  else if (k == WK_WORKGROUP_ID) { wgP(o, c, WX_A_WID) }
+  else { wgP(o, c, WX_A_NWG) }
+}
+
+@noabort(strict)
+fun wgEpName(s: &Slice<U8>, a: &Slice<U32>, c: &mut WgCx, o: &mut Slice<U8>, y: U32) {
+  wgP(o, c, WX_EP)
+  wgText(s, a, c, o, wgSym(a, y, WS_NAME))
+}
+
+// `struct ep_f_in { ... };` / `struct ep_f_out { ... };` over the interface records of one direction.
+// Returns false (and writes nothing) when there are none.
+@noabort(strict)
+fun wgIoStruct(s: &Slice<U8>, a: &Slice<U32>, c: &mut WgCx, o: &mut Slice<U8>, y: U32, n: U32, stage: U32, out: Bool): Bool {
+  var any = false
+  var i = 0u32
+  while (i < n) decreases (n - i) {
+    val io = wgIo(a, i, 0u32)
+    if ((wgIo(a, i, IO_PARAM) == 255u32) == out && (out || wgInStruct(io))) {
+      if (!any) {
+        any = true
+        wgNl(o, c)
+        wgP(o, c, WX_STRUCT)
+        wgEpName(s, a, c, o, y)
+        if (out) { wgP(o, c, WX_SOUT) } else { wgP(o, c, WX_SIN) }
+        wgO1(o, c, 32u32)
+        wgO1(o, c, CH_LC)
+        c.ind = 1u32
+      }
+      wgNl(o, c)
+      wgTypeName(s, a, c, o, wgIo(a, i, IO_TYPE))
+      wgO1(o, c, 32u32)
+      wgIoName(o, c, io)
+      wgIoAttr(o, c, io, stage, out, wgIo(a, i, IO_FLAT) != 0u32)
+      wgSemi(o, c)
+    }
+    i = i +% 1u32
+  }
+  c.ind = 0u32
+  if (any) { wgNl(o, c); wgO1(o, c, CH_RC); wgSemi(o, c) }
+  any
+}
+
+@noabort(strict)
+fun wgSep(o: &mut Slice<U8>, c: &mut WgCx, first: Bool): Bool {
+  if (!first) { wgO1(o, c, CH_COMMA); wgO1(o, c, 32u32) }
+  false
+}
+
+@noabort(strict)
+fun wgEntry(s: &Slice<U8>, a: &mut Slice<U32>, c: &mut WgCx, o: &mut Slice<U8>, r: &mut Slice<U32>, y: U32, idx: U32) {
+  val stage = wgSym(a, y, WS_STATE) -% 1u32
+  val tok = wgSym(a, y, WS_NAME)
+  val rt = wgSym(a, y, WS_TYPE)
+  val p0 = wgSym(a, y, WS_A)
+  val np = wgSym(a, y, WS_B)
+  val uses = wgSym(a, y, WS_USES)
+  var n = 0u32
+  var i = 0u32
+  while (i < np) decreases (np - i) {
+    n = wgFlatten(a, c, n, wgM(a, p0 +% i, WM_IO), wgM(a, p0 +% i, WM_TYPE), i, wgM(a, p0 +% i, WM_FLAT), stage, tok)
+    i = i +% 1u32
+  }
+  val nIn = n
+  if (rt != WY_VOID) { n = wgFlatten(a, c, n, wgSym(a, y, WS_BIT), rt, 255u32, 0u32, stage, tok) }
+  // a vertex shader must produce a position
+  var pos = stage != WG_STAGE_VERTEX
+  i = nIn
+  while (i < n) decreases (n - i) { if (wgIo(a, i, 0u32) == 256u32 +% WK_POSITION) { pos = true }; i = i +% 1u32 }
+  if (!pos || idx >= WG_MAX_ENTRY) { wgErr(c, WGE_ENTRY, tok) }
+  if (c.err != WGE_OK) { return }
+
+  // ---- reflection ----
+  val e = WR_ENTRY +% idx *% 64u32
+  wgSet(r, e, stage)
+  wgSet(r, e +% 1u32, wgTok(a, c, tok, 1u32))
+  wgSet(r, e +% 2u32, wgTok(a, c, tok, 2u32))
+  wgSet(r, e +% 3u32, wgSym(a, y, WS_GROUP))
+  wgSet(r, e +% 4u32, wgSym(a, y, WS_BIND))
+  wgSet(r, e +% 5u32, wgSym(a, y, WS_SLOT))
+  var inMask = 0u32
+  var outMask = 0u32
+  var nAttr = 0u32
+  i = 0u32
+  while (i < n) decreases (n - i) {
+    val io = wgIo(a, i, 0u32)
+    if (io < 256u32) {
+      val bit = 1u32 << ((io -% 1u32) & 31u32)
+      if (i < nIn) {
+        inMask = inMask | bit
+        if (nAttr < 16u32) {
+          wgSet(r, e +% WR_ENTRY_IN +% nAttr *% 2u32, io -% 1u32)
+          val t = wgIo(a, i, IO_TYPE)
+          wgSet(r, e +% WR_ENTRY_IN +% nAttr *% 2u32 +% 1u32, wgElem(a, t) *% 8u32 +% wgWidth(a, t))
+          nAttr = nAttr +% 1u32
+        }
+      } else { outMask = outMask | bit }
+    }
+    i = i +% 1u32
+  }
+  wgSet(r, e +% 7u32, nAttr)
+  wgSet(r, e +% 8u32, outMask)
+  wgSet(r, e +% 9u32, inMask)
+
+  // ---- interface structures and signature ----
+  val hasIn = wgIoStruct(s, a, c, o, y, n, stage, false)
+  val hasOut = wgIoStruct(s, a, c, o, y, n, stage, true)
+  wgNl(o, c)
+  if (stage == WG_STAGE_VERTEX) { wgP(o, c, WX_VERTEX) } else { if (stage == WG_STAGE_FRAGMENT) { wgP(o, c, WX_FRAGMENT) } else { wgP(o, c, WX_KERNEL) } }
+  if (hasOut) { wgEpName(s, a, c, o, y); wgP(o, c, WX_SOUT) } else { wgP(o, c, WX_VOID) }
+  wgO1(o, c, 32u32)
+  wgEpName(s, a, c, o, y)
+  wgO1(o, c, CH_LP)
+  var first = true
+  if (hasIn) { first = wgSep(o, c, first); wgEpName(s, a, c, o, y); wgP(o, c, WX_SIN); wgP(o, c, WX_CW_IN) }
+  i = 0u32
+  while (i < nIn) decreases (nIn - i) {
+    val io = wgIo(a, i, 0u32)
+    if (!wgInStruct(io)) {
+      first = wgSep(o, c, first)
+      wgTypeName(s, a, c, o, wgIo(a, i, IO_TYPE))
+      wgO1(o, c, 32u32)
+      wgIoName(o, c, io)
+      wgIoAttr(o, c, io, stage, false, false)
+    }
+    i = i +% 1u32
+  }
+  var mask = 0u32
+  var sizes = false
+  var shared = false
+  var v = 1u32
+  val nGlob = c.nGlobal
+  while (v < nGlob) decreases (nGlob - v) {
+    if (wgSym(a, v, WS_KIND) == WSK_GVAR && (uses >> (wgSym(a, v, WS_BIT) & 31u32)) & 1u32 == 1u32) {
+      val slot = wgSym(a, v, WS_SLOT)
+      if (slot != 0u32) {
+        first = wgSep(o, c, first)
+        wgVarDecl(s, a, c, o, v)
+        wgP(o, c, WX_CW_B); wgNum(o, c, slot -% 1u32)
+        wgP(o, c, WX_A_BUF); wgNum(o, c, slot -% 1u32); wgP(o, c, WX_A_END)
+        mask = mask | (1u32 << ((slot -% 1u32) & 31u32))
+        if (wgIsRuntimeTail(a, wgSym(a, v, WS_TYPE))) { sizes = true }
+      }
+      else if (wgSym(a, v, WS_SPACE) == WAS_WORKGROUP) {
+        shared = true
+        if (stage != WG_STAGE_COMPUTE) { wgErr(c, WGE_ENTRY, tok) }
+      }
+    }
+    v = v +% 1u32
+  }
+  wgSet(r, e +% 6u32, mask)
+  if (sizes) { first = wgSep(o, c, first); wgP(o, c, WX_SIZES_P) }
+  // MSL allows each thread attribute once: reuse the shader's own local_invocation_index
+  var ownIndex = false
+  i = 0u32
+  while (i < nIn) decreases (nIn - i) { if (wgIo(a, i, 0u32) == 256u32 +% WK_LOCAL_INDEX) { ownIndex = true }; i = i +% 1u32 }
+  if (shared && !ownIndex) { first = wgSep(o, c, first); wgP(o, c, WX_LI_P) }
+  wgP(o, c, WX_OPEN)
+  c.ind = 1u32
+
+  // ---- bind the module object, clear workgroup memory ----
+  wgNl(o, c)
+  wgP(o, c, WX_M)
+  if (sizes) { wgNl(o, c); wgP(o, c, WX_M_SZ) }
+  var clear = 0u32
+  while (clear < 2u32) decreases (2u32 - clear) {
+    v = 1u32
+    if (clear == 1u32) { if (!shared) { break }; wgNl(o, c); wgP(o, c, WX_IF)
+      if (ownIndex) { wgIoName(o, c, 256u32 +% WK_LOCAL_INDEX) } else { wgP(o, c, WX_LI) }
+      wgP(o, c, WX_IS_0); c.ind = 2u32 }
+    val nGlob2 = c.nGlobal
+    while (v < nGlob2) decreases (nGlob2 - v) {
+      if (wgSym(a, v, WS_KIND) == WSK_GVAR && (uses >> (wgSym(a, v, WS_BIT) & 31u32)) & 1u32 == 1u32 && wgByPtr(a, v)) {
+        val slot = wgSym(a, v, WS_SLOT)
+        if (clear == 0u32) {
+          if (slot == 0u32) {
+            wgNl(o, c)
+            wgP(o, c, WX_TGROUP); wgTypeName(s, a, c, o, wgSym(a, v, WS_TYPE)); wgO1(o, c, 32u32); wgP(o, c, WX_CW_W); wgNum(o, c, v); wgSemi(o, c)
+          }
+          wgNl(o, c)
+          wgP(o, c, WX_M_DOT); wgSymName(s, a, c, o, v); wgP(o, c, WX_EQ)
+          if (slot == 0u32) { wgO1(o, c, CH_AMP); wgP(o, c, WX_CW_W); wgNum(o, c, v) } else { wgP(o, c, WX_CW_B); wgNum(o, c, slot -% 1u32) }
+          wgSemi(o, c)
+        }
+        else if (slot == 0u32) {
+          wgNl(o, c)
+          wgP(o, c, WX_CLEAR0); wgTypeName(s, a, c, o, wgSym(a, v, WS_TYPE)); wgP(o, c, WX_CLEAR1); wgNum(o, c, v); wgP(o, c, WX_CLEAR2)
+        }
+      }
+      v = v +% 1u32
+    }
+    clear = clear +% 1u32
+  }
+  if (shared) { c.ind = 1u32; wgNl(o, c); wgO1(o, c, CH_RC); wgNl(o, c); wgP(o, c, WX_BAR_TG); wgSemi(o, c) }
+
+  // ---- gather parameters, call, scatter the result ----
+  i = 0u32
+  while (i < np) decreases (np - i) {
+    if (wgM(a, p0 +% i, WM_IO) == 0u32) {
+      wgNl(o, c)
+      wgTypeName(s, a, c, o, wgM(a, p0 +% i, WM_TYPE)); wgO1(o, c, 32u32); wgP(o, c, WX_CW_A); wgNum(o, c, i); wgP(o, c, WX_ZERO)
+    }
+    i = i +% 1u32
+  }
+  i = 0u32
+  while (i < nIn) decreases (nIn - i) {
+    val m = wgIo(a, i, IO_MEMB)
+    if (m != 0u32) {
+      wgNl(o, c)
+      wgP(o, c, WX_CW_A); wgNum(o, c, wgIo(a, i, IO_PARAM)); wgO1(o, c, CH_DOT); wgName(s, a, c, o, wgM(a, m -% 1u32, WM_NAME)); wgP(o, c, WX_EQ)
+      if (wgInStruct(wgIo(a, i, 0u32))) { wgP(o, c, WX_IN_DOT) }
+      wgIoName(o, c, wgIo(a, i, 0u32))
+      wgSemi(o, c)
+    }
+    i = i +% 1u32
+  }
+  wgNl(o, c)
+  if (hasOut) { wgTypeName(s, a, c, o, rt); wgP(o, c, WX_CW_R) }
+  wgP(o, c, WX_M_DOT)
+  wgSymName(s, a, c, o, y)
+  wgO1(o, c, CH_LP)
+  i = 0u32
+  while (i < np) decreases (np - i) {
+    if (i != 0u32) { wgO1(o, c, CH_COMMA); wgO1(o, c, 32u32) }
+    val io = wgM(a, p0 +% i, WM_IO)
+    if (io == 0u32) { wgP(o, c, WX_CW_A); wgNum(o, c, i) }
+    else { if (wgInStruct(io)) { wgP(o, c, WX_IN_DOT) }; wgIoName(o, c, io) }
+    i = i +% 1u32
+  }
+  wgO1(o, c, CH_RP)
+  wgSemi(o, c)
+  if (hasOut) {
+    wgNl(o, c)
+    wgEpName(s, a, c, o, y); wgP(o, c, WX_SOUT); wgP(o, c, WX_OUT)
+    i = nIn
+    while (i < n) decreases (n - i) {
+      wgNl(o, c)
+      wgP(o, c, WX_OUT_DOT); wgIoName(o, c, wgIo(a, i, 0u32)); wgP(o, c, WX_EQ); wgP(o, c, WX_R)
+      val m = wgIo(a, i, IO_MEMB)
+      if (m != 0u32) { wgO1(o, c, CH_DOT); wgName(s, a, c, o, wgM(a, m -% 1u32, WM_NAME)) }
+      wgSemi(o, c)
+      i = i +% 1u32
+    }
+    wgNl(o, c)
+    wgP(o, c, WX_RET_OUT)
+  }
+  c.ind = 0u32
+  wgNl(o, c)
+  wgO1(o, c, CH_RC)
+  wgO1(o, c, 10u32)
+}
+
+@noabort(strict)
+fun wgEntries(s: &Slice<U8>, a: &mut Slice<U32>, c: &mut WgCx, o: &mut Slice<U8>, r: &mut Slice<U32>) {
+  var y = 1u32
+  var ne = 0u32
+  var nb = 0u32
+  val nGlob = c.nGlobal
+  while (y < nGlob) decreases (nGlob - y) {
+    if (c.err != WGE_OK) { return }
+    val k = wgSym(a, y, WS_KIND)
+    if (k == WSK_GVAR && wgSym(a, y, WS_SLOT) != 0u32) {
+      val b = WR_BIND +% nb *% 8u32
+      val t = wgSym(a, y, WS_TYPE)
+      val space = wgSym(a, y, WS_SPACE)
+      val rw = wgSym(a, y, WS_ACC) & WACC_WRITE != 0u32
+      wgSet(r, b, wgSym(a, y, WS_GROUP) -% 1u32)
+      wgSet(r, b +% 1u32, wgSym(a, y, WS_BIND) -% 1u32)
+      wgSet(r, b +% 2u32, if (space == WAS_UNIFORM) { WR_KIND_UNIFORM } else { if (rw) { WR_KIND_STORAGE_RW } else { WR_KIND_STORAGE_RO } })
+      wgSet(r, b +% 3u32, (wgMinBinding(a, t) & 0xFFFF_FFFFu64).truncU32())
+      wgSet(r, b +% 4u32, wgSym(a, y, WS_SLOT) -% 1u32)
+      wgSet(r, b +% 5u32, if (wgIsRuntimeTail(a, t)) { 1u32 } else { 0u32 })
+      nb = nb +% 1u32
+    }
+    if (k == WSK_FN && wgSym(a, y, WS_STATE) > 1u32) { wgEntry(s, a, c, o, r, y, ne); ne = ne +% 1u32 }
+    y = y +% 1u32
+  }
+  if (ne == 0u32) { wgErr(c, WGE_ENTRY, 0u32) }
+  wgSet(r, WR_H_NBIND, nb)
+  wgSet(r, WR_H_NENTRY, ne)
+}
+
+// Smallest buffer range that may be bound to a variable of type `t`: its whole size, with one
+// element of a runtime-sized tail. Any access the MSL can make then stays inside the range.
+@noabort(strict)
+fun wgMinBinding(a: &Slice<U32>, t: U32): U64 = wgSize(a, t)
+
+// ==== Public entry points ========================================================================
+
+// Compile WGSL `src` to MSL in `out`. `arena` needs `cw_wgsl_arena_words()` words, `refl` 1024.
+// Returns 0 and fills `refl` (layout: `WR_*`), or a `WGE_*` code with line and column in `refl`.
+@noabort(strict)
+export fun cw_wgsl_compile(src: &Slice<U8>, out: &mut Slice<U8>, arena: &mut Slice<U32>, refl: &mut Slice<U32>): U32 {
+  if (arena.len < WG_ARENA_WORDS || refl.len < WR_WORDS) { return WGE_ARENA }
+  var i = 0u32
+  while (i < 1024u32) decreases (1024u32 - i) { wgSet(refl, i, 0u32); i = i +% 1u32 }
+  var c = WgCx(0u32, 0u32, 0u32, 0u32, 1u32, WY_FIRST, 1u32, 1u32, 1u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u64, false, 0u32, 0u32, false, 0u32)
+  wgLex(src, arena, c)
+  // symbol 0 and node 0 mean "none" and must read as zero
+  i = 0u32
+  while (i < 16u32) decreases (16u32 - i) { wgSet(arena, WG_SYM +% i, 0u32); wgSet(arena, WG_NODE +% i, 0u32); i = i +% 1u32 }
+  i = 0u32
+  while (i < 4096u32) decreases (4096u32 - i) { wgSet(arena, WG_TYPE +% i, 0u32); i = i +% 1u32 }
+  if (c.err == WGE_OK) { wgCollect(src, arena, c) }
+  wgP(out, c, WG_PRELUDE)
+  if (c.err == WGE_OK) { wgResolve(src, arena, c, out) }
+  if (c.err == WGE_OK) { wgGlobals(src, arena, c) }
+  if (c.err == WGE_OK) { wgSignatures(src, arena, c) }
+  if (c.err == WGE_OK) { wgModule(src, arena, c, out) }
+  if (c.err == WGE_OK) { wgUses(arena, c) }
+  if (c.err == WGE_OK) { wgEntries(src, arena, c, out, refl) }
+  if (c.full) { wgErr(c, WGE_OUTPUT, c.errTok) }
+  wgSet(refl, WR_H_MAGIC, WR_MAGIC)
+  wgSet(refl, WR_H_ERR, c.err)
+  if (c.err != WGE_OK) {
+    // line and column of the offending token
+    val off = wgTok(arena, c, if (c.errTok >= c.nTok && c.nTok != 0u32) { c.nTok -% 1u32 } else { c.errTok }, 1u32)
+    var line = 1u32
+    var col = 1u32
+    i = 0u32
+    while (i < off) decreases (off - i) {
+      if (wgByte(src, i) == 10u32) { line = line +% 1u32; col = 1u32 } else { col = col +% 1u32 }
+      i = i +% 1u32
+    }
+    wgSet(refl, WR_H_LINE, line)
+    wgSet(refl, WR_H_COL, col)
+    return c.err
+  }
+  wgSet(refl, WR_H_MSL_LEN, (c.at & 0xFFFF_FFFFu64).truncU32())
+  WGE_OK
+}
+
+@noabort(strict)
+export fun cw_wgsl_arena_words(): U64 = WG_ARENA_WORDS
