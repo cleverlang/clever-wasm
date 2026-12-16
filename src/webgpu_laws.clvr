@@ -1,0 +1,198 @@
+package clever_wasm
+
+// Machine-checked laws (`proof by bv`) for the CleverBox WebGPU core.
+//
+// Each law is about a SHIPPED helper of `src/webgpu_state.clvr` or `src/webgpu_wgsl_msl.clvr` -- the
+// functions every `wgpu_*` host import goes through -- against a model in unbounded (U128)
+// arithmetic or raw word positions. Guards are written `!guard || claim`; `clever laws --vacuity`
+// checks that every guard can be both true and false.
+//
+//   1. buffer bounds     2. alignment and zero-copy     3. slot disjointness
+//   4. handles and generations     5. vertex fetch and texture copy     6. WGSL layout rounding
+
+// ==== 1. Buffer bounds ===========================================================================
+
+// The check is exactly `off + len <= cap` over unbounded integers: no wrap can pass it.
+law gpu_range_exact(off: U64, len: U64, cap: U64):
+  gpuRangeOk(off, len, cap) == (off.toU128() + len.toU128() <= cap.toU128())
+  proof by bv
+
+// Every byte of an accepted range is inside the buffer or linear memory.
+law gpu_range_bytes_inside(off: U64, len: U64, cap: U64, i: U64):
+  !(gpuRangeOk(off, len, cap) && i < len) || (off +% i >= off && off +% i < cap)
+  proof by bv
+
+// A range accepted inside a binding that was itself accepted is inside the buffer.
+law gpu_range_nested(off: U64, len: U64, cap: U64, o2: U64, l2: U64):
+  !(gpuRangeOk(off, len, cap) && gpuRangeOk(o2, l2, len)) || gpuRangeOk(off +% o2, l2, cap)
+  proof by bv
+
+// Linear memory never shrinks, so an accepted zero-copy range stays valid after memory.grow.
+law gpu_range_survives_grow(off: U64, len: U64, cap: U64, cap2: U64):
+  !(gpuRangeOk(off, len, cap) && cap <= cap2) || gpuRangeOk(off, len, cap2)
+  proof by bv
+
+// ==== 2. Alignment and zero-copy =================================================================
+
+// For a power-of-two alignment the mask test is divisibility: rounding down changes nothing.
+law gpu_aligned_exact(x: U64, k: U64):
+  k >= 64u64 || gpuAligned(x, 1u64 << k) == ((x >> k) << k == x)
+  proof by bv
+
+// An aligned offset into an aligned base is aligned.
+law gpu_aligned_sum(x: U64, y: U64, k: U64):
+  !(k < 64u64 && gpuAligned(x, 1u64 << k) && gpuAligned(y, 1u64 << k)) || gpuAligned(x +% y, 1u64 << k)
+  proof by bv
+
+// A zero-copy mapping on 16 KiB pages covers whole pages only, all of them in linear memory.
+law gpu_zero_copy_pages(ptr: U64, len: U64, mem: U64):
+  !gpuZeroCopyOk(ptr, len, mem, 16384u64) ||
+    (len >= 16384u64 && ptr & 16383u64 == 0u64 && (ptr +% len) & 16383u64 == 0u64 &&
+     ptr.toU128() + len.toU128() <= mem.toU128())
+  proof by bv
+
+// No page outside the mapping is exposed: the page of every mapped byte lies inside the mapping.
+// Stated for every mapping of 1..65536 pages at any page below 2^34 and any larger memory.
+law gpu_zero_copy_no_leak(p0: U64, n0: U64, extra0: U64, i: U64):
+  {
+    val ptr = (p0 & 0xFFFFFu64) << 14u64
+    val len = ((n0 & 0xFFFFu64) +% 1u64) << 14u64
+    val page = ((ptr +% i) >> 14u64) << 14u64
+    gpuZeroCopyOk(ptr, len, ptr +% len +% (extra0 & 0xFFFF_FFFFu64), 16384u64) &&
+      (i >= len || (page >= ptr && page +% 16384u64 <= ptr +% len))
+  }
+  proof by bv
+
+// ==== 3. Slot disjointness =======================================================================
+
+// Every field of every slot is inside the arena, for arbitrary indices, and never in the header.
+law gpu_word_in_arena(i: U64, f: U64):
+  gpuWord(i, f) < cw_gpu_words() && gpuWord(i, f) >= 64u64
+  proof by bv
+
+// Two different slots share no word.
+law gpu_slots_disjoint(i: U64, f: U64, j: U64, g: U64):
+  !(i < 512u64 && j < 512u64 && i != j) || gpuWord(i, f) != gpuWord(j, g)
+  proof by bv
+
+// Two different fields of one slot are different words.
+law gpu_fields_disjoint(i: U64, f: U64, g: U64):
+  !(f < 64u64 && g < 64u64 && f != g) || gpuWord(i, f) != gpuWord(i, g)
+  proof by bv
+
+// ==== 4. Handles and generations =================================================================
+
+// Packing loses nothing.
+law gpu_handle_round_trip(slot: U32, kind: U32, gen: U32):
+  !(slot < 512u32 && kind < 16u32 && gen <= 0xFFFFu32) ||
+    (gpuHSlot(gpuHandle(slot, kind, gen)) == slot && gpuHKind(gpuHandle(slot, kind, gen)) == kind &&
+     gpuHGen(gpuHandle(slot, kind, gen)) == gen)
+  proof by bv
+
+// The handle of a live slot resolves, and is never 0, the "failed" result of the imports.
+law gpu_handle_resolves(slot: U32, kind: U32, gen: U32):
+  !(slot < 512u32 && kind != 0u32 && kind < 15u32 && gen != 0u32 && gen <= 0xFFFFu32) ||
+    (gpuHandleLive(gpuHandle(slot, kind, gen), slot, kind, gen) && gpuHandle(slot, kind, gen) != 0u32)
+  proof by bv
+
+// A free (kind 0) or retired (generation 0) slot answers to no handle at all.
+law gpu_free_slot_dead(h: U32, slot: U32, kind: U32, gen: U32):
+  !(kind == 0u32 || gen == 0u32) || !gpuHandleLive(h, slot, kind, gen)
+  proof by bv
+
+// Different (slot, kind, generation) triples have different handles, so a handle resolves for
+// exactly one of them.
+law gpu_handle_unique(s1: U32, k1: U32, g1: U32, s2: U32, k2: U32, g2: U32):
+  !(s1 < 512u32 && k1 < 16u32 && g1 <= 0xFFFFu32 && s2 < 512u32 && k2 < 16u32 && g2 <= 0xFFFFu32) ||
+    (gpuHandle(s1, k1, g1) == gpuHandle(s2, k2, g2)) == (s1 == s2 && k1 == k2 && g1 == g2)
+  proof by bv
+
+// Use after free: a handle that resolved before its slot moved to the next generation is dead
+// afterwards, whatever kind of resource is there now.
+law gpu_use_after_free(slot: U32, kind: U32, gen: U32, kind2: U32):
+  !(slot < 512u32 && kind != 0u32 && kind < 15u32 && gen != 0u32 && gen <= 0xFFFFu32) ||
+    (gpuHandleLive(gpuHandle(slot, kind, gen), slot, kind, gen) &&
+     !gpuHandleLive(gpuHandle(slot, kind, gen), slot, kind2, gpuNextGen(gen)))
+  proof by bv
+
+// Generations only grow, and the last one retires the slot instead of wrapping to a used value.
+law gpu_generation_no_wrap(gen: U32):
+  !(gen != 0u32 && gen <= 0xFFFFu32) ||
+    ((gpuNextGen(gen) > gen && gpuNextGen(gen) <= 0xFFFFu32) || (gen == 0xFFFFu32 && gpuNextGen(gen) == 0u32))
+  proof by bv
+
+// So a handle from any earlier generation is dead in every later one.
+law gpu_stale_handle_dead(slot: U32, kind: U32, old: U32, kind2: U32, now: U32):
+  !(old <= 0xFFFFu32 && now > old) || !gpuHandleLive(gpuHandle(slot, kind, old), slot, kind2, now)
+  proof by bv
+
+// ==== 5. Vertex fetch and texture copy ===========================================================
+
+// Vertices further back end earlier. With the next law: an accepted draw fetches nothing outside
+// the bound range. (Multiplication by a variable stride is out of reach for SAT, hence Lean.)
+law gpu_vertex_end_monotone(i: U64, n: U64, stride: U64, last: U64):
+  i > n || n > 0x1_FFFF_FFFFu64 || stride > 0xFFFFu64 || last > 0xFFFFu64 ||
+    gpuVertexEnd(i, stride, last) <= gpuVertexEnd(n, stride, last)
+  proof by lean:
+    intro i n stride last
+    by_cases h1 : i > n
+    · simp [h1]
+    · by_cases h2 : n > 8589934591
+      · simp [h2]
+      · by_cases h3 : stride > 65535
+        · simp [h3]
+        · by_cases h4 : last > 65535
+          · simp [h4]
+          · have hi : i.toNat ≤ n.toNat := by
+              have : ¬(n.toNat < i.toNat) := fun h => h1 (UInt64.lt_iff_toNat_lt.mpr h)
+              omega
+            have hn : n.toNat ≤ 8589934591 := by
+              have : ¬((8589934591 : UInt64).toNat < n.toNat) := fun h => h2 (UInt64.lt_iff_toNat_lt.mpr h)
+              have e : (8589934591 : UInt64).toNat = 8589934591 := by decide
+              omega
+            have hs : stride.toNat ≤ 65535 := by
+              have : ¬((65535 : UInt64).toNat < stride.toNat) := fun h => h3 (UInt64.lt_iff_toNat_lt.mpr h)
+              have e : (65535 : UInt64).toNat = 65535 := by decide
+              omega
+            have hl : last.toNat ≤ 65535 := by
+              have : ¬((65535 : UInt64).toNat < last.toNat) := fun h => h4 (UInt64.lt_iff_toNat_lt.mpr h)
+              have e : (65535 : UInt64).toNat = 65535 := by decide
+              omega
+            have hm : n.toNat * stride.toNat ≤ 8589934591 * 65535 := Nat.mul_le_mul hn hs
+            have hk : i.toNat * stride.toNat ≤ n.toNat * stride.toNat := Nat.mul_le_mul_right _ hi
+            have en : (n * stride + last).toNat = n.toNat * stride.toNat + last.toNat := by
+              rw [UInt64.toNat_add, UInt64.toNat_mul]
+              rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
+            have ei : (i * stride + last).toNat = i.toNat * stride.toNat + last.toNat := by
+              rw [UInt64.toNat_add, UInt64.toNat_mul]
+              rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
+            have hle : i * stride + last ≤ n * stride + last := by
+              apply UInt64.le_iff_toNat_le.mpr
+              omega
+            unfold «clever_wasm::gpuVertexEnd»
+            simp [hle]
+
+// An accepted draw of `count` elements keeps the last one inside the range, and every element
+// index is at most the last one, within the bounds `gpu_vertex_end_monotone` needs.
+law gpu_vertex_last_inside(first: U32, count: U32, stride: U32, last: U32, size: U64, i: U32):
+  !(gpuVertexOk(first, count, stride, last, size) && i < count) ||
+    (gpuVertexEnd(first.toU64() +% count.toU64() -% 1u64, stride.toU64(), last.toU64()) <= size &&
+     first.toU64() +% i.toU64() <= first.toU64() +% count.toU64() -% 1u64 &&
+     first.toU64() +% count.toU64() -% 1u64 <= 0x1_FFFF_FFFFu64 && stride <= 0xFFFFu32 && last <= 0xFFFFu32)
+  proof by bv
+
+// Every row of an accepted texture copy ends inside the destination buffer.
+law gpu_copy_first_last_row(off: U64, pitch: U32, row: U32, rows: U32, size: U64):
+  !gpuCopyOk(off, pitch, row, rows, size) ||
+    (off.toU128() + row.toU128() <= size.toU128() &&
+     off.toU128() + ((rows.toU64() -% 1u64) *% pitch.toU64()).toU128() + row.toU128() <= size.toU128())
+  proof by bv
+
+// ==== 6. WGSL layout =============================================================================
+
+// Member offsets are rounded up to the alignment, by less than one alignment step.
+law wgsl_round_up(x: U64, k: U64):
+  !(k <= 4u64 && x <= 0x4000_0000u64) ||
+    (wgRoundUp(x, 1u64 << k) >= x && wgRoundUp(x, 1u64 << k) < x +% (1u64 << k) &&
+     gpuAligned(wgRoundUp(x, 1u64 << k), 1u64 << k))
+  proof by bv
