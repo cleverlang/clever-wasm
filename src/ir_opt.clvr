@@ -591,30 +591,65 @@ private fun irCloneTestedBlock(w: &mut Slice<U32>, ir: &mut IrState, src: U64, d
   irSetTerm(w, dst, kind, cond, irSucc0(w, src), irSucc1(w, src), 0u64)
 }
 
+// Duplicate a cheap tested header into every block that jumps back to it,
+// so each iteration ends in one conditional branch instead of a jump to
+// the test. The original header remains as the loop guard.
 private fun irRotateLoops(w: &mut Slice<U32>, ir: &mut IrState): Bool {
   var changed = false
+  var dirty: Array<U8, 4096> = [0u8; 4096]
   for (h in 0u64 until IR_MAX_BLOCKS) {
     if (h >= ir.nBlocks) { break }
-    if (irTermKind(w, h) == TERM_BR_IF && irSucc0(w, h) != h && irSucc1(w, h) != h) {
-      val e = irPredHead(w, h)
-      if (e != IR_NONE && irNextEdge(w, e) != IR_NONE && irNextEdge(w, irNextEdge(w, e)) == IR_NONE) {
+    if (dirty[h & 4095u64] == 0u8 && irTermKind(w, h) == TERM_BR_IF && irSucc0(w, h) != h && irSucc1(w, h) != h) {
+      // One entry from a dominating block and one to four back edges,
+      // each an unconditional jump to h. The entry block is left alone.
+      var back = IR_NO_BLK
+      var entries = 0u64
+      var backs = 0u64
+      var ok = true
+      var e = irPredHead(w, h)
+      for (k in 0u64 until IR_MAX_BLOCKS) {
+        if (e == IR_NONE) { break }
         val p = irPredBlk(w, e)
-        val q = irPredBlk(w, irNextEdge(w, e))
-        val body = if (p == irSucc0(w, h) || p == irSucc1(w, h)) { p } else { q }
-        val pre = if (body == p) { q } else { p }
-        val edge = irPredHead(w, body)
-        if ((body == irSucc0(w, h) || body == irSucc1(w, h)) &&
-            irTermKind(w, pre) == TERM_JMP && irSucc0(w, pre) == h &&
-            irTermKind(w, body) == TERM_JMP && irSucc0(w, body) == h &&
-            edge != IR_NONE && irPredBlk(w, edge) == h && irNextEdge(w, edge) == IR_NONE &&
-            irDominates(w, ir, pre, h)) {
-          val (cost, total) = irLoopSize(w, h, true)
-          if (cost <= 12u64 && ir.nInsts +% total +% 512u64 <= IR_MAX_INSTS &&
-              ir.nBlocks +% 8u64 <= IR_MAX_BLOCKS && ir.nEdges < IR_MAX_EDGES) {
-            irCloneTestedBlock(w, ir, h, body)
-            ir.nEdges = ir.nEdges +% 1u64
-            changed = true
+        if (p == h || dirty[p & 4095u64] != 0u8) { ok = false }
+        else if (irDominates(w, ir, h, p)) {
+          if (irTermKind(w, p) != TERM_JMP || irSucc0(w, p) != h) { ok = false }
+          backs = backs +% 1u64
+          back = p
+        } else { entries = entries +% 1u64 }
+        e = irNextEdge(w, e)
+      }
+      // The successor that dominates a latch is the body; the guard's
+      // edge into it gets an empty block, the rotated loop's preheader.
+      val s0 = irSucc0(w, h)
+      val s1 = irSucc1(w, h)
+      val body = if (back == IR_NO_BLK) { IR_NO_BLK } else if (irDominates(w, ir, s0, back)) { s0 }
+                 else if (irDominates(w, ir, s1, back)) { s1 } else { IR_NO_BLK }
+      if (ok && entries >= 1u64 && backs >= 1u64 && backs <= 4u64 && body != IR_NO_BLK) {
+        val (cost, total) = irLoopSize(w, h, true)
+        if (cost <= 12u64 && cost *% backs <= 24u64 && ir.nInsts +% total *% backs +% 512u64 <= IR_MAX_INSTS &&
+            ir.nBlocks +% 8u64 <= IR_MAX_BLOCKS && ir.nEdges +% backs +% 1u64 < IR_MAX_EDGES) {
+          dirty[h & 4095u64] = 1u8
+          e = irPredHead(w, h)
+          for (k in 0u64 until IR_MAX_BLOCKS) {
+            if (e == IR_NONE || ir.failed != 0u64) { break }
+            val p = irPredBlk(w, e)
+            if (irDominates(w, ir, h, p)) {
+              irCloneTestedBlock(w, ir, h, p)
+              dirty[p & 4095u64] = 1u8
+              ir.nEdges = ir.nEdges +% 1u64
+            }
+            e = irNextEdge(w, e)
           }
+          val pb = irNewBlock(w, ir)
+          if (pb != IR_NO_BLK) {
+            jwWrite(w, IRW_BRANGE +% pb, jwRead(w, IRW_BRANGE +% body))
+            irSetBlockPos(w, pb, irBlockPos(w, body))
+            irSetTerm(w, pb, TERM_JMP, IR_NONE, body, IR_NO_BLK, 0u64)
+            if (s0 == body) { irSetSucc0(w, h, pb) } else { irSetSucc1(w, h, pb) }
+            dirty[pb & 4095u64] = 1u8
+            ir.nEdges = ir.nEdges +% 1u64
+          }
+          changed = true
         }
       }
     }
@@ -985,18 +1020,31 @@ private fun irDuplicateLatches(w: &mut Slice<U32>, ir: &mut IrState): Bool {
       val h = if (kind == TERM_BR_IF && irDominates(w, ir, irSucc1(w, b), b)) { irSucc1(w, b) } else { irSucc0(w, b) }
       val e = irPredHead(w, b)
       if (h != b && e != IR_NONE && irDominates(w, ir, h, b)) {
-        val f = irNextEdge(w, e)
-        if (f != IR_NONE && irNextEdge(w, f) == IR_NONE) {
-          val p = irPredBlk(w, e)
-          val q = irPredBlk(w, f)
-          if (p != q && p != b && q != b && irTermKind(w, p) == TERM_JMP && irTermKind(w, q) == TERM_JMP &&
-              irSucc0(w, p) == b && irSucc0(w, q) == b && irBlockPos(w, p) == irBlockPos(w, b) &&
-              irBlockPos(w, q) == irBlockPos(w, b)) {
+        if (irNextEdge(w, e) != IR_NONE) {
+          // Two to four predecessors, each jumping straight to b from
+          // the same frame. They become the new latches.
+          var n = 0u64
+          var ok = true
+          var x = e
+          for (k in 0u64 until 5u64) {
+            if (x == IR_NONE) { break }
+            val p = irPredBlk(w, x)
+            if (p == b || irTermKind(w, p) != TERM_JMP || irSucc0(w, p) != b ||
+                irBlockPos(w, p) != irBlockPos(w, b)) { ok = false }
+            n = n +% 1u64
+            x = irNextEdge(w, x)
+          }
+          if (ok && x == IR_NONE && n >= 2u64 && n <= 4u64) {
             val (cost, total) = irLoopSize(w, b, true)
-            if (cost <= 5u64 && total <= 16u64 && ir.nInsts +% total *% 2u64 +% 1024u64 <= IR_MAX_INSTS) {
-              irCloneTestedBlock(w, ir, b, p)
-              irCloneTestedBlock(w, ir, b, q)
-              ir.nEdges = ir.nEdges +% 2u64
+            if (cost <= 5u64 && total <= 16u64 && ir.nInsts +% total *% n +% 1024u64 <= IR_MAX_INSTS &&
+                ir.nEdges +% n < IR_MAX_EDGES) {
+              x = e
+              for (k in 0u64 until 4u64) {
+                if (x == IR_NONE) { break }
+                irCloneTestedBlock(w, ir, b, irPredBlk(w, x))
+                x = irNextEdge(w, x)
+              }
+              ir.nEdges = ir.nEdges +% n
               changed = true
             }
           }
@@ -1008,9 +1056,13 @@ private fun irDuplicateLatches(w: &mut Slice<U32>, ir: &mut IrState): Bool {
 }
 
 fun irExpandLoops(w: &mut Slice<U32>, ir: &mut IrState): Bool {
-  val rotated = irRotateLoops(w, ir)
-  if (rotated) { irRepairCFG(w, ir) }
-  if (ir.failed != 0u64) { return false }
+  // A rotation changes its neighbours' predecessors; repair, then try
+  // loops it left alone (e.g. one entered from a rotated loop's exit).
+  for (round in 0u64 until 3u64) {
+    if (!irRotateLoops(w, ir)) { break }
+    irRepairCFG(w, ir)
+    if (ir.failed != 0u64) { return false }
+  }
   if (irDuplicateLatches(w, ir)) { irRepairCFG(w, ir) }
   if (ir.failed != 0u64) { return false }
   if (irUnrollLoops(w, ir)) { irRepairCFG(w, ir) }
