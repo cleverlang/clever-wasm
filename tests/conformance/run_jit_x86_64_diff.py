@@ -36,6 +36,43 @@ BIN = ["add", "sub", "xor", "or", "and", "mul"]
 SHIFT = ["rotl", "rotr", "shl", "shr_u", "shr_s"]
 
 
+def arithmetic_outputs(name, args):
+    """Typed arithmetic outputs (lane bytes, address, count) for the raw NaN fixtures.
+    A zero count marks a reinterpreted scalar result. Raw literals, integer
+    streams, sign operations on raw inputs and untouched lanes stay exact.
+    """
+    if name == "observe":
+        return [(4, 0, 0)]
+    if name.startswith("reduce"):
+        return [(int(name[6:8]) // 8, 0, int(name[-1]))]
+    if name == "caller":
+        # Only the two output streams of butterfly32. The saved caller
+        # locals at [0,80) must retain even the original signaling bits.
+        return [(4, args[0], 34), (4, 2208, 34)]
+    if name == "cells":
+        return [(8, addr, 1) for addr in (64, args[1], args[2])]
+    if name in ("lits32", "lits64"):
+        w = int(name[-2:]) // 8
+        return [(w, i*w, 1) for i in ((6, 7, 8) if w == 4 else (5, 6, 7, 8))]
+    if not name.startswith(("butterfly", "fixed", "tail_", "radix", "series")):
+        return []
+    w = int(name[-2:]) // 8
+    if name.startswith("series"):
+        return [(w, 0, 1), (w, 8, 1), (w, args[1], args[2])] if args[2] else []
+    streams = 4 if name.startswith("radix") else 2
+    n = args[streams]
+    if not n:
+        return []
+    spans = [(w, addr, 2*n) for addr in args[:streams]]
+    if name.startswith("tail_live") or (name.startswith("tail_cond") and not args[3]):
+        # u,v always come from arithmetic. When b leads a by exactly
+        # one complex element, the last ar,ai were also computed by
+        # the previous iteration. Otherwise they are raw input bits.
+        forwarded = n > 1 and args[1] == args[0] + 2*w
+        spans.append((w, 0, 4 if forwarded else 2))
+    return spans
+
+
 def render(expr, t, local):
     """expr: ('row', r) | ('const', c) | (op, a, b) | (shift, a, k). Returns wasm text."""
     k = expr[0]
@@ -243,7 +280,7 @@ def main():
             td = args.keep
             os.makedirs(td, exist_ok=True)
         suites = [("conformance", lambda: base.suite_conformance(td, args.jit_test, tally)),
-                  ("adversarial", lambda: base.suite_adversarial(td, args.jit_test, tally)),
+                  ("adversarial", lambda: base.suite_adversarial(td, args.jit_test, tally, arithmetic_outputs=arithmetic_outputs)),
                   ("matrix", lambda: base.suite_matrix(td, args.jit_test, tally)),
                   ("fuzz", lambda: base.suite_fuzz(td, args.jit_test, tally, args.fuzz, args.seed)),
                   ("slp", lambda: suite_slp(td, args.jit_test, tally, args.slp, args.seed))]

@@ -216,72 +216,6 @@ private inline fun irxCallCostAt(w: &Slice<U32>, ord: U64): U64 =
 private inline fun irxWeight(depth: U64): U64 =
   1u64 << ((if (depth > 6u64) { 12u64 } else { depth *% 2u64 }) & 63u64)
 
-// The interpreter canonicalizes arithmetic NaNs. A compare or further
-// arithmetic cannot distinguish payloads. Sign operations, stores,
-// reinterprets, select arms and edge copies can.
-const IRX_NAN_OBSERVED: U64 = 256u64
-
-private inline fun irxMayProduceNaN(c: U64): Bool =
-  (c >= 0x8Du64 && c <= 0x95u64) || (c >= 0x9Bu64 && c <= 0xA3u64) || c == 0xB6u64 || c == 0xBBu64
-
-// Arithmetic resets a NaN payload. Mark only results whose bits can
-// escape before the next such operation. Traverse phi cycles once, and
-// preserve the original bits of loads, parameters and select arms.
-private fun irxNanDemand(w: &mut Slice<U32>, v: U64, n: U64): U64 {
-  if (v >= IR_MAX_INSTS || !irFp(w, v) || (irAFlags(w, v) & IRX_NAN_OBSERVED) != 0u64) { return n }
-  irSetAFlags(w, v, irAFlags(w, v) | IRX_NAN_OBSERVED)
-  val op = irOp(w, v)
-  if (op == IR_PHI || op == IR_SELECT || op == IR_COPY) {
-    jwWrite(w, IRW_UNDO +% n, v)
-    return n +% 1u64
-  }
-  n
-}
-
-private fun irxNanSinks(w: &mut Slice<U32>, ir: &IrState) {
-  var n = 0u64
-  for (b in 0u64 until IR_MAX_BLOCKS) {
-    if (b >= ir.nBlocks) { break }
-    if (irTermKind(w, b) == TERM_RET) {
-      for (k in 0u64 until JIT_MAX_ARGS) {
-        if (k >= irSucc1(w, b)) { break }
-        n = irxNanDemand(w, irArg(w, irSucc0(w, b) +% k), n)
-      }
-    }
-    var i = irFirst(w, b)
-    for (j in 0u64 until IR_MAX_INSTS) {
-      if (i == IR_NONE) { break }
-      val op = irOp(w, i)
-      val c = irC(w, i)
-      if (op == IR_CALL || op == IR_CALL_IND) {
-        for (k in 0u64 until JIT_MAX_PARAMS) {
-          if (k >= c) { break }
-          n = irxNanDemand(w, irArg(w, irImmLo(w, i) +% k) & IR_NONE, n)
-        }
-      } else if (op == IR_STORE || op == IR_STORE_OFF) { n = irxNanDemand(w, irB(w, i), n) }
-      else if (op == IR_GSET || (op == IR_UNOP && !irxMayProduceNaN(c))) { n = irxNanDemand(w, irA(w, i), n) }
-      else if (op == IR_BINOP && (c == 0x98u64 || c == 0xA6u64)) {
-        n = irxNanDemand(w, irA(w, i), n)
-        n = irxNanDemand(w, irB(w, i), n)
-      }
-      i = irNext(w, i)
-    }
-  }
-  for (j in 0u64 until IR_MAX_INSTS) {
-    if (j >= n) { break }
-    val v = jwRead(w, IRW_UNDO +% j)
-    if (irOp(w, v) == IR_PHI) {
-      for (k in 0u64 until IR_MAX_BLOCKS) {
-        if (k >= irC(w, v)) { break }
-        n = irxNanDemand(w, irArg(w, irImmLo(w, v) +% k) & IR_NONE, n)
-      }
-    } else {
-      n = irxNanDemand(w, irA(w, v), n)
-      if (irOp(w, v) == IR_SELECT) { n = irxNanDemand(w, irB(w, v), n) }
-    }
-  }
-}
-
 private fun irxNumber(w: &mut Slice<U32>, ir: &mut IrState) {
   var ord = 0u64
   var calls = 0u64
@@ -760,7 +694,6 @@ private fun irxCoalesceLatch(w: &mut Slice<U32>, b: U64) {
 @noabort(strict)
 fun irxRegAlloc(work: &mut Slice<U32>, vm: &Slice<U64>, sig: U64, ir: &mut IrState): Bool {
   if (ir.failed != 0u64 || work.len < JW_WORDS) { return false }
-  irxNanSinks(work, ir)
   irxNumber(work, ir)
   irxIntervals(work, ir)
   // Compact the final save set above the parallel-copy scratch area.
@@ -2220,18 +2153,6 @@ private fun irxEmitInst(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64
   else if (op == IR_MAP || op == IR_PACK) { irxVector(code, w, st, ir, i, d) }
   else if (op == IR_COPY) { irxMove(code, w, st, irxHome(w, i), irxHome(w, irA(w, i)), irWide(w, i)); return }
   else { st.fnFailed = 1u64; return }
-  if (fp && (op == IR_BINOP || op == IR_UNOP) && irxMayProduceNaN(c) &&
-      (irAFlags(w, i) & IRX_NAN_OBSERVED) != 0u64) {
-    val wide = irWide(w, i)
-    irxFpCmpRR(code, st, wide, d, d)
-    // Keep the ordered path straight-line. Each arithmetic instruction
-    // contributes at most one entry in the now dead interval workspaces.
-    val count = jwRead(w, IRW_UNDO +% IR_MAX_INSTS)
-    if (count >= IR_MAX_INSTS) { st.fnFailed = 1u64; return }
-    jwWrite(w, IRW_GVN +% count, i)
-    jwWrite(w, IRW_UNDO +% count, xJccRel(code, st, 10u64))
-    jwWrite(w, IRW_UNDO +% IR_MAX_INSTS, count +% 1u64)
-  }
   if (r == IR_REG_NONE && irTy(w, i) != IR_TY_VOID) {
     irxMove(code, w, st, irxHome(w, i), if (fp) { 32u64 +% d } else { d }, irWide(w, i))
   }
@@ -2510,7 +2431,6 @@ fun irxEmit(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st:
   ir.nPatches = 0u64
   for (tc in 0u64 until 16u64) { st.trapOff[tc & 15u64] = 0u64 }
   val resSig = sig >> 8u64
-  jwWrite(work, IRW_UNDO +% IR_MAX_INSTS, 0u64)
   irxPrologue(code, work, st, ir, sig)
   for (idx in 0u64 until IR_MAX_BLOCKS) {
     if (idx >= ir.nBlocks || st.fnFailed != 0u64 || st.failed != 0u64) { break }
@@ -2540,18 +2460,6 @@ fun irxEmit(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st:
         val site = xJmpRel(code, st)
         xPatchRel32(code, st, site, st.trapExit)
       }
-    }
-    val nanCount = jwRead(work, IRW_UNDO +% IR_MAX_INSTS)
-    for (k in 0u64 until IR_MAX_INSTS) {
-      if (k >= nanCount || st.failed != 0u64) { break }
-      val i = jwRead(work, IRW_GVN +% k)
-      val site = jwRead(work, IRW_UNDO +% k)
-      val wide = irWide(work, i)
-      val d = if (irReg(work, i) < 16u64) { irReg(work, i) } else { IRX_FP_SCRATCH }
-      xPatchRel32(code, st, site, st.pos)
-      irxFpConst(code, st, wide, d, if (wide) { F64_CANON_NAN } else { F32_CANON_NAN.toU64() })
-      val back = xJmpRel(code, st)
-      xPatchRel32(code, st, back, site +% 4u64)
     }
     xFpPool(code, st)
     for (k in 0u64 until IR_MAX_PATCHES) {

@@ -18,7 +18,6 @@ Exit status 0 only when there are 0 disagreements.
 import argparse
 import json
 import os
-import struct
 import sys
 import tempfile
 
@@ -26,6 +25,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "../.."))
 sys.path.insert(0, HERE)
 import run_jit_diff as base  # noqa: E402
+from run_jit_x86_64_diff import arithmetic_outputs  # noqa: E402
 
 F32_EDGES = [0x00000000, 0x80000000, 0x3F800000, 0xBF800000, 0x7F800000, 0xFF800000, 0x7FC00000,
              0xFFC00000, 0x7F800001, 0x7FA00005, 0x00000001, 0x80000001, 0x3F800001, 0x7F7FFFFF,
@@ -128,7 +128,7 @@ def suite_rmw(td, jit_test, tally):
 
 
 # Finite, nonzero operands (signed, denormal, extreme, inexact): no operation below can produce a NaN,
-# whose payload is implementation-defined (see _NAN_SEEDS). Overflow to +-inf is still exercised.
+# so these results can be compared bitwise. Overflow to +-inf is still exercised.
 F32_ARITH = [0x3F800000, 0xBF800000, 0x00000001, 0x80000001, 0x3F800001, 0x7F7FFFFF, 0xFF7FFFFF,
              0x40490FDB, 0xC0490FDB, 0x3EAAAAAB, 0x00800000, 0x4B000001]
 F64_ARITH = [0x3FF0000000000000, 0xBFF0000000000000, 0x1, 0x8000000000000001, 0x3FF0000000000001,
@@ -170,11 +170,6 @@ def suite_fpmem(td, jit_test, tally):
         tally.add("x86_fpmem", base.run_batch(jit_test, p, calls[k:k + 400], require_native=True))
 
 
-# x86_64 scalar/AVX arithmetic propagates (quieted) input NaN payloads and produces the x86 default
-# NaN 0xFFC00000 for invalid operations: both are Wasm-conformant arithmetic NaNs, but jit_test
-# compares bit-exactly against the canonicalizing interpreter. ARM64 runs with FPCR.DN and matches.
-# The shared vector suite seeds its data with NaN payloads (sNaN 0x7fa12345 and 0xfff0123412341234),
-# so this driver substitutes the finite 5.0 for those seeds only; every other operand is unchanged.
 # Loop-scoped promotion of read-only frame locals (xPlanLoopPromotions): 18 i32 locals keep most of
 # them in frame slots; loops read many of them without writing them. Shapes: bottom-tested,
 # top-tested (block/br_if exit), nested with an outer loop rewriting a local between inner runs,
@@ -284,37 +279,6 @@ def suite_looppromo(td, jit_test, tally):
         tally.add("x86_looppromo", base.run_batch(jit_test, p, calls[k:k + 400], require_native=True))
 
 
-def _wat_bytes(b):
-    return "".join(f"\\{x:02x}" for x in b)
-
-
-# The +-1e20 seeds drive the `series` recurrence u' = v*rate - u to inf - inf, i.e. a generated NaN
-# (x86 default NaN 0xFFC00000 vs canonical 0x7FC00000); 1e2 keeps 17 f32 steps finite.
-_NAN_SEEDS = (("\\45\\23\\a1\\7f", "\\00\\00\\a0\\40"),
-              ("\\34\\12\\34\\12\\34\\12\\f0\\ff", "\\00\\00\\00\\00\\00\\00\\14\\40")) + tuple(
-    (_wat_bytes(struct.pack(f, v)), _wat_bytes(struct.pack(f, v / 1e18)))
-    for f in ("<f", "<d") for v in (1e20, -1e20))
-_adv_vectors = base.adv_vectors
-_adv_pinned = base.adv_pinned
-
-
-def _x86_adv_vectors():
-    wat, calls = _adv_vectors()
-    for nan, finite in _NAN_SEEDS:
-        wat = wat.replace(nan, finite)
-    return wat, calls
-
-
-def _x86_adv_pinned():
-    # jit_test_x86_64 provides no `test.mutate` host import (both engines report status 24).
-    wat, calls = _adv_pinned()
-    return wat, [c for c in calls if c[0] != "callback"]
-
-
-base.adv_vectors = _x86_adv_vectors
-base.adv_pinned = _x86_adv_pinned
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--jit-test", default=os.path.join(REPO, "out", "jit_test_x86_64"))
@@ -323,19 +287,15 @@ def main():
     ap.add_argument("--json", default="")
     ap.add_argument("--only", default="")
     ap.add_argument("--keep", default="")
-    ap.add_argument("--raw-seeds", action="store_true",
-                    help="keep the shared driver's NaN and +-1e20 adversarial seeds (x86 NaN payloads and the "
-                         "default-NaN sign then differ from the canonicalizing interpreter)")
+    ap.add_argument("--raw-seeds", action="store_true", help="compatibility flag, raw seeds are always used")
     args = ap.parse_args()
-    if args.raw_seeds:
-        base.adv_vectors = _adv_vectors
     tally = base.Tally()
     with tempfile.TemporaryDirectory(prefix="cw-jitdiff-x86-") as td:
         if args.keep:
             td = args.keep
             os.makedirs(td, exist_ok=True)
         suites = [("conformance", lambda: base.suite_conformance(td, args.jit_test, tally)),
-                  ("adversarial", lambda: base.suite_adversarial(td, args.jit_test, tally)),
+                  ("adversarial", lambda: base.suite_adversarial(td, args.jit_test, tally, arithmetic_outputs=arithmetic_outputs)),
                   ("matrix", lambda: base.suite_matrix(td, args.jit_test, tally)),
                   ("fuzz", lambda: base.suite_fuzz(td, args.jit_test, tally, args.fuzz, args.seed)),
                   ("x86_minmax", lambda: suite_minmax(td, args.jit_test, tally)),

@@ -51,9 +51,14 @@ def wat2wasm(wat, td, name):
     return out
 
 
-def run_batch(jit_test, wasm_path, calls, require_native, *, global_callback=False):
+def run_batch(jit_test, wasm_path, calls, require_native, *, global_callback=False, arithmetic_outputs=None):
     """calls: list of (export, [args], expect) with expect in {None, 'trap', 'ok', int status}."""
-    lines = "".join(f"{e} {' '.join(str(a) for a in args)}\n" for e, args, _ in calls)
+    def line(e, args):
+        fields = [e, *map(str, args)]
+        if arithmetic_outputs:
+            fields.extend(f"@{w},{start},{count}" for w, start, count in arithmetic_outputs(e, args))
+        return " ".join(fields) + "\n"
+    lines = "".join(line(e, args) for e, args, _ in calls)
     cmd = [jit_test, "--batch"] + (["--require-native"] if require_native else []) + [wasm_path]
     # Large batches can fill both stdin and stdout pipes on macOS.
     with tempfile.TemporaryFile(mode="w+") as batch:
@@ -1726,7 +1731,7 @@ def adv_dsp_tail():
     A temporary written in a vectorized loop needs a final scalar iteration only if its value
     can be read after the loop. Overwritten-before-read (also behind a forward branch) is dead;
     a direct read or a conditional overwrite keeps it live. NaN payloads in the data check that
-    the full-vector path (no scalar tail) still canonicalizes every arithmetic NaN. The constant
+    the full-vector path (no scalar tail) quiets signaling NaNs. The constant
     table mixes +-0, FMOV-immediate values, NaN payloads and more than 64 distinct literals.
     """
     import struct
@@ -2244,6 +2249,35 @@ def adv_ir_vectors():
     return f'(module (memory 1) (data (i32.const 0) "{data}") {" ".join(funcs)})', calls
 
 
+def adv_ir_nan_bits():
+    """Check canonical magnitude after invalid arithmetic and exact bits through sign operations."""
+    funcs, calls = [], []
+    for bits, quiet, payload in ((32, 0x7fc00000, 0x7fa12345), (64, 0x7ff8000000000000, 0x7ff0123412341234)):
+        t, it = f"f{bits}", f"i{bits}"
+        sign = 1 << (bits - 1)
+        # No noncanonical input. An invalid result may differ only in sign.
+        funcs.append(f"""(func (export "canonical{bits}") (param {it}) (result {it})
+          local.get 0 {t}.reinterpret_{it} {t}.const 0 {t}.div
+          {it}.reinterpret_{t} {it}.const {sign-1} {it}.and)""")
+        for x in (0, sign, quiet, quiet | sign):
+            calls.append((f"canonical{bits}", [x], "ok"))
+        # Reinterpretation and sign manipulation must preserve all payload
+        # bits, even of a signaling input. Observe each intermediate store.
+        funcs.append(f"""(func (export "preserve{bits}") (param {it} i32) (result {it}) (local {t})
+          i32.const 0 local.get 0 {t}.reinterpret_{it} {t}.store
+          loop
+            i32.const 0 {t}.load local.set 2
+            i32.const 8 local.get 2 {t}.abs {t}.store
+            i32.const 16 local.get 2 {t}.neg {t}.store
+            i32.const 24 local.get 2 {t}.const -1 {t}.copysign {t}.store
+            i32.const 32 local.get 2 local.get 2 {t}.neg local.get 1 i32.const 1 i32.and select {t}.store
+            local.get 1 i32.const 1 i32.sub local.tee 1 br_if 0
+          end i32.const 32 {t}.load {it}.reinterpret_{t})""")
+        for x in (0, sign, quiet, quiet | sign, payload, payload | sign, quiet + 1):
+            calls.append((f"preserve{bits}", [x, 3], "ok"))
+    return "(module (memory 1)" + "".join(funcs) + ")", calls
+
+
 def adv_ir_regions():
     """Shuffled call arguments, repeated reloads, shared latches and NaN sinks."""
     n = 30
@@ -2350,7 +2384,7 @@ def adv_ir_memory_edges():
     return '(module (memory 1) (data (i32.const 0) "abcdefghijklmno") ' + " ".join(funcs) + ")", calls
 
 
-def suite_adversarial(td, jit_test, tally):
+def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
     for name, fn, native in (("memory", adv_memory, True), ("bigmem", adv_bigmem, True), ("div", adv_div, True),
                              ("control", adv_control, True), ("calls", adv_calls, False),
                              ("upper_bits", adv_upper_bits, False), ("leafregs", adv_leafregs, True),
@@ -2366,12 +2400,15 @@ def suite_adversarial(td, jit_test, tally):
                              ("exit_arms", adv_exit_arms, True),
                              ("ir_selection", adv_ir_selection, True), ("ir_scaled", adv_ir_scaled, True),
                              ("ir_vectors", adv_ir_vectors, True), ("ir_regions", adv_ir_regions, True),
+                             ("ir_nan_bits", adv_ir_nan_bits, True),
                              ("ir_tail", adv_ir_tail, True), ("ir_memory_edges", adv_ir_memory_edges, True),
                              ("ir_loops", adv_ir_loops, True), ("ir_arena", adv_ir_arena, True)):
         wat, calls = fn()
         p = wat2wasm(wat, td, f"adv_{name}")
         tally.add("adversarial", run_batch(jit_test, p, calls, require_native=native,
-                                             global_callback=name == "pinned"), group=name)
+                                             global_callback=name == "pinned",
+                                             arithmetic_outputs=arithmetic_outputs if name in
+                                             ("vectors", "dsp_tail", "ir_regions") else None), group=name)
 
 
 # --------------------------------------------------------------------------------------------
