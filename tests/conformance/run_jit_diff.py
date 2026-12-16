@@ -1798,6 +1798,56 @@ def adv_block_merge():
     return wat, calls
 
 
+def adv_bool_thread():
+    # Short-circuit && / || and boolean flags: joins that only branch on a
+    # phi of truth values are threaded. Non-0/1 truth values, i64-free
+    # conditions, values also used after the join and loop latches must
+    # keep exact semantics.
+    wat = """(module (memory 1)
+      (func (export "andor") (param $a i32) (param $b i32) (param $n i32) (result i32) (local $i i32) (local $s i32)
+        (block $d (loop $l
+          (br_if $d (i32.ge_u (local.get $i) (local.get $n)))
+          (if (if (result i32) (i32.eq (i32.and (local.get $a) (i32.const 7)) (i32.const 3))
+                (then (i32.ne (local.get $b) (local.get $i))) (else (i32.const 0)))
+            (then (local.set $s (i32.add (local.get $s) (i32.const 5))))
+            (else (local.set $s (i32.xor (local.get $s) (local.get $i)))))
+          (if (if (result i32) (i32.lt_u (local.get $i) (i32.const 4))
+                (then (i32.const 1)) (else (i32.gt_s (local.get $a) (local.get $i))))
+            (then (local.set $a (i32.add (local.get $a) (i32.const 1)))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $l)))
+        (i32.add (local.get $s) (local.get $a)))
+      (func (export "truthy") (param $a i32) (param $b i32) (result i32) (local $t i32)
+        ;; non-boolean truth values flow through the phi
+        (local.set $t (if (result i32) (local.get $a) (then (i32.and (local.get $b) (i32.const 0xF0))) (else (i32.const 2))))
+        (if (result i32) (local.get $t) (then (i32.const 11)) (else (i32.const 22))))
+      (func (export "used") (param $a i32) (param $b i32) (result i32) (local $t i32)
+        ;; the phi is also used after the branch, so it must stay
+        (local.set $t (if (result i32) (local.get $a) (then (i32.eq (local.get $b) (i32.const 9))) (else (i32.const 1))))
+        (if (result i32) (local.get $t) (then (i32.add (local.get $t) (i32.const 40))) (else (i32.const 7))))
+      (func (export "latch") (param $n i32) (result i32) (local $i i32) (local $s i32)
+        (loop $l
+          (local.set $s (i32.add (local.get $s) (local.get $i)))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $l (if (result i32) (i32.lt_u (local.get $i) (local.get $n))
+                      (then (i32.ne (i32.and (local.get $s) (i32.const 1023)) (i32.const 1000))) (else (i32.const 0)))))
+        (local.get $s))
+      (func (export "trapjoin") (param $p i32) (param $a i32) (result i32)
+        (if (result i32) (if (result i32) (local.get $a) (then (i32.load8_u (local.get $p))) (else (i32.const 0)))
+          (then (i32.load (local.get $p))) (else (i32.const 3)))))"""
+    calls = []
+    for a, b, n in ((0, 0, 0), (3, 1, 10), (11, 5, 33), (0xFFFFFFFF, 7, 64), (19, 19, 100)):
+        calls.append(("andor", [a, b, n], None))
+    for a, b in ((0, 0), (1, 0), (1, 0x10), (0x80000000, 0xFF), (5, 9), (0, 9)):
+        calls.append(("truthy", [a, b], None))
+        calls.append(("used", [a, b], None))
+    for n in (0, 1, 2, 45, 46, 500):
+        calls.append(("latch", [n], None))
+    for p, a in ((0, 0), (0, 1), (65535, 1), (65535, 0), (65536, 1), (65533, 1), (8, 1)):
+        calls.append(("trapjoin", [p, a], None))
+    return wat, calls
+
+
 def adv_arm64_fusion():
     # Shifted compare operands, constant select arms and paired stores.
     # Every body sits in a loop so Tier-2 compiles it.
@@ -2938,7 +2988,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("fastpaths", adv_fastpaths, True), ("arm64_abi", adv_arm64_abi, True),
                              ("ir", adv_ir, True), ("ir_edges", adv_ir_edges, True),
                              ("ir_frames", adv_ir_frames, True), ("ir_pressure", adv_ir_pressure, True),
-                             ("call_pressure", adv_call_pressure, True), ("pinned", adv_pinned, True), ("cold_holes", adv_cold_holes, True), ("bounds_fold", adv_bounds_fold, True), ("byte_swap", adv_byte_swap, True), ("inline_chains", adv_inline_chains, True),("arm64_fusion", adv_arm64_fusion, True), ("block_merge", adv_block_merge, True),
+                             ("call_pressure", adv_call_pressure, True), ("pinned", adv_pinned, True), ("cold_holes", adv_cold_holes, True), ("bounds_fold", adv_bounds_fold, True), ("byte_swap", adv_byte_swap, True), ("inline_chains", adv_inline_chains, True),("arm64_fusion", adv_arm64_fusion, True), ("block_merge", adv_block_merge, True), ("bool_thread", adv_bool_thread, True),
                              ("unique_table", adv_unique_table, True), ("changed_table", adv_changed_table, True),
                              ("ranges", adv_ranges, True), ("vectors", adv_vectors, True), ("flag_shift", adv_flag_shift, True),
                              ("dsp_tail", adv_dsp_tail, True),

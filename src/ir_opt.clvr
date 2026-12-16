@@ -1094,6 +1094,93 @@ private fun irFoldPhiJoin(w: &mut Slice<U32>, ir: &mut IrState, m: U64): Bool {
   true
 }
 
+// Give the phis of t an incoming value for the new predecessor p: the
+// value they already take from j.
+private fun irAddPhiPred(w: &mut Slice<U32>, ir: &mut IrState, t: U64, j: U64, p: U64): Bool {
+  var i = irFirst(w, t)
+  for (q in 0u64 until IR_MAX_VARS) {
+    if (i == IR_NONE || irOp(w, i) != IR_PHI) { return true }
+    val n = irC(w, i)
+    val old = irImmLo(w, i)
+    var u = IR_NONE
+    for (k in 0u64 until IR_MAX_BLOCKS) {
+      if (k >= n) { break }
+      val x = irArg(w, old +% k)
+      if ((x >> (16u64 & 63u64)) == j) { u = x & IR_NONE }
+    }
+    if (u == IR_NONE || n +% 1u64 > IR_MAX_ARGS -% ir.nArgs) { return false }
+    val at = irReserveArgs(ir, n +% 1u64)
+    if (at == IR_NONE) { return false }
+    for (k in 0u64 until IR_MAX_BLOCKS) {
+      if (k >= n) { break }
+      irSetArg(w, at +% k, irArg(w, old +% k))
+    }
+    irSetArg(w, at +% n, irPair(u, p))
+    irSetImmLo(w, i, at)
+    irSetC(w, i, n +% 1u64)
+    irUse(w, u)
+    i = irNext(w, i)
+  }
+  true
+}
+
+private inline fun irHasSucc(w: &Slice<U32>, p: U64, t: U64): Bool =
+  irSucc0(w, p) == t || (irTermKind(w, p) == TERM_BR_IF && irSucc1(w, p) == t)
+
+// A join that only branches on a phi of its incoming truth values
+// (short-circuit && / ||, boolean flags) need not materialize the value.
+// A predecessor that supplies a constant jumps straight to the decided
+// successor; one that jumps in unconditionally branches on its own value.
+// Loop headers stay untouched so loop structure is unchanged; only the
+// join and its successors change predecessors, and those are left alone
+// for the rest of the pass.
+private fun irThreadBoolPhis(w: &mut Slice<U32>, ir: &mut IrState): Bool {
+  var changed = false
+  var dirty: Array<U8, 4096> = [0u8; 4096]
+  for (j in 1u64 until IR_MAX_BLOCKS) {
+    if (j >= ir.nBlocks) { break }
+    val p = irCondVal(w, j)
+    if ((irBFlags(w, j) & 4u64) != 0u64 && dirty[j & 4095u64] == 0u8 && irTermKind(w, j) == TERM_BR_IF &&
+        p < IR_MAX_INSTS && irOp(w, p) == IR_PHI && irBlock(w, p) == j && irFirst(w, j) == p &&
+        irNext(w, p) == IR_NONE && irUses(w, p) == 1u64 && irLoopHeader(w, j) != j) {
+      val s0 = irSucc0(w, j)
+      val s1 = irSucc1(w, j)
+      if (s0 != s1 && s0 != j && s1 != j && irLoopHeader(w, s0) != s0 && irLoopHeader(w, s1) != s1 &&
+          dirty[s0 & 4095u64] == 0u8 && dirty[s1 & 4095u64] == 0u8 && ir.nEdges +% 8u64 < IR_MAX_EDGES) {
+        var e = irPredHead(w, j)
+        for (k in 0u64 until IR_MAX_BLOCKS) {
+          if (e == IR_NONE) { break }
+          val pr = irPredBlk(w, e)
+          e = irNextEdge(w, e)
+          val v = irPhiFrom(w, p, pr)
+          val kind = irTermKind(w, pr)
+          if (pr != j && pr != s0 && pr != s1 && v < IR_MAX_INSTS && (kind == TERM_JMP || kind == TERM_BR_IF)) {
+            if (irOp(w, v) == IR_CONST) {
+              val t = if ((irImm(w, v) & 0xFFFF_FFFFu64) != 0u64) { s1 } else { s0 }
+              if (!irHasSucc(w, pr, t) && irAddPhiPred(w, ir, t, j, pr)) {
+                if (irSucc0(w, pr) == j) { irSetSucc0(w, pr, t) }
+                if (kind == TERM_BR_IF && irSucc1(w, pr) == j) { irSetSucc1(w, pr, t) }
+                dirty[j & 4095u64] = 1u8
+                dirty[t & 4095u64] = 1u8
+                changed = true
+              }
+            } else if (kind == TERM_JMP && irTy(w, v) == IR_TY_I32 &&
+                       irAddPhiPred(w, ir, s0, j, pr) && irAddPhiPred(w, ir, s1, j, pr)) {
+              irSetTerm(w, pr, TERM_BR_IF, v, s0, s1, 0u64)
+              irUse(w, v)
+              dirty[j & 4095u64] = 1u8
+              dirty[s0 & 4095u64] = 1u8
+              dirty[s1 & 4095u64] = 1u8
+              changed = true
+            }
+          }
+        }
+      }
+    }
+  }
+  changed
+}
+
 private fun irJumpThread(w: &mut Slice<U32>, ir: &mut IrState, foldJoins: Bool): Bool {
   var changed = false
   if (foldJoins) {
@@ -1101,6 +1188,7 @@ private fun irJumpThread(w: &mut Slice<U32>, ir: &mut IrState, foldJoins: Bool):
       if (m >= ir.nBlocks) { break }
       if (irTermKind(w, m) == TERM_JMP && irFoldPhiJoin(w, ir, m)) { changed = true }
     }
+    if (irThreadBoolPhis(w, ir)) { changed = true }
   }
   for (b in 0u64 until IR_MAX_BLOCKS) {
     if (b >= ir.nBlocks) { break }
