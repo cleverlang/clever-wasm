@@ -490,7 +490,6 @@ def read_driver(out, c, found):
 
 CANON = """  (func $cw_c32 (param f32) (result f32) f32.const nan local.get 0 local.get 0 local.get 0 f32.ne select)
   (func $cw_c64 (param f64) (result f64) f64.const nan local.get 0 local.get 0 local.get 0 f64.ne select)
-)
 """
 # The helpers of the vector forms are added only where used: the others must not need simd128.
 CANON_V = """  (func $cw_v32 (param v128) (result v128) v128.const f32x4 nan nan nan nan local.get 0 local.get 0 local.get 0 f32x4.ne v128.bitselect)
@@ -498,18 +497,33 @@ CANON_V = """  (func $cw_v32 (param v128) (result v128) v128.const f32x4 nan nan
 """
 
 
+NOTIFY = re.compile(r"memory\.atomic\.notify(?: offset=(\d+))?\n")
+
+
 def canonical_copy(opts, path, out):
-    """Rewrite `path` with canonical NaNs after demote / promote; False when it has neither."""
+    """Rewrite `path` so that all engines must agree on it exactly; False when there is nothing to rewrite.
+
+    Demote / promote get canonical NaNs. memory.atomic.notify gets an explicit alignment test: at an
+    unaligned address beyond 2^32 both traps are due, and Wasmtime reports the bounds."""
     text = subprocess.run([opts.wasm_tools, "print", str(path)], capture_output=True).stdout.decode()
     new = text.replace("f32.demote_f64\n", "f32.demote_f64 call $cw_c32\n").replace("f64.promote_f32\n", "f64.promote_f32 call $cw_c64\n")
     scalar = new
     new = new.replace("f32x4.demote_f64x2_zero\n", "f32x4.demote_f64x2_zero call $cw_v32\n")
     new = new.replace("f64x2.promote_low_f32x4\n", "f64x2.promote_low_f32x4 call $cw_v64\n")
+    vector, checks = new != scalar, []
+
+    def check(m):
+        offset = int(m[1] or 0) & 3
+        checks.append(f"(func $cw_notify{len(checks)} (param i32 i32) (result i32) (if (i32.and (i32.add (local.get 0) (i32.const {offset})) "
+                      f"(i32.const 3)) (then unreachable)) ({m[0].strip()} (local.get 0) (local.get 1)))\n")
+        return f"call $cw_notify{len(checks) - 1}\n"
+
+    new = NOTIFY.sub(check, new)
     if new == text:
         return False
     at = new.rindex(")")
     wat = out.with_suffix(".wat")
-    wat.write_text(new[:at] + (CANON_V if new != scalar else "") + CANON)
+    wat.write_text(new[:at] + (CANON_V if vector else "") + CANON + "".join(checks) + ")\n")
     return subprocess.run([opts.wasm_tools, "parse", str(wat), "-o", str(out)], capture_output=True).returncode == 0
 
 
@@ -621,7 +635,8 @@ def run_batch(opts, indices):
                 if base not in cleared:
                     cleared[base] = agrees_when_canonical(opts, base, info, tmp)
                 if cleared[base]:
-                    c[f"{kind.split('_')[0]}_nan_payload"] += 1
+                    both = '"unaligned atomic")' in detail.get("directive", "") and "out of bounds memory access" in detail["error"]
+                    c["wasmtime_unaligned_and_out_of_bounds" if both else f"{kind.split('_')[0]}_nan_payload"] += 1
                     continue
             found(kind, ident, **detail)
         # The preview profile has no V8 verdict on mutants: ask wasm-tools directly.
