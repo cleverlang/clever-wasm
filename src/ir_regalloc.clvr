@@ -1899,6 +1899,42 @@ fun irSplitSpills(w: &mut Slice<U32>, ir: &mut IrState, gp: U64, fp: U64, stackA
   if ((banks & 2u64) != 0u64) { irSplitBank(w, ir, fp, stackAlu, true, 0u64) }
 }
 
+// A call result forwarded once to another call in the same conditional
+// block needs two moves. Give it a frame home instead of moving it into
+// a preserved D register and also saving that register on *every* path.
+// The final ABI argument copy can load straight from the slot. Never do
+// this for a loop, a value live at a terminator or an input to a cold edge.
+private fun irForwardedResult(w: &Slice<U32>, i: U64): Bool {
+  val op = irOp(w, i)
+  if ((op != IR_CALL && op != IR_CALL_IND && op != IR_CALL_RES) || irUses(w, i) != 1u64 ||
+      (irAFlags(w, i) & (IRA_CROSS_CALL | IRA_COLD_INPUT)) != IRA_CROSS_CALL) { return false }
+  val b = irBlock(w, i)
+  val end = irEndOrd(w, i)
+  b != 0u64 && irLoopDepth(w, b) == 0u64 && end > irStartOrd(w, i) && end < irBlockEnd(w, b) &&
+    irCallCostAt(w, end) > irCallCostAt(w, end -% 1u64)
+}
+
+private fun irForwardSlots(w: &mut Slice<U32>, ir: &mut IrState, fixed: U64) {
+  // Preserve the full pair containing the highest nonlocal value. The
+  // mapping of the remaining suffix is injective and keeps all existing
+  // register conflicts, including simultaneous multi-result definitions.
+  val first = if (fixed < 8u64) { 8u64 } else { (fixed +% 2u64) & 30u64 }
+  if (ir.maxCalleeFpr < first) { return }
+  val count = ir.maxCalleeFpr +% 1u64 -% first
+  val reserve = i64Popcnt(IR_GCALLER | (IR_FCALLER << 32u64))
+  if (ir.nSpills +% count +% reserve > 480u64) { return }
+  for (i in 0u64 until IR_MAX_INSTS) {
+    if (i >= ir.nInsts) { break }
+    val r = irReg(w, i)
+    if (r >= first && r <= ir.maxCalleeFpr && irFp(w, i)) {
+      irSetSpill(w, i, ir.nSpills +% r -% first)
+      irSetReg(w, i, IR_REG_NONE)
+    }
+  }
+  ir.nSpills = ir.nSpills +% count
+  ir.maxCalleeFpr = fixed
+}
+
 @noabort(strict)
 fun irRegAlloc(work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &JitState, ir: &mut IrState): Bool {
   if (ir.failed != 0u64 || work.len < JW_WORDS) { return false }
@@ -1921,7 +1957,7 @@ fun irRegAlloc(work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &JitState, ir: &mu
   }
   irCoalescePhis(work, ir, (if (st.pinGlobal0 != 0u64) { IR_GSAVED & 0xFBFF_FFFFu64 } else { IR_GSAVED }) | 0x2000_0000u64, IR_FSAVED)
   irSplitSpills(work, ir, IR_GCALLER, IR_FCALLER, false, if (st.pinGlobal0 != 0u64) { IR_GSAVED & 0xFBFF_FFFFu64 } else { IR_GSAVED })
-  irColdSaves(work, ir, IR_GCALLER, IR_FCALLER)
+  var fixed = 0u64
   for (i in 0u64 until IR_MAX_INSTS) {
     if (i >= ir.nInsts) { break }
     val r = irReg(work, i)
@@ -1933,11 +1969,16 @@ fun irRegAlloc(work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &JitState, ir: &mu
       val bit = 1u64 << (r & 63u64)
       if (irFp(work, i)) {
         if ((bit & IR_FCALLER) != 0u64) { ir.usedCallerFpr = ir.usedCallerFpr | bit }
-        else if (r > ir.maxCalleeFpr) { ir.maxCalleeFpr = r }
+        else {
+          if (r > ir.maxCalleeFpr) { ir.maxCalleeFpr = r }
+          if (r > fixed && !irForwardedResult(work, i)) { fixed = r }
+        }
       } else if (r >= 19u64) { ir.usedCalleeGpr = ir.usedCalleeGpr | bit }
       else { ir.usedCallerGpr = ir.usedCallerGpr | bit }
     }
   }
+  irForwardSlots(work, ir, fixed)
+  irColdSaves(work, ir, IR_GCALLER, IR_FCALLER)
   irSetScratch(work, 2048u64, saves)
   ir.failed == 0u64
 }

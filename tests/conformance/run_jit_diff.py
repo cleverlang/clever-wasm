@@ -1559,6 +1559,33 @@ def adv_pinned():
     return wat, calls
 
 
+def adv_forwarded_results():
+    # Each active arm accumulates arguments from non-inlined calls.
+    # Alternate arms and trap at the final indirect call after stores.
+    decls = ["(memory 1)", "(table 2 funcref)", "(elem (i32.const 0) $feed $take)"]
+    types = ["f32", "f64"] * 3
+    params = " ".join(types)
+    decls += ["(type $input (func (param i32) (result f32 f64)))",
+              f"(type $output (func (param {params}) (result f64)))",
+              """(func $feed (type $input)
+                   i32.const 0 local.get 0 i32.store
+                   local.get 0 f32.convert_i32_u local.get 0 f64.convert_i32_s)"""]
+    adds = " ".join(f"local.get {k} {'f64.promote_f32' if t == 'f32' else ''} f64.add"
+                    for k, t in enumerate(types))
+    decls.append(f"(func $take (type $output) f64.const 0 {adds})")
+    for n in range(1, 4):
+        values = " ".join(f"local.get $x i32.const {k} i32.add i32.const 0 call_indirect (type $input)"
+                          for k in range(n))
+        pad = " ".join("f32.const 1.25 f64.const -4.5" for _ in range(3 - n))
+        decls.append(f"""(func (export "forward{n}") (param $x i32) (param $which i32) (result f64)
+          local.get $x if (result f64)
+            {values} {pad} local.get $which call_indirect (type $output)
+          else f64.const -0 end)""")
+    calls = [(f"forward{n}", [x, idx], "ok" if idx == 1 or x == 0 else "trap")
+             for n in (1, 2, 3) for x in (0, 1, M32, 0x7FFFFFFF) for idx in (0, 1, 2)]
+    return "(module " + "\n".join(decls) + ")", calls
+
+
 def adv_live_segments():
     # At dispatch all values are live. On each edge a different subset
     # dies before a call, follows a backedge, or feeds parallel phi copies.
@@ -3674,6 +3701,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("ir_frames", adv_ir_frames, True), ("ir_pressure", adv_ir_pressure, True),
                              ("call_pressure", adv_call_pressure, True), ("pinned", adv_pinned, True), ("cold_holes", adv_cold_holes, True),
                              ("cold_calls", adv_cold_calls, True), ("live_segments", adv_live_segments, True),
+                             ("forwarded_results", adv_forwarded_results, True),
                              ("bounds_fold", adv_bounds_fold, True), ("byte_swap", adv_byte_swap, True), ("mul_halves", adv_mul_halves, True), ("inline_chains", adv_inline_chains, True),("arm64_fusion", adv_arm64_fusion, True), ("block_merge", adv_block_merge, True), ("bool_thread", adv_bool_thread, True), ("bool_fold", adv_bool_fold, True), ("call_save_recolor", adv_call_save_recolor, True),("eqz_cmp", adv_eqz_cmp, True),
                              ("unique_table", adv_unique_table, True), ("changed_table", adv_changed_table, True),
                              ("ranges", adv_ranges, True), ("vectors", adv_vectors, True), ("flag_shift", adv_flag_shift, True),
