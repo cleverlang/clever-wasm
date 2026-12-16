@@ -1751,6 +1751,70 @@ def adv_byte_swap():
         calls.append(("w64", [x], None))
     for n in (0, 1, 17, 300):
         calls.append(("loop32", [n], None))
+def adv_arm64_fusion():
+    # Shifted compare operands, constant select arms and paired stores.
+    # Every body sits in a loop so Tier-2 compiles it.
+    funcs = []
+    calls = []
+    shifts = (("shl", (0, 1, 31, 32, 33)), ("shr_u", (0, 1, 31, 32, 33)), ("shr_s", (0, 1, 31, 32, 33)))
+    conds = ("lt_s", "lt_u", "gt_s", "gt_u", "le_s", "ge_u", "eq", "ne")
+    n = 0
+    for ty, mul in (("i32", 1), ("i64", 2)):
+        for sh, amts in shifts:
+            for amt in amts:
+                a = amt * mul if amt < 32 else amt + (32 if ty == "i64" else 0)
+                for side in (0, 1):
+                    cond = conds[n % len(conds)]
+                    shv = f"({ty}.{sh} (local.get $y) ({ty}.const {a}))"
+                    lhs, rhs = ("(local.get $x)", shv) if side == 0 else (shv, "(local.get $x)")
+                    load = "i64.load" if ty == "i64" else "i32.load"
+                    wrap = "i32.wrap_i64" if ty == "i64" else ""
+                    cmpv = f"({ty}.{cond} {lhs} {rhs})"
+                    ctx = n % 4
+                    if ctx == 0:
+                        use = f"(if {cmpv} (then (local.set $s (i32.add (local.get $s) (i32.const 3)))))"
+                    elif ctx == 1:
+                        use = f"(local.set $s (i32.add (local.get $s) (select (i32.const 5) (i32.const 9) {cmpv})))"
+                    elif ctx == 2:
+                        use = f"(local.set $s (i32.xor (local.get $s) (i32.shl {cmpv} (i32.const 4))))"
+                    else:
+                        use = f"(if (i32.and {cmpv} ({ty}.ne (local.get $x) (local.get $y))) (then (local.set $s (i32.add (local.get $s) (i32.const 100)))))"
+                    funcs.append(f"""(func (export "c{n}") (param $k i32) (result i32) (local $i i32) (local $s i32) (local $x {ty}) (local $y {ty})
+        (loop $l
+          (local.set $x ({load} (i32.shl (i32.and (local.get $i) (i32.const 7)) (i32.const 3))))
+          (local.set $y ({load} (i32.shl (i32.and (i32.add (local.get $i) (local.get $k)) (i32.const 7)) (i32.const 3))))
+          {use}
+          (local.set $s (i32.add (local.get $s) (local.get $i)))
+          (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 24))))
+        (local.get $s))""")
+                    for k in (0, 3, 5):
+                        calls.append((f"c{n}", [k], None))
+                    n += 1
+    m = 0
+    for ty in ("i32", "i64"):
+        arms = ("0", "1", "-1", "x")
+        for ca in arms:
+            for cb in arms:
+                av = f"({ty}.const {ca})" if ca != "x" else "(local.get $x)"
+                bv = f"({ty}.const {cb})" if cb != "x" else "(local.get $y)"
+                load = "i64.load" if ty == "i64" else "i32.load"
+                fold = "(i32.wrap_i64 (local.get $r))" if ty == "i64" else "(local.get $r)"
+                funcs.append(f"""(func (export "s{m}") (param $k i32) (result i32) (local $i i32) (local $s i32) (local $x {ty}) (local $y {ty}) (local $r {ty})
+        (loop $l
+          (local.set $x ({load} (i32.shl (i32.and (local.get $i) (i32.const 7)) (i32.const 3))))
+          (local.set $y ({load} (i32.shl (i32.and (i32.add (local.get $i) (local.get $k)) (i32.const 7)) (i32.const 3))))
+          (local.set $r (select {av} {bv} ({ty}.lt_s (local.get $x) (local.get $y))))
+          (local.set $s (i32.add (i32.rotl (local.get $s) (i32.const 3)) {fold}))
+          (local.set $r (select {av} {bv} (i32.and (local.get $i) (i32.const 1))))
+          (local.set $s (i32.xor (local.get $s) {fold}))
+          (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 20))))
+        (local.get $s))""")
+                for k in (0, 2):
+                    calls.append((f"s{m}", [k], None))
+                m += 1
+    wat = """(module (memory 1)
+      (data (i32.const 0) "\ff\ff\ff\7f\00\00\00\80\01\00\00\00\ff\ff\ff\ff\00\00\00\80\ff\ff\ff\7f\05\00\00\00\00\00\00\00\fe\ff\ff\ff\ff\ff\ff\ff\00\00\01\00\00\00\00\40\80\00\00\00\00\00\00\00\33\33\33\33\cc\cc\cc\cc")
+      """ + "\n".join(funcs) + ")"
     return wat, calls
 
 
@@ -2742,7 +2806,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("fastpaths", adv_fastpaths, True), ("arm64_abi", adv_arm64_abi, True),
                              ("ir", adv_ir, True), ("ir_edges", adv_ir_edges, True),
                              ("ir_frames", adv_ir_frames, True), ("ir_pressure", adv_ir_pressure, True),
-                              ("call_pressure", adv_call_pressure, True), ("pinned", adv_pinned, True), ("cold_holes", adv_cold_holes, True), ("bounds_fold", adv_bounds_fold, True), ("byte_swap", adv_byte_swap, True), ("inline_chains", adv_inline_chains, True),
+                             ("call_pressure", adv_call_pressure, True), ("pinned", adv_pinned, True), ("cold_holes", adv_cold_holes, True), ("bounds_fold", adv_bounds_fold, True), ("byte_swap", adv_byte_swap, True), ("inline_chains", adv_inline_chains, True),("arm64_fusion", adv_arm64_fusion, True),
                              ("unique_table", adv_unique_table, True), ("changed_table", adv_changed_table, True),
                              ("ranges", adv_ranges, True), ("vectors", adv_vectors, True), ("flag_shift", adv_flag_shift, True),
                              ("dsp_tail", adv_dsp_tail, True),

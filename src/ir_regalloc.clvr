@@ -72,6 +72,34 @@ private fun irFuseBinary(w: &mut Slice<U32>, b: U64, i: U64) {
   }
 }
 
+// A single-use shl/shr_s/shr_u by a constant feeding an integer compare
+// becomes the compare's shifted register operand (SUBS has no ROR form).
+inline fun irCmpShift(w: &Slice<U32>, v: U64): Bool {
+  val k = irBinKind(w, v)
+  irOp(w, v) == IR_BINOP && !irFp(w, v) && k >= 10u64 && k <= 12u64 && irOp(w, irB(w, v)) == IR_CONST
+}
+
+// Only compares that reach irCompare directly qualify: unfused ones, a
+// select condition fused later, or the block's branch condition. A chain
+// leaf lowers to CCMP, whose register form takes no shift.
+private fun irFuseCompareShifts(w: &mut Slice<U32>, b: U64) {
+  var i = irFirst(w, b)
+  for (j in 0u64 until IR_MAX_INSTS) {
+    if (i == IR_NONE) { break }
+    val c = irC(w, i)
+    if (irOp(w, i) == IR_CMP && c < 0x5Bu64 && (irAFlags(w, i) & (IRA_CARRY_CSET | IRA_DEAD)) == 0u64 &&
+        (!irFused(w, i) || (irTermKind(w, b) == TERM_BR_IF && irCondVal(w, b) == i))) {
+      val a = irA(w, i)
+      val z = irB(w, i)
+      if (irOp(w, a) != IR_CONST && irOp(w, z) != IR_CONST && a != z) {
+        if (irSingle(w, b, z) && !irFused(w, z) && irCmpShift(w, z)) { irMarkFused(w, z) }
+        else if (irSingle(w, b, a) && !irFused(w, a) && irCmpShift(w, a)) { irMarkFused(w, a) }
+      }
+    }
+    i = irNext(w, i)
+  }
+}
+
 private fun irFuse(w: &mut Slice<U32>, b: U64, v: U64, branch: Bool) {
   if (irUses(w, v) != 1u64 || irBlock(w, v) != b || (irAFlags(w, v) & IRA_CARRY_CSET) != 0u64) { return }
   val op = irOp(w, v)
@@ -278,6 +306,7 @@ private fun irNumber(w: &mut Slice<U32>, ir: &mut IrState) {
       i = irPrev(w, i)
     }
     irFuseCarry(w, b)
+    irFuseCompareShifts(w, b)
     i = irFirst(w, b)
     for (j in 0u64 until IR_MAX_INSTS) {
       if (i == IR_NONE) { break }
@@ -1090,6 +1119,11 @@ private fun irConditionalLatch(w: &mut Slice<U32>, ir: &IrState, b: U64, h: U64)
   val test = irCondVal(w, b)
   if (test != irLast(w, b) || !irFused(w, test) || irOp(w, test) != IR_CMP) { return }
   var busy = irGprBit(w, irA(w, test)) | irGprBit(w, irB(w, test))
+  // A fused shifted operand reads its own input at the compare.
+  for (q in 0u64 until 2u64) {
+    val v = if (q == 0u64) { irA(w, test) } else { irB(w, test) }
+    if (irFused(w, v) && irOp(w, v) == IR_BINOP) { busy = busy | irGprBit(w, irA(w, v)) }
+  }
   var i = irPrev(w, test)
   for (j in 0u64 until IR_MAX_INSTS) {
     if (i == IR_NONE || irOp(w, i) != IR_BINOP || irFp(w, i) || !irSafeAlias(w, i) ||

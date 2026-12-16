@@ -372,7 +372,7 @@ private fun irCompare(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, 
     return jitFpCondFor(c)
   }
   val test = irOp(w, i) == IR_BINOP
-  val swap = irOp(w, i) == IR_CMP && irOp(w, irA(w, i)) == IR_CONST
+  val swap = irOp(w, i) == IR_CMP && (irOp(w, irA(w, i)) == IR_CONST || irFused(w, irA(w, i)))
   val a = irReadG(code, w, st, if (swap) { irB(w, i) } else { irA(w, i) }, JR_S0)
   if (irOp(w, i) == IR_UNOP) {
     jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, c == 0x50u64, JR_ZR, a, 0u64, false))
@@ -397,6 +397,14 @@ private fun irCompare(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, 
         return cc
       }
     }
+  }
+  if (!test && irFused(w, rhs)) {
+    // cmp a, x, lsl/lsr/asr #k for a fused shift by a constant.
+    val x = irReadG(code, w, st, irA(w, rhs), JR_S1)
+    val k = irBinKind(w, rhs)
+    val mode = if (k == 10u64) { 0u64 } else if (k == 12u64) { 1u64 } else { 2u64 }
+    jEmit(code, st, jitEncRRR(JO_SUBS_R, wide, JR_ZR, a, x, mode, jitShiftAmt(irImm(w, irB(w, rhs)), irIntSize(wide))))
+    return cc
   }
   val b = irReadG(code, w, st, rhs, JR_S1)
   jEmit(code, st, jitEncRRR(if (test) { JO_ANDS_R } else { JO_SUBS_R }, wide, JR_ZR, a, b, 0u64, 0u64))
@@ -487,10 +495,33 @@ private fun irSelect(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, i
     jEmit(code, st, jitEncFpBin(0x1E20_0C00u64 | (cc << (12u64 & 63u64)), irWide(w, i), d, a, b))
     irRestoreFp(code, st, tmp)
   } else {
-    val a = irReadG(code, w, st, irA(w, i), JR_S0)
-    val b = irReadG(code, w, st, irB(w, i), JR_S1)
-    jEmit(code, st, jitEncCsel(JO_CSEL, irWide(w, i), d, a, b, cc))
+    val wide = irWide(w, i)
+    val mask = irIntMask(wide)
+    val ka = irSelConst(w, irA(w, i), mask)
+    val kb = irSelConst(w, irB(w, i), mask)
+    // 0, 1 and -1 arms come from WZR through CSEL, CSINC and CSINV.
+    if (ka == 1u64 && kb == 0u64) { jEmit(code, st, jitEncCsel(JO_CSINC, wide, d, JR_ZR, JR_ZR, jitInvertCond(cc))); return }
+    if (ka == 2u64 && kb == 0u64) { jEmit(code, st, jitEncCsel(JO_CSINV, wide, d, JR_ZR, JR_ZR, jitInvertCond(cc))); return }
+    if (ka == 1u64 || ka == 2u64) {
+      val b = if (kb == 0u64) { JR_ZR } else { irReadG(code, w, st, irB(w, i), JR_S1) }
+      jEmit(code, st, jitEncCsel(if (ka == 1u64) { JO_CSINC } else { JO_CSINV }, wide, d, b, JR_ZR, jitInvertCond(cc)))
+      return
+    }
+    val a = if (ka == 0u64) { JR_ZR } else { irReadG(code, w, st, irA(w, i), JR_S0) }
+    if (kb == 1u64 || kb == 2u64) {
+      jEmit(code, st, jitEncCsel(if (kb == 1u64) { JO_CSINC } else { JO_CSINV }, wide, d, a, JR_ZR, cc))
+      return
+    }
+    val b = if (kb == 0u64) { JR_ZR } else { irReadG(code, w, st, irB(w, i), JR_S1) }
+    jEmit(code, st, jitEncCsel(JO_CSEL, wide, d, a, b, cc))
   }
+}
+
+// 0, 1 or all-ones constant select arms: 0, 1 and 2. Anything else: 3.
+private fun irSelConst(w: &Slice<U32>, v: U64, mask: U64): U64 {
+  if (irOp(w, v) != IR_CONST) { return 3u64 }
+  val x = irImm(w, v) & mask
+  if (x == 0u64) { 0u64 } else if (x == 1u64) { 1u64 } else if (x == mask) { 2u64 } else { 3u64 }
 }
 
 private fun irFpBinary(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, i: U64, d: U64) {
