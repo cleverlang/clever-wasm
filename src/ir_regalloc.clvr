@@ -100,6 +100,35 @@ private fun irFuseCompareShifts(w: &mut Slice<U32>, b: U64) {
   }
 }
 
+// An i32 add or sub of a single-use 0/1 condition lowers to its compare
+// plus CINC (or SBC for a borrow). Carry chains claim theirs first.
+private fun irFuseCondArith(w: &mut Slice<U32>, b: U64) {
+  var i = irFirst(w, b)
+  for (j in 0u64 until IR_MAX_INSTS) {
+    if (i == IR_NONE) { break }
+    if (irOp(w, i) == IR_BINOP && !irFp(w, i) && !irWide(w, i) && !irFused(w, i) &&
+        irBinKind(w, i) <= 1u64 && (irAFlags(w, i) & (IRA_CARRY_ADC | IRA_SET_FLAGS | IRA_DEAD)) == 0u64) {
+      val a = irA(w, i)
+      val z = irB(w, i)
+      if (a != z && !irFused(w, a) && !irFused(w, z)) {
+        if (irCondArith(w, b, z)) { irMarkFused(w, z) }
+        else if (irBinKind(w, i) == 0u64 && irCondArith(w, b, a)) { irMarkFused(w, a) }
+      }
+    }
+    i = irNext(w, i)
+  }
+}
+
+private inline fun irCondArith(w: &Slice<U32>, b: U64, v: U64): Bool {
+  val op = irOp(w, v)
+  val c = irC(w, v)
+  irSingle(w, b, v) && (irAFlags(w, v) & (IRA_CARRY_CSET | IRA_DEAD)) == 0u64 &&
+    ((op == IR_CMP && c < 0x5Bu64) || (op == IR_UNOP && (c == 0x45u64 || c == 0x50u64)))
+}
+
+private inline fun irWrapOperand(w: &Slice<U32>, b: U64, v: U64): Bool =
+  irSingle(w, b, v) && irOp(w, v) == IR_UNOP && irC(w, v) == 0xA7u64 && (irAFlags(w, v) & IRA_DEAD) == 0u64
+
 private fun irFuse(w: &mut Slice<U32>, b: U64, v: U64, branch: Bool) {
   if (irUses(w, v) != 1u64 || irBlock(w, v) != b || (irAFlags(w, v) & IRA_CARRY_CSET) != 0u64) { return }
   val op = irOp(w, v)
@@ -302,11 +331,32 @@ private fun irNumber(w: &mut Slice<U32>, ir: &mut IrState) {
     var i = irLast(w, b)
     for (j in 0u64 until IR_MAX_INSTS) {
       if (i == IR_NONE) { break }
-      if (irOp(w, i) == IR_BINOP && !irFp(w, i) && !irFused(w, i)) { irFuseBinary(w, b, i) }
+      if (irOp(w, i) == IR_BINOP && !irFp(w, i) && !irFused(w, i)) {
+        irFuseBinary(w, b, i)
+        // W-form add/sub/logic reads only the low half of a wrapped i64.
+        val k = irBinKind(w, i)
+        val a = irA(w, i)
+        val z = irB(w, i)
+        if (!irWide(w, i) && (k <= 1u64 || (k >= 7u64 && k <= 9u64)) && a != z &&
+            !irFused(w, a) && !irFused(w, z) && irOp(w, a) != IR_CONST && irOp(w, z) != IR_CONST) {
+          if (irWrapOperand(w, b, z)) { irMarkFused(w, z) }
+          else if (irWrapOperand(w, b, a)) { irMarkFused(w, a) }
+        }
+      }
+      // wrap(x >> k) extracts 32 bits with one UBFM.
+      if (irOp(w, i) == IR_UNOP && irC(w, i) == 0xA7u64 && !irFused(w, i)) {
+        val v = irA(w, i)
+        if (irSingle(w, b, v) && irOp(w, v) == IR_BINOP && !irFused(w, v) && irWide(w, v) &&
+            irOp(w, irB(w, v)) == IR_CONST &&
+            (irBinKind(w, v) == 12u64 || (irBinKind(w, v) == 11u64 && (irImm(w, irB(w, v)) & 63u64) <= 32u64))) {
+          irMarkFused(w, v)
+        }
+      }
       i = irPrev(w, i)
     }
     irFuseCarry(w, b)
     irFuseCompareShifts(w, b)
+    irFuseCondArith(w, b)
     i = irFirst(w, b)
     for (j in 0u64 until IR_MAX_INSTS) {
       if (i == IR_NONE) { break }

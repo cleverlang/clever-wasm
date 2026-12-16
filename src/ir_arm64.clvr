@@ -229,6 +229,25 @@ private fun irFusedBinary(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitSta
   val left = irFused(w, irA(w, i))
   val v = if (left) { irA(w, i) } else { irB(w, i) }
   val other = if (left) { irB(w, i) } else { irA(w, i) }
+  if (irOp(w, v) == IR_UNOP && irC(w, v) == 0xA7u64) {
+    val x = irReadG(code, w, st, irA(w, v), JR_S0)
+    val y = irReadG(code, w, st, other, JR_S1)
+    val base = if (k == 0u64) { JO_ADD_R } else if (k == 1u64) { JO_SUB_R } else { jLogicBase(k) }
+    jEmit(code, st, jitEncRRR(base, false, d, if (left) { x } else { y }, if (left) { y } else { x }, 0u64, 0u64))
+    return
+  }
+  if (irOp(w, v) == IR_CMP || (irOp(w, v) == IR_UNOP && (irC(w, v) == 0x45u64 || irC(w, v) == 0x50u64))) {
+    // x + cond -> CINC, x - cond -> SBC when cond is a borrow, else CSETM + ADD.
+    val cc = irCompare(code, w, st, v)
+    val x = irReadG(code, w, st, other, JR_S0)
+    if (k == 0u64) { jEmit(code, st, jitEncCsel(JO_CSINC, false, d, x, x, jitInvertCond(cc))) }
+    else if (cc == JC_LO) { jEmit(code, st, jitEncAdc(JO_SBC, false, d, x, JR_ZR)) }
+    else {
+      jEmit(code, st, jitEncCsel(JO_CSINV, false, JR_S1, JR_ZR, JR_ZR, jitInvertCond(cc)))
+      jEmit(code, st, jitEncRRR(JO_ADD_R, false, d, x, JR_S1, 0u64, 0u64))
+    }
+    return
+  }
   val invert = k >= 7u64 && k <= 8u64 && irBinKind(w, v) == 9u64
   val shifted = if (invert && irFused(w, irA(w, v))) { irA(w, v) } else { v }
   val x = irReadG(code, w, st, irA(w, shifted), JR_S0)
@@ -581,6 +600,12 @@ private fun irUnaryArm(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitSt
     // Byte-reversal pseudo-ops recognized by irByteSwapRoot.
     val a = irReadG(code, w, st, v, JR_S0)
     jEmit(code, st, jitEncDp1(if (op == 0xE1u64) { JO_REV64 } else { JO_REV32 }, op == 0xE1u64, d, a))
+    return
+  }
+  if (op == 0xA7u64 && irFused(w, v)) {
+    val x = irReadG(code, w, st, irA(w, v), JR_S0)
+    val k = irImm(w, irB(w, v)) & 63u64
+    jEmit(code, st, jitEncBitfield(JO_UBFM, true, d, x, k, if (k > 32u64) { 63u64 } else { k +% 31u64 }))
     return
   }
   if (op < 0x8Bu64 || op == 0xA7u64 || op == 0xACu64 || op == 0xADu64 || (op >= 0xC0u64 && op <= 0xC4u64)) {
@@ -1306,6 +1331,11 @@ private fun irBranchWord(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitStat
   jitEncBcond(irCompare(code, w, st, c))
 }
 
+private inline fun irStaysInLoop(w: &Slice<U32>, b: U64, hot: U64, exit: U64): Bool {
+  val depth = irLoopDepth(w, b)
+  depth > 0u64 && irLoopDepth(w, hot) >= depth && irLoopDepth(w, exit) < depth
+}
+
 private fun irTerm(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState,
                    b: U64, fall: U64, resSig: U64,
                    stubAt: &mut Array<U32, 128>, stubFrom: &mut Array<U16, 128>, stubTo: &mut Array<U16, 128>,
@@ -1320,6 +1350,15 @@ private fun irTerm(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState,
     if (s1 == fall && irEdge(w, st, b, s0) == 0u64) {
       irBranch(code, w, st, ir, jInvertBranch(word), JP_LABEL, s0)
       irJumpEdge(code, w, st, ir, b, s1, fall)
+    } else if (irEdge(w, st, b, if (s0 == fall) { s0 } else { s1 }) == 0u64 &&
+               irStaysInLoop(w, b, if (s0 == fall) { s1 } else { s0 }, fall) && (s0 == fall || s1 == fall)) {
+      // A latch whose copy edge continues the loop while the fallthrough
+      // leaves it: keep the copies inline so the hot path takes one branch.
+      val skip = st.pos
+      val other = if (s0 == fall) { s1 } else { s0 }
+      jEmit(code, st, if (s0 == fall) { jInvertBranch(word) } else { word })
+      irJumpEdge(code, w, st, ir, b, other, IR_NO_BLK)
+      jPatchAt(code, st, skip, st.pos)
     } else if (s0 == fall && irEdge(w, st, b, s0) == 0u64 && irEdge(w, st, b, s1) != 0u64 && nStubs < 128u64) {
       // Defer taken-edge phi copies to an out-of-line stub so the hot
       // fallthrough path avoids taking a branch over an inline copy block.

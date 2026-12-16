@@ -1812,6 +1812,72 @@ def adv_arm64_fusion():
                 for k in (0, 2):
                     calls.append((f"s{m}", [k], None))
                 m += 1
+    # x + cond / x - cond (CINC, SBC for a borrow, CSETM + ADD otherwise),
+    # in a loop-carried chain like a bignum carry.
+    for ci, cond in enumerate(("lt_u", "gt_u", "le_u", "ge_u", "lt_s", "gt_s", "eq", "ne", "eqz")):
+        for kind in ("add", "addl", "sub"):
+            for ty in ("i32", "i64"):
+                if cond == "eqz":
+                    cmpv = f"({ty}.eqz (local.get $x))"
+                else:
+                    cmpv = f"({ty}.{cond} (local.get $x) (local.get $y))"
+                if kind == "add":
+                    expr = f"(i32.add (local.get $c) {cmpv})"
+                elif kind == "addl":
+                    expr = f"(i32.add {cmpv} (local.get $c))"
+                else:
+                    expr = f"(i32.sub (local.get $c) {cmpv})"
+                load = "i64.load" if ty == "i64" else "i32.load"
+                name = f"ca_{ci}_{kind}_{ty}"
+                funcs.append(f"""(func (export "{name}") (param $k i32) (result i32) (local $i i32) (local $c i32) (local $x {ty}) (local $y {ty})
+        (local.set $c (local.get $k))
+        (loop $l
+          (local.set $x ({load} (i32.shl (i32.and (local.get $i) (i32.const 7)) (i32.const 3))))
+          (local.set $y ({load} (i32.shl (i32.and (i32.add (local.get $i) (local.get $k)) (i32.const 7)) (i32.const 3))))
+          (local.set $c {expr})
+          (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 24))))
+        (local.get $c))""")
+                for k in (0, 1, 3, -1):
+                    calls.append((name, [k & 0xFFFFFFFF], None))
+    # wrap(x >> k) as one UBFM, and a wrapped i64 read as a W operand.
+    for op in ("shr_u", "shr_s"):
+        for amt in (0, 1, 5, 31, 32, 33, 40, 63, 64, 95):
+            name = f"wr_{op}_{amt}"
+            funcs.append(f"""(func (export "{name}") (param $k i32) (result i32) (local $i i32) (local $s i32) (local $x i64)
+        (loop $l
+          (local.set $x (i64.load (i32.shl (i32.and (i32.add (local.get $i) (local.get $k)) (i32.const 7)) (i32.const 3))))
+          (local.set $s (i32.add (local.get $s) (i32.wrap_i64 (i64.{op} (local.get $x) (i64.const {amt})))))
+          (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 16))))
+        (local.get $s))""")
+            for k in (0, 3):
+                calls.append((name, [k], None))
+    for op in ("add", "sub", "and", "or", "xor"):
+        for side in (0, 1):
+            name = f"ww_{op}_{side}"
+            wv = "(i32.wrap_i64 (i64.mul (local.get $x) (i64.extend_i32_u (local.get $s))))"
+            expr = f"(i32.{op} {wv} (local.get $s))" if side == 0 else f"(i32.{op} (local.get $s) {wv})"
+            funcs.append(f"""(func (export "{name}") (param $k i32) (result i32) (local $i i32) (local $s i32) (local $x i64)
+        (local.set $s (i32.or (local.get $k) (i32.const 1)))
+        (loop $l
+          (local.set $x (i64.load (i32.shl (i32.and (local.get $i) (i32.const 7)) (i32.const 3))))
+          (local.set $s (i32.add {expr} (i32.const 0x9E3779B9)))
+          (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 16))))
+        (local.get $s))""")
+            for k in (0, 7, -2):
+                calls.append((name, [k & 0xFFFFFFFF], None))
+    # A latch that rotates loop-carried values while the exit falls through.
+    funcs.append("""(func (export "latch") (param $n i32) (result i32) (local $a i32) (local $b i32) (local $c i32) (local $d i32) (local $t i32)
+        (local.set $a (i32.const 1)) (local.set $b (i32.const 2)) (local.set $c (i32.const 3)) (local.set $d (local.get $n))
+        (block $out
+          (loop $l
+            (local.set $t (i32.add (i32.rotl (local.get $a) (i32.const 5)) (local.get $d)))
+            (local.set $d (local.get $c)) (local.set $c (local.get $b)) (local.set $b (local.get $a)) (local.set $a (local.get $t))
+            (br_if $out (i32.eqz (local.get $n)))
+            (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+            (br_if $l (i32.ne (local.get $n) (i32.const 0)))))
+        (i32.xor (i32.xor (local.get $a) (local.get $b)) (i32.xor (local.get $c) (local.get $d))))""")
+    for n in (0, 1, 2, 3, 17, 100):
+        calls.append(("latch", [n], None))
     # Adjacent stores through one base near the end of memory: a pair may
     # only form when an earlier access already proved both addressable.
     for name, body in (
