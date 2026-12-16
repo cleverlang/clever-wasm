@@ -1,9 +1,9 @@
 /* clever-wasm ARM64 JIT image cache.
  *
- * A compiled image depends only on the module bytes (all instance state is reached through
+ * A compiled image depends only on the module bytes and the VM size (all instance state is reached through
  * the context register), so every instance of the same module shares one W^X image
  * (MAP_JIT on Apple Silicon macOS, mprotect R-X on Linux/Android AArch64).
- * Keyed by FNV-1a 64 + length + full byte comparison; reference counted; thread-safe. */
+ * Keyed by the VM size, FNV-1a 64 + length + full byte comparison; reference counted; thread-safe. */
 #if defined(__APPLE__)
 #define _DARWIN_C_SOURCE
 #elif !defined(_GNU_SOURCE)
@@ -43,7 +43,7 @@ const CwJitImage *cw_jit_cache_get(const uint8_t *wasm, size_t len, const uint64
     pthread_mutex_lock(&cache_lock);
     for (int i = 0; i < CACHE_SLOTS; i++) {
         CwJitImage *s = slots[i];
-        if (s && s->hash == h && s->wasm_len == len && !memcmp(s->wasm_copy, wasm, len)) {
+        if (s && s->hash == h && s->wasm_len == len && s->vm_words == vm_words && !memcmp(s->wasm_copy, wasm, len)) {
             s->refs++;
             pthread_mutex_unlock(&cache_lock);
             return s;
@@ -57,6 +57,7 @@ const CwJitImage *cw_jit_cache_get(const uint8_t *wasm, size_t len, const uint64
     }
     memcpy(img->wasm_copy, wasm, len);
     img->wasm_len = len;
+    img->vm_words = vm_words;
     img->hash = h;
     img->refs = 1;
     cw_jit_image_build(img, wasm, len, vm, vm_words); /* status recorded in img->status */
