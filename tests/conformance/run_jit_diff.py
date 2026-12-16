@@ -1587,6 +1587,47 @@ def adv_cold_holes():
     return wat, calls
 
 
+def adv_cold_calls():
+    # A real indirect call clobbers argument and result homes in both banks.
+    # The second call still needs inputs from the hot iteration. Observe
+    # stores before a trap as well as multi-value returns on a normal exit.
+    funcs, calls = [], []
+    for exit_kind in ("trap", "return"):
+        for length in (0, 80):
+            name = f"{exit_kind}_{length}"
+            stores = " ".join(f"i32.const {256 + 4*k} local.get $i i32.store" for k in range(length))
+            leave = "unreachable" if exit_kind == "trap" else "local.get $a local.get $b"
+            funcs.append(f"""(func (export "{name}") (param $n i32) (param $idx i32) (param $bias f64) (result i32 f64)
+                (local $i i32) (local $a i32) (local $b f64)
+                i32.const 17 local.set $a
+                f64.const 7.25 local.set $b
+                loop $hot
+                  local.get $a i32.const 7 i32.rotl local.get $i i32.xor local.set $a
+                  local.get $b f64.const 1.25 f64.mul local.get $i f64.convert_i32_u f64.add local.set $b
+                  local.get $i i32.const 1 i32.add local.tee $i local.get $n i32.lt_u br_if $hot
+                end
+                local.get $i f64.const -17.5 local.get $idx call_indirect (type $sink)
+                {stores}
+                local.get $a local.get $b local.get $idx call_indirect (type $sink)
+                i32.const 32 local.get $a local.get $i i32.add i32.store
+                i32.const 40 local.get $b f64.store
+                i32.const 48 local.get $bias f64.store
+                {leave})""")
+            for n in (1, 2, 7, 37):
+                calls.extend((name, [n, idx, 0x401199999999999A], "trap" if idx == 2 or exit_kind == "trap" else "ok")
+                             for idx in (0, 1, 2))
+    return """(module (memory 1)
+        (type $sink (func (param i32 f64)))
+        (table 2 funcref) (elem (i32.const 0) $left $right)
+        (func $left (type $sink)
+          i32.const 0 local.get 0 i32.const 5 i32.mul i32.store
+          i32.const 8 local.get 1 f64.const 2 f64.mul f64.store)
+        (func $right (type $sink)
+          i32.const 16 local.get 0 i32.const 9 i32.sub i32.store
+          i32.const 24 local.get 1 f64.const 4 f64.sub f64.store)
+        """ + " ".join(funcs) + ")", calls
+
+
 def adv_inline_chains():
     # Hot-loop helper chains the IR inliner may flatten: traps deep inside
     # inlined helpers after memory writes, helpers that keep call_indirect
@@ -3507,7 +3548,8 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("fastpaths", adv_fastpaths, True), ("arm64_abi", adv_arm64_abi, True),
                              ("ir", adv_ir, True), ("ir_edges", adv_ir_edges, True),
                              ("ir_frames", adv_ir_frames, True), ("ir_pressure", adv_ir_pressure, True),
-                             ("call_pressure", adv_call_pressure, True), ("pinned", adv_pinned, True), ("cold_holes", adv_cold_holes, True), ("bounds_fold", adv_bounds_fold, True), ("byte_swap", adv_byte_swap, True), ("mul_halves", adv_mul_halves, True), ("inline_chains", adv_inline_chains, True),("arm64_fusion", adv_arm64_fusion, True), ("block_merge", adv_block_merge, True), ("bool_thread", adv_bool_thread, True), ("bool_fold", adv_bool_fold, True), ("call_save_recolor", adv_call_save_recolor, True),("eqz_cmp", adv_eqz_cmp, True),
+                             ("call_pressure", adv_call_pressure, True), ("pinned", adv_pinned, True), ("cold_holes", adv_cold_holes, True),
+                             ("cold_calls", adv_cold_calls, True), ("bounds_fold", adv_bounds_fold, True), ("byte_swap", adv_byte_swap, True), ("mul_halves", adv_mul_halves, True), ("inline_chains", adv_inline_chains, True),("arm64_fusion", adv_arm64_fusion, True), ("block_merge", adv_block_merge, True), ("bool_thread", adv_bool_thread, True), ("bool_fold", adv_bool_fold, True), ("call_save_recolor", adv_call_save_recolor, True),("eqz_cmp", adv_eqz_cmp, True),
                              ("unique_table", adv_unique_table, True), ("changed_table", adv_changed_table, True),
                              ("ranges", adv_ranges, True), ("vectors", adv_vectors, True), ("flag_shift", adv_flag_shift, True),
                              ("dsp_tail", adv_dsp_tail, True),
