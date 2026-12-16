@@ -926,7 +926,8 @@ def main():
         WABT_1034_QUIRKS = {"i_datacount_no_data", "i_typed_select_arity0", "i_call_indirect_externref"}
         # Wasm 3.0 rules wabt 1.0.42 does not implement yet: a global initializer may `global.get` an
         # earlier immutable *defined* global (wabt: "can only reference an imported global").
-        WABT_1042_WASM30_GAPS = {"i_glob_ref_local_glob"}
+        # And `0x71` (nullref, the shorthand of (ref null none)) is a value type, as V8 agrees.
+        WABT_1042_WASM30_GAPS = {"i_glob_ref_local_glob", "i_bad_valtype_71"}
         # V8 accepts these post-Wasm-2.0 forms (WasmGC 0x71, extended-const, 3.0 global.get):
         V8_POST_WASM20 = {"i_bad_valtype_71", "i_glob_bad_constexpr_add", "i_glob_ref_local_glob"}
         # V8 caps memory64 maxima at an implementation limit of 2^18 pages; the spec limit is 2^48
@@ -987,7 +988,7 @@ def main():
 
         print(f"=== Validation Conformance vs wabt wasm-validate & Node V8 (Wasm 3.0 memories) ===")
         print(f"  Total modules:         {len(val_cases)} (valid={val_valid}, invalid={val_invalid})")
-        print(f"  vs wabt wasm-validate: {wabt_ok}/{wabt_checked} ({100.0 * wabt_ok / wabt_checked:.2f}%, excl. 3 known wabt-1.0.34 quirks + {len(WABT_1042_WASM30_GAPS)} wabt-1.0.42 Wasm 3.0 gap)")
+        print(f"  vs wabt wasm-validate: {wabt_ok}/{wabt_checked} ({100.0 * wabt_ok / wabt_checked:.2f}%, excl. 3 known wabt-1.0.34 quirks + {len(WABT_1042_WASM30_GAPS)} wabt-1.0.42 Wasm 3.0 gaps)")
         print(f"  vs Node V8:             {v8_ok}/{v8_checked} ({100.0 * v8_ok / v8_checked:.2f}%, excl. {len(V8_POST_WASM20)} post-2.0 V8 proposals + {len(V8_IMPL_LIMITS)} V8 implementation limit)")
         if mismatches:
             for m in mismatches[:20]:

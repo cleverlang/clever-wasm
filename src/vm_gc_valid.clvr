@@ -1,0 +1,316 @@
+package clever_wasm
+
+// ---------------------------------------------------------------------------------------------
+// Validation of the Wasm 3.0 `gc` instructions (0xFB prefix) and of the typed function reference
+// instructions (call_ref, return_call_ref, ref.eq, ref.as_non_null, br_on_null, br_on_non_null).
+// Zero `unsafe`, zero heap allocation, 100% `@noabort(strict)`.
+// ---------------------------------------------------------------------------------------------
+
+const GC_STRUCT_NEW: U32      = 0u32
+const GC_STRUCT_NEW_DEF: U32  = 1u32
+const GC_STRUCT_GET: U32      = 2u32
+const GC_STRUCT_GET_S: U32    = 3u32
+const GC_STRUCT_GET_U: U32    = 4u32
+const GC_STRUCT_SET: U32      = 5u32
+const GC_ARRAY_NEW: U32       = 6u32
+const GC_ARRAY_NEW_DEF: U32   = 7u32
+const GC_ARRAY_NEW_FIXED: U32 = 8u32
+const GC_ARRAY_NEW_DATA: U32  = 9u32
+const GC_ARRAY_NEW_ELEM: U32  = 10u32
+const GC_ARRAY_GET: U32       = 11u32
+const GC_ARRAY_GET_S: U32     = 12u32
+const GC_ARRAY_GET_U: U32     = 13u32
+const GC_ARRAY_SET: U32       = 14u32
+const GC_ARRAY_LEN: U32       = 15u32
+const GC_ARRAY_FILL: U32      = 16u32
+const GC_ARRAY_COPY: U32      = 17u32
+const GC_ARRAY_INIT_DATA: U32 = 18u32
+const GC_ARRAY_INIT_ELEM: U32 = 19u32
+const GC_REF_TEST: U32        = 20u32
+const GC_REF_TEST_NULL: U32   = 21u32
+const GC_REF_CAST: U32        = 22u32
+const GC_REF_CAST_NULL: U32   = 23u32
+const GC_BR_ON_CAST: U32      = 24u32
+const GC_BR_ON_CAST_FAIL: U32 = 25u32
+const GC_ANY_CONVERT: U32     = 26u32
+const GC_EXTERN_CONVERT: U32  = 27u32
+const GC_REF_I31: U32         = 28u32
+const GC_I31_GET_S: U32       = 29u32
+const GC_I31_GET_U: U32       = 30u32
+
+// May the 0xFB instruction `sub` occur in a constant expression?
+@noabort(strict)
+fun gcSubConst(sub: U32): Bool =
+  sub == GC_STRUCT_NEW || sub == GC_STRUCT_NEW_DEF || sub == GC_ARRAY_NEW || sub == GC_ARRAY_NEW_DEF ||
+  sub == GC_ARRAY_NEW_FIXED || sub == GC_ANY_CONVERT || sub == GC_EXTERN_CONVERT || sub == GC_REF_I31
+
+// The type (rt1 \ rt2) left when a cast of `rt1` to `rt2` fails.
+@noabort(strict)
+fun tyDiff(rt1: U16, rt2: U16): U16 = if (tyNullable(rt2)) { tyNonNull(rt1) } else { rt1 }
+
+// The top of the hierarchy heap type `h` belongs to, as a nullable reference type.
+@noabort(strict)
+fun ttTop(tt: &TypeTab, h: U16): U16 {
+  val a = if (tyIsConcrete(h)) { kindTop(tt.kind[tyIdx(h).toU64() & 511u64]) } else { h }
+  if (a == HT_FUNC || a == HT_NOFUNC) { HT_FUNC }
+  else if (a == HT_EXTERN || a == HT_NOEXTERN) { HT_EXTERN }
+  else if (a == HT_EXN || a == HT_NOEXN) { HT_EXN }
+  else if (a == HT_CONT || a == HT_NOCONT) { HT_CONT }
+  else { HT_ANY }
+}
+
+// Type index immediate that must name a type of kind `k`. Returns (typeidx, next, err).
+@noabort(strict)
+fun vReadKindIdx(st: &ValState, buf: &Slice<U8>, pos: U64, end: U64, k: U8): (U32, U64, U32) {
+  val (i, p, ok) = decodeU32(buf, pos, end)
+  if (!ok) { return (0u32, pos, ERR_BAD_LEB128) }
+  if (i >= st.tt.num || i >= MAX_TYPES) { return (0u32, pos, ERR_TYPE_INDEX_OOB) }
+  if (!ttIsKind(st.tt, i, k)) { return (0u32, pos, ERR_TYPE_MISMATCH) }
+  (i, p, WASM_OK)
+}
+
+@noabort(strict)
+private fun vPop2(st: &mut ValState, top: U16, below: U16): U32 {
+  val (_, e1) = vPopT(st, top)
+  if (e1 != WASM_OK) { return e1 }
+  val (_, e2) = vPopT(st, below)
+  e2
+}
+
+// br_on_cast / br_on_cast_fail: flags:u8 labelidx heaptype heaptype
+@noabort(strict)
+private fun vBrOnCast(st: &mut ValState, buf: &Slice<U8>, pos: U64, end: U64, onFail: Bool): (U64, U32) {
+  if (pos >= end || pos >= buf.len) { return (pos, ERR_TRUNCATED) }
+  val flags = buf[pos]
+  if (flags > 3u8) { return (pos, ERR_BAD_RESERVED_BYTE) }
+  val (lbl, p1, okL) = decodeU32(buf, pos +% 1u64, end)
+  if (!okL) { return (pos, ERR_BAD_LEB128) }
+  if (lbl >= st.ctrlSp) { return (pos, ERR_LABEL_INDEX_OOB) }
+  val (h1, p2, e1) = readHeapType(st.tt, buf, p1, end)
+  if (e1 != WASM_OK) { return (pos, e1) }
+  val (h2, p3, e2) = readHeapType(st.tt, buf, p2, end)
+  if (e2 != WASM_OK) { return (pos, e2) }
+  val rt1 = if ((flags & 1u8) != 0u8) { h1 } else { tyNonNull(h1) }
+  val rt2 = if ((flags & 2u8) != 0u8) { h2 } else { tyNonNull(h2) }
+  if (!ttSub(st.tt, rt2, rt1)) { return (pos, ERR_TYPE_MISMATCH) }
+  val diff = tyDiff(rt1, rt2)
+  val target = st.ctrlSp -% 1u32 -% lbl
+  val n = frameLabelCount(st, target)
+  if (n == 0u32) { return (pos, ERR_TYPE_MISMATCH) }
+  val taken = if (onFail) { diff } else { rt2 }
+  if (!ttSub(st.tt, taken, frameLabelAt(st, target, n -% 1u32))) { return (pos, ERR_TYPE_MISMATCH) }
+  val (_, eR) = vPopT(st, rt1)
+  if (eR != WASM_OK) { return (pos, eR) }
+  val eP = vPopLabelPrefix(st, target, n -% 1u32)
+  if (eP != WASM_OK) { return (pos, eP) }
+  val eQ = vPushFrameLabel(st, target, n -% 1u32)
+  if (eQ != WASM_OK) { return (pos, eQ) }
+  (p3, vPushT(st, if (onFail) { rt2 } else { diff }))
+}
+
+// struct.* on type `x` after the type index. Returns (next, err).
+@noabort(strict)
+private fun vStructOp(st: &mut ValState, buf: &Slice<U8>, pos: U64, end: U64, sub: U32, x: U32): (U64, U32) {
+  val off = st.tt.off[x.toU64() & 511u64].toU64()
+  val n = st.tt.cnt[x.toU64() & 511u64].toU32()
+  if (sub == GC_STRUCT_NEW || sub == GC_STRUCT_NEW_DEF) {
+    var rem = n
+    while (rem > 0u32) decreases (rem) {
+      rem = rem -% 1u32
+      val t = tyUnpack(st.tt.pool[(off +% rem.toU64()) & 8191u64])
+      if (sub == GC_STRUCT_NEW) {
+        val (_, e) = vPopT(st, t)
+        if (e != WASM_OK) { return (pos, e) }
+      } else if (!tyDefaultable(t)) { return (pos, ERR_TYPE_MISMATCH) }
+    }
+    return (pos, vPushT(st, tyNonNull(tyOfIdx(x))))
+  }
+  val (f, p1, ok) = decodeU32(buf, pos, end)
+  if (!ok) { return (pos, ERR_BAD_LEB128) }
+  if (f >= n) { return (pos, ERR_BAD_FIELD) }
+  val fi = (off +% f.toU64()) & 8191u64
+  val s = st.tt.pool[fi]
+  val t = tyUnpack(s)
+  if (sub == GC_STRUCT_SET) {
+    if (st.tt.fmut[fi] == 0u8) { return (pos, ERR_BAD_FIELD) }
+    return (p1, vPop2(st, t, tyOfIdx(x)))
+  }
+  if ((s != t) != (sub != GC_STRUCT_GET)) { return (pos, ERR_BAD_FIELD) }
+  val (_, e) = vPopT(st, tyOfIdx(x))
+  if (e != WASM_OK) { return (pos, e) }
+  (p1, vPushT(st, t))
+}
+
+// Can an array of element storage type `s` be filled from a data segment?
+@noabort(strict)
+private fun vDataElem(s: U16): Bool = !tyIsRef(s)
+
+// array.* on type `x` after the type index. Returns (next, err).
+@noabort(strict)
+private fun vArrayOp(st: &mut ValState, buf: &Slice<U8>, pos: U64, end: U64, sub: U32, x: U32): (U64, U32) {
+  val fi = st.tt.off[x.toU64() & 511u64].toU64() & 8191u64
+  val s = st.tt.pool[fi]
+  val t = tyUnpack(s)
+  val isMut = st.tt.fmut[fi] != 0u8
+  val i32t = VAL_I32.toU16()
+  val self = tyOfIdx(x)
+  var p = pos
+  if (sub == GC_ARRAY_NEW || sub == GC_ARRAY_NEW_DEF) {
+    val (_, e) = vPopT(st, i32t)
+    if (e != WASM_OK) { return (pos, e) }
+    if (sub == GC_ARRAY_NEW) {
+      val (_, eV) = vPopT(st, t)
+      if (eV != WASM_OK) { return (pos, eV) }
+    } else if (!tyDefaultable(t)) { return (pos, ERR_TYPE_MISMATCH) }
+    return (p, vPushT(st, tyNonNull(self)))
+  }
+  if (sub == GC_ARRAY_NEW_FIXED) {
+    val (n, p1, ok) = decodeU32(buf, p, end)
+    if (!ok) { return (pos, ERR_BAD_LEB128) }
+    // Each operand beyond the stack limit could only come from unreachable code.
+    if (n > MAX_VAL_STACK) { return (pos, ERR_CAPACITY_EXCEEDED) }
+    for (k in 0u32 until n) {
+      val (_, e) = vPopT(st, t)
+      if (e != WASM_OK) { return (pos, e) }
+    }
+    return (p1, vPushT(st, tyNonNull(self)))
+  }
+  if (sub == GC_ARRAY_GET || sub == GC_ARRAY_GET_S || sub == GC_ARRAY_GET_U) {
+    if ((s != t) != (sub != GC_ARRAY_GET)) { return (pos, ERR_BAD_FIELD) }
+    val e = vPop2(st, i32t, self)
+    if (e != WASM_OK) { return (pos, e) }
+    return (p, vPushT(st, t))
+  }
+  if (sub != GC_ARRAY_NEW_DATA && sub != GC_ARRAY_NEW_ELEM && !isMut) { return (pos, ERR_BAD_FIELD) }
+  if (sub == GC_ARRAY_SET) {
+    val (_, e) = vPopT(st, t)
+    if (e != WASM_OK) { return (pos, e) }
+    return (p, vPop2(st, i32t, self))
+  }
+  if (sub == GC_ARRAY_FILL) {
+    val e = vPop2(st, i32t, t)
+    if (e != WASM_OK) { return (pos, e) }
+    return (p, vPop2(st, i32t, self))
+  }
+  if (sub == GC_ARRAY_COPY) {
+    val (y, p1, eY) = vReadKindIdx(st, buf, p, end, TK_ARRAY)
+    if (eY != WASM_OK) { return (pos, eY) }
+    if (!ttSub(st.tt, st.tt.pool[st.tt.off[y.toU64() & 511u64].toU64() & 8191u64], s)) { return (pos, ERR_TYPE_MISMATCH) }
+    val e1 = vPop2(st, i32t, i32t)
+    if (e1 != WASM_OK) { return (pos, e1) }
+    val (_, e2) = vPopT(st, tyOfIdx(y))
+    if (e2 != WASM_OK) { return (pos, e2) }
+    return (p1, vPop2(st, i32t, self))
+  }
+  // new_data / new_elem / init_data / init_elem: a segment index
+  val (seg, p1, ok) = decodeU32(buf, p, end)
+  if (!ok) { return (pos, ERR_BAD_LEB128) }
+  if (sub == GC_ARRAY_NEW_DATA || sub == GC_ARRAY_INIT_DATA) {
+    if (!st.hasDataCount) { return (pos, ERR_MISSING_DATACOUNT) }
+    if (seg >= st.dataCount) { return (pos, ERR_DATA_INDEX_OOB) }
+    if (!vDataElem(s)) { return (pos, ERR_TYPE_MISMATCH) }
+  } else {
+    if (seg >= st.numElems || seg >= MAX_ELEMS) { return (pos, ERR_ELEM_INDEX_OOB) }
+    if (!ttSub(st.tt, st.elemRefType[seg.toU64() & 511u64], t)) { return (pos, ERR_TYPE_MISMATCH) }
+  }
+  val e1 = vPop2(st, i32t, i32t)
+  if (e1 != WASM_OK) { return (pos, e1) }
+  if (sub == GC_ARRAY_NEW_DATA || sub == GC_ARRAY_NEW_ELEM) { return (p1, vPushT(st, tyNonNull(self))) }
+  (p1, vPop2(st, i32t, self))
+}
+
+// Validate one 0xFB instruction after its sub-opcode. Returns (next, err).
+@noabort(strict)
+fun validateGc(st: &mut ValState, buf: &Slice<U8>, pos: U64, end: U64, sub: U32): (U64, U32) {
+  ttFeat(st.tt, FEAT_GC)
+  val i32t = VAL_I32.toU16()
+  if (sub <= GC_STRUCT_SET) {
+    val (x, p1, e) = vReadKindIdx(st, buf, pos, end, TK_STRUCT)
+    if (e != WASM_OK) { return (pos, e) }
+    return vStructOp(st, buf, p1, end, sub, x)
+  }
+  if (sub == GC_ARRAY_LEN) {
+    val (_, e) = vPopT(st, HT_ARRAY)
+    if (e != WASM_OK) { return (pos, e) }
+    return (pos, vPushT(st, i32t))
+  }
+  if (sub <= GC_ARRAY_INIT_ELEM) {
+    val (x, p1, e) = vReadKindIdx(st, buf, pos, end, TK_ARRAY)
+    if (e != WASM_OK) { return (pos, e) }
+    return vArrayOp(st, buf, p1, end, sub, x)
+  }
+  if (sub <= GC_REF_CAST_NULL) {
+    val (h, p1, e) = readHeapType(st.tt, buf, pos, end)
+    if (e != WASM_OK) { return (pos, e) }
+    val (_, eP) = vPopT(st, ttTop(st.tt, h))
+    if (eP != WASM_OK) { return (pos, eP) }
+    val res = if (sub <= GC_REF_TEST_NULL) { i32t } else if (sub == GC_REF_CAST) { tyNonNull(h) } else { h }
+    return (p1, vPushT(st, res))
+  }
+  if (sub == GC_BR_ON_CAST || sub == GC_BR_ON_CAST_FAIL) {
+    return vBrOnCast(st, buf, pos, end, sub == GC_BR_ON_CAST_FAIL)
+  }
+  if (sub == GC_ANY_CONVERT || sub == GC_EXTERN_CONVERT) {
+    // A bottom operand yields a non-null result, so pop the reference before checking its type.
+    val (t, e) = vPopRef(st)
+    if (e != WASM_OK) { return (pos, e) }
+    if (!ttSub(st.tt, t, if (sub == GC_ANY_CONVERT) { HT_EXTERN } else { HT_ANY })) { return (pos, ERR_TYPE_MISMATCH) }
+    val to = if (sub == GC_ANY_CONVERT) { HT_ANY } else { HT_EXTERN }
+    return (pos, vPushT(st, if (tyNullable(t)) { to } else { tyNonNull(to) }))
+  }
+  if (sub == GC_REF_I31) {
+    val (_, e) = vPopT(st, i32t)
+    if (e != WASM_OK) { return (pos, e) }
+    return (pos, vPushT(st, tyNonNull(HT_I31)))
+  }
+  if (sub == GC_I31_GET_S || sub == GC_I31_GET_U) {
+    val (_, e) = vPopT(st, HT_I31)
+    if (e != WASM_OK) { return (pos, e) }
+    return (pos, vPushT(st, i32t))
+  }
+  (pos, ERR_BAD_OPCODE)
+}
+
+// call_ref 0x14, return_call_ref 0x15, ref.eq 0xD3, ref.as_non_null 0xD4, br_on_null 0xD5,
+// br_on_non_null 0xD6. Returns (next, err).
+@noabort(strict)
+fun validateTypedRef(st: &mut ValState, buf: &Slice<U8>, pos: U64, end: U64, op: U8): (U64, U32) {
+  ttFeat(st.tt, FEAT_TYPEDREF)
+  if (op == 0x14u8 || op == 0x15u8) {
+    val (x, p1, e) = vReadKindIdx(st, buf, pos, end, TK_FUNC)
+    if (e != WASM_OK) { return (pos, e) }
+    val (_, eR) = vPopT(st, tyOfIdx(x))
+    if (eR != WASM_OK) { return (pos, eR) }
+    val eP = vPopTypeParams(st, x)
+    if (eP != WASM_OK) { return (pos, eP) }
+    return (p1, validateCallResults(st, x, op == 0x15u8))
+  }
+  if (op == 0xD3u8) {
+    val e = vPop2(st, HT_EQ, HT_EQ)
+    if (e != WASM_OK) { return (pos, e) }
+    return (pos, vPushVal(st, VAL_I32))
+  }
+  if (op == 0xD4u8) {
+    val (t, e) = vPopRef(st)
+    if (e != WASM_OK) { return (pos, e) }
+    return (pos, vPushT(st, tyNonNull(t)))
+  }
+  val (lbl, p1, okL) = decodeU32(buf, pos, end)
+  if (!okL) { return (pos, ERR_BAD_LEB128) }
+  if (lbl >= st.ctrlSp) { return (pos, ERR_LABEL_INDEX_OOB) }
+  val target = st.ctrlSp -% 1u32 -% lbl
+  val (t, e) = vPopRef(st)
+  if (e != WASM_OK) { return (pos, e) }
+  if (op == 0xD5u8) {
+    val eB = vBranchIf(st, target)
+    if (eB != WASM_OK) { return (pos, eB) }
+    return (p1, vPushT(st, tyNonNull(t)))
+  }
+  val n = frameLabelCount(st, target)
+  if (n == 0u32) { return (pos, ERR_TYPE_MISMATCH) }
+  val last = frameLabelAt(st, target, n -% 1u32)
+  if (!tyIsRef(last) || !ttSub(st.tt, tyNonNull(t), last)) { return (pos, ERR_TYPE_MISMATCH) }
+  val eP = vPopLabelPrefix(st, target, n -% 1u32)
+  if (eP != WASM_OK) { return (pos, eP) }
+  (p1, vPushFrameLabel(st, target, n -% 1u32))
+}

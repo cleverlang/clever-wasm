@@ -1058,11 +1058,20 @@ def main():
             st = tools.aot(p)
             rep.check("aot", os.path.basename(p), st == 24, f"aot status {st}, expected 24 (unsupported)")
 
-        # 5. loader: exnref tables are valid but unsupported by this runtime
-        p_tab = tools.wat('(module (table 1 exnref) (func (export "f") (result i32) (i32.const 1)))')
+        # 5. exnref tables are roots of the exception store's collector: an exception parked in a table
+        #    survives 600 later ones (the store holds 256) and is still thrown with its payload.
+        p_tab = tools.wat("""(module (tag $t (param i32)) (table 1 exnref)
+          (func $grab (param i32) (result exnref) (local exnref)
+            (block $h (result i32 exnref) (try_table (catch_ref $t $h) (throw $t (local.get 0))) (unreachable))
+            (local.set 1) (drop) (local.get 1))
+          (func (export "f") (result i32) (local i32)
+            (table.set (i32.const 0) (call $grab (i32.const 77)))
+            (loop $l (drop (call $grab (local.get 0)))
+              (br_if $l (i32.lt_u (local.tee 0 (i32.add (local.get 0) (i32.const 1))) (i32.const 600))))
+            (block $h (result i32) (try_table (catch $t $h) (throw_ref (table.get (i32.const 0)))) (unreachable))))""")
         rep.check("validation", "exnref_table_valid", tools.validate(p_tab) == 0, "exnref table must validate")
         ld = tools.run(p_tab, [("f", [])])[0]
-        rep.check("loader", "exnref_table_rejected", ld == ("load", 24), f"load {ld}, expected ERR_UNSUPPORTED_RUNTIME")
+        rep.check("loader", "exnref_table_root", ld == ("ok", [77]), f"got {ld}, expected 77")
 
         # 6. JIT + per-call interpreter fallback vs interpreter (stateless calls, fresh instances)
         jit_test = os.path.join(REPO, "out/jit_test")

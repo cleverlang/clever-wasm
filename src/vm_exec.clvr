@@ -64,8 +64,8 @@ fun vmExecFromMode(
   if (vmBuf.len < VM_MIN_WORDS) { return ERR_WORKSPACE_TOO_SMALL }
   if (vmGet(vmBuf, HDR_MAGIC) != VM_MAGIC) { return ERR_BAD_FUNC_INDEX }
   // The collector may run when no native frame is below us: the interpreter API, or a root-level
-  // JIT fallback in a module with ref catches (jitAnalyze compiles none of its functions).
-  val refModule = (w3Get(vmBuf, W3X_INFO) & W3_HAS_REF_CATCH) != 0u64
+  // JIT fallback in a module with ref catches or a GC arena (the JITs compile none of its functions).
+  val refModule = (w3Get(vmBuf, W3X_INFO) & W3_HAS_REF_CATCH) != 0u64 || w3Get(vmBuf, W3X_GC_BASE) != 0u64
   w3Set(vmBuf, W3X_EXN_GC_OK, if ((pureInterp || refModule) && csp0 == 0u32 && fp0 == 0u32) { 1u64 } else { 0u64 })
   val nFuncs = vmGet(vmBuf, HDR_NUM_FUNCS)
   if (funcIdx.toU64() >= nFuncs) { return ERR_BAD_FUNC_INDEX }
@@ -124,7 +124,8 @@ fun vmSuspendHost(vmBuf: &mut Slice<U64>, callee: U64, base: U32, pc: U32, end: 
 // checked before writing, including zero-length accesses after a drop.
 @noabort(strict)
 private fun vmBulk(vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>, memBytes: U64,
-                   sub: U32, first: U64, second: U64, sp: U32): (U32, U32) {
+                   sub: U32, first: U64, second: U64, w64: U32, sp: U32): (U32, U32) {
+  val lenMask = if ((w64 & BULK_LEN64) != 0u32) { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0xFFFF_FFFFu64 }
   if (sub == 9u32 || sub == 13u32) {
     val header = if (sub == 9u32) { HDR_DATA } else { HDR_ELEMS }
     vmSet(vmBuf, vmGet(vmBuf, header) +% first *% 2u64 +% 1u64, 0u64)
@@ -136,14 +137,14 @@ private fun vmBulk(vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>, memBytes: U64,
     return (sp +% 1u32, WASM_OK)
   }
   val top = OFF_VSTACK +% sp.toU64()
-  val n = vmGet(vmBuf, top -% 1u64) & 0xFFFF_FFFFu64
+  val n = vmGet(vmBuf, top -% 1u64) & lenMask
   val value = vmGet(vmBuf, top -% 2u64)
   if (sub == 15u32) {
     if (sp < 2u32) { return (sp, TRAP_VALUE_STACK_OVERFLOW) }
     val old = tableLength(vmBuf, first)
     val meta = tableMeta(vmBuf, first)
-    var result = 0xFFFF_FFFFu64
-    if (old +% n <= vmGet(vmBuf, meta +% 2u64) && old +% n <= VM_TABLE_CAP.toU64()) {
+    var result = lenMask
+    if (n <= VM_TABLE_CAP.toU64() && old +% n <= vmGet(vmBuf, meta +% 2u64) && old +% n <= VM_TABLE_CAP.toU64()) {
       val base = tableBase(vmBuf, first) +% old
       for (k in 0u64 until n) { vmSet(vmBuf, base +% k, value) }
       vmSet(vmBuf, meta +% 1u64, old +% n)
@@ -154,8 +155,8 @@ private fun vmBulk(vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>, memBytes: U64,
     return (sp -% 1u32, WASM_OK)
   }
   if (sp < 3u32) { return (sp, TRAP_VALUE_STACK_OVERFLOW) }
-  val dst = vmGet(vmBuf, top -% 3u64) & 0xFFFF_FFFFu64
-  val src = value & 0xFFFF_FFFFu64
+  val dst = vmGet(vmBuf, top -% 3u64) & (if ((w64 & BULK_DST64) != 0u32) { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0xFFFF_FFFFu64 })
+  val src = value & (if ((w64 & BULK_SRC64) != 0u32) { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0xFFFF_FFFFu64 })
   if (sub == 8u32) {
     val desc = vmGet(vmBuf, HDR_DATA) +% first *% 2u64
     if (!checkRangeBounds(src, n, vmGet(vmBuf, desc +% 1u64)) ||
@@ -201,52 +202,6 @@ fun exnSlotWords(vmBuf: &Slice<U64>): U64 = w3Get(vmBuf, W3X_INFO) & 0xFFFFu64
 fun exnSlotBase(vmBuf: &Slice<U64>, slot: U32): U64 =
   w3Get(vmBuf, W3X_EXN_POOL) +% slot.toU64() *% exnSlotWords(vmBuf)
 
-// Mark the slot `v` refers to if `v` looks like a live exnref. Returns true if newly marked.
-@noabort(strict)
-private fun exnMarkWord(vmBuf: &mut Slice<U64>, v: U64): Bool {
-  if (!exnRefIs(v)) { return false }
-  val b = exnSlotBase(vmBuf, exnRefSlot(v))
-  val h = vmGet(vmBuf, b)
-  if ((h & EXN_LIVE) == 0u64 || (h & EXN_MARK) != 0u64) { return false }
-  vmSet(vmBuf, b, h | EXN_MARK)
-  true
-}
-
-// Conservative mark-sweep over the only places an exnref can live when every frame is an
-// interpreter frame: the value stack [0, sp), the globals, and the payloads of live exceptions.
-// (exnref tables are rejected at load.) A word that merely looks like an exnref keeps its slot.
-@noabort(strict)
-private fun exnCollect(vmBuf: &mut Slice<U64>, sp: U32) {
-  val sw = exnSlotWords(vmBuf)
-  for (i in 0u64 until sp.toU64()) { exnMarkWord(vmBuf, vmGet(vmBuf, OFF_VSTACK +% i)) }
-  val nG = vmGet(vmBuf, HDR_NUM_GLOBALS)
-  for (g in 0u64 until 512u64) {
-    if (g >= nG) { break }
-    exnMarkWord(vmBuf, vmGet(vmBuf, OFF_GLOBALS +% g))
-  }
-  // Transitive closure through payloads: each round marks at least one new slot or stops.
-  for (round in 0u64 until EXN_SLOTS.toU64()) {
-    var changed = false
-    for (s in 0u64 until EXN_SLOTS.toU64()) {
-      val b = exnSlotBase(vmBuf, s.truncU32())
-      val h = vmGet(vmBuf, b)
-      if ((h & EXN_MARK) != 0u64) {
-        val n = exnHeaderCount(h).toU64()
-        for (k in 0u64 until n) {
-          if (k +% 1u64 >= sw) { break }
-          if (exnMarkWord(vmBuf, vmGet(vmBuf, b +% 1u64 +% k))) { changed = true }
-        }
-      }
-    }
-    if (!changed) { break }
-  }
-  for (s in 0u64 until EXN_SLOTS.toU64()) {
-    val b = exnSlotBase(vmBuf, s.truncU32())
-    val h = vmGet(vmBuf, b)
-    vmSet(vmBuf, b, if ((h & EXN_MARK) != 0u64) { h & ~EXN_MARK } else { 0u64 })
-  }
-}
-
 // Allocate a free exception slot, collecting first if the store is full and that is sound.
 @noabort(strict)
 private fun exnAlloc(vmBuf: &mut Slice<U64>, sp: U32): U32 {
@@ -257,7 +212,7 @@ private fun exnAlloc(vmBuf: &mut Slice<U64>, sp: U32): U32 {
     }
     if (attempt == 0u32) {
       if (w3Get(vmBuf, W3X_EXN_GC_OK) == 0u64) { return EXN_NONE }
-      exnCollect(vmBuf, sp)
+      vmCollect(vmBuf, sp)
     }
   }
   EXN_NONE
@@ -544,24 +499,33 @@ fun vmRunFrames(vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>, pc0: U32, end0: U32
       codeEnd = (cw0 >> 32u64).truncU32()
       fp = (cw1 & 0xFFFF_FFFFu64).truncU32()
       curNumRes = (cw1 >> 32u64).truncU32()
-    } else if ((op >= 0x10u8 && op <= 0x13u8) || op == OP_CALL_TABLE) {
-      val tail = op == 0x12u8 || op == 0x13u8
+    } else if ((op >= 0x10u8 && op <= 0x13u8) || op == OP_CALL_TABLE || op == OP_CALL_REF || op == OP_RETURN_CALL_REF) {
+      val tail = op == 0x12u8 || op == 0x13u8 || op == OP_RETURN_CALL_REF
       val indirect = op == 0x11u8 || op == 0x13u8 || op == OP_CALL_TABLE
       var callee = w1
       if (indirect) {
         if (sp == 0u32) { return TRAP_VALUE_STACK_OVERFLOW }
         sp = sp -% 1u32
-        val elemIdx = vmGet(vmBuf, OFF_VSTACK +% sp.toU64()).truncU32().toU64()
-        val table = insnAux3(w0).toU64()
+        val imm = insnAux3(w0)
+        val raw = vmGet(vmBuf, OFF_VSTACK +% sp.toU64())
+        val elemIdx = if ((imm & TAB_IDX64) != 0u32) { raw } else { raw & 0xFFFF_FFFFu64 }
+        val table = (imm & 0xFFFFu32).toU64()
         if (elemIdx >= tableLength(vmBuf, table)) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return TRAP_INDIRECT_CALL_OOB }
         callee = vmGet(vmBuf, tableBase(vmBuf, table) +% elemIdx)
         if (callee == VM_NULL_REF) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return TRAP_INDIRECT_CALL_NULL }
         if (callee >= nFuncs) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return TRAP_INDIRECT_CALL_OOB }
+      } else if (op == OP_CALL_REF || op == OP_RETURN_CALL_REF) {
+        if (sp == 0u32) { return TRAP_VALUE_STACK_OVERFLOW }
+        sp = sp -% 1u32
+        callee = vmGet(vmBuf, OFF_VSTACK +% sp.toU64())
+        if (callee >= nFuncs) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return TRAP_NULL_REF }
       }
       val cfBase = OFF_FUNCS +% (callee *% 2u64)
       val cfw0 = vmGet(vmBuf, cfBase)
       val cfw1 = vmGet(vmBuf, cfBase +% 1u64)
-      if (indirect && (cfw1 & 0xFFFFu64) != w1) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return TRAP_INDIRECT_CALL_TYPE }
+      // Exact type identity is the common case; declared function subtypes also match.
+      if (indirect && (cfw1 & 0xFFFFu64) != w1 &&
+          (w3Get(vmBuf, W3X_FUNC_SUB) == 0u64 || !rttSub(vmBuf, (cfw1 & 0xFFFFu64).truncU32(), w1.truncU32()))) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return TRAP_INDIRECT_CALL_TYPE }
       if (!tail && csp >= VM_CSTACK_CAP) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return TRAP_CALL_STACK_OVERFLOW }
       val cParams = ((cfw1 >> 16u64) & 0xFFFFu64).truncU32()
       val cLocals = ((cfw1 >> 32u64) & 0xFFFFu64).truncU32()
@@ -758,7 +722,7 @@ fun vmRunFrames(vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>, pc0: U32, end0: U32
       val count = if (op == 0x25u8) { 1u32 } else { 2u32 }
       if (sp < count) { return TRAP_VALUE_STACK_OVERFLOW }
       val slot = OFF_VSTACK +% (sp -% count).toU64()
-      val idx = vmGet(vmBuf, slot) & 0xFFFF_FFFFu64
+      val idx = vmGet(vmBuf, slot) & (if (insnAux1(w0) != 0u32) { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0xFFFF_FFFFu64 })
       if (idx >= tableLength(vmBuf, w1)) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return TRAP_TABLE_OOB }
       val entry = tableBase(vmBuf, w1) +% idx
       if (op == 0x25u8) { vmSet(vmBuf, slot, vmGet(vmBuf, entry)) }
@@ -774,7 +738,7 @@ fun vmRunFrames(vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>, pc0: U32, end0: U32
       curMemPages = vmGet(vmBuf, HDR_MEM_PAGES)
       curMemBytes = curMemPages *% WASM_PAGE_SIZE
     } else if (op == OP_BULK) {
-      val (nextSp, err) = vmBulk(vmBuf, mem, curMemBytes, insnAux1(w0), w1, insnAux2(w0).toU64(), sp)
+      val (nextSp, err) = vmBulk(vmBuf, mem, curMemBytes, insnAux1(w0), w1, insnAux2(w0).toU64(), insnAux3(w0), sp)
       if (err != WASM_OK) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return err }
       sp = nextSp
     } else if (op == OP_MEM_COPY) {
@@ -1065,6 +1029,11 @@ fun vmRunFrames(vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>, pc0: U32, end0: U32
       // simd128 (src/simd.clvr): v128 operands are (lo, hi) slot pairs.
       val (nsp, tr) = if (relaxedIs(insnAux1(w0))) { relaxedExec(vmBuf, sp, insnAux1(w0)) }
         else { simdExec(vmBuf, mem, curMemBytes, sp, w0, w1) }
+      if (tr != WASM_OK) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return tr }
+      sp = nsp
+    } else if (op == OP_GC) {
+      // Garbage-collected objects and reference tests (src/vm_gc.clvr)
+      val (nsp, tr) = gcExec(vmBuf, w0, w1, sp)
       if (tr != WASM_OK) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return tr }
       sp = nsp
     } else if (op == OP_TRY_MARK) {
