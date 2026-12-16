@@ -49,7 +49,7 @@ core webgpu_wgsl_msl cw_wgsl
 [[ $traps == 0 && $unsafe == 0 ]] || { echo "build_cleverbox: $traps trap sites, $unsafe unsafe blocks in the WebGPU core" >&2; exit 1; }
 
 # ---- JIT, Metal shim, bridge, Linux host ----
-if [[ ! -x out/unkernel_host || -n $(find src jit -newer out/unkernel_host -type f ! -name 'webgpu_*' | head -1) ]]; then
+if [[ ! -x out/unkernel_host || ! -s out/jit/unkernel.id || -n $(find src jit -newer out/unkernel_host -type f ! -name 'webgpu_*' | head -1) ]]; then
   bash tools/build_unkernel.sh
 fi
 inc=("-I$o" -Iout/jit -Ijit -Idesktop)
@@ -59,7 +59,8 @@ clang "${flags[@]}" -fobjc-arc -c desktop/metal_shim.m -o "$o/metal_shim.o"
 clang "${flags[@]}" -std=c23 -c desktop/cleverbox_bridge.c -o "$o/cleverbox_bridge.o"
 jit=(out/jit/cw_interp.o out/jit/cw_jit.o out/jit/jit_host.o out/jit/jit_cache.o)
 objs=("$o/cw_gpu.o" "$o/cw_wgsl.o" "$o/metal_shim.o" "$o/cleverbox_bridge.o" "${jit[@]}")
-clang "${flags[@]}" -std=c23 -Wno-unused-function desktop/cleverbox_linux.c desktop/kwemu_snapshot.c "${jit[@]}" out/jit/fiber_arm64.o -o "$o/cleverbox-linux"
+clang "${flags[@]}" -std=c11 "-DCW_UNK_BUILD_ID=\"$(cat out/jit/unkernel.id)\"" desktop/cleverbox_linux.c "${jit[@]}" \
+  out/jit/unkernel_smp.o out/jit/unkernel_kwemu_jit.o out/jit/fiber_arm64.o -o "$o/cleverbox-linux"
 
 if [[ $what == lib || $what == test ]]; then
   fw=(-framework Foundation -framework Metal -framework QuartzCore)
