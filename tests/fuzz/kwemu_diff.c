@@ -229,7 +229,8 @@ int main(int argc, char **argv) {
                 if (!sigsetjmp(escape, 1)) got = enter(GUEST_X, CPU_AT, irq, jl, code_ + r.start, mem, jit.ctx);
                 int ok = !escaped && got == want && digest(put, nput, X_BYTES) == hash;
                 U *fpsr = (U *)(mem + GUEST_X + 272);
-                if (!ok && tier && !escaped && got == want && (got & 255) < 64 && (*fpsr & 1)) {
+                U raised = tier || kw->slots[19 - slot].better.size; /* this module's code, or the one it chains to */
+                if (!ok && raised && !escaped && got == want && (got & 255) < 64 && (*fpsr & 1)) {
                     /* An FCMP handed back for a signalling NaN: the interpreter runs it next, before anything
                      * else, and that sets IOC. The second tier may have set it already; nothing else may differ. */
                     *fpsr &= ~1u;
