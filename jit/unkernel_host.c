@@ -2750,6 +2750,7 @@ static int sandbox_create(Sandbox *sb, const Module *m, const RunOptions *o, uin
 
 static void sandbox_run(Sandbox *sb) {
     sb->t_enter = now_ms();
+    sb->cpu[0].thread = pthread_self();
     vcpu_run(&sb->cpu[0]);
     sb->t_end = now_ms();
     for (uint32_t i = 1; i < sb->ncpus; i++)
@@ -2768,6 +2769,112 @@ static void sandbox_destroy(Sandbox *sb, int report) {
     buffer_free(&sb->input);
     buffer_free(&sb->hidden);
 }
+
+/* ---- profiler (--profile): where the vCPUs' time goes ---- */
+#if CW_UNK_KWEMU_JIT
+#define PROFILE_US 1000u /* between two samples of one vCPU */
+
+typedef struct {
+    Sandbox *sb;
+    pthread_t thread;
+    int stop;
+    uint64_t total, guest, host, idle, *funcs; /* samples, by kernel function */
+} Profiler;
+
+static void *profile_thread(void *arg) {
+    Profiler *p = arg;
+    const Module *m = p->sb->m;
+    us_thread_setup("profiler");
+    while (!__atomic_load_n(&p->stop, __ATOMIC_ACQUIRE)) {
+        for (uint32_t i = 0; i < p->sb->ncpus; i++) {
+            Vcpu *v = &p->sb->cpu[i];
+            if (i && !__atomic_load_n(&v->started, __ATOMIC_ACQUIRE)) continue;
+            mach_port_t port = pthread_mach_thread_np(v->thread);
+            arm_thread_state64_t st;
+            mach_msg_type_number_t n = ARM_THREAD_STATE64_COUNT;
+            struct thread_basic_info info;
+            mach_msg_type_number_t k = THREAD_BASIC_INFO_COUNT;
+            if (thread_info(port, THREAD_BASIC_INFO, (thread_info_t)&info, &k) || info.run_state != TH_STATE_RUNNING) {
+                p->idle++;
+                continue;
+            }
+            if (thread_suspend(port)) continue;
+            int bad = thread_get_state(port, ARM_THREAD_STATE64, (thread_state_t)&st, &n);
+            thread_resume(port);
+            if (bad) continue;
+            uint64_t at = arm_thread_state64_get_pc(st) - (uint64_t)(uintptr_t)v->code;
+            p->total++;
+            if (at >= CODE_MAP_BYTES) { p->host++; continue; }
+            if (at >= m->h.text_bytes) {
+                p->guest++;
+                continue;
+            }
+            /* The nearest entry below: they are in no order, and imports have none. */
+            const uint32_t *meta = v->image->meta;
+            uint32_t best = 0, from = 0, w = (uint32_t)(at / 4);
+            for (uint32_t f = m->h.nimports; f < m->h.nfuncs; f++)
+                if (meta[CW_META_ENTRY(f)] <= w && meta[CW_META_ENTRY(f)] > from) { best = f; from = meta[CW_META_ENTRY(f)]; }
+            p->funcs[best]++;
+        }
+        usleep(PROFILE_US);
+    }
+    return NULL;
+}
+
+/* Function names of a module, from its custom section "name". */
+static const uint8_t *find_name(const uint8_t *wasm, size_t len, uint32_t func, uint32_t *n) {
+    const uint8_t *p = wasm + 8, *end = wasm + len;
+    while (p < end) {
+        uint32_t id = *p++, size, count, index;
+        const char *name;
+        if (!leb32(&p, end, &size) || size > (size_t)(end - p)) return NULL;
+        const uint8_t *next = p + size;
+        if (!id && leb_name(&p, next, &name, n) && *n == 4 && !memcmp(name, "name", 4))
+            while (p < next) {
+                uint32_t sub = *p++;
+                if (!leb32(&p, next, &size) || size > (size_t)(next - p)) return NULL;
+                const uint8_t *sub_end = p + size;
+                if (sub == 1 && leb32(&p, sub_end, &count))
+                    while (count-- && leb32(&p, sub_end, &index) && leb_name(&p, sub_end, &name, n))
+                        if (index == func) return (const uint8_t *)name;
+                p = sub_end;
+            }
+        p = next;
+    }
+    return NULL;
+}
+
+static void profile_report(Profiler *p) {
+    const Module *m = p->sb->m;
+    UsAtomics atomics = {.import = NO_FUNC};
+    uint8_t *own = NULL;
+    size_t len = m->wasm_len;
+    char why[160];
+    if (m->h.smp && us_smp_kernel(m->wasm, m->wasm_len, &own, &len, sha256, why, sizeof why)) own = NULL;
+    const uint8_t *wasm = own ? own : m->wasm;
+    if (m->h.smp) { /* the rewriting adds one import, which moves the functions behind it */
+        uint8_t *copy = malloc(len);
+        size_t n = len;
+        if (copy) memcpy(copy, wasm, len);
+        if (!copy || us_lower_atomics(&copy, &n, &atomics, why, sizeof why)) atomics.import = NO_FUNC;
+        free(copy);
+    }
+    double all = p->total ? (double)p->total : 1;
+    fprintf(stderr, "\n=== profile: %llu running samples, %llu idle ===\n"
+            "  %6.2f%%  compiled guest code (kwemu JIT)\n  %6.2f%%  host (imports, system)\n", (unsigned long long)p->total,
+            (unsigned long long)p->idle, 100 * (double)p->guest / all, 100 * (double)p->host / all);
+    for (int k = 0; k < 40; k++) {
+        uint32_t best = 0;
+        for (uint32_t f = 1; f < m->h.nfuncs; f++) if (p->funcs[f] > p->funcs[best]) best = f;
+        if (!p->funcs[best]) break;
+        uint32_t n = 0, f = best > atomics.import ? best - 1 : best;
+        const uint8_t *name = find_name(wasm, len, f, &n);
+        fprintf(stderr, "  %6.2f%%  %.*s [%u]\n", 100 * (double)p->funcs[best] / all, name ? (int)n : 7, name ? (const char *)name : "unnamed", f);
+        p->funcs[best] = 0;
+    }
+    free(own);
+}
+#endif
 
 /* ---- terminal ---- */
 static struct termios saved_tty;
@@ -2894,6 +3001,7 @@ static void usage(FILE *f, const char *self) {
 "  --cache-dir DIR         compiled code cache (default ~/.cache/clever-wasm/unkernel)\n"
 "  --no-cache              compile from scratch and keep nothing\n"
 "  --timeout SECONDS       stop the machine after this long (exit status 124)\n"
+"  --profile               report which kernel functions and guest code took the time\n"
 "  --cmdline STR  --initrd FILE  --prompt STR  --no-kwemu-jit  --quiet\n"
 "\n"
 "Exit status: the guest's (0 after poweroff), 124 timeout, 255 host error.\n", self);
@@ -3129,7 +3237,7 @@ int main(int argc, char **argv) {
     static Mount mounts[16];
     RunOptions o = {.prompt = " # ", .mem_mib = 256, .cpus = 1, .mounts = mounts};
     const char *path = NULL, *initrd = NULL, *save = NULL, *restore = NULL, *cache_dir = NULL;
-    int no_cache = 0, shell = 0, want_bench = 0, quiet = 0;
+    int no_cache = 0, shell = 0, want_bench = 0, quiet = 0, profile = 0;
     uint32_t nfork = 0, machine_set = 0;
 
     for (int i = 1; i < argc; i++) {
@@ -3175,6 +3283,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--no-cache")) no_cache = 1;
         else if (!strcmp(a, "--no-kwemu-jit")) o.no_kwemu_jit = 1;
         else if (!strcmp(a, "--quiet")) quiet = 1;
+        else if (!strcmp(a, "--profile")) profile = 1;
         else if (*a != '-' && !path) path = a;
         else { log_err("unknown option %s", a); usage(stderr, argv[0]); return 2; }
     }
@@ -3237,8 +3346,26 @@ int main(int argc, char **argv) {
         log_err("cannot create the machine: %s", strerror(errno));
         return (int)EXIT_HOST;
     }
+#if CW_UNK_KWEMU_JIT
+    Profiler prof = {.sb = &sb};
+    if (profile) {
+        prof.funcs = calloc(CW_JIT_MAX_FUNCS, sizeof *prof.funcs);
+        sb.cpu[0].thread = pthread_self();
+        profile = prof.funcs && !pthread_create(&prof.thread, NULL, profile_thread, &prof);
+    }
+#endif
     sandbox_run(&sb);
     tty_restore();
+#if CW_UNK_KWEMU_JIT
+    if (profile) {
+        __atomic_store_n(&prof.stop, 1, __ATOMIC_RELEASE);
+        pthread_join(prof.thread, NULL);
+        profile_report(&prof);
+        free(prof.funcs);
+    }
+#else
+    (void)profile;
+#endif
 
     int code = (int)sb.exit_code;
     if (sb.save_error) {
