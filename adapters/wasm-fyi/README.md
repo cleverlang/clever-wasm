@@ -37,6 +37,9 @@ The JIT declines modules that use SIMD, GC, exceptions, atomics, memory64, multi
 sizes or stack switching. Those run in the interpreter on either backend. The `compile` response says which
 happened: `"tier":"jit"` or `"tier":"interpreter"`. Every module in the current corpus compiles.
 
+Inside a compiled module the choice is per function: tail calls, references, table instructions and
+`memory.init` / `data.drop` put the function that uses them in the interpreter.
+
 ## What is timed
 
 - `compile`: decode, validate, load and compile, on one thread. The file is read first.
