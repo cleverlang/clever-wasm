@@ -79,7 +79,13 @@ private fun ivNeonBody(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState,
     if (op == IV_READ) {
       val reg = v.gp[a & 15u64]
       if (probe) { jEmit(code, st, jitEncLdStReg(0xBC60_6800u64, d, reg, JR_S0)) }
-      else if (v.mode == IV_BUNDLE || jFpBit(v.writes, a)) { jEmit(code, st, jitEncLdStImm(0x3DC0_0000u64, d, reg, 0u64)) }
+      else if (v.mode >= IV_AFFINE && ivPitch(w, v, a) > 8u64) {
+        val pitch = ivPitch(w, v, a)
+        jEmit(code, st, jitEncLdStImm(0xFD40_0000u64, d, reg, 0u64))
+        jEmit(code, st, jitEncLdStImm(0xFD40_0000u64, 7u64, reg, pitch >> 3u64))
+        jAddImm(code, st, false, true, reg, reg, pitch *% 2u64)
+        jEmit(code, st, jitInsertScalar(true, d, 7u64, 1u64))
+      } else if (v.mode == IV_BUNDLE || jFpBit(v.writes, a)) { jEmit(code, st, jitEncLdStImm(0x3DC0_0000u64, d, reg, 0u64)) }
       else { jEmit(code, st, jitQPost(true, d, reg)) }
     } else if (op > IV_FIXED) {
       val b = v.fp[ivB(key) & 31u64]
@@ -116,7 +122,8 @@ private fun ivNeonBody(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState,
         val t = if (lane == 0u64) { vec } else { 7u64 }
         val left = if (ivB(f) == 0u64) { acc } else { t }
         val right = if (ivB(f) == 0u64) { t } else { acc }
-        jEmit(code, st, jitEncFpBin(0x1E20_2800u64, wide, acc, left, right))
+        val op = if (ivOp(f) == 0xA1u64) { 0x1E20_3800u64 } else { 0x1E20_2800u64 }
+        jEmit(code, st, jitEncFpBin(op, wide, acc, left, right))
       }
     }
   }
@@ -217,10 +224,26 @@ private fun ivNeonBundle(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitStat
   st.lastGlobIdx = JNOLOCAL
 }
 
+// In the affine path S2 counts complete source iterations. The
+// exclusive end includes any gap following the last element. This is
+// a conservative bound on every range, even for misaligned streams.
+private fun ivNeonEnd(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, v: &IvRun, k: U64) {
+  val base = v.gp[k & 15u64]
+  val inc = ivPitch(w, v, k) *% v.shift
+  if (inc == 0u64) { jAddImm(code, st, false, true, JR_S0, base, v.width) }
+  else if ((inc & (inc -% 1u64)) == 0u64) {
+    jEmit(code, st, jitEncRRR(JO_ADD_R, true, JR_S0, base, JR_S2, 0u64, i64Ctz(inc)))
+  } else {
+    jMovImm(code, st, JR_S0, inc)
+    jEmit(code, st, jitEncDp3(JO_MADD, true, JR_S0, JR_S0, JR_S2, base))
+  }
+}
+
 fun ivNeon(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, i: U64, d: U64) {
   val v = ivOpen(w, i)
   if (v.mode == IV_BUNDLE) { ivNeonBundle(code, w, st, v, i, d); return }
-  val probe = ivCanProbe(w, v)
+  val affine = v.mode >= IV_AFFINE
+  val probe = !affine && ivCanProbe(w, v)
   val log = if (v.nodes <= 2u64 && v.folds == 0u64) { 6u64 } else { 5u64 }
   var slow = [0u64; 64]
   var n = 0u64
@@ -240,11 +263,23 @@ fun ivNeon(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, i: U64, d: 
   // For a != latch, distance is modular. Subtract one *before*
   // grouping to leave the final test (including wrap) to scalar code.
   jAddImm(code, st, true, false, JR_S2, JR_S2, 1u64)
-  jEmit(code, st, jitEncBitfield(JO_UBFM, false, JR_S2, JR_S2, v.step +% log -% v.shift, 31u64))
+  if (affine) {
+    val inc = ivFold(w, v, 3u64)
+    if ((inc & (inc -% 1u64)) == 0u64) {
+      jEmit(code, st, jitEncBitfield(JO_UBFM, false, JR_S2, JR_S2, i64Ctz(inc), 31u64))
+    } else {
+      jMovImm(code, st, JR_S0, inc)
+      jEmit(code, st, jitEncDp2(JO_UDIV, false, JR_S2, JR_S2, JR_S0))
+    }
+    if ((v.shift & 1u64) != 0u64) {
+      jEmit(code, st, jitEncBitfield(JO_UBFM, false, JR_S2, JR_S2, 1u64, 31u64))
+      jEmit(code, st, jitEncBitfield(JO_UBFM, false, JR_S2, JR_S2, 31u64, 30u64))
+    }
+  } else { jEmit(code, st, jitEncBitfield(JO_UBFM, false, JR_S2, JR_S2, v.step +% log -% v.shift, 31u64)) }
   slow[n & 63u64] = st.pos
   n = n +% 1u64
   jEmit(code, st, jitEncCbz(false, false, JR_S2))
-  jEmit(code, st, jitEncBitfield(JO_UBFM, true, JR_S2, JR_S2, 64u64 -% log, 63u64 -% log))
+  if (!affine) { jEmit(code, st, jitEncBitfield(JO_UBFM, true, JR_S2, JR_S2, 64u64 -% log, 63u64 -% log)) }
   for (k in 0u64 until 8u64) {
     if (k >= v.count) { break }
     ivNeonAddress(code, w, st, v, i, k, 2u64)
@@ -253,15 +288,29 @@ fun ivNeon(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, i: U64, d: 
   jAddImm(code, st, false, true, JR_S1, JR_S1, 8u64)
   for (k in 0u64 until 8u64) {
     if (k >= v.count) { break }
-    if (jFpBit(v.moving, k)) { jEmit(code, st, jitEncRRR(JO_ADD_R, true, JR_S0, v.gp[k], JR_S2, 0u64, 0u64)) }
+    if (affine) { ivNeonEnd(code, w, st, v, k) }
+    else if (jFpBit(v.moving, k)) { jEmit(code, st, jitEncRRR(JO_ADD_R, true, JR_S0, v.gp[k], JR_S2, 0u64, 0u64)) }
     else { jAddImm(code, st, false, true, JR_S0, v.gp[k], v.width) }
     jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, JR_S0, JR_S1, 0u64, 0u64))
     slow[n & 63u64] = st.pos
     n = n +% 1u64
     jEmit(code, st, jitEncBcond(JC_HI))
+    if (affine && v.writes != 0u64 && k != 0u64) {
+      // Stream zero is the only destination. Keep the whole
+      // enclosing interval disjoint from all source streams.
+      jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, JR_S0, v.gp[0], 0u64, 0u64))
+      val apart = st.pos
+      jEmit(code, st, jitEncBcond(JC_LS))
+      ivNeonEnd(code, w, st, v, 0u64)
+      jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, JR_S0, v.gp[k], 0u64, 0u64))
+      slow[n & 63u64] = st.pos
+      n = n +% 1u64
+      jEmit(code, st, jitEncBcond(JC_HI))
+      jPatchAt(code, st, apart, st.pos)
+    }
   }
   for (k in 0u64 until 8u64) {
-    if (k >= v.count) { break }
+    if (k >= v.count || affine) { break }
     for (j in 0u64 until k) {
       if ((jFpBit(v.writes, k) || jFpBit(v.writes, j)) &&
           (!probe || (jFpBit(v.moving, k) && jFpBit(v.moving, j)))) {
@@ -300,16 +349,23 @@ fun ivNeon(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, i: U64, d: 
     jEmit(code, st, jitEncBcond(JC_NE))
     jPatchAt(code, st, apart, st.pos)
   }
-  jMov(code, st, JR_S1, JR_S2)
+  if (affine) {
+    jMovImm(code, st, JR_S0, v.shift)
+    jEmit(code, st, jitEncDp3(JO_MADD, true, JR_S1, JR_S0, JR_S2, JR_ZR))
+  } else { jMov(code, st, JR_S1, JR_S2) }
   val top = st.pos
   for (q in 0u64 until 4u64) {
-    if (q == 2u64 && log == 5u64) { break }
+    if ((affine && q != 0u64) || (q == 2u64 && log == 5u64)) { break }
     ivNeonBody(code, w, st, v, false)
   }
-  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_S1, JR_S1, 1u64 << (log & 63u64), false))
+  val chunk = if (affine) { 2u64 } else { 1u64 << (log & 63u64) }
+  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_S1, JR_S1, chunk, false))
   jEmit(code, st, jitPatchField(jitEncBcond(JC_NE), top -% st.pos))
   ivNeonFolds(code, w, st, v, i, 2u64)
-  jEmit(code, st, jitEncBitfield(JO_UBFM, true, JR_S2, JR_S2, v.shift, 63u64))
+  if (!affine) { jEmit(code, st, jitEncBitfield(JO_UBFM, true, JR_S2, JR_S2, v.shift, 63u64)) }
+  else if (v.writes != 0u64 && v.folds != 0u64) {
+    jEmit(code, st, jitEncLdStImm(0xFD00_0000u64, v.fp[v.regs & 31u64], v.gp[0], 0u64))
+  }
   jEmit(code, st, jitPatchField(JO_B, 2u64))
   for (q in 0u64 until 64u64) {
     if (q >= n) { break }

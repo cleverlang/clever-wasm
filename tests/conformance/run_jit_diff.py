@@ -3640,6 +3640,64 @@ def adv_strip_exit():
     return f'(module (memory 1) (data (i32.const 2048) "{data}") (data (i32.const 4096) "{data}") {" ".join(funcs)})', calls
 
 
+def adv_affine():
+    """Strided inputs, partial sums in memory, odd unrolls and late faults."""
+    import struct
+    funcs, calls = [], []
+    # Cancellation and products close to a rounding boundary distinguish
+    # an ordered chain from horizontal reassociation or contraction.
+    eps, huge = 2.0**-52, 2.0**64
+    values = (huge, 1., -huge, 1. + eps, 1. - eps, -1., -0., 0.25)
+    raw = struct.pack("<8d", *values) * 128
+    data = "".join(f"\\{b:02x}" for b in raw)
+    for lanes, pitch, step in ((2, 24, 1), (3, 40, 3), (4, 8, 32), (5, 16, 15), (6, 8, 48), (8, 64, 512)):
+        for mode in ("sum", "sub", "reverse", "update", "copy", "cross"):
+            name = f"affine_{mode}_{lanes}"
+            body = []
+            for lane in range(lanes):
+                # Exercise both i32 pointer arithmetic and memarg offsets.
+                dst = f"(i32.add (local.get 2) (i32.const {8 * lane}))"
+                a = f"(f64.load offset={8 * lane} (local.get 0))"
+                b = f"(f64.load (i32.add (local.get 1) (i32.const {pitch * lane})))"
+                term = f"(f64.mul {a} {b})"
+                if mode == "copy":
+                    body.append(f"(f64.store {dst} {b})")
+                elif mode == "update":
+                    body.append(f"(f64.store {dst} (f64.add (f64.load {dst}) {term}))")
+                else:
+                    if mode == "reverse":
+                        value = f"(f64.sub {term} (local.get 4))"
+                    elif mode == "cross" and lane == 1:
+                        value = f"(f64.add (local.get 4) (f64.mul {term} (local.get 4)))"
+                    else:
+                        op = "sub" if mode == "sub" else "add"
+                        value = f"(f64.{op} (local.get 4) {term})"
+                    body.append(f"(local.set 4 {value})")
+                    if mode != "sum":
+                        body.append("(f64.store (local.get 2) (local.get 4))")
+            if mode in ("copy", "update"):
+                body.append(f"(local.set 2 (i32.add (local.get 2) (i32.const {8 * lanes})))")
+            funcs.append(f'''(func (export "{name}") (param i32 i32 i32 i32 f64)
+              (result i32 i32 i32 f64)
+              (loop $again
+                {" ".join(body)}
+                (local.set 0 (i32.add (local.get 0) (i32.const {8 * lanes})))
+                (local.set 1 (i32.add (local.get 1) (i32.const {pitch * lanes})))
+                (br_if $again (local.tee 3 (i32.sub (local.get 3) (i32.const {step})))))
+              (local.get 0) (local.get 1) (local.get 2) (local.get 4))''')
+            for trips in (1, 2, 3, 4, 5, 8, 11, 17):
+                for a, b, dst, init in (
+                    (2048, 6144, 16384, 0), (2048, 6144, 16384, 0x7ff0000000000001),
+                    (2051, 6143, 16385, 0x8000000000000000),
+                    (2048, 6144, 2048, 1), (2048, 6144, 2061, 1),
+                    (2048, 6144, 6144 + pitch, 1), (65512, 6144, 128, 1),
+                    (2048, 65536 - pitch * 7, 128, 1), (2048, 6144, 65500, 1),
+                    (2048, M32 - 3, 512, 1), (M32 - 4, 6144, 512, 1),
+                ):
+                    calls.append((name, [a, b, dst, trips * step, init], None))
+    return f'(module (memory 1) (data (i32.const 2048) "{data}") {" ".join(funcs)})', calls
+
+
 def adv_ir_groups():
     """Whole unroll groups, nondivisible trips, wrap, and traps on any copy."""
     funcs, calls = [], []
@@ -3976,7 +4034,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("exit_arms", adv_exit_arms, True),
                              ("ir_selection", adv_ir_selection, True), ("ir_scaled", adv_ir_scaled, True),
                              ("prefixes", adv_prefixes, True), ("bundles", adv_bundles, True),
-                             ("strip_exit", adv_strip_exit, True),
+                             ("strip_exit", adv_strip_exit, True), ("affine", adv_affine, True),
                              ("ir_vectors", adv_ir_vectors, True), ("ir_regions", adv_ir_regions, True),
                              ("ir_groups", adv_ir_groups, True), ("ir_nan_bits", adv_ir_nan_bits, True),
                              ("ir_tail", adv_ir_tail, True), ("ir_memory_edges", adv_ir_memory_edges, True),
