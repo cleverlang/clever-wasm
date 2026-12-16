@@ -1,0 +1,669 @@
+package clever_wasm
+
+// Verified WebGPU resource table and validation for CleverBox.
+// Zero `unsafe`, zero heap allocation, 100% `@noabort(strict)`: total on arbitrary guest input.
+//
+// The table is one caller-owned `&mut Slice<U64>` arena of `cw_gpu_words()` words. The C/Objective-C
+// side (desktop/cleverbox_bridge.c, desktop/metal_shim.m) keeps only a parallel array of Metal
+// objects indexed by slot; every decision about whether a guest request is legal is made here.
+//
+//   handle = generation << 16 | kind << 12 | slot        (never 0)
+//
+// A handle resolves only while its slot still holds the same kind and generation. A destroyed slot
+// moves to the next generation; a slot whose generations are used up is retired, never reused, so a
+// stale handle cannot come back to life. The helpers under "Laws" are the ones the laws in
+// src/webgpu_laws.clvr are proven about.
+
+// ==== Laws: helpers with machine-checked properties ==============================================
+
+const GPU_SLOTS: U64      = 512u64
+const GPU_SLOT_WORDS: U64 = 64u64
+const GPU_HEAD: U64       = 64u64
+const GPU_WORDS: U64      = 32832u64      // 64 + 512 * 64
+const GPU_GEN_MAX: U32    = 0xFFFFu32
+
+// [off, off + len) lies inside [0, cap), without computing a sum that could wrap.
+@noabort(strict)
+fun gpuRangeOk(off: U64, len: U64, cap: U64): Bool = len <= cap && off <= cap -% len
+
+// `align` is a power of two.
+@noabort(strict)
+fun gpuAligned(x: U64, align: U64): Bool = x & (align -% 1u64) == 0u64
+
+// Zero-copy mapping of guest memory: whole pages inside the current linear memory, not empty.
+@noabort(strict)
+fun gpuZeroCopyOk(ptr: U64, len: U64, memLen: U64, page: U64): Bool =
+  len != 0u64 && gpuAligned(ptr, page) && gpuAligned(len, page) && gpuRangeOk(ptr, len, memLen)
+
+// Word index of field `f` of slot `i`. Masks keep it inside the arena for every input.
+@noabort(strict)
+fun gpuWord(i: U64, f: U64): U64 = GPU_HEAD +% (i & 511u64) *% GPU_SLOT_WORDS +% (f & 63u64)
+
+@noabort(strict)
+fun gpuHandle(slot: U32, kind: U32, gen: U32): U32 = ((gen & 0xFFFFu32) << 16u32) | ((kind & 15u32) << 12u32) | (slot & 511u32)
+@noabort(strict)
+fun gpuHSlot(h: U32): U32 = h & 0xFFFu32
+@noabort(strict)
+fun gpuHKind(h: U32): U32 = (h >> 12u32) & 15u32
+@noabort(strict)
+fun gpuHGen(h: U32): U32 = h >> 16u32
+
+// Does handle `h` name what a slot of this kind and generation holds?
+@noabort(strict)
+fun gpuHandleLive(h: U32, slot: U32, kind: U32, gen: U32): Bool =
+  kind != 0u32 && gen != 0u32 && h == gpuHandle(slot, kind, gen) && slot < 512u32 && kind < 15u32 && gen <= GPU_GEN_MAX
+
+// Generation of a slot after its resource is destroyed; 0: the slot is retired.
+@noabort(strict)
+fun gpuNextGen(gen: U32): U32 = if (gen >= GPU_GEN_MAX) { 0u32 } else { gen +% 1u32 }
+
+// End of vertex `i`: the byte after the last attribute that it fetches.
+@noabort(strict)
+fun gpuVertexEnd(i: U64, stride: U64, last: U64): U64 = i *% stride +% last
+
+// Elements [first, first + count) of a buffer range of `size` bytes with `stride` bytes each, the
+// last one `last` bytes long. Checking the last element is enough (`gpu_vertex_end_monotone`).
+@noabort(strict)
+fun gpuVertexOk(first: U32, count: U32, stride: U32, last: U32, size: U64): Bool =
+  count == 0u32 ||
+    (stride <= 0xFFFFu32 && last <= 0xFFFFu32 &&
+     gpuVertexEnd(first.toU64() +% count.toU64() -% 1u64, stride.toU64(), last.toU64()) <= size)
+
+// Bytes touched when `rows` rows of `row` bytes are written `pitch` bytes apart.
+@noabort(strict)
+fun gpuCopyOk(off: U64, pitch: U32, row: U32, rows: U32, size: U64): Bool =
+  rows != 0u32 && row <= pitch && rows <= 0xFFFFu32 && off <= size &&
+    (rows.toU64() -% 1u64) *% pitch.toU64() +% row.toU64() <= size -% off
+
+// ==== Table ======================================================================================
+
+const GK_DEVICE: U32   = 1u32
+const GK_BUFFER: U32   = 2u32
+const GK_TEXTURE: U32  = 3u32
+const GK_SHADER: U32   = 4u32
+const GK_GROUP: U32    = 5u32
+const GK_COMPUTE: U32  = 6u32
+const GK_RENDER: U32   = 7u32
+const GK_ENCODER: U32  = 8u32
+
+// Error codes (sticky until read with `cw_gpu_take_error`).
+const GE_STATE: U32    = 1u32      // arena too small or not initialised
+const GE_HANDLE: U32   = 2u32      // stale, forged or wrong-kind handle
+const GE_FULL: U32     = 3u32
+const GE_RANGE: U32    = 4u32      // outside linear memory or outside the buffer
+const GE_ALIGN: U32    = 5u32
+const GE_USAGE: U32    = 6u32
+const GE_LIMIT: U32    = 7u32
+const GE_SHADER: U32   = 8u32      // no such entry point, or wrong stage
+const GE_LAYOUT: U32   = 9u32      // vertex layout or stage interface mismatch
+const GE_BINDING: U32  = 10u32     // a binding the pipeline uses is missing or too small
+const GE_PASS: U32     = 11u32     // command outside the pass it belongs to
+
+const GPU_MAGIC: U64   = 0x4357_4750_5531_0001u64
+const GH_MAGIC: U64    = 0u64
+const GH_ERR: U64      = 1u64
+const GH_LIVE: U64     = 2u64
+const GH_BYTES: U64    = 3u64
+const GH_MAX_BYTES: U64 = 4u64
+
+// Usage bits, as in WebGPU.
+const GU_COPY_SRC: U64 = 4u64
+const GU_COPY_DST: U64 = 8u64
+const GU_VERTEX: U64   = 32u64
+const GU_UNIFORM: U64  = 64u64
+const GU_STORAGE: U64  = 128u64
+const GU_BUFFER_ALL: U64 = 511u64
+
+// Slot fields. 0 and 1 are common to every kind.
+const GF_KIND: U64     = 0u64
+const GF_GEN: U64      = 1u64
+const GB_SIZE: U64     = 2u64      // buffer
+const GB_USAGE: U64    = 3u64
+const GB_PTR: U64      = 4u64      // guest address + 1 of a zero-copy buffer, else 0
+const GT_W: U64        = 2u64      // texture
+const GT_H: U64        = 3u64
+const GT_FORMAT: U64   = 4u64
+const GG_COUNT: U64    = 2u64      // bind group: entries of 3 words at 8
+const GG_ENTRY: U64    = 8u64
+const GP_STAGE_A: U64  = 8u64      // pipeline: requirement words per Metal slot, compute or vertex stage
+const GP_STAGE_B: U64  = 24u64     // fragment stage
+const GP_LAYOUT: U64   = 40u64     // per vertex buffer: last << 32 | step << 16 | stride
+const GP_FORMAT: U64   = 2u64
+const GC_PASS: U64     = 2u64      // encoder: 0 none, 1 compute, 2 render
+const GC_PIPE: U64     = 3u64
+const GC_GROUP: U64    = 4u64      // 4 bind groups
+const GC_TARGET: U64   = 8u64
+const GC_VB: U64       = 16u64     // 8 vertex buffers: handle, offset, size
+const GC_OPS: U64      = 9u64
+
+const GPU_MAX_GROUPS: U32 = 4u32
+const GPU_MAX_VB: U32  = 4u32
+const GPU_MAX_OPS: U64 = 65536u64
+
+@noabort(strict)
+fun gpuGet(s: &Slice<U64>, i: U64): U64 = if (i < s.len) { s[i] } else { 0u64 }
+@noabort(strict)
+fun gpuSet(s: &mut Slice<U64>, i: U64, v: U64) { if (i < s.len) { s[i] = v } }
+@noabort(strict)
+fun gpuF(s: &Slice<U64>, slot: U32, f: U64): U64 = gpuGet(s, gpuWord(slot.toU64(), f))
+@noabort(strict)
+fun gpuFSet(s: &mut Slice<U64>, slot: U32, f: U64, v: U64) { gpuSet(s, gpuWord(slot.toU64(), f), v) }
+@noabort(strict)
+fun gpuLow(v: U64): U32 = (v & 0xFFFF_FFFFu64).truncU32()
+@noabort(strict)
+fun gpuArg(s: &Slice<U32>, i: U32): U32 = if (i.toU64() < s.len) { s[i.toU64()] } else { 0u32 }
+
+// Record the first error; returns the code, for `return gpuFail(..)`.
+@noabort(strict)
+fun gpuFail(s: &mut Slice<U64>, e: U32): U32 {
+  if (gpuGet(s, GH_ERR) == 0u64) { gpuSet(s, GH_ERR, e.toU64()) }
+  e
+}
+
+@noabort(strict)
+fun gpuIs(s: &Slice<U64>, h: U32, kind: U32): Bool {
+  val slot = gpuHSlot(h)
+  gpuHKind(h) == kind && gpuHandleLive(h, slot, gpuLow(gpuF(s, slot, GF_KIND)), gpuLow(gpuF(s, slot, GF_GEN)))
+}
+
+// A fresh slot of `kind`, all fields zero; returns its handle, or 0 when the table is full.
+@noabort(strict)
+fun gpuAlloc(s: &mut Slice<U64>, kind: U32): U32 {
+  if (s.len < GPU_WORDS || gpuGet(s, GH_MAGIC) != GPU_MAGIC) { return 0u32 }
+  var i = 0u32
+  while (i < 512u32) decreases (512u32 - i) {
+    val gen = gpuLow(gpuF(s, i, GF_GEN))
+    if (gpuF(s, i, GF_KIND) == 0u64 && gen != 0u32) {
+      var f = 2u64
+      while (f < 64u64) decreases (64u64 - f) { gpuFSet(s, i, f, 0u64); f = f +% 1u64 }
+      gpuFSet(s, i, GF_KIND, kind.toU64())
+      gpuSet(s, GH_LIVE, gpuGet(s, GH_LIVE) +% 1u64)
+      return gpuHandle(i, kind, gen)
+    }
+    i = i +% 1u32
+  }
+  val _e = gpuFail(s, GE_FULL)
+  0u32
+}
+
+@noabort(strict)
+fun gpuRelease(s: &mut Slice<U64>, h: U32) {
+  val slot = gpuHSlot(h)
+  if (gpuHKind(h) == GK_BUFFER) { gpuSet(s, GH_BYTES, gpuGet(s, GH_BYTES) -% gpuF(s, slot, GB_SIZE)) }
+  gpuFSet(s, slot, GF_GEN, gpuNextGen(gpuLow(gpuF(s, slot, GF_GEN))).toU64())
+  gpuFSet(s, slot, GF_KIND, 0u64)
+  gpuSet(s, GH_LIVE, gpuGet(s, GH_LIVE) -% 1u64)
+}
+
+@noabort(strict)
+export fun cw_gpu_words(): U64 = GPU_WORDS
+
+// Reset the table; `maxBytes` caps the memory the guest may have allocated in GPU buffers at once.
+// Returns the device handle.
+@noabort(strict)
+export fun cw_gpu_init(s: &mut Slice<U64>, maxBytes: U64): U32 {
+  if (s.len < GPU_WORDS) { return 0u32 }
+  var i = 0u64
+  while (i < GPU_WORDS) decreases (GPU_WORDS - i) { gpuSet(s, i, 0u64); i = i +% 1u64 }
+  var k = 0u32
+  while (k < 512u32) decreases (512u32 - k) { gpuFSet(s, k, GF_GEN, 1u64); k = k +% 1u32 }
+  gpuSet(s, GH_MAGIC, GPU_MAGIC)
+  gpuSet(s, GH_MAX_BYTES, maxBytes)
+  gpuAlloc(s, GK_DEVICE)
+}
+
+// First error since the last call, then cleared.
+@noabort(strict)
+export fun cw_gpu_take_error(s: &mut Slice<U64>): U32 {
+  val e = gpuLow(gpuGet(s, GH_ERR))
+  gpuSet(s, GH_ERR, 0u64)
+  e
+}
+
+// Record an error found by the host (the Metal compiler, an allocation failure).
+@noabort(strict)
+export fun cw_gpu_host_error(s: &mut Slice<U64>, e: U32) { val _e = gpuFail(s, e) }
+
+@noabort(strict)
+export fun cw_gpu_live(s: &Slice<U64>): U32 = gpuLow(gpuGet(s, GH_LIVE))
+
+// Slot index + 1 when `h` is a live handle of `kind`, else 0 and GE_HANDLE.
+@noabort(strict)
+export fun cw_gpu_slot(s: &mut Slice<U64>, h: U32, kind: U32): U32 {
+  if (gpuIs(s, h, kind)) { return gpuHSlot(h) +% 1u32 }
+  val _e = gpuFail(s, GE_HANDLE)
+  0u32
+}
+
+// May the host read or write [ptr, ptr + len) of a linear memory of `memLen` bytes?
+@noabort(strict)
+export fun cw_gpu_guest_ok(s: &mut Slice<U64>, ptr: U64, len: U64, memLen: U64, align: U64): Bool {
+  if (!gpuRangeOk(ptr, len, memLen)) { val _e = gpuFail(s, GE_RANGE); return false }
+  if (!gpuAligned(ptr, align)) { val _e = gpuFail(s, GE_ALIGN); return false }
+  true
+}
+
+// ---- Resources ----
+
+@noabort(strict)
+fun gpuNewBuffer(s: &mut Slice<U64>, dev: U32, size: U64, usage: U64, ptr1: U64): U32 {
+  if (!gpuIs(s, dev, GK_DEVICE)) { val _e = gpuFail(s, GE_HANDLE); return 0u32 }
+  if (usage == 0u64 || usage > GU_BUFFER_ALL) { val _e = gpuFail(s, GE_USAGE); return 0u32 }
+  if (!gpuRangeOk(gpuGet(s, GH_BYTES), size, gpuGet(s, GH_MAX_BYTES))) { val _e = gpuFail(s, GE_LIMIT); return 0u32 }
+  val h = gpuAlloc(s, GK_BUFFER)
+  if (h == 0u32) { return 0u32 }
+  gpuFSet(s, gpuHSlot(h), GB_SIZE, size)
+  gpuFSet(s, gpuHSlot(h), GB_USAGE, usage)
+  gpuFSet(s, gpuHSlot(h), GB_PTR, ptr1)
+  gpuSet(s, GH_BYTES, gpuGet(s, GH_BYTES) +% size)
+  h
+}
+
+// GPU-owned buffer (zero-filled by the host).
+@noabort(strict)
+export fun cw_gpu_buffer(s: &mut Slice<U64>, dev: U32, size: U64, usage: U32): U32 {
+  if (size == 0u64 || size > 0x4000_0000u64) { val _e = gpuFail(s, GE_LIMIT); return 0u32 }
+  if (!gpuAligned(size, 4u64)) { val _e = gpuFail(s, GE_ALIGN); return 0u32 }
+  gpuNewBuffer(s, dev, size, usage.toU64(), 0u64)
+}
+
+// Buffer whose storage IS guest linear memory [ptr, ptr + len): whole host pages, in bounds.
+@noabort(strict)
+export fun cw_gpu_buffer_guest(s: &mut Slice<U64>, dev: U32, ptr: U64, len: U64, usage: U32, memLen: U64, page: U64): U32 {
+  if (len > 0x4000_0000u64) { val _e = gpuFail(s, GE_LIMIT); return 0u32 }
+  if (!gpuZeroCopyOk(ptr, len, memLen, page)) { val _e = gpuFail(s, if (gpuRangeOk(ptr, len, memLen)) { GE_ALIGN } else { GE_RANGE }); return 0u32 }
+  gpuNewBuffer(s, dev, len, usage.toU64(), ptr +% 1u64)
+}
+
+@noabort(strict)
+export fun cw_gpu_buffer_size(s: &Slice<U64>, h: U32): U64 = if (gpuIs(s, h, GK_BUFFER)) { gpuF(s, gpuHSlot(h), GB_SIZE) } else { 0u64 }
+
+// Formats: 1 = rgba8unorm, 2 = bgra8unorm. `surface`: a texture owned by the display.
+@noabort(strict)
+export fun cw_gpu_texture(s: &mut Slice<U64>, dev: U32, w: U32, h: U32, format: U32): U32 {
+  if (!gpuIs(s, dev, GK_DEVICE)) { val _e = gpuFail(s, GE_HANDLE); return 0u32 }
+  if (w == 0u32 || h == 0u32 || w > 8192u32 || h > 8192u32 || format == 0u32 || format > 2u32) { val _e = gpuFail(s, GE_LIMIT); return 0u32 }
+  val t = gpuAlloc(s, GK_TEXTURE)
+  if (t == 0u32) { return 0u32 }
+  gpuFSet(s, gpuHSlot(t), GT_W, w.toU64())
+  gpuFSet(s, gpuHSlot(t), GT_H, h.toU64())
+  gpuFSet(s, gpuHSlot(t), GT_FORMAT, format.toU64())
+  t
+}
+
+@noabort(strict)
+export fun cw_gpu_shader(s: &mut Slice<U64>, dev: U32): U32 {
+  if (!gpuIs(s, dev, GK_DEVICE)) { val _e = gpuFail(s, GE_HANDLE); return 0u32 }
+  gpuAlloc(s, GK_SHADER)
+}
+
+// Validate a write into (or, with GU_COPY_SRC, a read out of) [off, off + len) of a buffer.
+@noabort(strict)
+export fun cw_gpu_buffer_access(s: &mut Slice<U64>, h: U32, off: U64, len: U64, usage: U32): Bool {
+  if (!gpuIs(s, h, GK_BUFFER)) { val _e = gpuFail(s, GE_HANDLE); return false }
+  if (gpuF(s, gpuHSlot(h), GB_USAGE) & usage.toU64() != usage.toU64()) { val _e = gpuFail(s, GE_USAGE); return false }
+  if (!gpuAligned(off, 4u64) || !gpuAligned(len, 4u64)) { val _e = gpuFail(s, GE_ALIGN); return false }
+  if (!gpuRangeOk(off, len, gpuF(s, gpuHSlot(h), GB_SIZE))) { val _e = gpuFail(s, GE_RANGE); return false }
+  true
+}
+
+// Bind group from `n` entries of (binding, buffer, offset, size) words; size 0 means the rest.
+@noabort(strict)
+export fun cw_gpu_bind_group(s: &mut Slice<U64>, dev: U32, entries: &Slice<U32>, n: U32): U32 {
+  if (!gpuIs(s, dev, GK_DEVICE)) { val _e = gpuFail(s, GE_HANDLE); return 0u32 }
+  if (n > 16u32 || entries.len < n.toU64() *% 4u64) { val _e = gpuFail(s, GE_LIMIT); return 0u32 }
+  val g = gpuAlloc(s, GK_GROUP)
+  if (g == 0u32) { return 0u32 }
+  val slot = gpuHSlot(g)
+  var err = 0u32
+  var i = 0u32
+  while (i < n) decreases (n - i) {
+    val binding = gpuArg(entries, i *% 4u32)
+    val b = gpuArg(entries, i *% 4u32 +% 1u32)
+    val off = gpuArg(entries, i *% 4u32 +% 2u32).toU64()
+    var size = gpuArg(entries, i *% 4u32 +% 3u32).toU64()
+    var j = 0u32
+    while (j < i) decreases (i - j) {
+      if (gpuLow(gpuF(s, slot, GG_ENTRY +% (j *% 3u32).toU64()) >> 32u64) == binding) { err = GE_BINDING }
+      j = j +% 1u32
+    }
+    if (!gpuIs(s, b, GK_BUFFER)) { err = GE_HANDLE }
+    else {
+      val cap = gpuF(s, gpuHSlot(b), GB_SIZE)
+      val use = gpuF(s, gpuHSlot(b), GB_USAGE)
+      if (size == 0u64 && off < cap) { size = cap -% off }
+      if (use & (GU_UNIFORM | GU_STORAGE) == 0u64) { err = GE_USAGE }
+      if (!gpuAligned(off, 256u64)) { err = GE_ALIGN }
+      if (size == 0u64 || !gpuRangeOk(off, size, cap)) { err = GE_RANGE }
+    }
+    gpuFSet(s, slot, GG_ENTRY +% (i *% 3u32).toU64(), (binding.toU64() << 32u64) | b.toU64())
+    gpuFSet(s, slot, GG_ENTRY +% (i *% 3u32).toU64() +% 1u64, off)
+    gpuFSet(s, slot, GG_ENTRY +% (i *% 3u32).toU64() +% 2u64, size)
+    i = i +% 1u32
+  }
+  gpuFSet(s, slot, GG_COUNT, n.toU64())
+  if (err != 0u32) { gpuRelease(s, g); val _e = gpuFail(s, err); return 0u32 }
+  g
+}
+
+// ---- Pipelines ----
+
+// Entry `e` of reflection `r` must exist and have this stage. Returns its word offset or 0.
+@noabort(strict)
+fun gpuEntry(r: &Slice<U32>, e: U32, stage: U32): U32 {
+  if (r.len < 1024u64 || gpuArg(r, 0u32) != 0x5747_5231u32 || gpuArg(r, 4u32) != 0u32) { return 0u32 }
+  if (e >= gpuArg(r, 3u32) || e >= 8u32) { return 0u32 }
+  val at = 144u32 +% e *% 64u32
+  if (gpuArg(r, at) == stage) { at } else { 0u32 }
+}
+
+// Requirement word of a used Metal slot: valid << 63 | kind << 48 | group << 40 | binding << 32 | min size.
+@noabort(strict)
+fun gpuNeeds(s: &mut Slice<U64>, p: U32, at: U64, r: &Slice<U32>, e: U32): Bool {
+  val mask = gpuArg(r, e +% 6u32)
+  val n = gpuArg(r, 2u32)
+  var ok = n <= 16u32
+  var i = 0u32
+  while (i < 16u32) decreases (16u32 - i) {
+    val b = 16u32 +% i *% 8u32
+    val slot = gpuArg(r, b +% 4u32)
+    if (i < n && slot < 16u32 && (mask >> (slot & 31u32)) & 1u32 == 1u32) {
+      val group = gpuArg(r, b)
+      val binding = gpuArg(r, b +% 1u32)
+      if (group >= GPU_MAX_GROUPS || binding > 255u32) { ok = false }
+      val w = 0x8000_0000_0000_0000u64 | ((gpuArg(r, b +% 2u32) & 3u32).toU64() << 48u64) |
+        ((group & 255u32).toU64() << 40u64) | ((binding & 255u32).toU64() << 32u64) | gpuArg(r, b +% 3u32).toU64()
+      gpuFSet(s, p, at +% slot.toU64(), w)
+    }
+    i = i +% 1u32
+  }
+  ok
+}
+
+@noabort(strict)
+export fun cw_gpu_compute_pipeline(s: &mut Slice<U64>, shader: U32, r: &Slice<U32>, e: U32): U32 {
+  if (!gpuIs(s, shader, GK_SHADER)) { val _e = gpuFail(s, GE_HANDLE); return 0u32 }
+  val at = gpuEntry(r, e, 3u32)
+  if (at == 0u32) { val _e = gpuFail(s, GE_SHADER); return 0u32 }
+  val p = gpuAlloc(s, GK_COMPUTE)
+  if (p == 0u32) { return 0u32 }
+  if (!gpuNeeds(s, gpuHSlot(p), GP_STAGE_A, r, at)) { gpuRelease(s, p); val _e = gpuFail(s, GE_BINDING); return 0u32 }
+  p
+}
+
+// Bytes of a vertex format; the code is (scalar kind * 8 + components) of the reflection.
+@noabort(strict)
+fun gpuFormatBytes(f: U32): U32 {
+  val n = f & 7u32
+  val k = f >> 3u32
+  if (n >= 1u32 && n <= 4u32 && k >= 2u32 && k <= 4u32) { n *% 4u32 } else { 0u32 }
+}
+
+// Vertex layout words: nBuffers, then per buffer (stride, step, nAttributes, (location, format,
+// offset)*). Every vertex input needs one attribute of exactly its type.
+@noabort(strict)
+fun gpuLayout(s: &mut Slice<U64>, p: U32, l: &Slice<U32>, r: &Slice<U32>, e: U32): Bool {
+  val nb = gpuArg(l, 0u32)
+  if (nb > GPU_MAX_VB) { return false }
+  var seen = 0u32
+  var w = 1u32
+  var ok = true
+  var b = 0u32
+  while (b < nb) decreases (nb - b) {
+    val stride = gpuArg(l, w)
+    val step = gpuArg(l, w +% 1u32)
+    val na = gpuArg(l, w +% 2u32)
+    if (stride == 0u32 || stride > 2048u32 || stride & 3u32 != 0u32 || step > 1u32 || na == 0u32 || na > 16u32) { return false }
+    w = w +% 3u32
+    var last = 0u32
+    var i = 0u32
+    while (i < na) decreases (na - i) {
+      val loc = gpuArg(l, w)
+      val fmt = gpuArg(l, w +% 1u32)
+      val off = gpuArg(l, w +% 2u32)
+      val bytes = gpuFormatBytes(fmt)
+      if (loc > 15u32 || bytes == 0u32 || off > 2048u32 || off & 3u32 != 0u32 || off +% bytes > stride || (seen >> (loc & 31u32)) & 1u32 == 1u32) { ok = false }
+      seen = seen | (1u32 << (loc & 31u32))
+      if (off +% bytes > last) { last = off +% bytes }
+      // the shader input at this location, if any, must have the same type
+      var k = 0u32
+      while (k < 16u32) decreases (16u32 - k) {
+        if (k < gpuArg(r, e +% 7u32) && gpuArg(r, e +% 16u32 +% k *% 2u32) == loc && gpuArg(r, e +% 17u32 +% k *% 2u32) != fmt) { ok = false }
+        k = k +% 1u32
+      }
+      w = w +% 3u32
+      i = i +% 1u32
+    }
+    gpuFSet(s, p, GP_LAYOUT +% (b & 3u32).toU64(), ((last & 0xFFFFu32).toU64() << 32u64) | (step.toU64() << 16u64) | stride.toU64())
+    b = b +% 1u32
+  }
+  ok && gpuArg(r, e +% 9u32) & (seen ^ 0xFFFF_FFFFu32) == 0u32
+}
+
+@noabort(strict)
+export fun cw_gpu_render_pipeline(s: &mut Slice<U64>, vs: U32, vr: &Slice<U32>, ve: U32, fs: U32, fr: &Slice<U32>, fe: U32, layout: &Slice<U32>, format: U32): U32 {
+  if (!gpuIs(s, vs, GK_SHADER) || !gpuIs(s, fs, GK_SHADER)) { val _e = gpuFail(s, GE_HANDLE); return 0u32 }
+  val va = gpuEntry(vr, ve, 1u32)
+  val fa = gpuEntry(fr, fe, 2u32)
+  if (va == 0u32 || fa == 0u32) { val _e = gpuFail(s, GE_SHADER); return 0u32 }
+  if (format == 0u32 || format > 2u32) { val _e = gpuFail(s, GE_LIMIT); return 0u32 }
+  // one colour attachment; every fragment input must be produced by the vertex stage
+  if (gpuArg(fr, fa +% 8u32) != 1u32 || gpuArg(fr, fa +% 9u32) & (gpuArg(vr, va +% 8u32) ^ 0xFFFF_FFFFu32) != 0u32) { val _e = gpuFail(s, GE_LAYOUT); return 0u32 }
+  val p = gpuAlloc(s, GK_RENDER)
+  if (p == 0u32) { return 0u32 }
+  val slot = gpuHSlot(p)
+  gpuFSet(s, slot, GP_FORMAT, format.toU64())
+  var err = 0u32
+  if (!gpuNeeds(s, slot, GP_STAGE_A, vr, va) || !gpuNeeds(s, slot, GP_STAGE_B, fr, fa)) { err = GE_BINDING }
+  if (!gpuLayout(s, slot, layout, vr, va)) { err = GE_LAYOUT }
+  if (err != 0u32) { gpuRelease(s, p); val _e = gpuFail(s, err); return 0u32 }
+  p
+}
+
+// ---- Command encoding ----
+
+@noabort(strict)
+export fun cw_gpu_encoder(s: &mut Slice<U64>, dev: U32): U32 {
+  if (!gpuIs(s, dev, GK_DEVICE)) { val _e = gpuFail(s, GE_HANDLE); return 0u32 }
+  gpuAlloc(s, GK_ENCODER)
+}
+
+// Encoder must be live and in pass `pass`. Returns 0 or an error.
+@noabort(strict)
+fun gpuIn(s: &mut Slice<U64>, e: U32, pass: U32): U32 {
+  if (!gpuIs(s, e, GK_ENCODER)) { return gpuFail(s, GE_HANDLE) }
+  if (gpuF(s, gpuHSlot(e), GC_PASS) != pass.toU64()) { return gpuFail(s, GE_PASS) }
+  val ops = gpuF(s, gpuHSlot(e), GC_OPS)
+  if (ops >= GPU_MAX_OPS) { return gpuFail(s, GE_LIMIT) }
+  gpuFSet(s, gpuHSlot(e), GC_OPS, ops +% 1u64)
+  0u32
+}
+
+// Begin a pass: kind 1 = compute, 2 = render into texture `target`. State starts empty.
+@noabort(strict)
+export fun cw_gpu_begin_pass(s: &mut Slice<U64>, e: U32, kind: U32, target: U32): U32 {
+  val x = gpuIn(s, e, 0u32)
+  if (x != 0u32) { return x }
+  if (kind != 1u32 && kind != 2u32) { return gpuFail(s, GE_PASS) }
+  if (kind == 2u32 && !gpuIs(s, target, GK_TEXTURE)) { return gpuFail(s, GE_HANDLE) }
+  val slot = gpuHSlot(e)
+  var f = GC_PIPE
+  while (f < 64u64) decreases (64u64 - f) { if (f != GC_OPS) { gpuFSet(s, slot, f, 0u64) }; f = f +% 1u64 }
+  gpuFSet(s, slot, GC_PASS, kind.toU64())
+  gpuFSet(s, slot, GC_TARGET, target.toU64())
+  0u32
+}
+
+@noabort(strict)
+export fun cw_gpu_end_pass(s: &mut Slice<U64>, e: U32): U32 {
+  if (!gpuIs(s, e, GK_ENCODER)) { return gpuFail(s, GE_HANDLE) }
+  if (gpuF(s, gpuHSlot(e), GC_PASS) == 0u64) { return gpuFail(s, GE_PASS) }
+  gpuFSet(s, gpuHSlot(e), GC_PASS, 0u64)
+  0u32
+}
+
+@noabort(strict)
+export fun cw_gpu_set_pipeline(s: &mut Slice<U64>, e: U32, p: U32): U32 {
+  val render = gpuHKind(p) == GK_RENDER
+  val x = gpuIn(s, e, if (render) { 2u32 } else { 1u32 })
+  if (x != 0u32) { return x }
+  if (!gpuIs(s, p, if (render) { GK_RENDER } else { GK_COMPUTE })) { return gpuFail(s, GE_HANDLE) }
+  if (render) {
+    val t = gpuLow(gpuF(s, gpuHSlot(e), GC_TARGET))
+    if (!gpuIs(s, t, GK_TEXTURE)) { return gpuFail(s, GE_HANDLE) }
+    if (gpuF(s, gpuHSlot(t), GT_FORMAT) != gpuF(s, gpuHSlot(p), GP_FORMAT)) { return gpuFail(s, GE_LAYOUT) }
+  }
+  gpuFSet(s, gpuHSlot(e), GC_PIPE, p.toU64())
+  0u32
+}
+
+@noabort(strict)
+fun gpuInAny(s: &mut Slice<U64>, e: U32): U32 {
+  if (!gpuIs(s, e, GK_ENCODER)) { return gpuFail(s, GE_HANDLE) }
+  val pass = gpuLow(gpuF(s, gpuHSlot(e), GC_PASS))
+  if (pass == 0u32) { return gpuFail(s, GE_PASS) }
+  gpuIn(s, e, pass)
+}
+
+@noabort(strict)
+export fun cw_gpu_set_bind_group(s: &mut Slice<U64>, e: U32, index: U32, g: U32): U32 {
+  val x = gpuInAny(s, e)
+  if (x != 0u32) { return x }
+  if (index >= GPU_MAX_GROUPS) { return gpuFail(s, GE_LIMIT) }
+  if (!gpuIs(s, g, GK_GROUP)) { return gpuFail(s, GE_HANDLE) }
+  gpuFSet(s, gpuHSlot(e), GC_GROUP +% index.toU64(), g.toU64())
+  0u32
+}
+
+@noabort(strict)
+export fun cw_gpu_set_vertex_buffer(s: &mut Slice<U64>, e: U32, index: U32, b: U32, off: U64): U32 {
+  val x = gpuIn(s, e, 2u32)
+  if (x != 0u32) { return x }
+  if (index >= GPU_MAX_VB) { return gpuFail(s, GE_LIMIT) }
+  if (!cw_gpu_buffer_access(s, b, off, 0u64, 32u32)) { return GE_USAGE }
+  val at = GC_VB +% index.toU64() *% 3u64
+  gpuFSet(s, gpuHSlot(e), at, b.toU64())
+  gpuFSet(s, gpuHSlot(e), at +% 1u64, off)
+  gpuFSet(s, gpuHSlot(e), at +% 2u64, gpuF(s, gpuHSlot(b), GB_SIZE) -% off)
+  0u32
+}
+
+// Resolve one stage: for Metal slot i, out[base + i*3] = buffer slot + 1 (0: unused), offset, size.
+// Handles are checked again here: a buffer or group destroyed since `set_bind_group` is an error.
+@noabort(strict)
+fun gpuStage(s: &mut Slice<U64>, e: U32, p: U32, at: U64, out: &mut Slice<U64>, base: U64): U32 {
+  var i = 0u64
+  while (i < 16u64) decreases (16u64 - i) {
+    val need = gpuF(s, gpuHSlot(p), at +% i)
+    var rs = 0u64
+    var ro = 0u64
+    var rn = 0u64
+    if (need >> 63u64 == 1u64) {
+      val g = gpuLow(gpuF(s, gpuHSlot(e), GC_GROUP +% ((need >> 40u64) & 3u64)))
+      if (!gpuIs(s, g, GK_GROUP)) { return gpuFail(s, GE_BINDING) }
+      val binding = (need >> 32u64) & 255u64
+      val n = gpuF(s, gpuHSlot(g), GG_COUNT)
+      var k = 0u64
+      while (k < 16u64) decreases (16u64 - k) {
+        val w = gpuF(s, gpuHSlot(g), GG_ENTRY +% k *% 3u64)
+        if (k < n && w >> 32u64 == binding) {
+          val b = gpuLow(w)
+          if (!gpuIs(s, b, GK_BUFFER)) { return gpuFail(s, GE_HANDLE) }
+          ro = gpuF(s, gpuHSlot(g), GG_ENTRY +% k *% 3u64 +% 1u64)
+          rn = gpuF(s, gpuHSlot(g), GG_ENTRY +% k *% 3u64 +% 2u64)
+          val use = gpuF(s, gpuHSlot(b), GB_USAGE)
+          val want = if ((need >> 48u64) & 3u64 == 1u64) { GU_UNIFORM } else { GU_STORAGE }
+          if (use & want == 0u64) { return gpuFail(s, GE_USAGE) }
+          if (rn < (need & 0xFFFF_FFFFu64) || !gpuRangeOk(ro, rn, gpuF(s, gpuHSlot(b), GB_SIZE))) { return gpuFail(s, GE_BINDING) }
+          rs = gpuHSlot(b).toU64() +% 1u64
+        }
+        k = k +% 1u64
+      }
+      if (rs == 0u64) { return gpuFail(s, GE_BINDING) }
+    }
+    gpuSet(out, base +% i *% 3u64, rs)
+    gpuSet(out, base +% i *% 3u64 +% 1u64, ro)
+    gpuSet(out, base +% i *% 3u64 +% 2u64, rn)
+    i = i +% 1u64
+  }
+  0u32
+}
+
+// Validate a dispatch and resolve its bindings into `out` (out[0] = pipeline slot + 1, bindings at 8).
+@noabort(strict)
+export fun cw_gpu_dispatch(s: &mut Slice<U64>, e: U32, x: U32, y: U32, z: U32, out: &mut Slice<U64>): U32 {
+  if (out.len < 128u64) { return gpuFail(s, GE_STATE) }
+  val r = gpuIn(s, e, 1u32)
+  if (r != 0u32) { return r }
+  val p = gpuLow(gpuF(s, gpuHSlot(e), GC_PIPE))
+  if (!gpuIs(s, p, GK_COMPUTE)) { return gpuFail(s, GE_HANDLE) }
+  if (x > 65535u32 || y > 65535u32 || z > 65535u32) { return gpuFail(s, GE_LIMIT) }
+  gpuSet(out, 0u64, gpuHSlot(p).toU64() +% 1u64)
+  gpuStage(s, e, p, GP_STAGE_A, out, 8u64)
+}
+
+// Validate a draw: both stages' bindings (at 8 and 56) and the vertex buffers (at 104: slot + 1,
+// offset). Every vertex and instance the draw can fetch lies inside its buffer.
+@noabort(strict)
+export fun cw_gpu_draw(s: &mut Slice<U64>, e: U32, vcount: U32, icount: U32, vfirst: U32, ifirst: U32, out: &mut Slice<U64>): U32 {
+  if (out.len < 128u64) { return gpuFail(s, GE_STATE) }
+  val r = gpuIn(s, e, 2u32)
+  if (r != 0u32) { return r }
+  val p = gpuLow(gpuF(s, gpuHSlot(e), GC_PIPE))
+  if (!gpuIs(s, p, GK_RENDER) || !gpuIs(s, gpuLow(gpuF(s, gpuHSlot(e), GC_TARGET)), GK_TEXTURE)) { return gpuFail(s, GE_HANDLE) }
+  if (vcount > 0x100_0000u32 || icount > 0x10_0000u32) { return gpuFail(s, GE_LIMIT) }
+  gpuSet(out, 0u64, gpuHSlot(p).toU64() +% 1u64)
+  val a = gpuStage(s, e, p, GP_STAGE_A, out, 8u64)
+  if (a != 0u32) { return a }
+  val b = gpuStage(s, e, p, GP_STAGE_B, out, 56u64)
+  if (b != 0u32) { return b }
+  var i = 0u64
+  while (i < 4u64) decreases (4u64 - i) {
+    val l = gpuF(s, gpuHSlot(p), GP_LAYOUT +% i)
+    gpuSet(out, 104u64 +% i *% 2u64, 0u64)
+    if (l != 0u64) {
+      val at = GC_VB +% i *% 3u64
+      val h = gpuLow(gpuF(s, gpuHSlot(e), at))
+      if (!gpuIs(s, h, GK_BUFFER)) { return gpuFail(s, GE_BINDING) }
+      val inst = (l >> 16u64) & 1u64 == 1u64
+      val first = if (inst) { ifirst } else { vfirst }
+      val count = if (inst) { icount } else { vcount }
+      if (!gpuVertexOk(first, count, gpuLow(l & 0xFFFFu64), gpuLow((l >> 32u64) & 0xFFFFu64), gpuF(s, gpuHSlot(e), at +% 2u64))) { return gpuFail(s, GE_RANGE) }
+      gpuSet(out, 104u64 +% i *% 2u64, gpuHSlot(h).toU64() +% 1u64)
+      gpuSet(out, 105u64 +% i *% 2u64, gpuF(s, gpuHSlot(e), at +% 1u64))
+    }
+    i = i +% 1u64
+  }
+  0u32
+}
+
+// Copy a whole texture (4 bytes per texel) into a buffer, `pitch` bytes per row.
+@noabort(strict)
+export fun cw_gpu_copy_texture(s: &mut Slice<U64>, e: U32, t: U32, b: U32, off: U64, pitch: U32): U32 {
+  val x = gpuIn(s, e, 0u32)
+  if (x != 0u32) { return x }
+  if (!gpuIs(s, t, GK_TEXTURE)) { return gpuFail(s, GE_HANDLE) }
+  if (!cw_gpu_buffer_access(s, b, off, 0u64, 8u32)) { return GE_USAGE }
+  if (pitch & 255u32 != 0u32) { return gpuFail(s, GE_ALIGN) }
+  val w = gpuLow(gpuF(s, gpuHSlot(t), GT_W)) & 0xFFFFu32
+  if (!gpuCopyOk(off, pitch, w *% 4u32, gpuLow(gpuF(s, gpuHSlot(t), GT_H)), gpuF(s, gpuHSlot(b), GB_SIZE))) { return gpuFail(s, GE_RANGE) }
+  0u32
+}
+
+// Finish and submit: the encoder must be outside a pass, and its handle is consumed.
+@noabort(strict)
+export fun cw_gpu_submit(s: &mut Slice<U64>, e: U32): U32 {
+  if (!gpuIs(s, e, GK_ENCODER)) { return gpuFail(s, GE_HANDLE) }
+  if (gpuF(s, gpuHSlot(e), GC_PASS) != 0u64) { return gpuFail(s, GE_PASS) }
+  gpuRelease(s, e)
+  0u32
+}
+
+// Destroy any resource but the device. Returns its slot + 1 so that the host can drop its object.
+@noabort(strict)
+export fun cw_gpu_destroy(s: &mut Slice<U64>, h: U32): U32 {
+  val k = gpuHKind(h)
+  if (k == GK_DEVICE || !gpuIs(s, h, k)) { val _e = gpuFail(s, GE_HANDLE); return 0u32 }
+  gpuRelease(s, h)
+  gpuHSlot(h) +% 1u32
+}
