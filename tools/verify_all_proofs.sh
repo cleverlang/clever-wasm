@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # Prove every law file of cleverWASM and check that no law is vacuous.
 #
-#   tools/verify_all_proofs.sh                 all law files
+#   tools/verify_all_proofs.sh                 all law files (src/*laws.clvr)
 #   tools/verify_all_proofs.sh src/formal_fortress_laws.clvr ...   only the named files
 #
 # For each file: `clever prove` (bv laws: CaDiCaL refutation + LRAT re-checked by the Clever
 # kernel; lean laws: Lean 4) writes out/proofs/<file>.proofs.json, then `clever laws --vacuity`
 # checks that every guard can be false. Set PROVE_CACHE to reuse certificates between runs
 # (default: no cache, everything is re-proven).
+#
+# A bv law that the SAT solver cannot refute within 60 s fails, so run this on an otherwise idle
+# machine. The last line separates bv laws from laws proven by Lean.
 #
 # Exit status: 0 iff every law of every file is proven, none failed, none vacuous.
 set -euo pipefail
@@ -24,7 +27,7 @@ mkdir -p "$OUT"
 if [[ $# -gt 0 ]]; then
   files=("$@")
 else
-  files=(src/laws.clvr src/jit_laws.clvr src/jit_x86_64_laws.clvr src/ir_laws.clvr src/formal_fortress_laws.clvr src/component_laws.clvr)
+  files=(src/*laws.clvr)
 fi
 
 cache_args=()
@@ -34,6 +37,10 @@ echo "clever: $("$CLEVER_BIN" --version 2>&1 | head -1)"
 status=0
 total_declared=0
 total_proven=0
+total_bv=0
+total_failed=0
+total_vacuous=0
+total_never_true=0
 for f in "${files[@]}"; do
   base="$(basename "$f" .clvr)"
   declared=$(grep -c '^law ' "$f")
@@ -64,9 +71,13 @@ PY
     "$f" "$proven" "$declared" "$bv" "$lean" "$failed" "$vacuous" "$never_true" "$prc" "$vrc" "$((t1 - t0))"
   total_declared=$((total_declared + declared))
   total_proven=$((total_proven + proven))
+  total_bv=$((total_bv + bv))
+  total_failed=$((total_failed + declared - proven))
+  total_vacuous=$((total_vacuous + vacuous))
+  total_never_true=$((total_never_true + never_true))
   if [[ $prc -ne 0 || $vrc -ne 0 || $proven -ne $declared || $failed -ne 0 || $vacuous -ne 0 || $never_true -ne 0 ]]; then
     status=1
   fi
 done
-echo "TOTAL: $total_proven/$total_declared laws proven"
+echo "TOTAL: $total_proven/$total_declared laws proven in ${#files[@]} files (bv $total_bv, other $((total_proven - total_bv))), $total_failed failed, $total_vacuous vacuous, $total_never_true guard-never-true"
 exit $status

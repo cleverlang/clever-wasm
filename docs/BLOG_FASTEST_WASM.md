@@ -115,14 +115,14 @@ that the Tier-2 register allocator's callee-saved masks are exactly the AAPCS64 
 ```clever
 law ff_ir_saved_masks_aapcs64(r: U64):
   r >= 32u64 || (
-    (((IR_GSAVED >> r) & 1u64) == 1u64) == (r >= 19u64 && r <= 26u64) &&
-    ((((IR_GSAVED & 0xFBFF_FFFFu64) >> r) & 1u64) == 1u64) == (r >= 19u64 && r <= 25u64) &&
+    (((IR_GSAVED >> r) & 1u64) == 1u64) == ((r >= 19u64 && r <= 26u64) || r == 29u64) &&
+    ((((IR_GSAVED & 0xFBFF_FFFFu64) >> r) & 1u64) == 1u64) == ((r >= 19u64 && r <= 25u64) || r == 29u64) &&
     (((IR_FSAVED >> r) & 1u64) == 1u64) == (r >= 8u64 && r <= 15u64))
   proof by bv
 ```
 
 The second conjunct covers the `global0 → x26` pinning from commit `d457a30`: once x26 is pinned,
-the allocator's saved set has to shrink to x19–x25, and the proof checks that it does.
+the allocator's saved set has to shrink to x19–x25 and x29, and the proof checks that it does.
 
 ### Vacuity checking
 
@@ -384,7 +384,7 @@ export CLEVER_BIN=/path/to/clever
 $CLEVER_BIN prove src/formal_fortress_laws.clvr -o src/formal_fortress_laws.proofs.json
 $CLEVER_BIN test  src/formal_fortress_laws.clvr --all   # --all: also run the proven laws
 $CLEVER_BIN laws  src/formal_fortress_laws.clvr --vacuity
-tools/verify_all_proofs.sh          # all 5 law files, one summary line each
+tools/verify_all_proofs.sh          # every src/*laws.clvr, one summary line each
 tools/prove_jit_laws.sh             # ARM64 JIT + VM laws (empty-cache release gate)
 
 # ARM64 build, differential conformance, benchmarks
