@@ -2907,9 +2907,18 @@ fun aotEmitFunc(aot: &mut AotState, buf: &Slice<U8>, bodyStart: U64, bodyEnd: U6
         coSemiNl(out, c)
       }
     } else if (op == 0xFDu8) {
-      val (pn, eS) = aotSimd(aot, buf, p, bodyEnd, isDead, out, c)
-      if (eS != WASM_OK) { return eS }
-      p = pn
+      val (sub, pSub, okSub) = decodeU32(buf, p, bodyEnd)
+      if (okSub && relaxedIs(sub)) {
+        val eR = aotRelaxed(aot, sub, isDead, out, c)
+        if (eR != WASM_OK) { return eR }
+        // The dot products use four scratch slots above their operands.
+        if (!isDead && relaxedKind(sub) >= RLX_DOT && aot.sp +% 8u32 > peak) { peak = aot.sp +% 8u32 }
+        p = pSub
+      } else {
+        val (pn, eS) = aotSimd(aot, buf, p, bodyEnd, isDead, out, c)
+        if (eS != WASM_OK) { return eS }
+        p = pn
+      }
       aware = true
     } else {
       return ERR_UNSUPPORTED_RUNTIME
@@ -3490,6 +3499,78 @@ private fun aotMarkBlock(aot: &mut AotState, bt: U32, base: U32, results: Bool) 
     if (t == VAL_V128) { aotSetHi(aot, h +% 1u32, true) }
     h = h +% valSlots(t)
   }
+}
+
+// One cw_simd call on v128 operands held at slots a, b, d (n of them, or `a` and the shift count
+// `imm` when n == 0), result at slot `dst`.
+@noabort(strict)
+private fun aotSimdOp(out: &mut Slice<U8>, c: &mut COut, sub: U32, n: U32, a: U32, b: U32, d: U32, imm: U64, dst: U32) {
+  coPack(out, c, 0x5F3436746E69757Bu64, 8u32) // "{uint64_"
+  coPack(out, c, 0x7B3D5D365B742074u64, 8u32) // "t t[6]={"
+  coS(out, c, a); coByte(out, c, 44u8); coS(out, c, a +% 1u32)
+  if (n == 0u32) { coByte(out, c, 44u8); coU64(out, c, imm) }
+  if (n > 1u32) { coByte(out, c, 44u8); coS(out, c, b); coByte(out, c, 44u8); coS(out, c, b +% 1u32) }
+  if (n > 2u32) { coByte(out, c, 44u8); coS(out, c, d); coByte(out, c, 44u8); coS(out, c, d +% 1u32) }
+  coPack(out, c, 0x6D69735F77633B7Du64, 8u32) // "};cw_sim"
+  coPack(out, c, 0x656D2C7874632864u64, 8u32) // "d(ctx,me"
+  coPack(out, c, 0x000000002C6C2C6Du64, 4u32) // "m,l,"
+  coU64(out, c, sub.toU64()); coByte(out, c, 44u8)
+  coU64(out, c, simdKind(sub).toU64()); coByte(out, c, 44u8)
+  coU64(out, c, simdLaneOp(sub).toU64()); coByte(out, c, 44u8)
+  coU64(out, c, simdShapeW(sub))
+  coPack(out, c, 0x4C55302C302Cu64, 6u32) // ",0,0UL"
+  coPack(out, c, 0x003B29742C4Cu64, 5u32) // "L,t);"
+  for (j in 0u32 until 2u32) {
+    coS(out, c, dst +% j)
+    coPack(out, c, 0x00000000005B743Du64, 3u32) // "=t["
+    coU64(out, c, j.toU64())
+    coPack(out, c, 0x0000000000003B5Du64, 2u32) // "];"
+  }
+  coPack(out, c, 0x0000000000000A7Du64, 2u32) // "}\n"
+}
+
+// One validated relaxed-simd instruction as strict lane operations (the same deterministic choices
+// as src/vm_relaxed.clvr).
+@noabort(strict)
+private fun aotRelaxed(aot: &mut AotState, sub: U32, isDead: Bool, out: &mut Slice<U8>, c: &mut COut): U32 {
+  aot.usesSimd = true
+  if (isDead) { return WASM_OK }
+  val n = relaxedOperands(sub)
+  if (aot.sp < n *% 2u32) { return ERR_STACK_UNDERFLOW }
+  val x = aot.sp -% n *% 2u32
+  if (x > 240u32) { return ERR_CAPACITY_EXCEEDED }
+  val y = x +% 2u32
+  val z = x +% 4u32
+  val kind = relaxedKind(sub)
+  if (kind == RLX_MADD || kind == RLX_NMADD) {
+    val base = if (sub <= 0x106u32) { 228u32 } else { 240u32 }
+    aotSimdOp(out, c, base +% 2u32, 2u32, x, y, 0u32, 0u64, x)
+    if (kind == RLX_MADD) { aotSimdOp(out, c, base, 2u32, x, z, 0u32, 0u64, x) }
+    else { aotSimdOp(out, c, base +% 1u32, 2u32, z, x, 0u32, 0u64, x) }
+  } else if (kind == RLX_DOT || kind == RLX_DOTADD) {
+    // Odd bytes: i16x8.shr_s 8; even bytes: i16x8.shl 8 then i16x8.shr_s 8.
+    val t1 = x +% 6u32
+    val t2 = x +% 8u32
+    aotSimdOp(out, c, 140u32, 0u32, x, 0u32, 0u32, 8u64, t1)
+    aotSimdOp(out, c, 140u32, 0u32, y, 0u32, 0u32, 8u64, t2)
+    aotSimdOp(out, c, 149u32, 2u32, t1, t2, 0u32, 0u64, t1)
+    aotSimdOp(out, c, 139u32, 0u32, x, 0u32, 0u32, 8u64, x)
+    aotSimdOp(out, c, 140u32, 0u32, x, 0u32, 0u32, 8u64, x)
+    aotSimdOp(out, c, 139u32, 0u32, y, 0u32, 0u32, 8u64, y)
+    aotSimdOp(out, c, 140u32, 0u32, y, 0u32, 0u32, 8u64, y)
+    aotSimdOp(out, c, 149u32, 2u32, x, y, 0u32, 0u64, x)
+    aotSimdOp(out, c, 142u32, 2u32, x, t1, 0u32, 0u64, x)
+    if (kind == RLX_DOTADD) {
+      aotSimdOp(out, c, 126u32, 1u32, x, 0u32, 0u32, 0u64, x)
+      aotSimdOp(out, c, 174u32, 2u32, x, z, 0u32, 0u64, x)
+    }
+  } else {
+    aotSimdOp(out, c, relaxedStrict(sub), n, x, y, z, 0u64, x)
+  }
+  aot.sp = x +% 2u32
+  aotSetHi(aot, x, false)
+  aotSetHi(aot, x +% 1u32, true)
+  WASM_OK
 }
 
 // One validated 0xFD instruction (sub-opcode LEB at `pos`): v128.const as two uint64_t constants,

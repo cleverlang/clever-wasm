@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wasm 3.0 conformance: wide-arithmetic, custom-page-sizes, branch-hinting and simd128.
+"""Wasm 3.0 conformance: wide-arithmetic, custom-page-sizes, branch-hinting, simd128 and relaxed-simd.
 
 Every call runs in the fuel-metered verified interpreter, the native JIT (`out/jit_test --batch`,
 ARM64 by default, `--jit-test out/jit_test_x86_64` on x86_64) and, where the module is AOT-capable,
@@ -8,7 +8,7 @@ an independent Python oracle (big-int 128-bit arithmetic, a lane-by-lane SIMD mo
 shared by every engine (e.g. swapped lo/hi halves) still fails.
 
   python3 tests/conformance/test_wasm3.py [--jit-test PATH] [--fuzz N] [--seed S] [--no-aot]
-                                          [--only wide,pages,hints,simd] [--json OUT]
+                                          [--only wide,pages,hints,simd,relaxed] [--json OUT]
 
 Exit status 0 iff there are 0 disagreements.
 """
@@ -20,6 +20,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from fractions import Fraction
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "../.."))
@@ -1038,7 +1039,7 @@ def suite_simd_validate(td, tally):
             tally.add("simd", False, f"simd validate {name}: wat2wasm --no-check failed: {r.stderr.strip()[:200]}")
             continue
         items.append((name, path))
-    # Hand-encoded: reserved sub-opcodes, an over-long LEB, relaxed-SIMD (not supported) and truncation.
+    # Hand-encoded: reserved sub-opcodes, an over-long LEB, relaxed-SIMD with one operand too few and truncation.
     raw = {
         "sub_154": b"\x20\x00\xfd\x9a\x01\x1a",
         "sub_162": b"\x20\x00\xfd\xa2\x01\x1a",
@@ -1495,8 +1496,155 @@ def suite_simd(td, args, tally, rng):
 
 
 # ---------------------------------------------------------------------------------------------
+# 5. relaxed-simd (0xFD 0x100 .. 0x113), deterministic profile
+# ---------------------------------------------------------------------------------------------
+#
+# The oracle computes each lane in Python. A multiply-add must round twice: the operand pool below
+# contains triples on which a fused multiply-add gives a different answer, and the suite checks that
+# it really exercised some.
 
-SUITES = {"wide": suite_wide, "pages": suite_pages, "hints": suite_hints, "simd": suite_simd}
+RELAXED = [("i8x16.relaxed_swizzle", 2), ("i32x4.relaxed_trunc_f32x4_s", 1), ("i32x4.relaxed_trunc_f32x4_u", 1),
+           ("i32x4.relaxed_trunc_f64x2_s_zero", 1), ("i32x4.relaxed_trunc_f64x2_u_zero", 1),
+           ("f32x4.relaxed_madd", 3), ("f32x4.relaxed_nmadd", 3), ("f64x2.relaxed_madd", 3), ("f64x2.relaxed_nmadd", 3),
+           ("i8x16.relaxed_laneselect", 3), ("i16x8.relaxed_laneselect", 3), ("i32x4.relaxed_laneselect", 3),
+           ("i64x2.relaxed_laneselect", 3), ("f32x4.relaxed_min", 2), ("f32x4.relaxed_max", 2),
+           ("f64x2.relaxed_min", 2), ("f64x2.relaxed_max", 2), ("i16x8.relaxed_q15mulr_s", 2),
+           ("i16x8.relaxed_dot_i8x16_i7x16_s", 2), ("i32x4.relaxed_dot_i8x16_i7x16_add_s", 3)]
+QNAN = {32: 0x7FC00000, 64: 0x7FF8000000000000}
+
+
+def lanes_of(x, w):
+    return [(x >> (i * w)) & ((1 << w) - 1) for i in range(128 // w)]
+
+
+def pack_lanes(v, w):
+    return sum((x & ((1 << w) - 1)) << (i * w) for i, x in enumerate(v))
+
+
+def sx(x, w):
+    return x - (1 << w) if x >> (w - 1) else x
+
+
+def to_f(b, w):
+    return struct.unpack("<f" if w == 32 else "<d", b.to_bytes(w // 8, "little"))[0]
+
+
+def of_f(x, w):
+    if x != x:
+        return QNAN[w]
+    try:
+        return int.from_bytes(struct.pack("<f" if w == 32 else "<d", x), "little")
+    except OverflowError:
+        return (0x7F800000 if x > 0 else 0xFF800000)
+
+
+def f_mul(a, b, w):
+    # An f32 product is exact in a double, and a double sum of two f32 rounds innocuously.
+    return of_f(to_f(a, w) * to_f(b, w), w)
+
+
+def f_add(a, b, w):
+    return of_f(to_f(a, w) + to_f(b, w), w)
+
+
+def fused(a, b, c, w):
+    """Correctly rounded a * b + c of finite operands, or None."""
+    x, y, z = (to_f(v, w) for v in (a, b, c))
+    if any(v != v or v in (float("inf"), float("-inf")) for v in (x, y, z)):
+        return None
+    exact = Fraction(x) * Fraction(y) + Fraction(z)
+    if exact == 0 or w == 32:
+        return None
+    try:
+        return of_f(float(exact), w)
+    except OverflowError:
+        return None
+
+
+def f_minmax(a, b, w, is_max):
+    x, y = to_f(a, w), to_f(b, w)
+    if x != x or y != y:
+        return QNAN[w]
+    if x == y:  # only the zeros differ in sign
+        return a & b if is_max else a | b
+    return (a if x > y else b) if is_max else (a if x < y else b)
+
+
+def relaxed_oracle(k, a, b, c, stats):
+    name = RELAXED[k][0]
+    if k == 0:
+        src = lanes_of(a, 8)
+        return pack_lanes([src[i] if i < 16 else 0 for i in lanes_of(b, 8)], 8)
+    if 1 <= k <= 4:
+        w = 32 if k <= 2 else 64
+        signed = k in (1, 3)
+        lo, hi = (-(1 << 31), (1 << 31) - 1) if signed else (0, M32)
+        out = []
+        for x in lanes_of(a, w):
+            f = to_f(x, w)
+            out.append(0 if f != f else hi if f >= hi else lo if f <= lo else int(f))
+        return pack_lanes(out, 32)
+    if 5 <= k <= 8:
+        w = 32 if k <= 6 else 64
+        sign = 1 << (w - 1)
+        out = []
+        for x, y, z in zip(lanes_of(a, w), lanes_of(b, w), lanes_of(c, w)):
+            if k in (6, 8):
+                x ^= sign
+            r = f_add(f_mul(x, y, w), z, w)
+            g = fused(x, y, z, w)
+            stats["fma_differs"] += g is not None and g != r
+            out.append(r)
+        return pack_lanes(out, w)
+    if 9 <= k <= 12:
+        return (a & c) | (b & ~c & ((1 << 128) - 1))
+    if 13 <= k <= 16:
+        w = 32 if k <= 14 else 64
+        return pack_lanes([f_minmax(x, y, w, "max" in name) for x, y in zip(lanes_of(a, w), lanes_of(b, w))], w)
+    if k == 17:
+        return pack_lanes([min((sx(x, 16) * sx(y, 16) + 0x4000) >> 15, 0x7FFF)
+                           for x, y in zip(lanes_of(a, 16), lanes_of(b, 16))], 16)
+    p = [sx(x, 8) * sx(y, 8) for x, y in zip(lanes_of(a, 8), lanes_of(b, 8))]
+    dot = [(p[i] + p[i + 1]) & 0xFFFF for i in range(0, 16, 2)]
+    if k == 18:
+        return pack_lanes(dot, 16)
+    return pack_lanes([sx(dot[2 * i], 16) + sx(dot[2 * i + 1], 16) + z for i, z in enumerate(lanes_of(c, 32))], 32)
+
+
+def suite_relaxed(td, args, tally, rng):
+    funcs, calls = [], []
+    for k, (name, n) in enumerate(RELAXED):
+        res = f"({name} {' '.join([V_A, V_B, V_C][:n])})"
+        fw = {"f32x4": 32, "f64x2": 64}.get(name.split(".")[0])
+        out = CANON[fw] if fw else "(local.get 7)"
+        funcs.append(f'  (func (export "r{k}") (param i64 i64 i64 i64 i64 i64 i32) (result i64 i64) (local v128)\n'
+                     f"    (local.set 7 {res}) (local.set 7 {out})"
+                     " (i64x2.extract_lane 0 (local.get 7)) (i64x2.extract_lane 1 (local.get 7)))\n")
+        for _ in range(max(40, args.fuzz)):
+            v = [simd_lanes_value(rng) for _ in range(3)]
+            if 5 <= k <= 8 and rng.random() < 0.6:
+                # (1 + e)(1 - e) - 1: a fused multiply-add keeps the e^2 term.
+                w = 32 if k <= 6 else 64
+                one, ulp = (0x3F800000, 1 << rng.randrange(1, 12)) if w == 32 else (0x3FF << 52, 1 << rng.randrange(1, 26))
+                v = [pack_lanes([x] * (128 // w), w) for x in (one + ulp, one - ulp, one | 1 << (w - 1))]
+                v = [(x & M64, x >> 64) for x in v]
+            calls.append((f"r{k}", [x for p in v for x in p] + [0]))
+    stats = {"fma_differs": 0}
+
+    def oracle(fname, a):
+        r = relaxed_oracle(int(fname[1:]), a[0] | a[1] << 64, a[2] | a[3] << 64, a[4] | a[5] << 64, stats)
+        return False, [r & M64, r >> 64]
+    wasm = wat2wasm("(module\n" + "".join(funcs) + ")", td, "relaxed")
+    with open(wasm, "rb") as f:
+        binary = f.read()
+    check_module(tally, "relaxed", td, "relaxed", binary, {f"r{k}": (7, 2) for k in range(len(RELAXED))}, calls, oracle,
+                 args, native=False, interp_only=True)
+    tally.add("relaxed", stats["fma_differs"] > 0, "relaxed: no operand triple told a fused multiply-add apart")
+
+
+# ---------------------------------------------------------------------------------------------
+
+SUITES = {"wide": suite_wide, "pages": suite_pages, "hints": suite_hints, "simd": suite_simd, "relaxed": suite_relaxed}
 
 
 def main():
