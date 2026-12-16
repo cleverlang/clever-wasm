@@ -198,26 +198,28 @@ private fun irFusedBinary(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitSta
   val left = irFused(w, irA(w, i))
   val v = if (left) { irA(w, i) } else { irB(w, i) }
   val other = if (left) { irB(w, i) } else { irA(w, i) }
-  val x = irReadG(code, w, st, irA(w, v), JR_S0)
+  val invert = k >= 7u64 && k <= 8u64 && irBinKind(w, v) == 9u64
+  val shifted = if (invert && irFused(w, irA(w, v))) { irA(w, v) } else { v }
+  val x = irReadG(code, w, st, irA(w, shifted), JR_S0)
   if (k == 2u64) {
     val y = irReadG(code, w, st, irA(w, other), JR_S1)
     jEmit(code, st, jitEncDp3(if (irC(w, v) == 0xACu64) { JO_SMADDL } else { JO_UMADDL }, true, d, x, y, JR_ZR))
     return
   }
-  val child = irBinKind(w, v)
+  val child = irBinKind(w, shifted)
   if (child == 2u64) {
     val y = irReadG(code, w, st, irB(w, v), JR_S1)
     val acc = irReadG(code, w, st, other, JR_S2)
     jEmit(code, st, jitEncDp3(if (k == 0u64) { JO_MADD } else { JO_MSUB }, wide, d, x, y, acc))
     return
   }
-  val sh = jitShiftAmt(irImm(w, irB(w, v)), size)
+  val sh = jitShiftAmt(irImm(w, irB(w, shifted)), size)
   if (k == 11u64) {
     val right = jitShiftAmt(irImm(w, other), size)
     jEmit(code, st, jitEncBitfield(JO_SBFM, wide, d, x, right -% sh, size -% 1u64 -% sh))
     return
   }
-  if (k == 7u64 && irOp(w, other) == IR_CONST && irExtract(w, v, irImm(w, other), size)) {
+  if (!invert && k == 7u64 && irOp(w, other) == IR_CONST && irExtract(w, v, irImm(w, other), size)) {
     val width = i64Ctz(irImm(w, other) +% 1u64)
     jEmit(code, st, jitEncBitfield(JO_UBFM, wide, d, x, sh, sh +% width -% 1u64))
     return
@@ -227,7 +229,8 @@ private fun irFusedBinary(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitSta
     jEmit(code, st, jitEncRRR(if (k == 7u64) { JO_BIC_R } else { JO_ORN_R }, wide, d, a, x, 0u64, 0u64))
     return
   }
-  val base = if (k == 0u64) { JO_ADD_R } else if (k == 1u64) { JO_SUB_R } else { jLogicBase(k) }
+  val base = if (invert) { if (k == 7u64) { JO_BIC_R } else { JO_ORN_R } }
+             else if (k == 0u64) { JO_ADD_R } else if (k == 1u64) { JO_SUB_R } else { jLogicBase(k) }
   val mode = if (child == 10u64) { 0u64 } else if (child == 11u64) { 2u64 } else if (child == 12u64) { 1u64 } else { 3u64 }
   val amt = if (child == 13u64) { jitRotlLsb(sh, size) } else { sh }
   jEmit(code, st, jitEncRRR(base, wide, d, a, x, mode, amt))
@@ -670,9 +673,9 @@ private fun irMemory(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, i
   var off = irImmLo(w, i)
   var index = IR_NONE
   if (kind == IR_LOAD_OFF || kind == IR_STORE_OFF) {
-    base = irReadG(code, w, st, a, JR_S0)
+    if (irOp(w, a) != IR_CONST) { base = irReadG(code, w, st, a, JR_S0) }
     index = irReadG(code, w, st, if (load) { b } else { irC(w, i) }, JR_S1)
-    reg = reg ^ 0x2000u64
+    reg = (reg ^ 0x2000u64) | (if (irImmHi(w, i) != 0u64) { 0x1000u64 } else { 0u64 })
   } else if (pre) { base = irReadG(code, w, st, a, JR_S0) }
   else if (irOp(w, a) == IR_CONST) { off = off +% irImmLo(w, a) }
   else {
@@ -934,6 +937,7 @@ private fun irEmitInst(code: &mut Slice<U32>, w: &mut Slice<U32>, vm: &Slice<U64
   else if (op == IR_MEM_BASE) {
     val a = irReadG(code, w, st, irA(w, i), JR_S0)
     jEmit(code, st, jitEncAddExt(d, JR_MEMBASE, a, 2u64, 0u64))
+    if (irImmLo(w, i) != 0u64) { jAddImm(code, st, false, true, d, d, irImmLo(w, i)) }
   } else if (op == IR_MEM_OFF) {
     val off = irImmLo(w, i)
     if (jitImm12Ok(off)) { jAddImm(code, st, false, true, d, JR_MEMBASE, off) }
@@ -1019,23 +1023,23 @@ private fun irTable(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState
       if (ir.nPatches >= IR_MAX_PATCHES) { st.fnFailed = 1u64; return }
       val at = ir.nPatches *% 2u64
       irSetPatchWord(w, at, st.pos)
-      irSetPatchWord(w, at +% 1u64, jitPatchPack(JP_TAB32, irPair(s, 0u64) | (k << (10u64 & 63u64))))
+      irSetPatchWord(w, at +% 1u64, jitPatchPack(JP_TAB32, irPair(s, 0u64) | (k << (11u64 & 63u64))))
       ir.nPatches = ir.nPatches +% 1u64
       jEmit(code, st, 1u64)
     } else { jEmit(code, st, 0u64) }
   }
   // One edge stub per distinct successor, including the default.
-  var labels: Array<U32, 1024> = [0u32; 1024]
+  var labels: Array<U32, 2048> = [0u32; 2048]
   for (k in 0u64 until 2049u64) {
     if (k > n || st.failed != 0u64 || st.fnFailed != 0u64) { break }
     val s = irSucc(w, b, k)
     if (k == n || jwRead(code, table +% k) == 0u64) {
-      if (labels[s & 1023u64] == 0u32) {
-        labels[s & 1023u64] = st.pos.truncU32()
+      if (labels[s & 2047u64] == 0u32) {
+        labels[s & 2047u64] = st.pos.truncU32()
         st.immValid = 0u64
         irJumpEdge(code, w, st, ir, b, s, IR_NO_BLK)
       }
-      val target = labels[s & 1023u64].toU64()
+      val target = labels[s & 2047u64].toU64()
       if (k == n) { jPatchAt(code, st, def, target) }
       else { jwWrite(code, table +% k, (target -% table) *% 4u64) }
     }
@@ -1221,6 +1225,12 @@ fun irEmitArm64(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>
     val b = irBcBlk(work, idx)
     if (b == IR_NO_BLK) { break }
     st.immValid = 0u64
+    if (irLoopHeader(work, b) == b) {
+      for (pad in 0u64 until 3u64) {
+        if ((st.pos & 3u64) == 0u64) { break }
+        jEmit(code, st, 0xD503_201Fu64)
+      }
+    }
     irSetBlockPos(work, b, st.pos)
     var i = irFirst(work, b)
     for (j in 0u64 until IR_MAX_INSTS) {
@@ -1249,8 +1259,8 @@ fun irEmitArm64(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>
                    else if (kind == JP_TRAP) { st.trapOff[t & 15u64] }
                    else if (kind == JP_EPI) { st.epiOff } else { st.fbOff }
       if (kind == JP_TAB32) {
-        val table = at -% (t >> (10u64 & 63u64))
-        jwWrite(code, at, (irBlockPos(work, t & 1023u64) -% table) *% 4u64)
+        val table = at -% (t >> (11u64 & 63u64))
+        jwWrite(code, at, (irBlockPos(work, t & 2047u64) -% table) *% 4u64)
       } else { jPatchAt(code, st, at, target) }
     }
   }
@@ -1286,30 +1296,55 @@ fun irCompileFnArm64(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice
   // 31-reg FP allocator whenever Tier-2 spill slots stay within Tier-1's count.
   var t1Mem = 0u64
   var t1HotMem = 0u64
+  var t1Cost = 0u64
   for (x in 0u64 until JIT_MAX_LOCALS) {
     if (x >= st.nLocals) { break }
     val xi = x & 1023u64
     if (st.localHome[xi] == LH_MEM) {
       t1Mem = t1Mem +% 1u64
+      t1Cost = t1Cost +% st.localW[xi].toU64()
       if (st.localW[xi].toU64() > 4u64) { t1HotMem = t1HotMem +% 1u64 }
     }
   }
   var t2Spills = 0u64
   var t2LoopSpills = 0u64
+  var t2Cost = 0u64
+  var indirect = 0u64
+  var callCost = 0u64
   for (i in 0u64 until IR_MAX_INSTS) {
     if (i >= ir.nInsts) { break }
+    if (irIsCall(irOp(work, i)) && (irAFlags(work, i) & IRA_DEAD) == 0u64) {
+      if (irOp(work, i) == IR_CALL_IND) { indirect = indirect +% 1u64 }
+      callCost = callCost +% irMemWeight(irLoopDepth(work, irBlock(work, i)))
+    }
     if (irTy(work, i) != IR_TY_VOID && (irAFlags(work, i) & (IRA_DEAD | IRA_FUSED)) == 0u64 &&
         irReg(work, i) == IR_REG_NONE) {
       t2Spills = t2Spills +% 1u64
+      t2Cost = t2Cost +% jwRead(work, IRW_GVN +% i) +% irMemWeight(irLoopDepth(work, irBlock(work, i)))
       if (irUseDepth(work, i) > 0u64) { t2LoopSpills = t2LoopSpills +% 1u64 }
     }
   }
-  if ((ir.hasLoops == 0u64 && t2Spills > 0u64) ||
-      (t1Mem == 0u64 && t2LoopSpills > 0u64)) { return false }
-  if (fpHeavy) {
-    if (ir.nSpills > t1Mem +% 4u64 || t2Spills > t1Mem *% 2u64 +% 4u64) { return false }
-  } else {
-    if (ir.nSpills > st.nSlots || t2LoopSpills > 3u64 || t2LoopSpills > t1HotMem || t2Spills > t1Mem +% 4u64) { return false }
+  // Repeated indirect dispatch clobbers both caller banks. Give extra
+  // headroom to direct inlining when calls dominate weighted memory traffic.
+  val cheaper = ir.nSpills <= st.nSlots && t2Cost *% 2u64 <= t1Cost
+  if (t2Spills != 0u64 && (ir.hasLoops == 0u64 || indirect > 1u64)) { return false }
+  val callHeavy = ir.inlined != 0u64 && indirect == 0u64 && st.callW > t1Cost &&
+    callCost <= st.callW *% 2u64 && t2Cost <= st.callW
+  if (ir.inlined != 0u64 && t2Spills != 0u64) {
+    if (ir.nSpills >= st.nSlots && ir.hasCalls == 0u64) { return false }
+    if (!callHeavy && ir.hasCalls != 0u64 && t2LoopSpills > 3u64 &&
+        t2Cost *% 2u64 > t1Cost && t2Cost > 64u64) { return false }
   }
+  // Compare weighted stores plus uses. One Tier-1 home may split
+  // across multiple disjoint SSA ranges. Retain a frame-size bound to
+  // avoid buying cheap reloads with excessive call saves.
+  if (fpHeavy) {
+    if (ir.nSpills > t1Mem +% 4u64 || t2Spills > t1Mem *% 2u64 +% 4u64 ||
+        (t2LoopSpills > 4u64 && t2Cost > t1Cost)) { return false }
+  } else if (callHeavy || cheaper) {
+    if (ir.nSpills > st.nSlots +% 8u64 || t2Spills > t1Mem *% 4u64 +% 8u64) { return false }
+  } else if (ir.nSpills > st.nSlots +% 4u64 +% (t1Mem >> 2u64) ||
+             t2LoopSpills > t1HotMem *% 2u64 +% 4u64 || t2Spills > t1Mem *% 3u64 +% 8u64 ||
+             t2Cost > t1Cost +% 32u64) { return false }
   irEmitArm64(code, work, vmBuf, st, ir)
 }

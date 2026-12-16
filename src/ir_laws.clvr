@@ -18,8 +18,8 @@ package clever_wasm
 
 law ir_arena_bounds_disjoint(i0: U64, b0: U64):
   {
-    val i = i0 & 16383u64
-    val b = b0 & 1023u64
+    val i = i0 & 32767u64
+    val b = b0 & 2047u64
     val ok_regions =
       IRW_META >= JW_LABEL &&
       IRW_META +% IR_MAX_INSTS <= IRW_AB &&
@@ -41,12 +41,16 @@ law ir_arena_bounds_disjoint(i0: U64, b0: U64):
       IRW_BPOS +% IR_MAX_BLOCKS <= IRW_BPRE &&
       IRW_BPRE +% IR_MAX_BLOCKS <= IRW_PRED &&
       IRW_PRED +% IR_MAX_EDGES <= IRW_ARGS &&
-      IRW_ARGS +% IR_MAX_ARGS <= IRW_BCBLK &&
+      IRW_ARGS +% IR_MAX_ARGS <= IRW_UNDO &&
+      IRW_UNDO +% IR_MAX_ARGS <= IRW_BCBLK &&
+      IRW_UNDO +% IR_MAX_INSTS +% IR_MAX_BLOCKS < IRW_DOMSPAN &&
+      IRW_DOMSPAN +% IR_MAX_BLOCKS <= IRW_BCBLK &&
       IRW_BCBLK +% IR_MAX_BC <= IRW_GVN &&
-      IRW_GVN +% IR_GVN_SIZE <= IRW_UNDO &&
-      IRW_UNDO +% IR_MAX_ARGS <= IRW_PATCH &&
+      IRW_GVN +% IR_GVN_SIZE <= IRW_PATCH &&
+      IRW_GVN +% IR_MAX_INSTS <= IRW_PATCH &&
+      IRW_BCBLK +% IR_MAX_BLOCKS *% 64u64 <= JW_SLOW &&
       IRW_PATCH +% IR_MAX_PATCHES *% 2u64 <= IRW_SCRATCH &&
-      IRW_SCRATCH +% 56320u64 <= JW_WORDS
+      IRW_SCRATCH +% IRS_WORDS <= JW_SLOW && JW_SLOW <= JW_WORDS
     val ok_idx = (i >= IR_MAX_INSTS || IRW_ALIAS +% i < IRW_BHEAD) &&
                  (IRW_BPRE +% b < IRW_PRED)
     ok_regions && ok_idx
@@ -451,5 +455,198 @@ law ir_x29_reclaim_disjoint(r0: U64, pinGlobal0: Bool):
       ((gSaved & (1u64 << 29u64)) != 0u64) &&
       ((stripped & (1u64 << 29u64)) == 0u64) &&
       (!((bit & stripped) != 0u64) || (r >= 19u64 && r <= 26u64))
+  }
+  proof by bv
+
+// The allocator reuses GVN for weights, BC for layout and cumulative
+// call costs, and UNDO for the preceding cold call at each ordinal.
+law ir_allocator_storage(v: U64, ord: U64):
+  v >= IR_MAX_INSTS || ord > IR_MAX_INSTS +% IR_MAX_BLOCKS || {
+    IRW_GVN +% v < IRW_PATCH && IRW_UNDO +% ord < IRW_BCBLK &&
+    IRW_BCBLK +% IR_MAX_BLOCKS +% ord < IRW_GVN &&
+    ord < IRS_SORT && IRS_SORT +% v < IRS_HINT && IRS_HINT +% v < IRS_WORDS &&
+    IR_MAX_INSTS +% v < IRS_WORDS && IR_MAX_INSTS +% 4608u64 <= IRS_WORDS
+  }
+  proof by bv
+
+law ir_table_target(block: U64, index: U64):
+  block >= IR_MAX_BLOCKS || index >= 2048u64 || {
+    val patch = jitPatchPack(JP_TAB32, block | (index << 11u64))
+    val target = jitPatchTarget(patch)
+    jitPatchKind(patch) == JP_TAB32 && (target & 2047u64) == block && (target >> 11u64) == index
+  }
+  proof by bv
+
+// Complementary shifts. OR also handles a variable count of zero,
+// while XOR requires the two bit fields to be disjoint.
+law ir_rotate_pair32(x: U32, k: U32, n: U32):
+  {
+    val l = i32Shl(x, n)
+    val r = i32ShrU(x, k)
+    val opposite = ((k +% n) & 31u32) == 0u32
+    !opposite || ((l | r) == i32Rotr(x, k) && (r | l) == i32Rotl(x, n) &&
+      ((k & 31u32) == 0u32 || ((l & r) == 0u32 && (l ^ r) == i32Rotr(x, k))))
+  }
+  proof by bv
+
+law ir_rotate_pair64(x: U64, k: U64, n: U64):
+  {
+    val l = i64Shl(x, n)
+    val r = i64ShrU(x, k)
+    val opposite = ((k +% n) & 63u64) == 0u64
+    !opposite || ((l | r) == i64Rotr(x, k) && (r | l) == i64Rotl(x, n) &&
+      ((k & 63u64) == 0u64 || ((l & r) == 0u64 && (l ^ r) == i64Rotr(x, k))))
+  }
+  proof by bv
+
+law ir_shifted_invert32(x: U32, y: U32, k: U32):
+  {
+    val rotated = i32Rotr(x, 0u32 -% k) ^ 0xFFFF_FFFFu32
+    i32And(y, i32Xor(i32Rotl(x, k), 0xFFFF_FFFFu32)) == (y & rotated) &&
+    i32Or(y, i32Xor(i32Rotl(x, k), 0xFFFF_FFFFu32)) == (y | rotated)
+  }
+  proof by bv
+
+law ir_shifted_invert64(x: U64, y: U64, k: U64):
+  {
+    val rotated = i64Rotr(x, 0u64 -% k) ^ 0xFFFF_FFFF_FFFF_FFFFu64
+    i64And(y, i64Xor(i64Rotl(x, k), 0xFFFF_FFFF_FFFF_FFFFu64)) == (y & rotated) &&
+    i64Or(y, i64Xor(i64Rotl(x, k), 0xFFFF_FFFF_FFFF_FFFFu64)) == (y | rotated)
+  }
+  proof by bv
+
+law ir_index_bounds(x: U32, mask: U32, byte: U8, half: U16, k: U32):
+  (x & mask) <= mask && i32ShrU(x, k) <= (0xFFFF_FFFFu32 >> (k & 31u32)) &&
+  byte.toU64() <= 255u64 && half.toU64() <= 65535u64 &&
+  i32LtS(x, mask) <= 1u32 && i32GtU(x, mask) <= 1u32
+  proof by bv
+
+// The memarg is deliberately outside the 32-bit addition.
+law ir_scaled_ea(base: U32, idx: U32, bMax: U32, iMax: U32, k: U32, off: U32):
+  k == 0u32 || k > 3u32 || idx > iMax || base > bMax ||
+  iMax > ((0xFFFF_FFFFu32 -% bMax) >> (k & 31u32)) || {
+    val scaled = idx.toU64() << (k.toU64() & 63u64)
+    val addr = base +% i32Shl(idx, k)
+    scaled <= 0xFFFF_FFFFu64 && addr.toU64() == base.toU64() +% scaled &&
+      addr.toU64() +% off.toU64() == (base.toU64() +% off.toU64()) +% scaled
+  }
+  proof by bv
+
+law ir_signed_guard_predecessor(i: U32, len: U32):
+  i32LtS(i, len) == 0u32 || {
+    val last = len -% 1u32
+    len != 0x8000_0000u32 && i32LeS(i, last) == 1u32 &&
+      i32GeS(last, i) == 1u32 && i32LtS(last, i) == 0u32 && i32GtS(i, last) == 0u32
+  }
+  proof by bv
+
+// Induction step for a nonnegative initializer. A successful unsigned
+// test needs an independently bounded length to justify signed checks.
+law ir_induction_step(i: U32, len: U32):
+  !((i <= 0x7FFF_FFFFu32 && i32LtS(i, len) == 1u32) ||
+    (len <= 0x7FFF_FFFFu32 && i < len)) || {
+    val next = i +% 1u32
+    val last = len -% 1u32
+    i <= 0x7FFF_FFFFu32 && i < len && i32LtS(i, len) == 1u32 &&
+    i32LtS(i, 0u32) == 0u32 && i32GeS(i, 0u32) == 1u32 &&
+    next > i && next <= 0x7FFF_FFFFu32 && i32GeS(next, 0u32) == 1u32 &&
+    len != 0u32 && i <= last && i32LeS(i, last) == 1u32 && i32GeS(last, i) == 1u32
+  }
+  proof by bv
+
+// LICM moves only a prefix of the always-entered header. Model the
+// preceding trap as a nonzero status and the read as a full-width access.
+// No write or grow can change the address or byte limit between visits.
+law ir_header_read_order(addr: U32, off: U32, size: U64, logWidth: U64, prior: U32, later: U32):
+  prior != 0u32 || {
+    val width = 1u64 << (logWidth & 3u64)
+    val ea = addr.toU64() +% off.toU64()
+    val inLoop = if (prior != 0u32) { prior } else if (ea +% width > size) { 4u32 } else { later }
+    val inPreheader = if (width > size || ea > size -% width) { 4u32 } else { later }
+    inLoop == inPreheader
+  }
+  proof by bv
+
+// Mapping an internal edge into the same copy preserves its member
+// index. A latch advances to the next header or wraps to the original.
+// An exit outside the natural loop must retain its original target.
+law ir_unroll_edges(first0: U64, count0: U64, lane0: U64, four: Bool, member0: U64, exit0: U64):
+  {
+    val first = first0 & 2047u64
+    val count = 2u64 +% (count0 & 3u64)
+    val extra = if (four) { 3u64 } else { 1u64 }
+    val lane = lane0 & 3u64
+    val member = member0 & 3u64
+    val exit = exit0 & 2047u64
+    val row = first +% lane *% count
+    val inner = row +% member
+    val next = row +% count
+    val limit = first +% extra *% count
+    (inner >= first && inner -% row == member && next == first +% (lane +% 1u64) *% count) &&
+    (exit >= first || exit < row) && ((next < limit) == (lane +% 1u64 < extra)) &&
+    (lane >= extra || member >= count || limit > IR_MAX_BLOCKS || inner < IR_MAX_BLOCKS)
+  }
+  proof by bv
+
+// The four frame maps, the 16-word suspension records and all non-leaf
+// call depth fields fit without aliasing or truncation.
+law ir_inline_frames(level0: U64, pc0: U64, field0: U64, budget0: U64, len0: U64):
+  {
+    val level = level0 & 3u64
+    val pc = pc0 & 255u64
+    val field = field0 & 15u64
+    val budget = budget0 & 2047u64
+    val len = len0 & 255u64
+    val slot = level *% 16u64 +% field
+    val map = level *% 256u64 +% pc
+    slot < 64u64 && (slot >> 4u64) == level && map < 1024u64 &&
+    (map >> 8u64) == level && ((level << 30u64).truncU32().toU64() >> 30u64) == level &&
+    (len > budget || budget -% len <= budget) &&
+    IRW_GVN +% map < IRW_PATCH && IRW_UNDO +% map < IRW_BCBLK
+  }
+  proof by bv
+
+// DFS assigns each subtree a contiguous preorder range. A node belongs
+// to its parent and to every enclosing interval, never to the next sibling.
+law ir_dominator_intervals(lo0: U64, hi0: U64, sub0: U64, end0: U64, x0: U64):
+  {
+    val lo = lo0 & 2047u64
+    val hi = (hi0 & 2047u64) +% 1u64
+    val sub = sub0 & 2047u64
+    val end = (end0 & 2047u64) +% 1u64
+    val x = x0 & 2047u64
+    val outer = irPair(lo, hi)
+    val child = irPair(sub, end)
+    val pos = irPair(x, end) & IR_NONE
+    val inside = pos >= (child & IR_NONE) && pos < (child >> 16u64)
+    inside == (sub <= x && x < end) &&
+      (lo > sub || end > hi || !inside || (pos >= (outer & IR_NONE) && pos < (outer >> 16u64)))
+  }
+  proof by bv
+
+// AArch64 register offsets select UXTW with option 010. The S bit
+// uses the width from the instruction, including narrow i64 accesses.
+law ir_scaled_encoding(op: U64, rt: U64, rn: U64, rm: U64):
+  op < 0x28u64 || op > 0x3Eu64 || {
+    val load = op < 0x36u64
+    val reg = if (load) { jitLoadOpc(op) } else { jitStoreOpc(op) }
+    val scale = if (load) { jitLoadShift(op) } else { jitStoreShift(op) }
+    val insn = jitEncLdStReg((reg ^ 0x2000u64) | 0x1000u64, rt, rn, rm)
+    ((insn >> 30u64) & 3u64) == scale && ((insn >> 12u64) & 15u64) == 5u64 &&
+      ((insn >> 16u64) & 31u64) == (rm & 31u64)
+  }
+  proof by bv
+
+law ir_shifted_logic_encoding(wide: Bool, left: Bool, orOp: Bool, kind: U64, amount: U64):
+  {
+    val bits = irIntSize(wide)
+    val shift = kind & 3u64
+    val sh = jitShiftAmt(amount, bits)
+    val amt = if (left && shift == 3u64) { jitRotlLsb(sh, bits) } else { sh }
+    val word = jitEncRRR(if (orOp) { JO_ORN_R } else { JO_BIC_R }, wide, 0u64, 1u64, 2u64, shift, amt)
+    val encoded = (word >> 10u64) & 63u64
+    val expected = if (left && shift == 3u64) { 0u64 -% amount } else { amount }
+    encoded == (expected & (bits -% 1u64)) && ((word >> 21u64) & 7u64) == shift *% 2u64 +% 1u64 &&
+      ((word >> 29u64) & 3u64) == (if (orOp) { 1u64 } else { 0u64 })
   }
   proof by bv

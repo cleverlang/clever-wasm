@@ -60,6 +60,12 @@ private fun irFuseBinary(w: &mut Slice<U32>, b: U64, i: U64) {
            (((k == 7u64 || k == 8u64) && child == 9u64 && irImm(w, rhs) == irIntMask(wide)) ||
             (child >= 10u64 && child <= (if (k >= 7u64) { 14u64 } else { 12u64 }))))) {
         irMarkFused(w, v)
+        // BIC/ORN can absorb a shift below the all-ones XOR as well.
+        if (child == 9u64) {
+          val src = irA(w, v)
+          if (irSingle(w, b, src) && irOp(w, src) == IR_BINOP && irBinKind(w, src) >= 10u64 &&
+              irBinKind(w, src) <= 14u64 && irOp(w, irB(w, src)) == IR_CONST) { irMarkFused(w, src) }
+        }
         return
       }
     }
@@ -137,8 +143,8 @@ private fun irClaimChains(w: &mut Slice<U32>, b: U64) {
   }
 }
 
-// Preserve the first 1024 layout entries for irEmitArm64. The remaining
-// 15360 words cover all instruction and terminator ordinals plus zero.
+// Preserve the first IR_MAX_BLOCKS layout entries for irEmitArm64. The remaining
+// 22528 words cover all instruction and terminator ordinals plus zero.
 private inline fun irCallCostAt(w: &Slice<U32>, ord: U64): U64 =
   jwRead(w, IRW_BCBLK +% IR_MAX_BLOCKS +% ord)
 
@@ -247,7 +253,7 @@ private fun irNumber(w: &mut Slice<U32>, ir: &mut IrState) {
   for (wave in 0u64 until 2u64) {
     for (rank in 0u64 until IR_MAX_BLOCKS) {
       if (startRank +% rank >= ir.nBlocks) { break }
-      val b = irScratch(w, 1024u64 +% startRank +% rank)
+      val b = irScratch(w, IR_MAX_BLOCKS +% startRank +% rank)
       if ((irBFlags(w, b) & 4u64) != 0u64 && ((irBFlags(w, b) & IRB_COLD_TRAP) != 0u64) == (wave == 1u64)) {
         irSetBcBlk(w, count, b)
         count = count +% 1u64
@@ -312,9 +318,9 @@ private inline fun irExtend(w: &mut Slice<U32>, v: U64, at: U64) {
   if (v < IR_MAX_INSTS && irEndOrd(w, v) < at) { irSetEndOrd(w, v, at) }
 }
 
-// Scratch [32768,45056) packs a reverse phi hint and maximum use depth.
+// Scratch [IRS_HINT,IRS_WORDS) packs a reverse phi hint and maximum use depth.
 inline fun irUseDepth(w: &Slice<U32>, v: U64): U64 =
-  irScratch(w, 32768u64 +% v) >> (16u64 & 63u64)
+  irScratch(w, IRS_HINT +% v) >> (16u64 & 63u64)
 
 private fun irLiveUse(w: &mut Slice<U32>, v: U64, at: U64, depth: U64) {
   if (v >= IR_MAX_INSTS) { return }
@@ -322,7 +328,7 @@ private fun irLiveUse(w: &mut Slice<U32>, v: U64, at: U64, depth: U64) {
   val weight = jwRead(w, IRW_GVN +% v) +% irMemWeight(depth)
   jwWrite(w, IRW_GVN +% v, if (weight > 0x3FFF_FFFFu64) { 0x3FFF_FFFFu64 } else { weight })
   if (depth > irUseDepth(w, v)) {
-    irSetScratch(w, 32768u64 +% v, irPair(irScratch(w, 32768u64 +% v), depth))
+    irSetScratch(w, IRS_HINT +% v, irPair(irScratch(w, IRS_HINT +% v), depth))
   }
   // A cold call can clobber values consumed later on that same path.
   if (jwRead(w, IRW_UNDO +% at) > irStartOrd(w, v)) {
@@ -334,7 +340,7 @@ private fun irIntervals(w: &mut Slice<U32>, ir: &IrState) {
   for (i in 0u64 until IR_MAX_INSTS) {
     if (i >= ir.nInsts) { break }
     jwWrite(w, IRW_GVN +% i, 0u64)
-    irSetScratch(w, 32768u64 +% i, IR_NONE)
+    irSetScratch(w, IRS_HINT +% i, IR_NONE)
   }
   for (b in 0u64 until IR_MAX_BLOCKS) {
     if (b >= ir.nBlocks) { break }
@@ -366,7 +372,7 @@ private fun irIntervals(w: &mut Slice<U32>, ir: &IrState) {
           if (op == IR_PHI) {
             val pred = arg >> (16u64 & 63u64)
             irLiveUse(w, v, irBlockEnd(w, pred), irLoopDepth(w, pred))
-            irSetScratch(w, 32768u64 +% v, irPair(i, irUseDepth(w, v)))
+            irSetScratch(w, IRS_HINT +% v, irPair(i, irUseDepth(w, v)))
           } else { irLiveUse(w, v, at, depth) }
         }
       }
@@ -418,7 +424,7 @@ private fun irHint(w: &Slice<U32>, i: U64, free: U64): U64 {
       if (r < 32u64 && jFpBit(free, r)) { return r }
     }
   }
-  val phi = irScratch(w, 32768u64 +% i) & IR_NONE
+  val phi = irScratch(w, IRS_HINT +% i) & IR_NONE
   if (phi != IR_NONE) {
     r = irReg(w, phi)
     if (r < 32u64 && jFpBit(free, r)) { return r }
@@ -438,7 +444,7 @@ private fun irHintSlot(w: &Slice<U32>, ir: &IrState, ends: &Array<U16, 512>, h: 
 
 private fun irAllocSlot(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U16, 512>, i: U64): Bool {
   val start = irStartOrd(w, i)
-  var s = irHintSlot(w, ir, ends, irScratch(w, 32768u64 +% i) & IR_NONE, start)
+  var s = irHintSlot(w, ir, ends, irScratch(w, IRS_HINT +% i) & IR_NONE, start)
   if (irOp(w, i) == IR_PHI) {
     for (k in 0u64 until IR_MAX_BLOCKS) {
       if (s != IR_NONE || k >= irC(w, i)) { break }
@@ -495,7 +501,7 @@ private fun irScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U16, 5
   val safeCaller = saveCaller & (callClobber ^ 0xFFFF_FFFFu64)
   val clobCaller = saveCaller & callClobber
   // Stable counting sort. Counts become insertion cursors, then bucket ends.
-  for (k in 0u64 until 16384u64) {
+  for (k in 0u64 until IRS_SORT) {
     if (k > ir.nTotalOrd) { break }
     irSetScratch(w, k, 0u64)
   }
@@ -511,7 +517,7 @@ private fun irScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U16, 5
     }
   }
   var count = 0u64
-  for (k in 0u64 until 16384u64) {
+  for (k in 0u64 until IRS_SORT) {
     if (k > ir.nTotalOrd) { break }
     val n = irScratch(w, k)
     irSetScratch(w, k, count)
@@ -523,7 +529,7 @@ private fun irScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U16, 5
         (irAFlags(w, i) & (IRA_DEAD | IRA_FUSED)) == 0u64) {
       val at = irStartOrd(w, i)
       val slot = irScratch(w, at)
-      irSetScratch(w, 16384u64 +% slot, i)
+      irSetScratch(w, IRS_SORT +% slot, i)
       irSetScratch(w, at, slot +% 1u64)
     }
   }
@@ -531,7 +537,7 @@ private fun irScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U16, 5
   var n = 0u64
   for (k in 0u64 until IR_MAX_INSTS) {
     if (k >= count || ir.failed != 0u64) { break }
-    val i = irScratch(w, 16384u64 +% k)
+    val i = irScratch(w, IRS_SORT +% k)
     val af = irAFlags(w, i)
     val cross = (af & IRA_CROSS_CALL) != 0u64
     val pinned = (af & IRA_PINNED) != 0u64
@@ -632,14 +638,14 @@ private fun irLatchExitSafe(w: &Slice<U32>, ir: &IrState, b: U64, h: U64, phi: U
   val exit = if (irSucc0(w, b) == h) { irSucc1(w, b) } else { irSucc0(w, b) }
   if (irEdgeReads(w, b, h, phi) || irEdgeReads(w, b, exit, phi)) { return false }
   if (exit == h || !irDominates(w, ir, h, exit)) { return true }
-  var seen: Array<U8, 1024> = [0u8; 1024]
-  var queue: Array<U16, 1024> = [0u16; 1024]
-  queue[0u64 & 1023u64] = exit.truncU16()
-  seen[exit & 1023u64] = 1u8
+  var seen: Array<U8, 2048> = [0u8; 2048]
+  var queue: Array<U16, 2048> = [0u16; 2048]
+  queue[0u64 & 2047u64] = exit.truncU16()
+  seen[exit & 2047u64] = 1u8
   var tail = 1u64
   for (head in 0u64 until IR_MAX_BLOCKS) {
     if (head >= tail) { break }
-    val dst = queue[head & 1023u64].toU64()
+    val dst = queue[head & 2047u64].toU64()
     if (dst == b || irCondVal(w, dst) == phi) { return false }
     var i = irFirst(w, dst)
     for (j in 0u64 until IR_MAX_INSTS) {
@@ -657,9 +663,9 @@ private fun irLatchExitSafe(w: &Slice<U32>, ir: &IrState, b: U64, h: U64, phi: U
       if (k >= irSuccCount(w, dst)) { break }
       val next = irSucc(w, dst, k)
       if (irEdgeReads(w, dst, next, phi)) { return false }
-      if (next != h && seen[next & 1023u64] == 0u8 && irDominates(w, ir, h, next)) {
-        seen[next & 1023u64] = 1u8
-        queue[tail & 1023u64] = next.truncU16()
+      if (next != h && seen[next & 2047u64] == 0u8 && irDominates(w, ir, h, next)) {
+        seen[next & 2047u64] = 1u8
+        queue[tail & 2047u64] = next.truncU16()
         tail = tail +% 1u64
       }
     }
@@ -680,7 +686,7 @@ private fun irConditionalLatch(w: &mut Slice<U32>, ir: &IrState, b: U64, h: U64)
     if (i == IR_NONE || irOp(w, i) != IR_BINOP || irFp(w, i) || !irSafeAlias(w, i) ||
         irFused(w, i) || (irAFlags(w, i) & IRA_CARRY_ADC) != 0u64 ||
         irFused(w, irA(w, i)) || irFused(w, irB(w, i))) { break }
-    val phi = irScratch(w, 32768u64 +% i) & IR_NONE
+    val phi = irScratch(w, IRS_HINT +% i) & IR_NONE
     if (phi != IR_NONE && irBlock(w, phi) == h && irUses(w, i) == 2u64 &&
         (irA(w, i) == phi || irB(w, i) == phi) && irGprBit(w, phi) != 0u64 &&
         (busy & irGprBit(w, phi)) == 0u64 && irEndOrd(w, phi) >= irBlockEnd(w, b) &&
@@ -726,7 +732,7 @@ private fun irCoalesceLatch(w: &mut Slice<U32>, b: U64) {
     val a = irA(w, i)
     val z = irB(w, i)
     if (irFused(w, a) || irFused(w, z)) { break }
-    phi = irScratch(w, 32768u64 +% i) & IR_NONE
+    phi = irScratch(w, IRS_HINT +% i) & IR_NONE
     if (irUses(w, i) == 1u64 && (phi == a || phi == z) && irBlock(w, phi) == h &&
         irGprBit(w, phi) != 0u64 && (busy & irGprBit(w, phi)) == 0u64) {
       irSetReg(w, i, irReg(w, phi))
