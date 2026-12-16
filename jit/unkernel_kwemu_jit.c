@@ -54,8 +54,8 @@ typedef struct {
 } Range;
 
 typedef struct {
-    Range range;
-    U func;
+    Range range, better; /* the first tier's code, then the second's: both stay until the slot is freed */
+    U func, id;
 } Slot;
 
 typedef struct {
@@ -93,7 +93,7 @@ typedef struct {
 
 typedef struct {
     jmp_buf fail;
-    const uint8_t *p, *end;
+    const uint8_t *p, *end, *module, *module_end;
     U n, ni, nlabels, nlocal, table, calls;
     U frameless, vectors, cache_valid, cache_local, cache_hi;
     Ins ins[MAX_BODY + 1];
@@ -130,6 +130,15 @@ struct KwJit {
     Slot slots[MAX_TABLE];
     uint16_t owner[CW_JIT_MAX_FUNCS]; /* slot + 1, zero for unpatched */
     W compiled, failed, freed, emitted, ns;
+    pthread_mutex_t lock; /* ranges and slots: the helper threads publish under it */
+    W optimized, declined, opt_ns, opt_emitted;
+    W fast[4096], leave; /* by function from chain_first: where a region of the second tier continues */
+    U no_tier2;
+    U ids;
+#ifdef CW_KWEMU_PROFILE
+    FILE *prof_pack;
+    U prof_port, prof_count, prof_start, prof_end, prof_seq[2][MAX_TABLE];
+#endif
     U rejects[5][256]; /* compiles that failed at an opcode: plain, 0xFC, 0xFD < 256, 0xFD >= 256, 0xFE */
 };
 
@@ -1863,7 +1872,7 @@ static int atomic_op(Compiler *c, Ins in, Ins next) {
         if (form > 1) { /* an expected value wider than the cell never matches */
             c->cache_valid = 0;
             emit(c, 0xd3400010 | ((8u << size) - 1) << 10 | old << 5); /* ubfx x16 */
-            emit(c, rr((t == I64) << 31 | 0x6b00001f, 31, 16, old));
+            emit(c, rr((U)(t == I64) << 31 | 0x6b00001f, 31, 16, old));
             emit(c, 0x54000060); /* b.eq */
             emit(c, 0x08dffc00 | word | 7);
             skip = c->n;
@@ -2102,6 +2111,22 @@ static void code(Compiler *c, U from, U to) {
     }
 }
 
+static void place_pool(Compiler *c) {
+    if (!c->npool) return;
+    /* The code starts on a 64-byte boundary. */
+    while (c->n & 3) emit(c, 0);
+    for (U i = 0; i < c->npool; i++) {
+        Constant *k = &c->pool[i];
+        U same = 0;
+        while (same < i && (c->pool[same].lo != k->lo || c->pool[same].hi != k->hi)) same++;
+        U to = same < i ? c->pool[same].at : c->n; /* `at` of a placed constant is its place */
+        c->words[k->at] |= disp(c, k->at, to, 19) << 5;
+        k->at = to;
+        if (same < i) continue;
+        for (U j = 0; j < 4; j++) emit(c, (U)((j < 2 ? k->lo : k->hi) >> (j % 2 * 32)));
+    }
+}
+
 static void generate(Compiler *c) {
     c->nblocks = c->ncold = c->switch_loop = 0;
     prologue(c);
@@ -2111,20 +2136,7 @@ static void generate(Compiler *c) {
     CHECK(!c->depth);
     cold_arms(c);
     call_stub(c);
-    if (c->npool) {
-        /* The code starts on a 64-byte boundary. */
-        while (c->n & 3) emit(c, 0);
-        for (U i = 0; i < c->npool; i++) {
-            Constant *k = &c->pool[i];
-            U same = 0;
-            while (same < i && (c->pool[same].lo != k->lo || c->pool[same].hi != k->hi)) same++;
-            U to = same < i ? c->pool[same].at : c->n; /* `at` of a placed constant is its place */
-            c->words[k->at] |= disp(c, k->at, to, 19) << 5;
-            k->at = to;
-            if (same < i) continue;
-            for (U j = 0; j < 4; j++) emit(c, (U)((j < 2 ? k->lo : k->hi) >> (j % 2 * 32)));
-        }
-    }
+    place_pool(c);
     U bytes = ((spill_slot(c, c->spills) + 1) & ~1u) * 8;
     /* A function with no saved registers, slots or spills needs no
      * adjustments. Re-emit this rare case to keep branch offsets exact. */
@@ -2166,11 +2178,112 @@ static void release(KwJit *kw, Range r) {
     kw->live -= r.size;
 }
 
+/* ---- profiler, only in a build with -DCW_KWEMU_PROFILE ----
+ * $CW_KWEMU_PROFILE names a folder. It receives every module with its code (cpuN.pack) and, once a
+ * millisecond, where each vCPU was (samples.bin). tools/kwemu_profile.py reads them. */
+#ifdef CW_KWEMU_PROFILE
+#include <mach/mach.h>
+#include <unistd.h>
+static struct {
+    pthread_mutex_t lock;
+    pthread_t thread;
+    KwJit *cpu[64];
+    U n;
+    const char *dir;
+    FILE *samples;
+} prof = {.lock = PTHREAD_MUTEX_INITIALIZER};
+
+static void *prof_thread(void *arg) {
+    (void)arg;
+    for (;;) {
+        usleep(1000);
+        pthread_mutex_lock(&prof.lock);
+        U now = (U)(clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000000);
+        for (U i = 0; i < prof.n; i++) {
+            KwJit *kw = prof.cpu[i];
+            if (!kw || !kw->prof_port) continue;
+            struct thread_basic_info info;
+            mach_msg_type_number_t k = THREAD_BASIC_INFO_COUNT, m = ARM_THREAD_STATE64_COUNT;
+            arm_thread_state64_t st;
+            if (thread_info(kw->prof_port, THREAD_BASIC_INFO, (thread_info_t)&info, &k) ||
+                info.run_state != TH_STATE_RUNNING || thread_suspend(kw->prof_port))
+                continue;
+            int bad = thread_get_state(kw->prof_port, ARM_THREAD_STATE64, (thread_state_t)&st, &m);
+            W at = (arm_thread_state64_get_pc(st) - (W)(uintptr_t)kw->j->image->code) / 4;
+            U rec[4] = {now, i, 0, (U)at}; /* seq 0: the kernel's own code; ~0: the host */
+            if (at >= kw->prof_end) rec[2] = ~0u;
+            else if (at >= kw->prof_start) {
+                rec[2] = ~1u;
+                for (U s = 0; s < kw->limit; s++) {
+                    Range r = kw->slots[s].range, t = kw->slots[s].better;
+                    if (r.size && at - r.start < r.size) rec[2] = kw->prof_seq[0][s], rec[3] = (U)at - r.start;
+                    if (t.size && at - t.start < t.size) rec[2] = kw->prof_seq[1][s], rec[3] = (U)at - t.start;
+                }
+            }
+            thread_resume(kw->prof_port);
+            if (!bad) fwrite(rec, sizeof rec, 1, prof.samples);
+        }
+        pthread_mutex_unlock(&prof.lock);
+    }
+    return NULL;
+}
+
+static void prof_create(KwJit *kw, U start, U end) {
+    pthread_mutex_lock(&prof.lock);
+    if (!prof.dir && (prof.dir = getenv("CW_KWEMU_PROFILE"))) {
+        char path[1024];
+        snprintf(path, sizeof path, "%s/samples.bin", prof.dir);
+        prof.samples = fopen(path, "wb");
+        pthread_create(&prof.thread, NULL, prof_thread, NULL);
+    }
+    if (prof.dir && prof.n < 64) {
+        char path[1024];
+        snprintf(path, sizeof path, "%s/cpu%u.pack", prof.dir, prof.n);
+        kw->prof_pack = fopen(path, "wb");
+        kw->prof_start = start;
+        kw->prof_end = end;
+        prof.cpu[prof.n++] = kw;
+    }
+    pthread_mutex_unlock(&prof.lock);
+}
+
+static void prof_compiled(KwJit *kw, U slot, U tier, const uint8_t *wasm, U len, const U *words, U n) {
+    if (!kw->prof_pack) return;
+    if (!tier && !kw->prof_port) kw->prof_port = pthread_mach_thread_np(pthread_self());
+    U head[4] = {++kw->prof_count, len, n, (U)(clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000000)};
+    kw->prof_seq[tier][slot] = head[0];
+    fwrite(head, sizeof head, 1, kw->prof_pack);
+    fwrite(wasm, 1, len, kw->prof_pack);
+    fwrite(words, 4, n, kw->prof_pack);
+}
+
+static void prof_destroy(KwJit *kw) {
+    pthread_mutex_lock(&prof.lock);
+    for (U i = 0; i < prof.n; i++)
+        if (prof.cpu[i] == kw) prof.cpu[i] = NULL;
+    if (kw->prof_pack) fclose(kw->prof_pack);
+    if (prof.samples) fflush(prof.samples);
+    pthread_mutex_unlock(&prof.lock);
+}
+#endif
+
+static int chains(const KwJit *kw, U canon) { /* a tail call to this type goes to kwemu's stubs, as a rule */
+    return kw->chain_type == canon && kw->chain_count && kw->chain_count < 4096;
+}
+
+static void forget_fast(KwJit *kw, U func) {
+    if (kw->leave && func - kw->chain_first < kw->chain_count && kw->chain_count < 4096)
+        __atomic_store_n(&kw->fast[func - kw->chain_first], kw->leave, __ATOMIC_RELEASE);
+}
+
+#include "unkernel_kwemu_opt.c"
+
 KwJit *kw_jit_create(CwJit *j, int disabled, KwSlots table, U arena_start, U arena_words) {
     KwJit *kw = calloc(1, sizeof(*kw));
     if (!kw) return NULL;
     kw->j = j;
     kw->table = table;
+    pthread_mutex_init(&kw->lock, NULL);
     const U *meta = j->image->meta, base = (arena_start + 15) & ~15u, end = arena_start + arena_words;
     if (disabled || !table.count || base >= end || end > 1u << 25 || j->vm[TABLE_LEN] > MAX_TABLE ||
         meta[CW_META_FUNCTAB] + meta[CW_META_NFUNCS] > base)
@@ -2180,6 +2293,9 @@ KwJit *kw_jit_create(CwJit *j, int disabled, KwSlots table, U arena_start, U are
     kw->nfree = 1;
     kw->compiler = malloc(sizeof(Compiler));
     if (!kw->compiler) return kw;
+#ifdef CW_KWEMU_PROFILE
+    prof_create(kw, base, end);
+#endif
     const char *caps = getenv("CW_KWEMU_JIT_CAPS");
     kw->caps = caps ? (U)strtoul(caps, NULL, 0)
                     : KW_CAP_AVAILABLE | KW_CAP_MEM32 | KW_CAP_TABLE | KW_CAP_SIMD | KW_CAP_FMA | KW_CAP_TAIL | KW_CAP_CHAIN |
@@ -2191,8 +2307,7 @@ U kw_host_jit_caps(const KwJit *kw) {
     return kw ? kw->caps : 0;
 }
 
-/* Resolve the image-relative trap exits and ADRP instructions before changing
- * either the allocator or executable memory. Publishing is one store to the
+/* Publishing is one store to the
  * instance's slot table; only the instance's own thread calls through it. */
 static int install(Compiler *c, U slot) {
     if (setjmp(c->fail)) return -1;
@@ -2204,7 +2319,7 @@ static int install(Compiler *c, U slot) {
     W func = j->vm[TABLE + slot];
     CHECK(func < meta[CW_META_NFUNCS] && func < CW_JIT_MAX_FUNCS);
     CHECK(!kw->owner[func] || kw->owner[func] == slot + 1);
-    U tab = meta[CW_META_FUNCTAB], thunk = kw->table.index_of[func];
+    U thunk = kw->table.index_of[func];
     Slot *s = &kw->slots[slot];
     CHECK(thunk && (!s->range.size || s->func == func));
     W sig = j->vm[FUNCS + 2 * func + 1];
@@ -2223,41 +2338,30 @@ static int install(Compiler *c, U slot) {
     module(c);
     decode(c);
     generate(c);
-    U size = (c->n + 15) & ~15u, i = 0;
-    while (i < kw->nfree && kw->ranges[i].size < size)
-        i++;
-    CHECK(i < kw->nfree);
-    Range *r = &kw->ranges[i];
-    U entry = r->start;
-    for (U k = 0; k < c->nr; k++) {
-        U p = c->reloc[k];
-        if (c->words[p] == 0x14000000)
-            c->words[p] |= disp(c, entry + p, meta[CW_META_TRAP_EXIT], 26);
-        else {
-            uintptr_t addr = (uintptr_t)(code + tab);
-            U pages = (addr >> 12) - ((uintptr_t)(code + entry + p) >> 12);
-            c->words[p] |= ((pages & 3) << 29) | (((pages >> 2) & 0x7ffff) << 5);
-            c->words[p + 1] |= (addr & 4095) << 10;
-        }
+    U size = (c->n + 15) & ~15u;
+    pthread_mutex_lock(&kw->lock);
+    if (setjmp(c->fail)) {
+        pthread_mutex_unlock(&kw->lock);
+        return -1;
     }
-    r->start += size;
-    r->size -= size;
-    if (!r->size) {
-        kw->nfree--;
-        memmove(r, r + 1, (kw->nfree - i) * sizeof(*r));
-    }
+    U entry = allot(kw, size);
+    CHECK(entry);
+    settle(c, entry);
     s->func = func;
+    s->id = ++kw->ids;
     kw->owner[func] = slot + 1;
-    pthread_jit_write_protect_np(0);
-    memcpy(code + entry, c->words, c->n * 4);
-    pthread_jit_write_protect_np(1);
-    sys_icache_invalidate(code + entry, c->n * 4);
-    kw->table.slots[thunk - 1] = (W)(uintptr_t)(code + entry);
+    __atomic_store_n(&kw->table.slots[thunk - 1], (W)(uintptr_t)(code + entry), __ATOMIC_RELEASE);
+    forget_fast(kw, func);
     if (s->range.size) release(kw, s->range);
+    if (s->better.size) release(kw, s->better);
     s->range = (Range){entry, size};
-    kw->live += size;
-    if (kw->peak < kw->live) kw->peak = kw->live;
+    s->better = (Range){0, 0};
     kw->emitted += c->n;
+#ifdef CW_KWEMU_PROFILE
+    prof_compiled(kw, slot, 0, c->module, (U)(c->module_end - c->module), c->words, c->n);
+#endif
+    pthread_mutex_unlock(&kw->lock);
+    enqueue(kw, slot, c->module, (U)(c->module_end - c->module), c->canon);
     return 0;
 }
 
@@ -2268,12 +2372,7 @@ int kw_host_jit_compile(KwJit *kw, W ptr, W len, U slot, U flags) {
     int rc = -1;
     if (ptr <= limit && len <= limit - ptr && len <= MAX_BODY) {
         Compiler *c = kw->compiler;
-        c->kw = kw;
-        c->p = kw->j->mem + ptr;
-        c->end = c->p + len;
-        c->n = c->ni = c->nlabels = c->nlocal = c->table = c->calls = c->nr = 0;
-        c->sp = c->spills = c->frame_patch = c->cache_valid = c->vectors = c->frameless = 0;
-        c->npool = c->ncalls = 0;
+        parse(c, kw, kw->j->mem + ptr, (U)len);
         rc = install(c, slot);
     }
     kw->ns += clock_gettime_nsec_np(CLOCK_MONOTONIC) - start;
@@ -2292,12 +2391,16 @@ void kw_host_jit_free(KwJit *kw, U slot) {
     Slot *s = &kw->slots[slot];
     if (!s->range.size) return;
     const CwJitImage *im = kw->j->image;
+    pthread_mutex_lock(&kw->lock);
     kw->table.slots[kw->table.index_of[s->func] - 1] =
         (W)(uintptr_t)(im->code + im->meta[CW_META_ENTRY(s->func)]);
+    forget_fast(kw, s->func);
     release(kw, s->range);
+    if (s->better.size) release(kw, s->better);
     kw->owner[s->func] = 0;
     *s = (Slot){0};
     kw->freed++;
+    pthread_mutex_unlock(&kw->lock);
 }
 
 void kw_jit_stats(const KwJit *kw, W *compiled, W *failed, double *ms) {
@@ -2308,17 +2411,27 @@ void kw_jit_stats(const KwJit *kw, W *compiled, W *failed, double *ms) {
 
 void kw_jit_destroy(KwJit *kw, int report) {
     if (!kw) return;
+    settle_helpers(kw, 1);
+#ifdef CW_KWEMU_PROFILE
+    prof_destroy(kw);
+#endif
     if (report)
         fprintf(stderr,
                 "  kwemu JIT:      caps=%u, %llu compiled, %llu failures, %llu freed, %.2f ms, %.2f MiB "
                 "emitted, %.2f MiB peak\n",
                 kw->caps, kw->compiled, kw->failed, kw->freed, kw->ns / 1e6, kw->emitted / 262144.,
                 kw->peak / 262144.);
+    if (report && (kw->optimized || kw->declined))
+        fprintf(stderr, "  kwemu JIT tier 2: %llu optimized, %llu declined, %.2f ms on helper threads, %.2f MiB emitted\n", kw->optimized,
+                kw->declined, kw->opt_ns / 1e6, kw->opt_emitted / 262144.);
+    for (U i = 0; report && kw->declined && i < 4096; i++)
+        if (helpers.why[i]) fprintf(stderr, "    declined at unkernel_kwemu_opt.c:%u: %u\n", i, helpers.why[i]);
     static const char *const prefix[] = {"", "FC ", "FD ", "FD 1", "FE "};
     for (U page = 0; report && kw->failed && page < 5; page++)
         for (U op = 0; op < 256; op++)
             if (kw->rejects[page][op])
                 fprintf(stderr, "    rejected at opcode %s%02x: %u\n", prefix[page], op, kw->rejects[page][op]);
     free(kw->compiler);
+    pthread_mutex_destroy(&kw->lock);
     free(kw);
 }
