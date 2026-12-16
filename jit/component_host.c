@@ -1406,6 +1406,7 @@ static void put_body(Merge *m, const CInst *i, const uint8_t *p, uint32_t len, C
             wleb(out, s);
             switch (s) {
             case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 7: break;
+            case 19: case 20: case 21: case 22: break; /* wide arithmetic */
             case 8: { uint32_t d = c_u32(&c), x = c_u32(&c); wleb(out, i->data_base + d); wleb(out, map_mem(m, i, x)); break; }
             case 9: wleb(out, i->data_base + c_u32(&c)); break;
             case 10: { uint32_t a = c_u32(&c), b = c_u32(&c); wleb(out, map_mem(m, i, a)); wleb(out, map_mem(m, i, b)); break; }
@@ -1648,7 +1649,7 @@ static void load_group(Host *h, Group *g) {
     if (rc) fail(h, "linked core module rejected by the engine (status %u)", rc);
     if (h->cfg->use_jit) {
         rc = cw_jit_compile(&g->jit, g->wasm.p, g->wasm.len);
-        if (rc) fprintf(stderr, "clever-wasm: warning: JIT compilation failed (status %u); using the interpreter\n", rc);
+        if (rc && rc != CW_JIT_DECLINED) fprintf(stderr, "clever-wasm: warning: JIT compilation failed (status %u); using the interpreter\n", rc);
     }
 }
 
@@ -1895,7 +1896,7 @@ static uint32_t host_call(void *ud, uint32_t idx, const uint64_t *args, uint32_t
     return rc;
 }
 
-static const char *trap_name(const Host *h, uint32_t rc) {
+const char *cw_trap_name(uint32_t rc) {
     switch (rc) {
     case 1: return "wasm `unreachable` instruction executed";
     case 2: return "integer divide by zero";
@@ -1908,8 +1909,31 @@ static const char *trap_name(const Host *h, uint32_t rc) {
     case 9: return "uninitialized element";
     case 10: return "indirect call type mismatch";
     case 11: return "out of bounds table access";
+    case 12: return "uncaught exception";
+    case 13: return "null exception reference";
+    case 14: return "unaligned atomic";
+    case 15: return "too many live exceptions";
+    case 16: return "atomic wait on non-shared memory";
+    case 17: return "atomic wait would never be notified";
+    case 18: return "null reference";
+    case 19: return "cast failure";
+    case 20: return "export not found";
+    case 21: return "argument count mismatch";
     case 22: return "workspace too small";
+    case 23: return "memory buffer too small";
     case 24: return "unsupported runtime operation";
+    case 25: return "output buffer too small";
+    case 26: return "bad function index";
+    case 27: return "out of bounds array access";
+    case 28: return "garbage-collected heap exhausted";
+    case 29: return "unhandled tag";
+    case 30: return "continuation already consumed";
+    default: return rc >= 100 && rc < 200 ? "invalid module" : "unknown error";
+    }
+}
+
+static const char *trap_name(const Host *h, uint32_t rc) {
+    switch (rc) {
     case 230: return "canonical ABI: value out of bounds of memory";
     case 231: return "canonical ABI: unaligned pointer";
     case 232: return "canonical ABI: invalid UTF-8 string";
@@ -1927,7 +1951,7 @@ static const char *trap_name(const Host *h, uint32_t rc) {
     case 244: return "canonical ABI: value too large";
     case WASI_P2_TRAP_RC: return wasi_p2_trap_reason(h->wasi);
     case COMPONENT_TRAP_RC: return h->why ? h->why : "component trap";
-    default: return "unknown error";
+    default: return cw_trap_name(rc);
     }
 }
 
