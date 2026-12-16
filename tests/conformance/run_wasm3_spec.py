@@ -50,6 +50,7 @@ import argparse
 import glob
 import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -697,12 +698,19 @@ def run_wast(path, work, driver, legacy=False):
 # ---------------------------------------------------------------- suites & receipts
 
 def build_driver(out):
-    objs = [os.path.join(REPO, "out/jit", o) for o in ("cw_interp.o", "cw_jit.o", "jit_host.o", "jit_cache.o")]
+    cmd = ["clang", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-I" + os.path.join(REPO, "jit")]
+    if platform.machine() in ("x86_64", "AMD64"):
+        gen, build = os.path.join(REPO, "out/jit_x86_64"), "tools/build_jit_x86_64.sh"
+        cmd += ["-march=native"]
+        objs = [os.path.join(gen, o) for o in ("cw_interp.c", "cw_jit_x86_64.c")]
+        objs += [os.path.join(REPO, "jit", o) for o in ("jit_host_x86_64.c", "jit_cache_x86_64.c")]
+    else:
+        gen, build = os.path.join(REPO, "out/jit"), "tools/build_jit_bin.sh"
+        objs = [os.path.join(gen, o) for o in ("cw_interp.o", "cw_jit.o", "jit_host.o", "jit_cache.o")]
     missing = [o for o in objs if not os.path.exists(o)]
     if missing:
-        sys.exit(f"run_wasm3_spec: missing {missing}; run tools/build_jit_bin.sh first")
-    cmd = ["clang", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-I" + os.path.join(REPO, "out/jit"),
-           "-I" + os.path.join(REPO, "jit"), os.path.join(REPO, "tests/conformance/spec_driver.c")] + objs + ["-o", out]
+        sys.exit(f"run_wasm3_spec: missing {missing}; run {build} first")
+    cmd += ["-I" + gen, os.path.join(REPO, "tests/conformance/spec_driver.c")] + objs + ["-lm", "-o", out]
     subprocess.run(cmd, check=True)
 
 

@@ -178,7 +178,7 @@ def run_aot(td, wasm, name, sigs, calls, mem_bytes=1 << 22):
     return res
 
 
-def check_module(tally, suite, td, name, wat, sigs, calls, oracle, args, *, native=True, aot=True, interp_only=False):
+def check_module(tally, suite, td, name, wat, sigs, calls, oracle, args, *, native=True, aot=True):
     """wat: module text, or the binary itself (bytes). calls: [(export, [args])];
     oracle(export, args) -> (trap_bool, [results]) or None (no oracle)."""
     if isinstance(wat, bytes):
@@ -201,9 +201,6 @@ def check_module(tally, suite, td, name, wat, sigs, calls, oracle, args, *, nati
         if native and not nat:
             ok = False
             detail += " [expected native code]"
-        if interp_only and nat:
-            ok = False
-            detail += " [expected interpreter fallback]"
         want = oracle(exp, cargs) if oracle else None
         if want is not None:
             wtrap, wres = want
@@ -1235,7 +1232,7 @@ def suite_simd_exec(td, args, tally, rng, canon=True):
         binary = f.read()
     oracle = wasm_interp_oracle(wasm, types) if canon else None
     check_module(tally, "simd", td, tag, binary, sigs, calls, oracle, args,
-                 native=False, aot=not getattr(args, "simd_no_aot", False), interp_only=True)
+                 aot=not getattr(args, "simd_no_aot", False))
 
 
 # v128 values through locals, params, results, blocks, branches, calls, select, drop and tee:
@@ -1384,12 +1381,12 @@ def suite_simd_flow(td, args, tally, rng):
     with open(wasm, "rb") as f:
         binary = f.read()
     check_module(tally, "simd", td, "simd_flow", binary, sigs, calls, wasm_interp_oracle(wasm, types), args,
-                 native=False, aot=not getattr(args, "simd_no_aot", False), interp_only=True)
+                 aot=not getattr(args, "simd_no_aot", False))
     # A v128 export takes and returns (lo, hi) slot pairs on the host side (no oracle: the
     # harness passes scalars only to wasm-interp).
     calls = [("v128_export", [rng.getrandbits(64), rng.getrandbits(64), rng.getrandbits(32)]) for _ in range(8)]
     check_module(tally, "simd", td, "simd_flow_export", binary, {"v128_export": (3, 3)}, calls, None, args,
-                 native=False, aot=not getattr(args, "simd_no_aot", False), interp_only=True)
+                 aot=not getattr(args, "simd_no_aot", False))
 
 
 SIMD_FUZZ_HELPERS = """  (func $mk (param i64 i64) (result v128) (i64x2.replace_lane 1 (i64x2.splat (local.get 0)) (local.get 1)))
@@ -1484,7 +1481,7 @@ def suite_simd_fuzz(td, args, tally, rng):
     with open(wasm, "rb") as f:
         binary = f.read()
     check_module(tally, "simd", td, "simd_fuzz", binary, sigs, calls, wasm_interp_oracle(wasm, types), args,
-                 native=False, aot=not getattr(args, "simd_no_aot", False), interp_only=True)
+                 aot=not getattr(args, "simd_no_aot", False))
 
 
 def suite_simd(td, args, tally, rng):
@@ -1638,7 +1635,7 @@ def suite_relaxed(td, args, tally, rng):
     with open(wasm, "rb") as f:
         binary = f.read()
     check_module(tally, "relaxed", td, "relaxed", binary, {f"r{k}": (7, 2) for k in range(len(RELAXED))}, calls, oracle,
-                 args, native=False, interp_only=True)
+                 args)
     tally.add("relaxed", stats["fma_differs"] > 0, "relaxed: no operand triple told a fused multiply-add apart")
 
 
