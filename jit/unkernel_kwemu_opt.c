@@ -31,12 +31,14 @@ enum {
     STALE = 1u << 31 /* a register's memory is known, but a call may have written it since */
 };
 
-enum { NF_PIN = 1, NF_ROOT = 2, NF_LIVE = 4, NF_D = 8, NF_S = 16, NF_XLOAD = 32, NF_OFFSET = 64, NF_VAR = 128 };
+enum { NF_PIN = 1, NF_ROOT = 2, NF_LIVE = 4, NF_D = 8, NF_S = 16, NF_XLOAD = 32, NF_OFFSET = 64, NF_VAR = 128,
+       NF_TIMED = 256 /* a step of a run that only takes time: see paced_run() */ };
 enum { T_NONE, T_JUMP, T_BR, T_SWITCH, T_RET, T_TAIL, T_TRAP };
 
 typedef struct {
     uint16_t op;
-    uint8_t type, nin, flags, form, absorb, f1;
+    uint8_t type, nin, form, absorb, f1;
+    uint16_t flags;
     U in[4]; /* with NF_VAR: where the inputs are in args[], and how many */
     W imm, imm2, bits;
     U block, hnext, uses, count;
@@ -99,6 +101,7 @@ typedef struct {
     U save_area, *stubs, nstubs;
     struct { U at, bb; } *jumps;
     U njumps;
+    U paced; /* the instruction behind a run that only takes time: see paced_run() */
     U leave_at, base_entry; /* where the shared return is, and the branch to the first tier's code */
     U tmp_first, tmp_n, block_start;
     U hx, hc; /* the host addresses of struct x and struct kw_cpu: always x29 and x30 */
@@ -138,7 +141,7 @@ static U dominates(Opt *o, U a, U b) {
 static U node(Opt *o, U op, U type, U flags) {
     OCHECK(o->nn < MAX_NODES - 1);
     U n = o->nn++;
-    o->n[n] = (Node){.op = (uint16_t)op, .type = (uint8_t)type, .flags = (uint8_t)flags, .block = o->block,
+    o->n[n] = (Node){.op = (uint16_t)op, .type = (uint8_t)type, .flags = (uint16_t)flags, .block = o->block,
                      .bits = type == I32 ? UINT32_MAX : UINT64_MAX, .vreg = -1};
     if (flags & NF_PIN) o->lastpin = n;
     return n;
@@ -337,7 +340,7 @@ static U cmp(Opt *o, U k, U wide, U a, U b) {
                 continue;
             }
             U kind = p->op - (wide ? WIDE : 0);
-            if (kind == ADD && isk(o, p->in[1])) {
+            if (kind == ADD && isk(o, p->in[1]) && !(p->flags & NF_TIMED)) {
                 b = cst(o, t, v - o->n[p->in[1]].imm);
                 a = p->in[0];
                 continue;
@@ -495,7 +498,7 @@ static U bin(Opt *o, U k, U wide, U a, U b) {
     switch (k) {
     case ADD:
         if (kb && !v) return a;
-        if (kb && p.op == ADD + w && isk(o, p.in[1])) return bin(o, ADD, wide, p.in[0], cst(o, t, o->n[p.in[1]].imm + v));
+        if (kb && p.op == ADD + w && isk(o, p.in[1]) && !o->paced && !(p.flags & NF_TIMED)) return bin(o, ADD, wide, p.in[0], cst(o, t, o->n[p.in[1]].imm + v));
         if (!((p.bits + q.bits) & ~all) && p.bits + q.bits >= p.bits) bits = below(p.bits + q.bits);
         break;
     case SUB:
@@ -595,7 +598,9 @@ static U bin(Opt *o, U k, U wide, U a, U b) {
         o->n[n].in[1] = b;
         return n;
     }
-    return plainop(o, k + w, t, 2, a, b, 0, 0, bits);
+    a = plainop(o, k + w, t, 2, a, b, 0, 0, bits);
+    if (o->paced && k == ADD && kb) o->n[a].flags |= NF_TIMED;
+    return a;
 }
 
 static U extend(Opt *o, U op, U a) {
@@ -1514,13 +1519,30 @@ static U truth(Opt *o, U n) {
     return p.bits == 1 || p.op == O_CONST ? n : cmp(o, NE, 0, n, cst(o, I32, 0));
 }
 
+/* Where a run of 16 or more equal steps `x = x + constant` from ins[i] on ends, or 0. Compilers
+ * make one addition of that. Where it occurs, the time it takes is its purpose: programs find the
+ * clock rate of the CPU with it, a cycle per step. So the steps stay, one addition each. */
+static U paced_run(Opt *o, U i) {
+    const Ins *in = o->c->ins + i;
+    if (i + 6 >= o->c->ni || in[0].op != 32 || in[1].op != 66 || (in[2].op != ADD + WIDE && in[2].op != SUB + WIDE)) return 0;
+    U mask = in[3].op == 66 && in[4].op == AND + WIDE, step = mask ? 6 : 4, n = 1;
+    if (in[step - 1].op != 33 || in[step - 1].a != in[0].a) return 0;
+    for (; i + (n + 1) * step < o->c->ni; n++)
+        for (U j = 0; j < step; j++)
+            if (in[n * step + j].op != in[j].op || in[n * step + j].a != in[j].a || in[n * step + j].imm != in[j].imm) goto end;
+end:
+    return n >= 16 ? i + n * step : 0;
+}
+
 static void translate(Opt *o, U i) {
     Compiler *c = o->c;
     W set[(MAX_LOCALS + XSLOTS + 64) / 64];
+    o->paced = 0;
     for (;; i++) {
         OCHECK(i < c->ni);
         Ins in = c->ins[i];
         U op = in.op;
+        if (i >= o->paced) o->paced = paced_run(o, i);
         if (op == 2 || op == 3) o->prologue = 0;
         if (op == 2) {
             label(o, 2, in.a);
