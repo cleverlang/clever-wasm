@@ -1,6 +1,57 @@
 # WasmIR regression analysis
 
-Results from 2026-12-16 compare the fresh base `29d66cc`, the first unified checkpoint `8a49585` and the corrected compiler `56a7d6d`. Both Zen 5 suites beat the base. M5 Max remained 0.63% slower. All three missed the requested timing targets. The existing Tier 1 optimizations remain in place pending parity.
+The Wave 2 section at the top is the current state. The sections after it record the earlier branches. Results from 2026-12-16 compare the fresh base `29d66cc`, the first unified checkpoint `8a49585` and the corrected compiler `56a7d6d`. Both Zen 5 suites beat the base. M5 Max remained 0.63% slower. All three missed the requested timing targets. The existing Tier 1 optimizations remain in place pending parity.
+
+## Wave 2 at `613413e` (branch `wt-claude3-sub185`, on `cc23747`)
+
+| Suite (official wasm.fyi, isolated adapters, CPU 0) | cc23747 | 613413e | Δ | W/L | V8 TurboFan | Wasmtime |
+|---|---:|---:|---:|---:|---:|---:|
+| Zen 5 public 5x10 | 242.34 | **236.01** | −2.61% | 108/43 | 298.91 (−21.04%, 118/34) | 294.13 (−19.76%, 136/16) |
+| Zen 5 balanced (`ocorp`) 3x5 | 260.35 | **251.79** | −3.29% | 112/40 | 261.56 (−3.74%, 97/55) | 326.44 (−22.87%, 134/18) |
+
+All four engines ran in one session, one after another, with **152/152** checksums on both corpora; the cc23747 numbers reproduce the earlier 241.87 / 260.20. V8 TurboFan measured 298.91 on public in this run against 254.42 earlier; the V8 column is reported as measured. Compile time moved +0.7% on public (4772 -> 4807 µs) and −0.2% on balanced (6241 -> 6231 µs). Median peak RSS fell slightly (7.95 -> 7.81 and 6.79 -> 6.76 MiB).
+
+Changes, in commit order:
+
+- `f0b2112` phi coalescing weighs each copy by its edge's loop depth and never trades a hotter copy for a colder one. This was the cause of the moonbit-bytecode-vm regression: `b6e5be8` recoloured without weights and moved back-edge copies into the dispatch loop.
+- `6d04f87` orders compares with the constant on the right and fuses both polarities of the signed range check (`0 <=s x ? x >=s N : 1`) into one unsigned compare (ocorp moonbit: 7 `cmovs` -> 0).
+- `c390e7f` rotates loops with one to four latches whatever the entry shape, gives the rotated body its own preheader, and repeats rotation after a CFG repair. Latch duplication now covers two to four predecessors.
+- `28f9f94` stops the live-out walk at blocks the definition does not dominate. The walk used to run through the rest of the function, run out of budget and report a rotated loop's increment live, which put a copy back on the latch.
+- `2568b4e` skips the nonnegative fixed point in functions with no signed compare it could fold (−1.2% compile time, identical code).
+- `7b1adf0` recognizes 64x64-bit products assembled from 32-bit halves (compiler-rt `__multi3`, LLVM's MULHU expansion): the low word becomes the i64 mul, the high word a new `IR_MULHU` pseudo-op lowered to UMULH / MULX. `ir_mul_halves_carry` and `ir_mul_half_product_bound` prove the carry chain; the remaining step is the distributive identity. zig-ed25519-verify −21% public / −16% ocorp.
+- ARM64 (`0cd9bd7`, `be66946`): GPR copies use the 64-bit MOV that Apple cores eliminate at rename. A W-register MOV costs a cycle on every loop-carried copy, which was the tinygo-sha256-hmac regression (−11.5% on M5, level with 73b86de). Latches without copies branch straight back.
+- x86_64 (`4c2b4d3`, `ba8b607`, `dd616ba`, `3958435`): compare plus ADC/SBB for `x ± (unsigned compare)`; width-free extend/wrap; NaN self-compares on PF only; spilled left operands loaded straight into the result; `br_if` on and/or of two compares branches leaf by leaf; latch copies before a single back-edge `jcc`; ALU flags reused for a zero test. num-bigint-rsa-modpow −36% public.
+- `613413e` lowers FP `select(a < b, a, b)` and its mirrored forms to MINSS/MAXSS even when the compare also feeds another select. A one-arm FP select branches once (as-raytracer-bvh −23%).
+
+The regressions this document listed, against cc23747:
+
+| Workload | Public | ocorp |
+|---|---:|---:|
+| moonbit-bytecode-vm | −14.7% | −54.3% |
+| tinygo-sha256-hmac | −1.3% | +3.1% |
+| md4c-gfm-tables | −6.2% | −3.1% |
+| floyd-warshall | −9.1% | −1.3% |
+| tinygo-json-twitter-parse | +0.5% | −7.0% |
+| jsmn-twitter-scan | +1.0% | −2.2% |
+
+Code placement still decides several results on Zen 5. moonbit-bytecode-vm, httparse, lz4-compress-text and zig-csv-columnar ran byte-identical hot loops shifted by 16–80 bytes at 7–27% different speeds. zig-csv-columnar (+20% public) changed only in `__multi3`, which moved its hot loop off a 64-byte boundary. Aligning loop headers to 64 bytes where the padding is dead measured the same overall (public −1.19% vs −1.20%), and also aligning fall-through headers lost 0.3%, so both were dropped.
+
+Open items:
+
+- pulldown-cmark-html (−17% vs V8) runs its three hottest functions in Tier 1. Two exceed the Tier-2 bytecode and instruction limits (32 KB and 49 KB bodies). The third (226 bytes) has calls but no loops, so `irCompileFnX64` allows it no spill slots.
+- Read-only header loads in loops that store (target 2) need a runtime non-overlap guard. A static scan counted about 16.6k of 108k in-loop loads with invariant addresses.
+- Loops that spill a value at its definition but read the slot only on the exit path (`mov [rsp+X], r` every iteration): 17 of 524 small loops in a five-module sample.
+- `jcc next; jmp exit` remains in about 0.5% of conditional branches.
+- moonbit-bst-map is 14% slower on M5 and has not been bisected among the shared loop changes and the ARM64 MOV change.
+- ARM64 Tier 2 apparently does not compile `__multi3`; the reason has not been checked.
+
+Verification at `613413e`:
+
+- Strict no-abort builds pass for `jit_api`, `jit_x86_64_api` and `api`: 0 trap sites, 0 `unsafe` in `src/ir_*`, `src/arm64_*`, `src/x86_64_*`, and no FMA, heap or abort calls in the generated C. `jit_gate.py safety` reports an attribution failure for `ir_x86_64.clvr` and `ir_x86_64_laws.clvr`, which are not part of the ARM64 translation unit. Its source glob predates them.
+- The ARM64 differential suite (`--fuzz 1000`) agreed on 68,057 calls. The Zen 5 suites agreed on 76,583 and 85,894 calls. Both include the new `mul_halves` adversarial group (733 calls).
+- All 290 laws prove with no vacuous guards: 75 shared IR, 36 x86 IR, 122 ARM64 JIT and 57 x86 JIT.
+- unkernel passed 19/19 on M5. On Zen 5 it passed 18/19 and booted, ran `uname -a` and powered off with exit code 0. The `--no-cache` case failed only because it writes to a hard-coded `/tmp`, whose tmpfs quota another session had exhausted.
+- M5 Max ran under load 12–14 from other sessions, so it got reversed pairs rather than a full suite run. `jit_bench` compared `613413e` with cc23747 in ABBA order, twice, on the 69 public workloads it can run standalone: −2.61% geomean, 49/20. The best results were moonbit-markdown-lexer −20%, rstar-spatial-knn −17%, zig-qoi-raster −14%, zig-chacha20-poly1305 −14% and tinygo-sha256-hmac −12%. Six-round rechecks of the losses left moonbit-bst-map +14%, aho-corasick-scanner +6% (Tier-1 code, placement-sensitive) and sqlparser-query-ast +4.5%. The serde-json and tinygo-json losses from the two-round pass were noise (±0.3%). zig-ed25519-verify is level on M5. Its ARM64 image shrank by one word, so `__multi3` is evidently not compiled by ARM64 Tier 2, and `mulhu` does not reach it there.
 
 ## Branch `wt-claude3-unified-t2` at `dbc615c`
 

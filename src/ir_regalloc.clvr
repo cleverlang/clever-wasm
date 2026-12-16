@@ -542,7 +542,7 @@ private fun irMarkColdInputs(w: &mut Slice<U32>, ir: &IrState) {
 private fun irRecolor(w: &mut Slice<U32>, v: U64, r: U64, fp: Bool, saved: U64): Bool {
   if (v >= IR_MAX_INSTS || irReg(w, v) >= 32u64 || irReg(w, v) == r || irFp(w, v) != fp) { return false }
   val af = irAFlags(w, v)
-  if ((af & (IRA_DEAD | IRA_FUSED | IRA_CALL_SAVE)) != 0u64 || irScratch(w, IRS_SORT +% v) != 0u64 ||
+  if ((af & (IRA_DEAD | IRA_FUSED | IRA_CALL_SAVE)) != 0u64 || (irScratch(w, IRS_SORT +% v) & 1u64) != 0u64 ||
       (irBFlags(w, irBlock(w, v)) & IRB_COLD_TRAP) != 0u64) { return false }
   val bit = 1u64 << (r & 63u64)
   if ((af & IRA_CROSS_CALL) != 0u64 && (saved & bit) == 0u64) { return false }
@@ -630,7 +630,9 @@ private fun irClearLiveMarks(w: &mut Slice<U32>, ir: &IrState) {
 
 // Whether u may be read after block b: a walk over successors that stops
 // at u's own block (SSA redefines u there) and treats any read, any phi
-// use or an exhausted budget as live.
+// use or an exhausted budget as live. Only blocks u's block dominates can
+// read u; a path that leaves them reaches u again only through its
+// definition, so the walk does not continue past such a block.
 private fun irLiveOut(w: &mut Slice<U32>, ir: &IrState, b: U64, u: U64): Bool {
   val visit = IRS_HINT
   val queue = IRS_HINT +% IR_MAX_BLOCKS
@@ -662,7 +664,7 @@ private fun irLiveOut(w: &mut Slice<U32>, ir: &IrState, b: U64, u: U64): Bool {
       }
       p = irNext(w, p)
     }
-    if (x != irBlock(w, u)) {
+    if (x != irBlock(w, u) && irDominates(w, ir, irBlock(w, u), x)) {
       if (irLastReadIn(w, x, u) != 0u64) { return true }
       for (k in 0u64 until 2049u64) {
         if (k >= irSuccCount(w, x)) { break }
@@ -697,7 +699,7 @@ private fun irRecolorLocal(w: &mut Slice<U32>, ir: &IrState, v: U64, r: U64, fp:
   if (v >= IR_MAX_INSTS || irReg(w, v) >= 32u64 || irReg(w, v) == r || irFp(w, v) != fp) { return false }
   val af = irAFlags(w, v)
   val b = irBlock(w, v)
-  if ((af & (IRA_DEAD | IRA_FUSED | IRA_CALL_SAVE)) != 0u64 || irScratch(w, IRS_SORT +% v) != 0u64 ||
+  if ((af & (IRA_DEAD | IRA_FUSED | IRA_CALL_SAVE)) != 0u64 || (irScratch(w, IRS_SORT +% v) & 1u64) != 0u64 ||
       (irBFlags(w, b) & IRB_COLD_TRAP) != 0u64 || irOp(w, v) == IR_PHI) { return false }
   val bit = 1u64 << (r & 63u64)
   if ((af & IRA_CROSS_CALL) != 0u64 && (saved & bit) == 0u64) { return false }
@@ -722,6 +724,17 @@ private fun irRecolorLocal(w: &mut Slice<U32>, ir: &IrState, v: U64, r: U64, fp:
     irSetScratch(w, start +% k, irScratch(w, start +% k) | bit)
   }
   true
+}
+
+// Bits 1.. of [IRS_SORT + v] hold the weight of the heaviest phi edge on
+// which v already shares a register with its partner (bit 0 is the cold
+// input flag). An edge weighs its predecessor's loop depth plus one: the
+// copy it needs runs as often as that block.
+private inline fun irMatchW(w: &Slice<U32>, v: U64): U64 = irScratch(w, IRS_SORT +% v) >> (1u64 & 63u64)
+private inline fun irRaiseMatch(w: &mut Slice<U32>, v: U64, e: U64) {
+  if (v < IR_MAX_INSTS && irMatchW(w, v) < e) {
+    irSetScratch(w, IRS_SORT +% v, (irScratch(w, IRS_SORT +% v) & 1u64) | (e << (1u64 & 63u64)))
+  }
 }
 
 // Linear scan assigns a phi before or after its inputs, so a free hint is
@@ -763,6 +776,25 @@ fun irCoalescePhis(w: &mut Slice<U32>, ir: &IrState, gSaved: U64, fSaved: U64) {
         }
       }
     }
+    for (v in 0u64 until IR_MAX_INSTS) {
+      if (v >= ir.nInsts) { break }
+      irSetScratch(w, IRS_SORT +% v, irScratch(w, IRS_SORT +% v) & 1u64)
+    }
+    for (p in 0u64 until IR_MAX_INSTS) {
+      if (p >= ir.nInsts) { break }
+      if (irOp(w, p) == IR_PHI && irFp(w, p) == fp && irReg(w, p) < 32u64) {
+        for (k in 0u64 until IR_MAX_BLOCKS) {
+          if (k >= irC(w, p)) { break }
+          val arg = irArg(w, irImmLo(w, p) +% k)
+          val v = arg & IR_NONE
+          if (v < IR_MAX_INSTS && irReg(w, v) == irReg(w, p)) {
+            val e = irLoopDepth(w, (arg >> (16u64 & 63u64)) & 4095u64) +% 1u64
+            irRaiseMatch(w, v, e)
+            irRaiseMatch(w, p, e)
+          }
+        }
+      }
+    }
     // Each local recolor scans every value: bound that work per bank so
     // very large functions keep a linear-time allocator.
     var localWork = 0u64
@@ -773,12 +805,22 @@ fun irCoalescePhis(w: &mut Slice<U32>, ir: &IrState, gSaved: U64, fSaved: U64) {
         if (irOp(w, p) == IR_PHI && irFp(w, p) == fp && irReg(w, p) < 32u64) {
           for (k in 0u64 until IR_MAX_BLOCKS) {
             if (k >= irC(w, p)) { break }
-            val v = irArg(w, irImmLo(w, p) +% k) & IR_NONE
+            val arg = irArg(w, irImmLo(w, p) +% k)
+            val v = arg & IR_NONE
+            // Never trade a copy on an edge at least as hot for this one.
+            val e = irLoopDepth(w, (arg >> (16u64 & 63u64)) & 4095u64) +% 1u64
             if (v < IR_MAX_INSTS && irReg(w, v) < 32u64 && irReg(w, v) != irReg(w, p)) {
-              if (irRecolor(w, v, irReg(w, p), fp, saved) || irRecolor(w, p, irReg(w, v), fp, saved)) { changed = true }
-              else if (localWork < IR_LOCAL_RECOLOR_WORK) {
+              var done = false
+              if (irMatchW(w, v) < e && irRecolor(w, v, irReg(w, p), fp, saved)) { done = true }
+              else if (irMatchW(w, p) < e && irRecolor(w, p, irReg(w, v), fp, saved)) { done = true }
+              else if (irMatchW(w, v) < e && localWork < IR_LOCAL_RECOLOR_WORK) {
                 localWork = localWork +% ir.nInsts
-                if (irRecolorLocal(w, ir, v, irReg(w, p), fp, saved)) { changed = true }
+                if (irRecolorLocal(w, ir, v, irReg(w, p), fp, saved)) { done = true }
+              }
+              if (done) {
+                irRaiseMatch(w, v, e)
+                irRaiseMatch(w, p, e)
+                changed = true
               }
             }
           }
