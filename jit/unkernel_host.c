@@ -2,7 +2,7 @@
  *
  * One Module (the compiled kernel, shared and read-only) backs any number of sandboxes.
  * A sandbox is one Linux machine: copy-on-write guest RAM, one vCPU per OS thread, and the
- * devices Linux asks its host for (console, clock, entropy, vsock with a 9P file server).
+ * devices Linux asks its host for (console, clock, entropy, vsock with a 9P file server, network).
  *
  *   code cache   The load and compile results are stored once and mapped afterwards.
  *   snapshots    Linux parks every task, so that the whole machine is in its RAM, and calls
@@ -41,6 +41,7 @@
 #include <sys/statfs.h>
 #endif
 #include "cw_interp.h"
+#include "unkernel_net.h"
 #include "unkernel_smp.h"
 
 #include <dirent.h>
@@ -110,9 +111,9 @@ extern void cw_fiber_trampoline(void);
 #define FIBER_MAP_CAP 4096u              /* open-addressed table of parked tasks */
 
 enum { WASI_ESUCCESS = 0, WASI_EAGAIN = 6, WASI_EBADF = 8, WASI_EFAULT = 21, WASI_EINVAL = 28, WASI_ENOENT = 44 };
-enum { LINUX_EAGAIN = 11, LINUX_EBUSY = 16, LINUX_ENODEV = 19, LINUX_EINVAL = 22 };
+enum { LINUX_ENOENT = 2, LINUX_EIO = 5, LINUX_EAGAIN = 11, LINUX_EBUSY = 16, LINUX_ENODEV = 19, LINUX_EINVAL = 22, LINUX_EROFS = 30 };
 /* Bits of the pending-interrupt word the kernel exports as wasm_host_irqs. */
-enum { IRQ_CONSOLE = 1, IRQ_VSOCK = 6, IRQ_SNAPSHOT = 8 };
+enum { IRQ_CONSOLE = 1, IRQ_NET = 2, IRQ_INPUT = 5, IRQ_VSOCK = 6, IRQ_SNAPSHOT = 8, IRQ_VIRTIO = 10 };
 
 #define EXIT_TIMEOUT 124u
 #define EXIT_HOST 255u
@@ -326,6 +327,27 @@ typedef enum {
     IMP_VSOCK_SEND,
     IMP_VSOCK_RX_LEN,
     IMP_VSOCK_RECV,
+    IMP_NET_INIT,
+    IMP_NET_SEND,
+    IMP_NET_RX_LEN,
+    IMP_NET_RECV,
+    IMP_BLOCK_INFO,
+    IMP_BLOCK_SUBMIT,
+    IMP_VIRTIO_INIT,
+    IMP_VIRTIO_FEATURES,
+    IMP_VIRTIO_SET_FEATURES,
+    IMP_VIRTIO_CONFIG,
+    IMP_VIRTIO_STATUS,
+    IMP_VIRTIO_QUEUE_MAX,
+    IMP_VIRTIO_QUEUE_SET,
+    IMP_VIRTIO_INTERRUPT,
+    IMP_VIRTIO_NOTIFY,
+    IMP_FB_INIT,
+    IMP_FB_MODE,
+    IMP_FB_ATTACH,
+    IMP_INPUT_INIT,
+    IMP_INPUT_READ,
+    IMP_INPUT_STATE,
     IMP_RANDOM_GET,
     IMP_CLOCK_TIME_GET,
     IMP_PROC_EXIT,
@@ -371,16 +393,30 @@ static const struct { const char *name; ImpKind kind; } import_table[] = {
     {"unkernel.wasm_driver_vsock_send", IMP_VSOCK_SEND},
     {"unkernel.wasm_driver_vsock_rx_len", IMP_VSOCK_RX_LEN},
     {"unkernel.wasm_driver_vsock_recv", IMP_VSOCK_RECV},
-    {"unkernel.wasm_driver_fb_init", IMP_RET_ENODEV_I64},
-    {"unkernel.wasm_driver_net_init", IMP_RET_ENODEV_I64},
-    {"unkernel.wasm_driver_input_init", IMP_RET_ENODEV_I64},
+    {"unkernel.wasm_driver_block_info", IMP_BLOCK_INFO},
+    {"unkernel.wasm_driver_block_submit", IMP_BLOCK_SUBMIT},
+    {"unkernel.wasm_driver_virtio_init", IMP_VIRTIO_INIT},
+    {"unkernel.wasm_driver_virtio_features", IMP_VIRTIO_FEATURES},
+    {"unkernel.wasm_driver_virtio_set_features", IMP_VIRTIO_SET_FEATURES},
+    {"unkernel.wasm_driver_virtio_config", IMP_VIRTIO_CONFIG},
+    {"unkernel.wasm_driver_virtio_status", IMP_VIRTIO_STATUS},
+    {"unkernel.wasm_driver_virtio_queue_max", IMP_VIRTIO_QUEUE_MAX},
+    {"unkernel.wasm_driver_virtio_queue_set", IMP_VIRTIO_QUEUE_SET},
+    {"unkernel.wasm_driver_virtio_interrupt", IMP_VIRTIO_INTERRUPT},
+    {"unkernel.wasm_driver_virtio_notify", IMP_VIRTIO_NOTIFY},
+    {"unkernel.wasm_driver_fb_init", IMP_FB_INIT},
+    {"unkernel.wasm_driver_fb_mode", IMP_FB_MODE},
+    {"unkernel.wasm_driver_fb_attach", IMP_FB_ATTACH},
+    {"unkernel.wasm_driver_input_init", IMP_INPUT_INIT},
+    {"unkernel.wasm_driver_input_read", IMP_INPUT_READ},
+    {"unkernel.wasm_driver_input_state", IMP_INPUT_STATE},
+    {"unkernel.wasm_driver_net_init", IMP_NET_INIT},
+    {"unkernel.wasm_driver_net_send", IMP_NET_SEND},
+    {"unkernel.wasm_driver_net_rx_len", IMP_NET_RX_LEN},
+    {"unkernel.wasm_driver_net_recv", IMP_NET_RECV},
     {"unkernel.wasm_driver_camera_init", IMP_RET_ENODEV_I64},
     {"unkernel.wasm_driver_sound_init", IMP_RET_ENODEV_I64},
-    {"unkernel.wasm_driver_block_info", IMP_RET_ENODEV_I32},
-    {"unkernel.wasm_driver_block_submit", IMP_RET_ENODEV_I32},
     {"unkernel.wasm_driver_shm_init", IMP_RET_ENODEV_I32},
-    {"unkernel.wasm_driver_virtio_set_features", IMP_RET_ENODEV_I32},
-    {"unkernel.wasm_driver_virtio_queue_set", IMP_RET_ENODEV_I32},
     {"unkernel.wasm_driver_serial_init", IMP_RET_ENODEV_I32},
     {"unkernel.wasm_driver_serial_open", IMP_RET_ENODEV_I32},
     {"unkernel.wasm_driver_bt_init", IMP_RET_ENODEV_I32},
@@ -988,6 +1024,7 @@ typedef struct {
     uint32_t smp, cpus, pages, vsock_cid, vsock_rx_max, pad;
     uint64_t mono_ns;       /* the guest's monotonic clock */
     uint64_t ram_off, stored_bytes;
+    uint64_t dev_bytes, dev_check; /* the devices' state, behind the RAM */
     char prompt[128];
     uint64_t check;
 } SnapHeader;
@@ -998,11 +1035,12 @@ typedef struct {
     int fd;              /* file with the RAM at h.ram_off, or -1 */
     uint64_t *free_map;  /* pages that were free */
     uint64_t free_bits;
+    uint8_t *dev;        /* h.dev_bytes of device state */
     double pause_ms, write_ms;
 } Snapshot;
 
 #define SNAP_MAGIC 0x3150414e534b5543ull /* "CUKSNAP1" */
-#define SNAP_VERSION 1u
+#define SNAP_VERSION 2u
 
 typedef struct {
     char *host, *guest;
@@ -1042,8 +1080,88 @@ typedef struct Conn {
     NineFid *fids[256];
 } Conn;
 
+/* ---- devices with a picture: see the section below ---- */
+#define MAX_DISKS 4u
+#define SCREEN_MAX_BYTES (32u << 20)
+#define SCREEN_OFFSET 16384u
+#define SCREEN_MAGIC 0x43574642u
+
+typedef struct {
+    int fd, writable;
+    uint64_t size, id; /* id: tells one content from another */
+} Disk;
+
+/* What the machine shows: a page with this header, then XRGB8888 pixels at SCREEN_OFFSET. The
+ * desktop app maps the same memory. */
+typedef struct {
+    uint32_t magic, width, height, stride;
+    uint64_t frame; /* counts changes */
+} Screen;
+
+typedef struct {
+    uint32_t num, last;
+    uint64_t desc, avail, used;
+} Virtq;
+
+typedef struct {
+    uint64_t addr;
+    uint32_t len, start; /* start: offset in the resource */
+} GpuPage;
+
+typedef struct GpuRes {
+    struct GpuRes *next;
+    uint32_t id, format, w, h, npages, pad;
+    GpuPage *pages;
+} GpuRes;
+
+/* Everything a snapshot keeps of the devices, followed by the GPU's resources. */
+typedef struct {
+    uint32_t display, ndisks;
+    uint64_t disk_id[MAX_DISKS];
+    /* virtio transport and GPU */
+    uint32_t status, isr, events, want_w, want_h;
+    uint32_t scan_id, scan_x, scan_y, scan_w, scan_h;
+    uint32_t cursor_id, hot_x, hot_y;
+    int32_t cursor_x, cursor_y;
+    uint32_t nres;
+    uint64_t features;
+    Virtq q[2];
+    /* /dev/fb0 */
+    uint64_t fb_addr;
+    uint32_t fb_w, fb_h, fb_stride;
+    /* input: open devices, and the keys each one saw pressed */
+    uint32_t input_open;
+    uint8_t keys[3][96];
+} DevState;
+
+typedef struct { uint16_t device, type, code, pad; int32_t value; } InputEvent;
+#define INPUT_QUEUE 4096u
+
+typedef struct {
+    DevState s;
+    GpuRes *res;
+    uint32_t full;         /* the next flush shows a whole new picture */
+    uint32_t gpu_shown;
+    uint32_t *clean;       /* the scanout without the cursor, s.scan_w * s.scan_h pixels */
+    size_t clean_cap;
+    uint32_t cursor[64 * 64], cursor_w, cursor_h;
+    Screen *screen;        /* NULL: no display */
+    int own_screen;
+    uint32_t last_w, last_h; /* of the picture that is still in its pixels */
+    pthread_mutex_t lock;  /* input queue and wanted size: other threads use them */
+    pthread_mutex_t picture; /* who draws: the GPU, or /dev/fb0's thread */
+    InputEvent queue[INPUT_QUEUE];
+    uint32_t head, tail;
+    pthread_t fb_thread;
+    int fb_running, fb_stop;
+    uint64_t flushes, blocks, block_bytes;
+} Devices;
+
 enum { SETUP_NONE, SETUP_RUNNING, SETUP_OK, SETUP_FAILED };
 enum { SNAP_NONE, SNAP_REQUESTED, SNAP_DONE, SNAP_FAILED };
+
+struct Sandbox;
+enum { NOTE_PROMPT, NOTE_SNAPSHOT, NOTE_SCREEN, NOTE_INPUT };
 
 typedef struct {
     const char *cmd;      /* run at the prompt, then power off */
@@ -1061,6 +1179,12 @@ typedef struct {
     uint32_t mem_mib, cpus;
     const Mount *mounts;
     uint32_t nmounts;
+    const Disk *disks;
+    uint32_t ndisks;
+    uint32_t display_w, display_h; /* 0: no display */
+    int net;              /* 1: the guest can connect out; 2: to this host's loopback too */
+    Screen *screen;       /* where to show it; NULL: private memory */
+    void (*note)(struct Sandbox *sb, int what, int error); /* the desktop app listens */
     int no_kwemu_jit;
     double timeout_ms;
 } RunOptions;
@@ -1091,6 +1215,9 @@ struct Sandbox {
     uint32_t vsock_cid, vsock_rx_max;
     Packet *rx_head, *rx_tail;
     Conn *conns;
+    UsNet *net;
+    UsNetStats net_stats;
+    Devices dev;
 
     int snap_state, snap_tries;
     Snapshot snap;
@@ -1234,6 +1361,12 @@ static void raise_irq(Sandbox *sb, uint32_t bit) {
 static void wake_cpu0(void *arg) {
     Sandbox *sb = arg;
     if (__atomic_exchange_n(&sb->asleep, 0, __ATOMIC_SEQ_CST)) (void)!write(sb->wake[1], "", 1);
+}
+
+/* Frames wait for the guest; called by the network's thread. */
+static void net_ready(void *arg) {
+    raise_irq(arg, IRQ_NET);
+    wake_cpu0(arg);
 }
 
 /* End the machine: leave the fiber this vCPU runs on for good. */
@@ -1984,11 +2117,802 @@ static void vsock_close(Sandbox *sb) {
     sb->rx_tail = NULL;
 }
 
+/* ---- disks (kwblk), display (virtio-gpu and /dev/fb0) and input (evdev) ----
+ *
+ * The kernel calls all of these on CPU 0, except reads of a disk, which any CPU may ask for.
+ * Requests finish before the call returns. Addresses and lengths come from the guest: each is
+ * checked against its memory and read once. */
+static void blk_info(Vcpu *v, const uint64_t *a, uint64_t *res) {
+    const RunOptions *o = v->sb->o;
+    uint32_t dev = (uint32_t)a[0];
+    enum { F_RO = 1, F_FLUSH = 2, F_ANY_CPU = 16 };
+    res[0] = (uint32_t)-LINUX_ENODEV;
+    if (dev >= o->ndisks || !mem_ok(v, a[1], 16)) return;
+    const Disk *d = &o->disks[dev];
+    put_u64(v->jit.mem + a[1], d->size);
+    put_u32(v->jit.mem + a[1] + 8, F_ANY_CPU | (d->writable ? F_FLUSH : F_RO));
+    put_u32(v->jit.mem + a[1] + 12, 0);
+    res[0] = 0;
+}
+
+static int blk_request(Vcpu *v, const uint8_t *r) {
+    const RunOptions *o = v->sb->o;
+    uint32_t dev = get_u32(r), op = get_u32(r + 4), nsegs = get_u32(r + 24);
+    uint64_t sector = get_u64(r + 8), bytes = get_u64(r + 16);
+    enum { READ, WRITE, FLUSH };
+    if (dev >= o->ndisks || op > FLUSH) return -LINUX_EINVAL;
+    const Disk *d = &o->disks[dev];
+    if (op != READ && !d->writable) return op == FLUSH ? 0 : -LINUX_EROFS;
+    if (op == FLUSH) return fsync(d->fd) ? -LINUX_EIO : 0;
+    if (nsegs > 128 || sector > d->size / 512 || bytes > d->size - sector * 512) return -LINUX_EINVAL;
+    uint64_t at = sector * 512, left = bytes;
+    for (uint32_t i = 0; i < nsegs && left; i++) {
+        uint64_t addr = get_u64(r + 32 + 16 * i), len = get_u64(r + 40 + 16 * i);
+        if (len > left || !mem_ok(v, addr, len)) return -LINUX_EINVAL;
+        if (op == READ ? read_at(d->fd, v->jit.mem + addr, len, (off_t)at)
+                       : write_at(d->fd, v->jit.mem + addr, len, (off_t)at))
+            return -LINUX_EIO;
+        at += len;
+        left -= len;
+    }
+    __atomic_fetch_add(&v->sb->dev.blocks, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&v->sb->dev.block_bytes, bytes, __ATOMIC_RELAXED);
+    return left ? -LINUX_EINVAL : 0;
+}
+
+/* The picture: copy rows to the screen, then count a frame. */
+static void screen_mode(Sandbox *sb, uint32_t w, uint32_t h) {
+    Screen *s = sb->dev.screen;
+    if (s->width == w && s->height == h) return;
+    __atomic_store_n(&s->width, 0, __ATOMIC_RELEASE); /* no reader sees half a mode */
+    s->height = h;
+    s->stride = w * 4;
+    if (w) {
+        memset((uint8_t *)s + SCREEN_OFFSET, 0, (size_t)w * h * 4);
+        sb->dev.last_w = w;
+        sb->dev.last_h = h;
+    }
+    __atomic_store_n(&s->width, w, __ATOMIC_RELEASE);
+    if (sb->o->note) sb->o->note(sb, NOTE_SCREEN, 0);
+}
+static void screen_changed(Sandbox *sb) { __atomic_fetch_add(&sb->dev.screen->frame, 1, __ATOMIC_RELEASE); }
+
+static GpuRes *gpu_res(Sandbox *sb, uint32_t id) {
+    GpuRes *r = sb->dev.res;
+    while (r && r->id != id) r = r->next;
+    return r;
+}
+
+static void gpu_free(GpuRes *r) {
+    free(r->pages);
+    free(r);
+}
+
+/* The byte offsets of blue, green and red in a pixel, or -1 for an unknown format. */
+static int gpu_order(uint32_t format) {
+    switch (format) {
+    case 1: case 2: return 0x012;       /* B8G8R8A8, B8G8R8X8 */
+    case 3: case 4: return 0x321;       /* A8R8G8B8, X8R8G8B8 */
+    case 67: case 134: return 0x210;    /* R8G8B8A8, R8G8B8X8 */
+    case 68: case 121: return 0x123;    /* X8B8G8R8, A8B8G8R8 */
+    default: return -1;
+    }
+}
+
+/* Copy `n` pixels of a resource from its guest pages, starting at byte `off`. */
+static void gpu_row(Vcpu *v, const GpuRes *r, uint64_t off, uint32_t *out, uint32_t n) {
+    uint8_t *dst = (uint8_t *)out;
+    size_t left = (size_t)n * 4;
+    uint32_t lo = 0, hi = r->npages;
+    while (lo < hi) { /* the last page that starts at or before off */
+        uint32_t mid = (lo + hi) / 2;
+        if (r->pages[mid].start <= off) lo = mid + 1;
+        else hi = mid;
+    }
+    for (uint32_t i = lo ? lo - 1 : 0; left && i < r->npages; i++) {
+        const GpuPage *p = &r->pages[i];
+        uint64_t skip = off - p->start;
+        if (off < p->start || skip >= p->len) continue;
+        size_t k = p->len - skip < left ? p->len - (size_t)skip : left;
+        memcpy(dst, v->jit.mem + p->addr + skip, k);
+        dst += k;
+        off += k;
+        left -= k;
+    }
+    memset(dst, 0, left);
+    int order = gpu_order(r->format);
+    if (order == 0x012) return;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t x = out[i];
+        out[i] = 0xff000000u | (x >> (order & 15) * 8 & 255) << 16 | (x >> (order >> 4 & 15) * 8 & 255) << 8 |
+                 (x >> (order >> 8) * 8 & 255);
+    }
+}
+
+/* Show a rectangle of the scanout: the picture, with the cursor blended over it. */
+static void gpu_show(Sandbox *sb, int64_t x0, int64_t y0, int64_t x1, int64_t y1) {
+    Devices *d = &sb->dev;
+    const int64_t w = d->s.scan_w, h = d->s.scan_h;
+    uint32_t *pixels = (uint32_t *)(void *)((uint8_t *)d->screen + SCREEN_OFFSET);
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > w) x1 = w;
+    if (y1 > h) y1 = h;
+    if (x0 >= x1 || y0 >= y1 || !d->clean) return;
+    for (int64_t y = y0; y < y1; y++) {
+        uint32_t *row = pixels + y * w;
+        memcpy(row + x0, d->clean + y * w + x0, (size_t)(x1 - x0) * 4);
+        int64_t cy = y - d->s.cursor_y;
+        if (cy < 0 || cy >= d->cursor_h) continue;
+        for (uint32_t i = 0; i < d->cursor_w; i++) { /* premultiplied alpha */
+            int64_t x = (int64_t)d->s.cursor_x + i;
+            uint32_t c = d->cursor[cy * d->cursor_w + i], a = 255 - (c >> 24);
+            if (x < x0 || x >= x1 || a == 255) continue;
+            uint32_t under = row[x], rb = (under & 0xff00ff) * a + 0x800080, g = (under >> 8 & 255) * a + 128;
+            rb = (rb + (rb >> 8 & 0xff00ff)) >> 8 & 0xff00ff;
+            g = (g + (g >> 8)) >> 8 & 255;
+            uint32_t sum = (c & 0xffffff) + (rb | g << 8);
+            row[x] = 0xff000000u | sum;
+        }
+    }
+}
+
+static int gpu_scan_alloc(Devices *d) {
+    size_t n = (size_t)d->s.scan_w * d->s.scan_h;
+    if (n > d->clean_cap) {
+        uint32_t *p = realloc(d->clean, n * 4);
+        if (!p) return -1;
+        d->clean = p;
+        d->clean_cap = n;
+    }
+    return 0;
+}
+
+/* Fetch a rectangle of the scanned-out resource and show it. */
+static void gpu_flush(Vcpu *v, const GpuRes *r, uint64_t x0, uint64_t y0, uint64_t x1, uint64_t y1) {
+    Devices *d = &v->sb->dev;
+    const DevState *s = &d->s;
+    uint64_t left = s->scan_x, top = s->scan_y;
+    if (d->full) { x0 = left; y0 = top; x1 = left + s->scan_w; y1 = top + s->scan_h; }
+    d->full = 0;
+    if (x0 < left) x0 = left;
+    if (y0 < top) y0 = top;
+    if (x1 > left + s->scan_w) x1 = left + s->scan_w;
+    if (y1 > top + s->scan_h) y1 = top + s->scan_h;
+    if (x0 >= x1 || y0 >= y1) return;
+    for (uint64_t y = y0; y < y1; y++)
+        gpu_row(v, r, (y * r->w + x0) * 4, d->clean + (y - top) * s->scan_w + (x0 - left), (uint32_t)(x1 - x0));
+    gpu_show(v->sb, (int64_t)(x0 - left), (int64_t)(y0 - top), (int64_t)(x1 - left), (int64_t)(y1 - top));
+    d->flushes++;
+    screen_changed(v->sb);
+}
+
+static void gpu_cursor_image(Vcpu *v) {
+    Devices *d = &v->sb->dev;
+    const GpuRes *r = d->s.cursor_id ? gpu_res(v->sb, d->s.cursor_id) : NULL;
+    d->cursor_w = r && r->w <= 64 && r->h <= 64 && r->npages ? r->w : 0;
+    d->cursor_h = d->cursor_w ? r->h : 0;
+    for (uint32_t y = 0; y < d->cursor_h; y++) gpu_row(v, r, (uint64_t)y * r->w * 4, d->cursor + y * r->w, r->w);
+}
+
+/* The scanout has this mode now; 0 gives the screen back. */
+static void gpu_scan_mode(Sandbox *sb, uint32_t w, uint32_t h) {
+    Devices *d = &sb->dev;
+    pthread_mutex_lock(&d->picture);
+    if (w || d->gpu_shown) screen_mode(sb, w, h);
+    d->gpu_shown = w != 0;
+    pthread_mutex_unlock(&d->picture);
+}
+
+static void gpu_scan_off(Sandbox *sb) {
+    DevState *s = &sb->dev.s;
+    s->scan_id = s->scan_w = s->scan_h = 0;
+    gpu_scan_mode(sb, 0, 0);
+}
+
+static void gpu_reset(Sandbox *sb) {
+    Devices *d = &sb->dev;
+    for (GpuRes *r; (r = d->res);) { d->res = r->next; gpu_free(r); }
+    gpu_scan_off(sb);
+    d->s.cursor_id = d->cursor_w = d->cursor_h = d->s.events = d->s.status = 0;
+    d->s.features = 0;
+    memset(d->s.q, 0, sizeof d->s.q);
+    __atomic_store_n(&d->s.isr, 0, __ATOMIC_SEQ_CST);
+}
+
+/* An EDID 1.4 block with one mode at 60 Hz (CVT reduced blanking). */
+static uint32_t edid_blank(uint32_t h) {
+    uint32_t n = (uint32_t)(460e-6 * 60 * (h + 3) / (1 - 460e-6 * 60)) + 1;
+    return n < 15 ? 15 : n;
+}
+static void gpu_edid(uint32_t w, uint32_t h, uint8_t e[128]) {
+    static const uint8_t magic[8] = {0, 255, 255, 255, 255, 255, 255, 0},
+                         srgb[10] = {0xee, 0x91, 0xa3, 0x54, 0x4c, 0x99, 0x26, 0x0f, 0x50, 0x54};
+    const uint32_t hb = 160, vb = edid_blank(h), maker = ('C' - 64u) << 10 | ('W' - 64u) << 5 | ('M' - 64u);
+    const uint32_t clock = (uint32_t)(((uint64_t)(w + hb) * (h + vb) * 60 + 5000) / 10000), mmw = w * 254 / 960, mmh = h * 254 / 960;
+    memset(e, 0, 128);
+    memcpy(e, magic, 8);
+    e[8] = (uint8_t)(maker >> 8); e[9] = (uint8_t)maker;
+    e[10] = e[16] = 1; e[17] = 36; e[18] = 1; e[19] = 4;
+    e[20] = 0xa5; e[21] = (uint8_t)(mmw / 10); e[22] = (uint8_t)(mmh / 10); e[23] = 120; e[24] = 6;
+    memcpy(e + 25, srgb, 10);
+    memset(e + 38, 1, 16);
+    uint8_t *t = e + 54;
+    put_u16(t, clock);
+    t[2] = (uint8_t)w; t[3] = (uint8_t)hb; t[4] = (uint8_t)(w >> 8 << 4 | hb >> 8);
+    t[5] = (uint8_t)h; t[6] = (uint8_t)vb; t[7] = (uint8_t)(h >> 8 << 4 | vb >> 8);
+    t[8] = 48; t[9] = 32; t[10] = 3 << 4 | 6;
+    t[12] = (uint8_t)mmw; t[13] = (uint8_t)mmh; t[14] = (uint8_t)(mmw >> 8 << 4 | mmh >> 8); t[17] = 0x1a;
+    e[75] = 0xfc;
+    memcpy(e + 77, "CleverBox\n   ", 13);
+    e[93] = e[111] = 0x10;
+    uint32_t sum = 0;
+    for (int i = 0; i < 127; i++) sum += e[i];
+    e[127] = (uint8_t)(0u - sum);
+}
+
+enum {
+    GPU_DISPLAY_INFO = 0x100, GPU_CREATE_2D, GPU_UNREF, GPU_SET_SCANOUT, GPU_FLUSH, GPU_TRANSFER, GPU_ATTACH, GPU_DETACH,
+    GPU_EDID = 0x10a, GPU_CURSOR_UPDATE = 0x300, GPU_CURSOR_MOVE,
+    GPU_OK = 0x1100, GPU_OK_DISPLAY, GPU_OK_EDID = 0x1104,
+    GPU_ERR = 0x1200, GPU_ERR_MEMORY, GPU_ERR_SCANOUT, GPU_ERR_RESOURCE, GPU_ERR_PARAMETER = 0x1205,
+};
+#define GPU_HDR 24u
+#define GPU_REPLY (GPU_HDR + 8u + 1024u)
+
+static int in_res(const GpuRes *r, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    return x <= r->w && w <= r->w - x && y <= r->h && h <= r->h - y;
+}
+
+/* One command of the control queue: fills `out` behind its header and returns the answer's type. */
+static uint32_t gpu_command(Vcpu *v, const uint8_t *c, size_t n, uint8_t *out, uint32_t *out_len) {
+    Sandbox *sb = v->sb;
+    Devices *d = &sb->dev;
+    DevState *s = &d->s;
+    uint32_t a[8] = {0};
+    for (size_t i = 0; i < 8 && GPU_HDR + 4 * i + 4 <= n; i++) a[i] = get_u32(c + GPU_HDR + 4 * i);
+    GpuRes *r;
+    switch (get_u32(c)) {
+    case GPU_DISPLAY_INFO:
+        pthread_mutex_lock(&d->lock);
+        put_u32(out + GPU_HDR + 8, s->want_w);
+        put_u32(out + GPU_HDR + 12, s->want_h);
+        pthread_mutex_unlock(&d->lock);
+        put_u32(out + GPU_HDR + 16, 1);
+        *out_len = GPU_HDR + 16 * 24;
+        return GPU_OK_DISPLAY;
+    case GPU_EDID:
+        if (a[0]) return GPU_ERR_SCANOUT;
+        put_u32(out + GPU_HDR, 128);
+        pthread_mutex_lock(&d->lock);
+        gpu_edid(s->want_w, s->want_h, out + GPU_HDR + 8);
+        pthread_mutex_unlock(&d->lock);
+        *out_len = GPU_REPLY;
+        return GPU_OK_EDID;
+    case GPU_CREATE_2D: /* id, format, width, height */
+        if (!a[0] || gpu_res(sb, a[0])) return GPU_ERR_RESOURCE;
+        if (gpu_order(a[1]) < 0 || !a[2] || !a[3] || a[2] > 16384 || a[3] > 16384) return GPU_ERR_PARAMETER;
+        if (s->nres == 65536 || !(r = calloc(1, sizeof *r))) return GPU_ERR_MEMORY;
+        *r = (GpuRes){.next = d->res, .id = a[0], .format = a[1], .w = a[2], .h = a[3]};
+        d->res = r;
+        s->nres++;
+        return GPU_OK;
+    case GPU_UNREF:
+        for (GpuRes **at = &d->res; (r = *at); at = &r->next) {
+            if (r->id != a[0]) continue;
+            *at = r->next;
+            s->nres--;
+            if (s->scan_id == r->id) gpu_scan_off(sb);
+            gpu_free(r);
+            return GPU_OK;
+        }
+        return GPU_ERR_RESOURCE;
+    case GPU_ATTACH: { /* id, count, then {u64 address, u32 length, u32 0} */
+        if (!(r = gpu_res(sb, a[0]))) return GPU_ERR_RESOURCE;
+        if (a[1] > (n - GPU_HDR - 8) / 16) return GPU_ERR_PARAMETER;
+        GpuPage *p = malloc((a[1] + 1ull) * sizeof *p);
+        if (!p) return GPU_ERR_MEMORY;
+        uint64_t total = 0;
+        for (uint32_t i = 0; i < a[1]; i++) {
+            const uint8_t *e = c + GPU_HDR + 8 + 16ull * i;
+            p[i] = (GpuPage){get_u64(e), get_u32(e + 8), (uint32_t)total};
+            total += p[i].len;
+            if (!mem_ok(v, p[i].addr, p[i].len) || total > UINT32_MAX) { free(p); return GPU_ERR_PARAMETER; }
+        }
+        free(r->pages);
+        r->pages = p;
+        r->npages = a[1];
+        return GPU_OK;
+    }
+    case GPU_DETACH:
+        if (!(r = gpu_res(sb, a[0]))) return GPU_ERR_RESOURCE;
+        r->npages = 0;
+        return GPU_OK;
+    case GPU_SET_SCANOUT: /* rectangle, scanout, id */
+        if (a[4]) return GPU_ERR_SCANOUT;
+        if (!a[5] || !a[2] || !a[3]) { gpu_scan_off(sb); return GPU_OK; }
+        if (!(r = gpu_res(sb, a[5]))) return GPU_ERR_RESOURCE;
+        if (!in_res(r, a[0], a[1], a[2], a[3]) || (uint64_t)a[2] * a[3] * 4 > SCREEN_MAX_BYTES) return GPU_ERR_PARAMETER;
+        s->scan_x = a[0]; s->scan_y = a[1]; s->scan_w = a[2]; s->scan_h = a[3];
+        if (gpu_scan_alloc(d)) { gpu_scan_off(sb); return GPU_ERR_MEMORY; }
+        s->scan_id = a[5];
+        d->full = 1;
+        gpu_scan_mode(sb, a[2], a[3]);
+        return GPU_OK;
+    case GPU_TRANSFER: /* the pixels are read when they are shown */
+        return (r = gpu_res(sb, a[6])) ? in_res(r, a[0], a[1], a[2], a[3]) ? GPU_OK : GPU_ERR_PARAMETER : GPU_ERR_RESOURCE;
+    case GPU_FLUSH: /* rectangle, id */
+        if (!(r = gpu_res(sb, a[4]))) return GPU_ERR_RESOURCE;
+        if (s->scan_id == r->id) gpu_flush(v, r, a[0], a[1], (uint64_t)a[0] + a[2], (uint64_t)a[1] + a[3]);
+        return GPU_OK;
+    default:
+        return GPU_ERR;
+    }
+}
+
+static void gpu_cursor(Vcpu *v, const uint8_t *c, size_t n) {
+    Devices *d = &v->sb->dev;
+    if (n < GPU_HDR + 32) return;
+    int32_t ox = d->s.cursor_x, oy = d->s.cursor_y;
+    uint32_t ow = d->cursor_w, oh = d->cursor_h;
+    d->s.cursor_x = (int32_t)get_u32(c + GPU_HDR + 4);
+    d->s.cursor_y = (int32_t)get_u32(c + GPU_HDR + 8);
+    if (get_u32(c) == GPU_CURSOR_UPDATE) {
+        d->s.cursor_id = get_u32(c + GPU_HDR + 16);
+        d->s.hot_x = get_u32(c + GPU_HDR + 20);
+        d->s.hot_y = get_u32(c + GPU_HDR + 24);
+        gpu_cursor_image(v);
+    }
+    if (!d->s.scan_id) return;
+    gpu_show(v->sb, ox, oy, (int64_t)ox + ow, (int64_t)oy + oh);
+    gpu_show(v->sb, d->s.cursor_x, d->s.cursor_y, (int64_t)d->s.cursor_x + d->cursor_w, (int64_t)d->s.cursor_y + d->cursor_h);
+    screen_changed(v->sb);
+}
+
+typedef struct { uint64_t addr; uint32_t len; } Span;
+
+/* Serve a virtqueue. Returns nonzero if the driver broke the protocol. */
+static int virtq_run(Vcpu *v, uint32_t index) {
+    Sandbox *sb = v->sb;
+    Virtq *q = &sb->dev.s.q[index];
+    uint8_t *mem = v->jit.mem;
+    Span in[256], out[256];
+    int pushed = 0, bad = 0;
+    uint8_t reply[GPU_REPLY];
+    while (q->num && !bad) {
+        uint16_t avail = __atomic_load_n((uint16_t *)(void *)(mem + q->avail + 2), __ATOMIC_ACQUIRE);
+        if (avail == (uint16_t)q->last) break;
+        uint32_t head = get_u16(mem + q->avail + 4 + 2 * (q->last % q->num)), i = head, nin = 0, nout = 0, flags = 1;
+        uint64_t total = 0;
+        q->last = (q->last + 1) & 0xffff;
+        for (uint32_t k = 0; flags & 1; k++) {
+            if (i >= q->num || k >= q->num) { bad = 1; break; }
+            uint8_t desc[16];
+            memcpy(desc, mem + q->desc + 16 * i, 16);
+            Span s = {get_u64(desc), get_u32(desc + 8)};
+            flags = get_u16(desc + 12);
+            i = get_u16(desc + 14);
+            if (flags & 4 || !mem_ok(v, s.addr, s.len) || (nout && !(flags & 2))) { bad = 1; break; }
+            if (flags & 2) out[nout++] = s;
+            else { in[nin++] = s; total += s.len; }
+        }
+        if (bad) break;
+        uint8_t small[256], *c = small;
+        uint32_t written = 0;
+        if (total > 8u << 20) { bad = 1; break; }
+        if (total > sizeof small && !(c = malloc(total))) { bad = 1; break; }
+        size_t n = 0;
+        for (uint32_t k = 0; k < nin; n += in[k++].len) memcpy(c + n, mem + in[k].addr, in[k].len);
+        if (index == 1) gpu_cursor(v, c, n);
+        else if (n >= GPU_HDR) {
+            uint32_t len = GPU_HDR;
+            memset(reply, 0, sizeof reply);
+            put_u32(reply, gpu_command(v, c, n, reply, &len));
+            uint32_t fence = get_u32(c + 4) & 3;
+            if (fence & 1) { /* hand the fence back: the command is finished */
+                put_u32(reply + 4, fence);
+                memcpy(reply + 8, c + 8, 13);
+            }
+            for (uint32_t k = 0; k < nout && written < len; k++) {
+                uint32_t m = out[k].len < len - written ? out[k].len : len - written;
+                memcpy(mem + out[k].addr, reply + written, m);
+                written += m;
+            }
+        }
+        if (c != small) free(c);
+        uint16_t *used = (uint16_t *)(void *)(mem + q->used + 2), at = *used;
+        uint8_t *e = mem + q->used + 4 + 8 * (at % q->num);
+        put_u32(e, head);
+        put_u32(e + 4, written);
+        __atomic_store_n(used, (uint16_t)(at + 1), __ATOMIC_SEQ_CST);
+        pushed = 1;
+    }
+    if (pushed && !(__atomic_load_n((uint16_t *)(void *)(mem + q->avail), __ATOMIC_SEQ_CST) & 1)) {
+        __atomic_fetch_or(&sb->dev.s.isr, 1, __ATOMIC_SEQ_CST);
+        raise_irq(sb, IRQ_VIRTIO);
+    }
+    return bad;
+}
+
+#define GPU_FEATURES (1ull << 32 | 1ull << 1) /* VERSION_1, EDID */
+
+static void virtio_call(Vcpu *v, ImpKind kind, const uint64_t *a, uint64_t *res) {
+    static const uint32_t size[2] = {256, 16};
+    Sandbox *sb = v->sb;
+    DevState *s = &sb->dev.s;
+    uint32_t dev = (uint32_t)a[0], q = (uint32_t)a[1];
+    int present = !dev && sb->dev.screen;
+    switch (kind) {
+    case IMP_VIRTIO_INIT: res[0] = present ? 16 : 0; break;
+    case IMP_VIRTIO_FEATURES: res[0] = present ? GPU_FEATURES : 0; break;
+    case IMP_VIRTIO_SET_FEATURES:
+        res[0] = (uint32_t)(!present ? -LINUX_ENODEV : a[1] & ~GPU_FEATURES ? -LINUX_EINVAL : 0);
+        if (!res[0]) s->features = a[1];
+        break;
+    case IMP_VIRTIO_CONFIG: { /* device, offset, buffer, length, write */
+        uint32_t off = (uint32_t)a[1], n = (uint32_t)a[3], cfg[4] = {s->events, 0, 1, 0};
+        if (!present || !mem_ok(v, a[2], n)) break;
+        uint8_t *p = v->jit.mem + a[2];
+        if ((uint32_t)a[4]) {
+            if (off == 4 && n >= 4) __atomic_fetch_and(&s->events, ~get_u32(p), __ATOMIC_SEQ_CST);
+            break;
+        }
+        memset(p, 0, n);
+        if (off < sizeof cfg) memcpy(p, (uint8_t *)cfg + off, n < sizeof cfg - off ? n : sizeof cfg - off);
+        break;
+    }
+    case IMP_VIRTIO_STATUS:
+        if (!present) break;
+        if (!(a[1] & 0xff)) gpu_reset(sb);
+        __atomic_store_n(&s->status, (uint32_t)a[1] & 0xff, __ATOMIC_SEQ_CST);
+        break;
+    case IMP_VIRTIO_QUEUE_MAX: res[0] = present && q < 2 ? size[q] : 0; break;
+    case IMP_VIRTIO_QUEUE_SET: {
+        uint32_t n = (uint32_t)a[2];
+        res[0] = (uint32_t)-LINUX_ENOENT;
+        if (!present || q > 1) break;
+        res[0] = (uint32_t)-LINUX_EINVAL;
+        if (n && (n > size[q] || n & (n - 1) || (a[3] | a[4] | a[5]) & 1 || !mem_ok(v, a[3], 16ull * n) ||
+                  !mem_ok(v, a[4], 6 + 2ull * n) || !mem_ok(v, a[5], 6 + 8ull * n)))
+            break;
+        s->q[q] = n ? (Virtq){n, 0, a[3], a[4], a[5]} : (Virtq){0};
+        res[0] = 0;
+        break;
+    }
+    case IMP_VIRTIO_INTERRUPT: res[0] = present ? __atomic_exchange_n(&s->isr, 0, __ATOMIC_SEQ_CST) : 0; break;
+    case IMP_VIRTIO_NOTIFY:
+        if (!present || q > 1 || !virtq_run(v, q)) break;
+        log_err("the virtio-gpu driver broke its queue %u; the display stops", q);
+        s->q[0] = s->q[1] = (Virtq){0};
+        break;
+    default: break;
+    }
+}
+
+/* Ask the guest to change its mode. Any thread. */
+static void display_resize(Sandbox *sb, uint32_t w, uint32_t h) {
+    Devices *d = &sb->dev;
+    if (!d->screen) return;
+    pthread_mutex_lock(&d->lock);
+    int same = d->s.want_w == w && d->s.want_h == h;
+    d->s.want_w = w;
+    d->s.want_h = h;
+    pthread_mutex_unlock(&d->lock);
+    if (same || !(__atomic_load_n(&d->s.status, __ATOMIC_SEQ_CST) & 4)) return; /* the driver reads it when it starts */
+    __atomic_fetch_or(&d->s.events, 1, __ATOMIC_SEQ_CST);
+    __atomic_fetch_or(&d->s.isr, 2, __ATOMIC_SEQ_CST);
+    raise_irq(sb, IRQ_VIRTIO);
+    wake_cpu0(sb);
+}
+
+/* /dev/fb0 is plain memory that programs draw in: look for changes 60 times a second. */
+static void *fb_thread(void *arg) {
+    Sandbox *sb = arg;
+    Devices *d = &sb->dev;
+    const uint8_t *src = sb->cpu[0].jit.mem + d->s.fb_addr;
+    uint8_t *dst = (uint8_t *)d->screen + SCREEN_OFFSET;
+    const size_t row = (size_t)d->s.fb_w * 4;
+    us_thread_setup("fb0");
+    while (!__atomic_load_n(&d->fb_stop, __ATOMIC_ACQUIRE)) {
+        int changed = 0;
+        pthread_mutex_lock(&d->picture);
+        if (!d->gpu_shown) {
+            screen_mode(sb, d->s.fb_w, d->s.fb_h);
+            for (uint32_t y = 0; y < d->s.fb_h; y++) {
+                const uint8_t *from = src + (size_t)y * d->s.fb_stride;
+                if (!memcmp(dst + y * row, from, row)) continue;
+                memcpy(dst + y * row, from, row);
+                changed = 1;
+            }
+        }
+        pthread_mutex_unlock(&d->picture);
+        if (changed) screen_changed(sb);
+        nanosleep(&(struct timespec){.tv_nsec = 16000000}, NULL);
+    }
+    return NULL;
+}
+
+static void fb_stop(Sandbox *sb) {
+    Devices *d = &sb->dev;
+    if (!d->fb_running) return;
+    __atomic_store_n(&d->fb_stop, 1, __ATOMIC_RELEASE);
+    pthread_join(d->fb_thread, NULL);
+    d->fb_running = d->fb_stop = 0;
+    if (!d->gpu_shown) screen_mode(sb, 0, 0);
+}
+
+static void fb_start(Sandbox *sb) {
+    Devices *d = &sb->dev;
+    if (d->s.fb_addr && !d->fb_running) d->fb_running = !pthread_create(&d->fb_thread, NULL, fb_thread, sb);
+}
+
+static void fb_attach(Vcpu *v, const uint64_t *a, uint64_t *res) {
+    DevState *s = &v->sb->dev.s;
+    uint64_t w = (uint32_t)a[1], h = (uint32_t)a[2], stride = (uint32_t)a[3];
+    fb_stop(v->sb);
+    int ok = v->sb->dev.screen && a[0] && w && h && w <= 4096 && h <= 4096 && stride >= w * 4 && w * h * 4 <= SCREEN_MAX_BYTES &&
+             mem_ok(v, a[0], stride * h);
+    s->fb_addr = ok ? a[0] : 0;
+    s->fb_w = (uint32_t)w;
+    s->fb_h = (uint32_t)h;
+    s->fb_stride = (uint32_t)stride;
+    fb_start(v->sb);
+    res[0] = 0; /* physical size unknown */
+}
+
+/* Queue one evdev event (device 0 keyboard, 1 mouse, 2 tablet). Any thread. As the kernel expects,
+ * nothing new goes to a device that no program has open, and no release is lost. */
+static int input_event(Sandbox *sb, uint32_t device, uint32_t type, uint32_t code, int32_t value) {
+    Devices *d = &sb->dev;
+    int sent = 0;
+    if (!d->screen || device > 2 || type > 3 || code >= 768) return 0;
+    pthread_mutex_lock(&d->lock);
+    int open = d->s.input_open >> device & 1;
+    if (type == 1) {
+        uint8_t *byte = &d->s.keys[device][code / 8], bit = (uint8_t)(1u << (code & 7));
+        int down = *byte & bit;
+        if (value ? open && !down : down) *byte ^= bit, sent = 1;
+    } else
+        sent = open;
+    if (sent && (sent = d->tail - d->head < INPUT_QUEUE))
+        d->queue[d->tail++ % INPUT_QUEUE] = (InputEvent){(uint16_t)device, (uint16_t)type, (uint16_t)code, 0, value};
+    pthread_mutex_unlock(&d->lock);
+    if (sent) {
+        raise_irq(sb, IRQ_INPUT);
+        wake_cpu0(sb);
+    }
+    return sent;
+}
+
+/* Let go of every key a device still holds. */
+static void input_release(Sandbox *sb, uint32_t device) {
+    int any = 0;
+    for (uint32_t k = 0; k < 768; k++)
+        if (sb->dev.s.keys[device][k / 8] >> (k & 7) & 1) any |= input_event(sb, device, 1, k, 0);
+    if (any) input_event(sb, device, 0, 0, 0);
+}
+
+static uint64_t input_read(Vcpu *v, uint64_t at, uint64_t max) {
+    Devices *d = &v->sb->dev;
+    pthread_mutex_lock(&d->lock);
+    uint64_t n = d->tail - d->head;
+    if (n > max) n = max;
+    if (!mem_ok(v, at, n * sizeof(InputEvent))) n = 0;
+    for (uint64_t i = 0; i < n; i++) memcpy(v->jit.mem + at + i * sizeof(InputEvent), &d->queue[d->head++ % INPUT_QUEUE], sizeof(InputEvent));
+    pthread_mutex_unlock(&d->lock);
+    return n;
+}
+
+static void input_state(Sandbox *sb, uint32_t open) {
+    Devices *d = &sb->dev;
+    uint32_t was = d->s.input_open;
+    for (uint32_t i = 0; i < 3; i++)
+        if (was >> i & 1 && !(open >> i & 1)) input_release(sb, i);
+    pthread_mutex_lock(&d->lock);
+    d->s.input_open = open & 7;
+    pthread_mutex_unlock(&d->lock);
+    if (sb->o->note && was != (open & 7)) sb->o->note(sb, NOTE_INPUT, 0);
+}
+
+static int devices_save(Sandbox *sb, uint8_t **out, uint64_t *len) {
+    Devices *d = &sb->dev;
+    Buffer b = {0};
+    pthread_mutex_lock(&d->lock);
+    int bad = buffer_add(&b, &d->s, sizeof d->s);
+    pthread_mutex_unlock(&d->lock);
+    for (GpuRes *r = d->res, plain; r; r = r->next)
+        bad |= (plain = *r, plain.next = NULL, plain.pages = NULL, buffer_add(&b, &plain, sizeof plain)) || buffer_add(&b, r->pages, r->npages * sizeof *r->pages);
+    if (bad) { buffer_free(&b); return -1; }
+    *out = b.p;
+    *len = b.n;
+    return 0;
+}
+
+static int devices_create(Sandbox *sb, const Snapshot *snap) {
+    const RunOptions *o = sb->o;
+    Devices *d = &sb->dev;
+    pthread_mutex_init(&d->lock, NULL);
+    pthread_mutex_init(&d->picture, NULL);
+    if (o->display_w) {
+        d->screen = o->screen;
+        if (!d->screen) {
+            void *p = mmap(NULL, SCREEN_OFFSET + SCREEN_MAX_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (p == MAP_FAILED) return -1;
+            d->screen = p;
+            d->own_screen = 1;
+        }
+        d->screen->magic = SCREEN_MAGIC;
+    }
+    if (!snap) {
+        d->s = (DevState){.display = o->display_w != 0, .ndisks = o->ndisks, .want_w = o->display_w, .want_h = o->display_h};
+        for (uint32_t i = 0; i < o->ndisks; i++) d->s.disk_id[i] = o->disks[i].id;
+        return 0;
+    }
+    /* A restored machine: its driver goes on with the queues and buffers it set up. */
+    Vcpu *v = &sb->cpu[0];
+    const uint8_t *p = snap->dev, *end = p + snap->h.dev_bytes;
+    memcpy(&d->s, p, sizeof d->s);
+    p += sizeof d->s;
+    for (uint32_t i = 0; i < 2; i++) {
+        const Virtq *q = &d->s.q[i];
+        if (q->num && (q->num > 256 || q->num & (q->num - 1) || (q->avail | q->used) & 1 || !mem_ok(v, q->desc, 16ull * q->num) ||
+                       !mem_ok(v, q->avail, 6 + 2ull * q->num) || !mem_ok(v, q->used, 6 + 8ull * q->num)))
+            return -1;
+    }
+    GpuRes **tail = &d->res;
+    for (uint32_t i = 0; i < d->s.nres; i++) {
+        GpuRes *r = malloc(sizeof *r);
+        if (!r || (size_t)(end - p) < sizeof *r) { free(r); return -1; }
+        memcpy(r, p, sizeof *r);
+        p += sizeof *r;
+        r->next = NULL;
+        r->pages = NULL;
+        size_t n = r->npages * sizeof *r->pages;
+        if (n > (size_t)(end - p) || !(r->pages = malloc(n + 1))) { free(r); return -1; }
+        memcpy(r->pages, p, n);
+        p += n;
+        *tail = r;
+        tail = &r->next;
+        for (uint32_t k = 0; k < r->npages; k++)
+            if (!mem_ok(v, r->pages[k].addr, r->pages[k].len)) return -1;
+    }
+    if (!d->screen) return 0;
+    const GpuRes *r = d->s.scan_id ? gpu_res(sb, d->s.scan_id) : NULL;
+    if (r) {
+        if (!in_res(r, d->s.scan_x, d->s.scan_y, d->s.scan_w, d->s.scan_h) ||
+            (uint64_t)d->s.scan_w * d->s.scan_h * 4 > SCREEN_MAX_BYTES || gpu_scan_alloc(d))
+            return -1;
+        d->full = 1;
+        gpu_cursor_image(v);
+        gpu_scan_mode(sb, d->s.scan_w, d->s.scan_h);
+        gpu_flush(v, r, 0, 0, 0, 0);
+    } else if (!d->s.fb_addr)
+        screen_mode(sb, 0, 0);
+    if (d->s.fb_addr && (d->s.fb_w > 4096 || d->s.fb_h > 4096 || d->s.fb_stride < d->s.fb_w * 4 ||
+                         (uint64_t)d->s.fb_w * d->s.fb_h * 4 > SCREEN_MAX_BYTES || !mem_ok(v, d->s.fb_addr, (uint64_t)d->s.fb_stride * d->s.fb_h)))
+        return -1;
+    fb_start(sb);
+    if (d->s.isr) raise_irq(sb, IRQ_VIRTIO);
+    for (uint32_t i = 0; i < 3; i++) input_release(sb, i);
+    if (o->display_w != d->s.want_w || o->display_h != d->s.want_h) display_resize(sb, o->display_w, o->display_h);
+    return 0;
+}
+
+static void devices_destroy(Sandbox *sb) {
+    Devices *d = &sb->dev;
+    if (d->screen) fb_stop(sb);
+    for (GpuRes *r; (r = d->res);) { d->res = r->next; gpu_free(r); }
+    free(d->clean);
+    if (d->own_screen) munmap(d->screen, SCREEN_OFFSET + SCREEN_MAX_BYTES);
+    d->clean = NULL;
+    d->screen = NULL;
+}
+
+/* A snapshot goes on only with the devices it was taken with. NULL, or what is wrong. */
+static const char *devices_match(const Snapshot *snap, const RunOptions *o) {
+    const DevState *s = (const DevState *)(const void *)snap->dev;
+    if (s->display != (o->display_w != 0)) return s->display ? "it has a display: give --display" : "it has no display";
+    if (s->ndisks != o->ndisks) return "it was taken with another number of disks";
+    for (uint32_t i = 0; i < o->ndisks; i++)
+        if (o->disks[i].id != s->disk_id[i]) return "a disk is not the one it was taken with, or changed since";
+    return NULL;
+}
+
+static int disk_open(const char *spec, Disk *d) {
+    char path[PATH_MAX];
+    size_t n = strlen(spec);
+    d->writable = n > 3 && !strcmp(spec + n - 3, ":rw");
+    if (d->writable) n -= 3;
+    if (n >= sizeof path) { log_err("the disk's path is too long"); return -1; }
+    memcpy(path, spec, n);
+    path[n] = 0;
+    struct stat st;
+    d->fd = open(path, (d->writable ? O_RDWR : O_RDONLY) | O_CLOEXEC);
+    if (d->fd < 0 || fstat(d->fd, &st)) { log_err("cannot open the disk %s: %s", path, strerror(errno)); return -1; }
+    if (!S_ISREG(st.st_mode) || st.st_size < 512) { log_err("the disk %s is not a disk image", path); return -1; }
+    if (d->writable && flock(d->fd, LOCK_EX | LOCK_NB)) { log_err("the disk %s is in use", path); return -1; }
+    d->size = (uint64_t)st.st_size / 512 * 512;
+#if defined(__APPLE__)
+    uint64_t key[4] = {(uint64_t)st.st_size, (uint64_t)st.st_mtimespec.tv_sec, (uint64_t)st.st_mtimespec.tv_nsec, st.st_ino};
+#else
+    uint64_t key[4] = {(uint64_t)st.st_size, (uint64_t)st.st_mtim.tv_sec, (uint64_t)st.st_mtim.tv_nsec, st.st_ino};
+#endif
+    d->id = fnv1a(key, sizeof key);
+    return 0;
+}
+
+static int display_size(const char *text, RunOptions *o) {
+    char *end;
+    unsigned long w = strtoul(text, &end, 10), h = *end == 'x' ? strtoul(end + 1, &end, 10) : 0;
+    if (*end || w < 64 || h < 64 || w > 3840 || h > 2160) return -1;
+    o->display_w = (uint32_t)w;
+    o->display_h = (uint32_t)h;
+    return 0;
+}
+
+/* Write the picture as a PNG without compression. */
+static uint32_t crc32_of(uint32_t crc, const uint8_t *p, size_t n) {
+    static uint32_t table[256];
+    if (!table[1])
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; k++) c = c >> 1 ^ (c & 1 ? 0xedb88320u : 0);
+            table[i] = c;
+        }
+    crc = ~crc;
+    while (n--) crc = table[(crc ^ *p++) & 255] ^ crc >> 8;
+    return ~crc;
+}
+static void put_net32(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (24 - 8 * i)); }
+static int png_chunk(Buffer *b, const char *type, const uint8_t *p, size_t n) {
+    uint8_t w[4];
+    put_net32(w, (uint32_t)n);
+    if (buffer_add(b, w, 4) || buffer_add(b, type, 4) || buffer_add(b, p, n)) return -1;
+    put_net32(w, crc32_of(0, b->p + b->n - n - 4, n + 4));
+    return buffer_add(b, w, 4);
+}
+static int screenshot(const Devices *d, const char *path) {
+    uint32_t w = d->last_w, h = d->last_h, a = 1, c = 0;
+    if (!w || !h) return -1;
+    uint8_t head[13] = {0};
+    put_net32(head, w);
+    put_net32(head + 4, h);
+    head[8] = 8;
+    head[9] = 2; /* RGB */
+    const size_t row = 1 + (size_t)w * 3;
+    uint8_t *line = malloc(5 + row);
+    Buffer z = {0}, png = {0};
+    int bad = !line || row > 65535 || buffer_add(&z, "\x78\x01", 2);
+    for (uint32_t y = 0; y < h && !bad; y++) {
+        const uint8_t *src = (const uint8_t *)d->screen + SCREEN_OFFSET + (size_t)y * w * 4;
+        line[0] = y + 1 == h; /* a stored block */
+        put_u16(line + 1, (uint32_t)row);
+        put_u16(line + 3, ~(uint32_t)row);
+        line[5] = 0;
+        for (uint32_t x = 0; x < w; x++)
+            for (int k = 0; k < 3; k++) line[6 + 3 * x + (uint32_t)k] = src[4 * x + 2 - (uint32_t)k];
+        for (size_t i = 0; i < row; i++) { a = (a + line[5 + i]) % 65521; c = (c + a) % 65521; }
+        bad = buffer_add(&z, line, 5 + row);
+    }
+    uint8_t sum[4];
+    put_net32(sum, c << 16 | a);
+    bad = bad || buffer_add(&z, sum, 4) || buffer_add(&png, "\x89PNG\r\n\x1a\n", 8) || png_chunk(&png, "IHDR", head, 13) ||
+          png_chunk(&png, "IDAT", z.p, z.n) || png_chunk(&png, "IEND", NULL, 0);
+    int fd = bad ? -1 : open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    bad = fd < 0 || write_all(fd, png.p, png.n);
+    if (fd >= 0) close(fd);
+    free(line);
+    buffer_free(&z);
+    buffer_free(&png);
+    return bad ? -1 : 0;
+}
+
 /* ---- snapshots ---- */
 static void snapshot_free(Snapshot *s) {
     if (s->base) munmap((void *)(uintptr_t)s->base, (size_t)s->h.pages * WASM_PAGE);
     if (s->fd >= 0) close(s->fd);
     free(s->free_map);
+    free(s->dev);
     *s = (Snapshot){.fd = -1};
 }
 
@@ -2004,6 +2928,8 @@ static int snapshot_take(Vcpu *v, uint64_t free_map, uint64_t free_bits) {
                        .cpus = sb->ncpus, .pages = sb->pages, .vsock_cid = sb->vsock_cid,
                        .vsock_rx_max = sb->vsock_rx_max, .mono_ns = guest_mono(sb), .ram_off = ALIGN_FILE};
     memcpy(s.h.sha, sb->m->h.sha, 32);
+    if (devices_save(sb, &s.dev, &s.h.dev_bytes)) goto fail;
+    s.h.dev_check = fnv1a(s.dev, s.h.dev_bytes);
     size_t at = sb->tail_len;
     while (at && sb->tail[at - 1] != '\n') at--;
     snprintf(s.h.prompt, sizeof s.h.prompt, "%s", sb->tail + at);
@@ -2051,7 +2977,8 @@ static int snapshot_write(Snapshot *s, const char *path) {
                    : write_sparse(fd, s->base, n, (off_t)h.ram_off, s->free_map, s->free_bits);
     h.stored_bytes = stored < 0 ? 0 : (uint64_t)stored;
     h.check = fnv1a(&h, offsetof(SnapHeader, check));
-    if (stored < 0 || write_at(fd, &h, sizeof h, 0) || rename(tmp, path)) {
+    if (stored < 0 || write_at(fd, s->dev, h.dev_bytes, (off_t)(h.ram_off + n)) || write_at(fd, &h, sizeof h, 0) ||
+        rename(tmp, path)) {
         int e = errno;
         close(fd);
         unlink(tmp);
@@ -2083,13 +3010,26 @@ static int snapshot_open(Snapshot *s, const char *path, const Module *m) {
     else if (memcmp(h->sha, m->h.sha, 32)) why = "taken with another kernel";
     else if (h->smp != m->h.smp || !h->cpus || h->cpus > MAX_CPUS) why = "taken with another kernel variant (--cpus)";
     else if (h->pages < m->h.init_pages || h->pages > m->h.max_pages || h->pages > 65536 || h->ram_off != ALIGN_FILE ||
-             (uint64_t)st.st_size != h->ram_off + (uint64_t)h->pages * WASM_PAGE)
+             h->dev_bytes < sizeof(DevState) || h->dev_bytes > 64u << 20 ||
+             (uint64_t)st.st_size != h->ram_off + (uint64_t)h->pages * WASM_PAGE + h->dev_bytes)
+        why = "damaged";
+    else if (!(s->dev = malloc(h->dev_bytes)) ||
+             read_at(s->fd, s->dev, h->dev_bytes, (off_t)(h->ram_off + (uint64_t)h->pages * WASM_PAGE)) ||
+             h->dev_check != fnv1a(s->dev, h->dev_bytes))
         why = "damaged";
     if (!why) return 0;
     log_err("cannot restore %s: %s", path, why);
-    if (s->fd >= 0) close(s->fd);
-    s->fd = -1;
+    snapshot_free(s);
     return -1;
+}
+
+/* Take a snapshot now, of a machine that runs. Any thread; o->note hears of the end. */
+static void __attribute__((unused)) snapshot_request(Sandbox *sb) {
+    if (__atomic_load_n(&sb->snap_state, __ATOMIC_SEQ_CST) == SNAP_REQUESTED) return;
+    sb->snap_tries = 0;
+    __atomic_store_n(&sb->snap_state, SNAP_REQUESTED, __ATOMIC_SEQ_CST);
+    raise_irq(sb, IRQ_SNAPSHOT);
+    wake_cpu0(sb);
 }
 
 /* ---- console ---- */
@@ -2191,7 +3131,10 @@ static int console_write(Sandbox *sb, const uint8_t *p, size_t n) {
         if (sb->setup == SETUP_RUNNING || !strstr(sb->tail, prompt)) continue;
         console_out(sb, p + shown, i + 1 - shown);
         shown = i + 1;
-        if (!sb->prompt_seen) sb->t_prompt = now_ms();
+        if (!sb->prompt_seen) {
+            sb->t_prompt = now_ms();
+            if (sb->o->note) sb->o->note(sb, NOTE_PROMPT, 0);
+        }
         sb->prompt_seen = 1;
         if (sb->snap_state == SNAP_REQUESTED) continue;
         if (sb->setup == SETUP_FAILED) return 1;
@@ -2364,6 +3307,7 @@ static uint32_t host_call(void *ud, uint32_t func, const uint64_t *a, uint32_t n
         if (!result) rc = sb->rx_head ? -LINUX_EBUSY : snapshot_take(v, a[2], a[3]);
         if (!result && !rc) {
             sb->snap_state = SNAP_DONE;
+            if (sb->o->note) sb->o->note(sb, NOTE_SNAPSHOT, 0);
             if (sb->o->save_path) sb->saving = !pthread_create(&sb->saver, NULL, save_thread, sb);
             if (sb->o->stop_at_snapshot) leave(v, 0, NULL);
             if (advance(sb)) leave(v, 0, NULL);
@@ -2374,6 +3318,11 @@ static uint32_t host_call(void *ud, uint32_t func, const uint64_t *a, uint32_t n
             for (size_t i = 0; i < sizeof who - 1 && a[1] && mem_ok(v, a[1] + i, 1) && mem[a[1] + i]; i++)
                 who[i] = (char)mem[a[1] + i];
             sb->snap_state = SNAP_FAILED;
+            if (sb->o->note) {
+                sb->o->note(sb, NOTE_SNAPSHOT, result ? result : rc);
+                res[0] = (uint32_t)rc;
+                break;
+            }
             leave(v, EXIT_HOST, "snapshot failed: error %d%s%s", result ? result : rc, *who ? ", blocked by " : "", who);
         }
         res[0] = (uint32_t)rc;
@@ -2384,6 +3333,23 @@ static uint32_t host_call(void *ud, uint32_t func, const uint64_t *a, uint32_t n
         res[0] = sb->o->interactive && !ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) ? (uint32_t)ws.ws_row << 16 | ws.ws_col : 0;
         break;
     }
+    case IMP_NET_INIT:
+        res[0] = (uint64_t)-(int64_t)LINUX_ENODEV;
+        if (!sb->net || !mem_ok(v, a[0], 6)) break;
+        us_net_mac(mem + (uint32_t)a[0]);
+        res[0] = 0;
+        break;
+    case IMP_NET_SEND:
+        res[0] = a[1];
+        if (sb->net && a[1] <= UINT32_MAX && mem_ok(v, a[0], a[1])) us_net_send(sb->net, mem + a[0], a[1]);
+        break;
+    case IMP_NET_RX_LEN: res[0] = sb->net ? us_net_rx_len(sb->net) : 0; break;
+    case IMP_NET_RECV:
+        res[0] = 0;
+        if (!sb->net) break;
+        if (a[0] && (a[1] > UINT32_MAX || !mem_ok(v, a[0], a[1]))) break;
+        res[0] = us_net_recv(sb->net, a[0] ? mem + a[0] : NULL, a[1]);
+        break;
     case IMP_VSOCK_INIT:
         sb->vsock_cid = (uint32_t)a[0];
         sb->vsock_rx_max = (uint32_t)a[1];
@@ -2413,6 +3379,40 @@ static uint32_t host_call(void *ud, uint32_t func, const uint64_t *a, uint32_t n
         free(p);
         break;
     }
+    case IMP_BLOCK_INFO:
+        blk_info(v, a, res);
+        break;
+    case IMP_BLOCK_SUBMIT: {
+        uint8_t req[32 + 128 * 16];
+        res[0] = (uint32_t)-LINUX_EINVAL;
+        if (!mem_ok(v, a[0], sizeof req)) break;
+        memcpy(req, mem + a[0], sizeof req);
+        res[0] = (uint32_t)blk_request(v, req);
+        put_u32(mem + a[0] + 28, (uint32_t)res[0]);
+        break;
+    }
+    case IMP_VIRTIO_INIT: case IMP_VIRTIO_FEATURES: case IMP_VIRTIO_SET_FEATURES: case IMP_VIRTIO_CONFIG:
+    case IMP_VIRTIO_STATUS: case IMP_VIRTIO_QUEUE_MAX: case IMP_VIRTIO_QUEUE_SET: case IMP_VIRTIO_INTERRUPT:
+    case IMP_VIRTIO_NOTIFY:
+        virtio_call(v, kind, a, res);
+        break;
+    case IMP_FB_INIT: case IMP_INPUT_INIT:
+        res[0] = sb->dev.screen ? 0 : (uint64_t)-(int64_t)LINUX_ENODEV;
+        break;
+    case IMP_FB_MODE: { /* the kernel takes at most a million pixels */
+        uint32_t w = sb->dev.s.want_w, h = sb->dev.s.want_h;
+        res[0] = (uint64_t)w * h > 1u << 20 ? 1280u << 16 | 800u : w << 16 | h;
+        break;
+    }
+    case IMP_FB_ATTACH:
+        fb_attach(v, a, res);
+        break;
+    case IMP_INPUT_READ:
+        res[0] = input_read(v, a[0], a[1]);
+        break;
+    case IMP_INPUT_STATE:
+        input_state(sb, (uint32_t)a[0]);
+        break;
     case IMP_CLOCK_TIME_GET: {
         uint32_t out = (uint32_t)a[2];
         if (!mem_ok(v, out, 8)) { res[0] = WASI_EFAULT; break; }
@@ -2739,8 +3739,10 @@ static int sandbox_create(Sandbox *sb, const Module *m, const RunOptions *o, uin
     if (vcpu_create(sb, 0, snap, snap ? m->h.f_resume : m->h.f_start) || !irq_word(sb)) return -1;
     if (o->timeout_ms > 0) sb->deadline = now_ms() + o->timeout_ms;
     sb->bus = (UsBus){.cpu0_word = irq_word(sb), .wake_cpu0 = wake_cpu0, .arg = sb};
+    if (snap) *irq_word(sb) = 0;
+    if (devices_create(sb, snap)) return -1;
+    if (o->net && !(sb->net = us_net_create(o->net > 1, net_ready, sb))) return -1;
     if (snap) {
-        *irq_word(sb) = 0;
         if (o->interactive && !o->nmounts) console_out(sb, (const uint8_t *)sb->tail, sb->tail_len);
         advance(sb);
         if (!sb->input_ready) sb->tail_len = 0;
@@ -2750,6 +3752,7 @@ static int sandbox_create(Sandbox *sb, const Module *m, const RunOptions *o, uin
 
 static void sandbox_run(Sandbox *sb) {
     sb->t_enter = now_ms();
+    sb->cpu[0].thread = pthread_self();
     vcpu_run(&sb->cpu[0]);
     sb->t_end = now_ms();
     for (uint32_t i = 1; i < sb->ncpus; i++)
@@ -2759,6 +3762,9 @@ static void sandbox_run(Sandbox *sb) {
 }
 
 static void sandbox_destroy(Sandbox *sb, int report) {
+    us_net_destroy(sb->net, &sb->net_stats); /* first: its thread raises interrupts */
+    sb->net = NULL;
+    devices_destroy(sb);
     vsock_close(sb);
     for (uint32_t i = sb->cpu ? sb->ncpus : 0; i-- > 0;) vcpu_destroy(&sb->cpu[i], report && !i);
     free(sb->cpu);
@@ -2768,6 +3774,112 @@ static void sandbox_destroy(Sandbox *sb, int report) {
     buffer_free(&sb->input);
     buffer_free(&sb->hidden);
 }
+
+/* ---- profiler (--profile): where the vCPUs' time goes ---- */
+#if CW_UNK_KWEMU_JIT
+#define PROFILE_US 1000u /* between two samples of one vCPU */
+
+typedef struct {
+    Sandbox *sb;
+    pthread_t thread;
+    int stop;
+    uint64_t total, guest, host, idle, *funcs; /* samples, by kernel function */
+} Profiler;
+
+static void *profile_thread(void *arg) {
+    Profiler *p = arg;
+    const Module *m = p->sb->m;
+    us_thread_setup("profiler");
+    while (!__atomic_load_n(&p->stop, __ATOMIC_ACQUIRE)) {
+        for (uint32_t i = 0; i < p->sb->ncpus; i++) {
+            Vcpu *v = &p->sb->cpu[i];
+            if (i && !__atomic_load_n(&v->started, __ATOMIC_ACQUIRE)) continue;
+            mach_port_t port = pthread_mach_thread_np(v->thread);
+            arm_thread_state64_t st;
+            mach_msg_type_number_t n = ARM_THREAD_STATE64_COUNT;
+            struct thread_basic_info info;
+            mach_msg_type_number_t k = THREAD_BASIC_INFO_COUNT;
+            if (thread_info(port, THREAD_BASIC_INFO, (thread_info_t)&info, &k) || info.run_state != TH_STATE_RUNNING) {
+                p->idle++;
+                continue;
+            }
+            if (thread_suspend(port)) continue;
+            int bad = thread_get_state(port, ARM_THREAD_STATE64, (thread_state_t)&st, &n);
+            thread_resume(port);
+            if (bad) continue;
+            uint64_t at = arm_thread_state64_get_pc(st) - (uint64_t)(uintptr_t)v->code;
+            p->total++;
+            if (at >= CODE_MAP_BYTES) { p->host++; continue; }
+            if (at >= m->h.text_bytes) {
+                p->guest++;
+                continue;
+            }
+            /* The nearest entry below: they are in no order, and imports have none. */
+            const uint32_t *meta = v->image->meta;
+            uint32_t best = 0, from = 0, w = (uint32_t)(at / 4);
+            for (uint32_t f = m->h.nimports; f < m->h.nfuncs; f++)
+                if (meta[CW_META_ENTRY(f)] <= w && meta[CW_META_ENTRY(f)] > from) { best = f; from = meta[CW_META_ENTRY(f)]; }
+            p->funcs[best]++;
+        }
+        usleep(PROFILE_US);
+    }
+    return NULL;
+}
+
+/* Function names of a module, from its custom section "name". */
+static const uint8_t *find_name(const uint8_t *wasm, size_t len, uint32_t func, uint32_t *n) {
+    const uint8_t *p = wasm + 8, *end = wasm + len;
+    while (p < end) {
+        uint32_t id = *p++, size, count, index;
+        const char *name;
+        if (!leb32(&p, end, &size) || size > (size_t)(end - p)) return NULL;
+        const uint8_t *next = p + size;
+        if (!id && leb_name(&p, next, &name, n) && *n == 4 && !memcmp(name, "name", 4))
+            while (p < next) {
+                uint32_t sub = *p++;
+                if (!leb32(&p, next, &size) || size > (size_t)(next - p)) return NULL;
+                const uint8_t *sub_end = p + size;
+                if (sub == 1 && leb32(&p, sub_end, &count))
+                    while (count-- && leb32(&p, sub_end, &index) && leb_name(&p, sub_end, &name, n))
+                        if (index == func) return (const uint8_t *)name;
+                p = sub_end;
+            }
+        p = next;
+    }
+    return NULL;
+}
+
+static void profile_report(Profiler *p) {
+    const Module *m = p->sb->m;
+    UsAtomics atomics = {.import = NO_FUNC};
+    uint8_t *own = NULL;
+    size_t len = m->wasm_len;
+    char why[160];
+    if (m->h.smp && us_smp_kernel(m->wasm, m->wasm_len, &own, &len, sha256, why, sizeof why)) own = NULL;
+    const uint8_t *wasm = own ? own : m->wasm;
+    if (m->h.smp) { /* the rewriting adds one import, which moves the functions behind it */
+        uint8_t *copy = malloc(len);
+        size_t n = len;
+        if (copy) memcpy(copy, wasm, len);
+        if (!copy || us_lower_atomics(&copy, &n, &atomics, why, sizeof why)) atomics.import = NO_FUNC;
+        free(copy);
+    }
+    double all = p->total ? (double)p->total : 1;
+    fprintf(stderr, "\n=== profile: %llu running samples, %llu idle ===\n"
+            "  %6.2f%%  compiled guest code (kwemu JIT)\n  %6.2f%%  host (imports, system)\n", (unsigned long long)p->total,
+            (unsigned long long)p->idle, 100 * (double)p->guest / all, 100 * (double)p->host / all);
+    for (int k = 0; k < 40; k++) {
+        uint32_t best = 0;
+        for (uint32_t f = 1; f < m->h.nfuncs; f++) if (p->funcs[f] > p->funcs[best]) best = f;
+        if (!p->funcs[best]) break;
+        uint32_t n = 0, f = best > atomics.import ? best - 1 : best;
+        const uint8_t *name = find_name(wasm, len, f, &n);
+        fprintf(stderr, "  %6.2f%%  %.*s [%u]\n", 100 * (double)p->funcs[best] / all, name ? (int)n : 7, name ? (const char *)name : "unnamed", f);
+        p->funcs[best] = 0;
+    }
+    free(own);
+}
+#endif
 
 /* ---- terminal ---- */
 static struct termios saved_tty;
@@ -2883,6 +3995,12 @@ static void usage(FILE *f, const char *self) {
 "  --shell                 interactive shell (the default without --cmd); Ctrl-] ends it\n"
 "  --cmd COMMAND           run COMMAND at the shell prompt, then power off\n"
 "  --mount HOST:GUEST[:ro] share a host directory with the guest (repeatable; rw by default)\n"
+"  --disk FILE[:rw]        attach a disk image, read-only by default (/dev/wda, then wdb, ...;\n"
+"                          an erofs or ext4 image labelled kwroot becomes the root)\n"
+"  --net[=host]            an eth0 that connects out through this host (TCP, UDP, DNS; nobody can\n"
+"                          connect in); with =host, 10.0.2.2 is this host's own 127.0.0.1\n"
+"  --display WxH           a screen of this size: /dev/dri/card0, /dev/fb0, keyboard, mouse\n"
+"  --screenshot FILE       write the screen's last picture as PNG when the machine ends\n"
 "  --mem MIB               guest memory (default 256)\n"
 "  --cpus N                virtual CPUs (default 1; more boots the bundle's SMP kernel)\n"
 "  --snapshot FILE         save the booted machine at its prompt; ends there unless\n"
@@ -2894,7 +4012,8 @@ static void usage(FILE *f, const char *self) {
 "  --cache-dir DIR         compiled code cache (default ~/.cache/clever-wasm/unkernel)\n"
 "  --no-cache              compile from scratch and keep nothing\n"
 "  --timeout SECONDS       stop the machine after this long (exit status 124)\n"
-"  --cmdline STR  --initrd FILE  --prompt STR  --no-kwemu-jit  --quiet\n"
+"  --profile               report which kernel functions and guest code took the time\n"
+"  --cmdline STR  --append STR  --initrd FILE  --prompt STR  --no-kwemu-jit  --quiet\n"
 "\n"
 "Exit status: the guest's (0 after poweroff), 124 timeout, 255 host error.\n", self);
 }
@@ -3127,15 +4246,18 @@ out:;
 int main(int argc, char **argv) {
     const double t0 = now_ms();
     static Mount mounts[16];
-    RunOptions o = {.prompt = " # ", .mem_mib = 256, .cpus = 1, .mounts = mounts};
+    static Disk disks[MAX_DISKS];
+    RunOptions o = {.prompt = " # ", .mem_mib = 256, .cpus = 1, .mounts = mounts, .disks = disks};
     const char *path = NULL, *initrd = NULL, *save = NULL, *restore = NULL, *cache_dir = NULL;
-    int no_cache = 0, shell = 0, want_bench = 0, quiet = 0;
+    const char *append = "", *shot = NULL;
+    int no_cache = 0, shell = 0, want_bench = 0, quiet = 0, profile = 0;
     uint32_t nfork = 0, machine_set = 0;
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i], *value = i + 1 < argc ? argv[i + 1] : NULL;
         static const char *const with_value[] = {"--cmd", "--mount", "--mem", "--cpus", "--snapshot", "--restore", "--fork",
-                                                 "--cache-dir", "--timeout", "--cmdline", "--initrd", "--prompt"};
+                                                 "--cache-dir", "--timeout", "--cmdline", "--initrd", "--prompt", "--disk", "--display",
+                                                 "--screenshot", "--append"};
         int takes = 0;
         for (size_t k = 0; k < sizeof with_value / sizeof *with_value; k++) takes |= !strcmp(a, with_value[k]);
         if (takes && !value) { log_err("%s needs a value", a); return 2; }
@@ -3164,6 +4286,17 @@ int main(int argc, char **argv) {
             o.timeout_ms = strtod(value, &end) * 1e3;
             if (*end || !(o.timeout_ms > 0)) { log_err("--timeout takes seconds"); return 2; }
         }
+        else if (!strcmp(a, "--disk")) {
+            if (o.ndisks == MAX_DISKS) { log_err("at most %u disks", MAX_DISKS); return 2; }
+            if (disk_open(value, &disks[o.ndisks])) return 2;
+            o.ndisks++;
+        } else if (!strcmp(a, "--display")) {
+            if (display_size(value, &o)) { log_err("--display takes a size such as 1280x800, up to 3840x2160"); return 2; }
+        }
+        else if (!strcmp(a, "--net")) o.net = 1;
+        else if (!strcmp(a, "--net=host")) o.net = 2;
+        else if (!strcmp(a, "--screenshot")) shot = value;
+        else if (!strcmp(a, "--append")) append = value;
         else if (!strcmp(a, "--snapshot")) save = value;
         else if (!strcmp(a, "--restore")) restore = value;
         else if (!strcmp(a, "--cache-dir")) cache_dir = value;
@@ -3175,16 +4308,21 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--no-cache")) no_cache = 1;
         else if (!strcmp(a, "--no-kwemu-jit")) o.no_kwemu_jit = 1;
         else if (!strcmp(a, "--quiet")) quiet = 1;
+        else if (!strcmp(a, "--profile")) profile = 1;
         else if (*a != '-' && !path) path = a;
         else { log_err("unknown option %s", a); usage(stderr, argv[0]); return 2; }
     }
+    int writable = 0;
+    for (uint32_t i = 0; i < o.ndisks; i++) writable |= disks[i].writable;
     const char *conflict = !path ? "no unkernel.wasm given"
         : shell && o.cmd ? "--shell and --cmd exclude each other"
         : nfork && (shell || save) ? "--fork runs --cmd; it takes no --shell or --snapshot"
         : nfork && !o.cmd ? "--fork needs --cmd"
         : save && restore ? "--snapshot saves a machine that was booted, not restored"
         : save && o.nmounts ? "mounts belong to a running machine: give --mount with --restore"
-        : restore && (machine_set || o.cmdline || initrd) ? "a restored machine keeps its memory, CPUs, command line and initramfs"
+        : shot && (!o.display_w || nfork || want_bench) ? "--screenshot needs --display and one machine"
+        : save && writable ? "a snapshot cannot hold what is on a writable disk"
+        : restore && (machine_set || o.cmdline || *append || initrd) ? "a restored machine keeps its memory, CPUs, command line and initramfs"
         : NULL;
     if (conflict) { log_err("%s", conflict); if (!path) usage(stderr, argv[0]); return 2; }
     us_thread_setup("main");
@@ -3199,10 +4337,14 @@ int main(int argc, char **argv) {
     }
     Module m;
     if (module_open(&m, path, smp, cache_dir, no_cache)) return (int)EXIT_HOST;
-    char cmdline[sizeof m.h.cmdline + 16];
+    char cmdline[sizeof m.h.cmdline + 1024];
     /* Start every CPU before the first program, which then sees them all. */
-    snprintf(cmdline, sizeof cmdline, "%s%s", m.h.cmdline, smp ? " kw.smp=boot" : "");
-    if (!o.cmdline) o.cmdline = cmdline;
+    if (snprintf(cmdline, sizeof cmdline, "%s%s%s%s", o.cmdline ? o.cmdline : m.h.cmdline, smp && !o.cmdline ? " kw.smp=boot" : "",
+                 *append ? " " : "", append) >= (int)sizeof cmdline) {
+        log_err("the kernel command line is too long");
+        return 2;
+    }
+    o.cmdline = cmdline;
     o.initrd = m.initrd;
     o.initrd_len = m.initrd_len;
     if (initrd) {
@@ -3217,6 +4359,8 @@ int main(int argc, char **argv) {
     if (want_bench) return bench(path, &o, smp) ? (int)EXIT_HOST : 0;
     if (restore) {
         if (snapshot_open(&snap, restore, &m)) return (int)EXIT_HOST;
+        const char *why = devices_match(&snap, &o);
+        if (why) { log_err("cannot restore %s: %s", restore, why); return (int)EXIT_HOST; }
         if (m.h.f_resume == NO_FUNC) { log_err("this kernel cannot resume snapshots"); return (int)EXIT_HOST; }
     }
     if (nfork) {
@@ -3237,10 +4381,32 @@ int main(int argc, char **argv) {
         log_err("cannot create the machine: %s", strerror(errno));
         return (int)EXIT_HOST;
     }
+#if CW_UNK_KWEMU_JIT
+    Profiler prof = {.sb = &sb};
+    if (profile) {
+        prof.funcs = calloc(CW_JIT_MAX_FUNCS, sizeof *prof.funcs);
+        sb.cpu[0].thread = pthread_self();
+        profile = prof.funcs && !pthread_create(&prof.thread, NULL, profile_thread, &prof);
+    }
+#endif
     sandbox_run(&sb);
     tty_restore();
+#if CW_UNK_KWEMU_JIT
+    if (profile) {
+        __atomic_store_n(&prof.stop, 1, __ATOMIC_RELEASE);
+        pthread_join(prof.thread, NULL);
+        profile_report(&prof);
+        free(prof.funcs);
+    }
+#else
+    (void)profile;
+#endif
 
     int code = (int)sb.exit_code;
+    if (shot && screenshot(&sb.dev, shot)) {
+        log_err("no picture for %s", shot);
+        code = code ? code : (int)EXIT_HOST;
+    }
     if (sb.save_error) {
         log_err("cannot write %s: %s", save, strerror(sb.save_error));
         code = (int)EXIT_HOST;
@@ -3273,5 +4439,11 @@ int main(int argc, char **argv) {
                 (unsigned long long)forks, peak_rss_mib(), sb.pages / 16, sb.ncpus, code);
     }
     sandbox_destroy(&sb, !quiet);
+    if (o.net && !quiet) {
+        const UsNetStats *n = &sb.net_stats;
+        fprintf(stderr, "  network:        %llu TCP connections, %llu UDP flows, %llu DNS queries; %llu frames out, %llu in, %llu dropped\n",
+                (unsigned long long)n->tcp, (unsigned long long)n->udp, (unsigned long long)n->dns,
+                (unsigned long long)n->tx_frames, (unsigned long long)n->rx_frames, (unsigned long long)n->dropped);
+    }
     return code;
 }
