@@ -15,16 +15,25 @@ cd "$(dirname "$0")/.."
 host=$(uname -s)/$(uname -m)
 cc=${CC:-clang}
 o=${JIT_OUT:-out}
+# The runner caches compiled kernels on disk. This digest of everything that shapes them keeps
+# one build from running another's code.
+build_id() { # build_id <generated C...>
+  local sum=(shasum -a 256)
+  command -v shasum >/dev/null || sum=(sha256sum)
+  { cat "$@" jit/*.c jit/*.h jit/*.S; echo "$host $cc ${flags[*]}"; "$cc" --version; } | "${sum[@]}" | cut -d' ' -f1
+}
 case $host in
   Darwin/arm64)
     JIT_OUT=$o bash tools/build_jit_bin.sh
     read -r -a cpu <<< "${CPU_FLAGS:--mcpu=native}"
     flags=(-std=c11 -O3 "${cpu[@]}" "-I$o/jit" -Ijit)
     "$cc" "${flags[@]}" -c jit/fiber_arm64.S -o "$o/jit/fiber_arm64.o"
-    "$cc" "${flags[@]}" -Wall -Wextra -Werror -c jit/unkernel_host.c -o "$o/jit/unkernel_host.o"
+    id=$(build_id "$o/jit/cw_interp.c" "$o/jit/cw_jit.c")
+    "$cc" "${flags[@]}" -Wall -Wextra -Werror "-DCW_UNK_BUILD_ID=\"$id\"" -c jit/unkernel_host.c -o "$o/jit/unkernel_host.o"
+    "$cc" "${flags[@]}" -Wall -Wextra -Werror -c jit/unkernel_smp.c -o "$o/jit/unkernel_smp.o"
     "$cc" "${flags[@]}" -Wall -Wextra -Werror -c jit/unkernel_kwemu_jit.c -o "$o/jit/unkernel_kwemu_jit.o"
     objects=("$o/jit/unkernel_kwemu_jit.o" "$o/jit/cw_interp.o" "$o/jit/cw_jit.o" "$o/jit/jit_host.o"
-             "$o/jit/jit_cache.o" "$o/jit/fiber_arm64.o" "$o/jit/unkernel_host.o")
+             "$o/jit/jit_cache.o" "$o/jit/fiber_arm64.o" "$o/jit/unkernel_smp.o" "$o/jit/unkernel_host.o")
     "$cc" "${flags[@]}" "${objects[@]}" -o "$o/unkernel_host"
     ;;
   Linux/aarch64|Linux/arm64)
@@ -32,9 +41,11 @@ case $host in
     read -r -a cpu <<< "${CPU_FLAGS:--mcpu=native}"
     flags=(-std=c11 -O3 "${cpu[@]}" -D_GNU_SOURCE "-I$o/jit" -Ijit)
     "$cc" "${flags[@]}" -c jit/fiber_arm64.S -o "$o/jit/fiber_arm64.o"
-    "$cc" "${flags[@]}" -Wall -Wextra -Werror -c jit/unkernel_host.c -o "$o/jit/unkernel_host.o"
+    id=$(build_id "$o/jit/cw_interp.c" "$o/jit/cw_jit.c")
+    "$cc" "${flags[@]}" -Wall -Wextra -Werror "-DCW_UNK_BUILD_ID=\"$id\"" -c jit/unkernel_host.c -o "$o/jit/unkernel_host.o"
+    "$cc" "${flags[@]}" -Wall -Wextra -Werror -c jit/unkernel_smp.c -o "$o/jit/unkernel_smp.o"
     objects=("$o/jit/cw_interp.o" "$o/jit/cw_jit.o" "$o/jit/jit_host.o" "$o/jit/jit_cache.o"
-             "$o/jit/fiber_arm64.o" "$o/jit/unkernel_host.o")
+             "$o/jit/fiber_arm64.o" "$o/jit/unkernel_smp.o" "$o/jit/unkernel_host.o")
     "$cc" "${flags[@]}" "${objects[@]}" -lm -pthread -Wl,-z,noexecstack -o "$o/unkernel_host"
     ;;
   Linux/x86_64)
@@ -58,12 +69,13 @@ case $host in
     for tu in cw_interp cw_jit_x86_64; do
       [[ -s $g/$tu.o && ! $g/$tu.c -nt $g/$tu.o ]] || "$cc" "${flags[@]}" "${gen[@]}" -c "$g/$tu.c" -o "$g/$tu.o"
     done
-    for tu in jit_host_x86_64 jit_cache_x86_64 unkernel_host; do
-      "$cc" "${flags[@]}" -Wall -Wextra -Werror -c "jit/$tu.c" -o "$g/$tu.o"
+    id=$(build_id "$g/cw_interp.c" "$g/cw_jit_x86_64.c")
+    for tu in jit_host_x86_64 jit_cache_x86_64 unkernel_smp unkernel_host; do
+      "$cc" "${flags[@]}" "-DCW_UNK_BUILD_ID=\"$id\"" -Wall -Wextra -Werror -c "jit/$tu.c" -o "$g/$tu.o"
     done
     "$cc" "${flags[@]}" -c jit/fiber_x86_64.S -o "$g/fiber_x86_64.o"
     objects=("$g/cw_interp.o" "$g/cw_jit_x86_64.o" "$g/jit_host_x86_64.o" "$g/jit_cache_x86_64.o"
-             "$g/fiber_x86_64.o" "$g/unkernel_host.o")
+             "$g/fiber_x86_64.o" "$g/unkernel_smp.o" "$g/unkernel_host.o")
     "$cc" "${flags[@]}" "${objects[@]}" -lm -pthread -Wl,-z,noexecstack -o "$o/unkernel_host"
     ;;
   *) echo "build_unkernel: unsupported host $host (need Darwin/arm64, Linux/aarch64 or Linux/x86_64)" >&2; exit 2 ;;
