@@ -50,6 +50,10 @@ final class LinuxMachine: ObservableObject {
     private var pid: pid_t = 0, tty: Int32 = -1, control: Int32 = -1, generation = 0
     private var rows = 24, cols = 80, checkpoints = 0, started = 0.0, recent = "", useSaved = true
     private let writes = DispatchQueue(label: "console input")
+    /// A machine goes on at full speed while its window is covered: no App Nap for it.
+    private var activity: NSObjectProtocol? {
+        didSet { if let old = oldValue { ProcessInfo.processInfo.endActivity(old) } }
+    }
 
     /// Start the helper. It compiles the kernel right away and then waits for `boot`.
     func prepare() {
@@ -85,6 +89,7 @@ final class LinuxMachine: ObservableObject {
         for fd in [slave, pair[1], shm] { close(fd) }
         guard rc == 0 else { close(master); close(pair[0]); phase = .stopped(String(cString: strerror(rc))); return }
         (tty, control) = (master, pair[0])
+        activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical], reason: "a virtual machine runs")
         generation += 1
         phase = .compiling
         (bootMs, snapshotMs, restoreMs, hasSnapshot, checkpoints) = (nil, nil, nil, false, 0)
@@ -140,7 +145,7 @@ final class LinuxMachine: ObservableObject {
         case "ready" where n.count >= 4:
             compileMs = n[0] + n[1]
             native = "\(Int(n[2]))/\(Int(n[3]))"
-            phase = .ready
+            if phase == .compiling { phase = .ready }   // not when it is already to boot
         case "prompt" where n.count == 1:
             bootMs = n[0]
             phase = .running
@@ -159,7 +164,7 @@ final class LinuxMachine: ObservableObject {
         case "exit":
             waitpid(pid, nil, 0)
             close(control)
-            (pid, control) = (0, -1)
+            (pid, control, activity) = (0, -1, nil)
             generation += 1
             mode = (0, 0, 0)
             phase = .stopped("powered off")
@@ -183,7 +188,7 @@ final class LinuxMachine: ObservableObject {
         kill(pid, SIGKILL)
         waitpid(pid, nil, 0)
         if control >= 0 { close(control) }
-        (pid, control) = (0, -1)
+        (pid, control, activity) = (0, -1, nil)
         generation += 1
         mode = (0, 0, 0)
         inputMask = 0
