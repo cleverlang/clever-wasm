@@ -24,7 +24,7 @@ extern "C" {
 #define CW_JIT_CTX_WORDS 64u
 #define CW_JIT_MAX_FUNCS 32768u
 #define CW_JIT_META_WORDS (8u + 2u * CW_JIT_MAX_FUNCS)
-#define CW_JIT_TYPE_BASE 1114112u
+#define CW_JIT_TYPE_BASE 2162688u /* JW_WORDS in src/arm64_enc.clvr */
 #define CW_JIT_AVX512 (CW_JIT_TYPE_BASE + 512u)
 #define CW_JIT_AVX512VL (CW_JIT_AVX512 + 1u) /* AVX-512 VL, BW and DQ: src/jit_simd128_x86_64.clvr */
 #define CW_JIT_WORK_WORDS (CW_JIT_AVX512VL + 1u)

@@ -297,7 +297,7 @@ private fun irInlineTarget(info: &mut Array<U32, 256>, i: U64, t: U64, len: U64,
 
 private fun irCheckInline(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut IrState,
                           f: U64, cp: U64, cr: U64, depth: U64, curH: U64, hot: Bool): Bool {
-  if (depth >= 4u64 || f >= st.nFuncs || f < vmGet(vm, HDR_NUM_IMPORTED_FUNCS) ||
+  if (ir.nInsts > IR_EXPAND_LIMIT || depth >= 4u64 || f >= st.nFuncs || f < vmGet(vm, HDR_NUM_IMPORTED_FUNCS) ||
       (st.funcNative[f & 32767u64] & 2u8) != 0u8) { return false }
   val desc = vmGet(vm, OFF_FUNCS +% f *% 2u64)
   val meta = vmGet(vm, OFF_FUNCS +% f *% 2u64 +% 1u64)
@@ -962,7 +962,7 @@ inline fun irDominates(w: &Slice<U32>, ir: &IrState, a: U64, b: U64): Bool {
   (interval & IR_NONE) <= pos && pos < (interval >> 16u64)
 }
 
-// A frontier row is a list of (12-bit block, 20-bit next) entries.
+// A frontier row is a list of (13-bit block, 19-bit next) entries.
 // Prepending joins in descending order keeps the same ascending worklist
 // order as the dense matrix. Repeated predecessors hit the current head.
 // BC, GVN, patch and sort storage are all idle during phi placement.
@@ -985,9 +985,9 @@ private fun irFrontiers(w: &mut Slice<U32>, ir: &IrState): Bool {
         if (runner == irIdom(w, b)) { break }
         if (runner >= ir.nBlocks) { return false }
         val head = jwRead(w, IRW_BCBLK +% runner)
-        if (head != 0u64 && (jwRead(w, IRW_BCBLK +% head) & 4095u64) == b) { break }
+        if (head != 0u64 && (jwRead(w, IRW_BCBLK +% head) & IR_BLOCK_MASK) == b) { break }
         if (IRW_BCBLK +% free >= JW_SLOW) { return false }
-        jwWrite(w, IRW_BCBLK +% free, b | (head << 12u64))
+        jwWrite(w, IRW_BCBLK +% free, b | (head << IR_BLOCK_BITS))
         jwWrite(w, IRW_BCBLK +% runner, free)
         free = free +% 1u64
         runner = irIdom(w, runner)
@@ -1077,8 +1077,8 @@ private fun irPlace(w: &mut Slice<U32>, ir: &mut IrState): Bool {
       for (j in 0u64 until IR_MAX_BLOCKS) {
         if (row == 0u64) { break }
         val entry = jwRead(w, IRW_BCBLK +% row)
-        val b = entry & 4095u64
-        row = entry >> 12u64
+        val b = entry & IR_BLOCK_MASK
+        row = entry >> IR_BLOCK_BITS
         // A discarded stack suffix is undefined on some incoming edges.
         if (irPhiStamp(w, b, IR_LIVE_IN) == v && irPhiStamp(w, b, IR_PLACED) != v &&
             (v >= tailBase || (v >= irBlockPos(w, b) && v < irBlockStart(w, b)))) {
@@ -1181,7 +1181,8 @@ private fun irRename(w: &mut Slice<U32>, ir: &IrState): Bool {
       i = irNext(w, i)
     }
     irSetBlockPos(w, block, 0u64)
-    jwWrite(w, IRW_BRANGE +% block, 0u64)
+    irSetBlockStart(w, block, 0u64)
+    irSetBlockEnd(w, block, 0u64)
   }
   true
 }
@@ -1218,14 +1219,14 @@ private fun irEquate(w: &mut Slice<U32>, x: U64, y: U64) {
 
 // All exits and calls sharing a canonical signature agree on each result.
 // After the instruction equivalence classes, reserve 512 globals and 4096 results.
-private fun irResultConstraint(w: &mut Slice<U32>, canon: U64, k: U64, value: U64) {
-  val at = IR_MAX_INSTS +% 512u64 +% canon *% 8u64 +% k
-  val old = irScratch(w, at)
-  if (old == IR_NONE) { irSetScratch(w, at, value) } else { irEquate(w, old, value) }
+private fun irTypeConstraint(w: &mut Slice<U32>, seen: &mut Array<U64, 128>, key: U64, value: U64) {
+  val at = IR_MAX_INSTS +% key
+  if (irMarked(seen, key)) { irEquate(w, irScratch(w, at), value) }
+  else { irMarkIndex(seen, key); irSetScratch(w, at, value) }
 }
 
 private fun irInfer(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut IrState) {
-  for (g in 0u64 until 4608u64) { irSetScratch(w, IR_MAX_INSTS +% g, IR_NONE) }
+  var seen: Array<U64, 128> = [0u64; 128]
   for (i in 0u64 until IR_MAX_INSTS) {
     if (i >= ir.nInsts) { break }
     irSetScratch(w, i, i)
@@ -1239,7 +1240,7 @@ private fun irInfer(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut
         if (k >= st.nResults) { break }
         val value = irArg(w, irSucc0(w, b) +% k)
         irConstrain(w, value, irResType(w, st, fnCanon, k))
-        irResultConstraint(w, fnCanon, k, value)
+        irTypeConstraint(w, seen, 512u64 +% fnCanon *% 8u64 +% k, value)
       }
     }
   }
@@ -1259,9 +1260,8 @@ private fun irInfer(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut
     } else if (op == IR_VSET && c < st.nLocals) {
       irConstrain(w, a, ir.varTy[c & 511u64].toU64())
     } else if (op == IR_GGET || op == IR_GSET) {
-      val at = IR_MAX_INSTS +% (irImmLo(w, i) & 511u64)
       val x = if (op == IR_GGET) { i } else { a }
-      if (irScratch(w, at) == IR_NONE) { irSetScratch(w, at, x) } else { irEquate(w, x, irScratch(w, at)) }
+      irTypeConstraint(w, seen, irImmLo(w, i) & 511u64, x)
     } else if (op == IR_MEM_GROW || irBulk(op)) {
       irConstrain(w, a, IR_TY_I32)
       if (irBulk(op)) { irConstrain(w, irB(w, i), IR_TY_I32); irConstrain(w, c, IR_TY_I32) }
@@ -1279,7 +1279,7 @@ private fun irInfer(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut
       // Lowering allocates the call and its additional results consecutively.
       for (k in 0u64 until JIT_MAX_ARGS) {
         if (k >= results) { break }
-        irResultConstraint(w, canon, k, i +% k)
+        irTypeConstraint(w, seen, 512u64 +% canon *% 8u64 +% k, i +% k)
       }
       val mask = vmGet(vm, OFF_TYPES +% canon) >> (24u64 & 63u64)
       for (k in 0u64 until JIT_MAX_PARAMS) {

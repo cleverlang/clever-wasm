@@ -114,7 +114,7 @@ private fun irMove(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, dst
 // [1024,2048) counts remaining reads of each writable location.
 private fun irCopy(w: &mut Slice<U32>, n: U64, dst: U64, src: U64, wide: Bool): U64 {
   if (dst == src) { return n }
-  irSetScratch(w, n, irPair(dst | (if (wide) { 32768u64 } else { 0u64 }), src))
+  irSetScratch(w, n, irCopyWord(dst, src, wide))
   irSetScratch(w, 1024u64 +% dst, 0u64)
   n +% 1u64
 }
@@ -123,8 +123,8 @@ private fun irEmitCopyList(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut J
   var fpScratch = true
   for (k in 0u64 until IR_MAX_VARS) {
     if (k >= n) { break }
-    if ((irScratch(w, k) & 32767u64) == 39u64) { fpScratch = false }
-    val src = irScratch(w, k) >> (16u64 & 63u64)
+    if (irCopyDst(irScratch(w, k)) == 39u64) { fpScratch = false }
+    val src = irCopySrc(irScratch(w, k))
     if (src == 39u64) { fpScratch = false }
     if (src < IRC_CONST) { irSetScratch(w, 1024u64 +% src, irScratch(w, 1024u64 +% src) +% 1u64) }
   }
@@ -136,13 +136,13 @@ private fun irEmitCopyList(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut J
     for (k in 0u64 until IR_MAX_VARS) {
       if (k >= n) { break }
       val pair = irScratch(w, k)
-      if (pair != IR_NONE) {
-        val dst = pair & 32767u64
-        val src = pair >> (16u64 & 63u64)
+      if (pair != IR_COPY_DONE) {
+        val dst = irCopyDst(pair)
+        val src = irCopySrc(pair)
         if (irScratch(w, 1024u64 +% dst) == 0u64) {
-          irMove(code, w, st, dst, src, (pair & 32768u64) != 0u64)
+          irMove(code, w, st, dst, src, irCopyWide(pair))
           if (src < IRC_CONST) { irSetScratch(w, 1024u64 +% src, irScratch(w, 1024u64 +% src) -% 1u64) }
-          irSetScratch(w, k, IR_NONE)
+          irSetScratch(w, k, IR_COPY_DONE)
           pending = pending -% 1u64
         } else { head = dst }
       }
@@ -154,8 +154,8 @@ private fun irEmitCopyList(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut J
       for (k in 0u64 until IR_MAX_VARS) {
         if (k >= n) { break }
         val pair = irScratch(w, k)
-        if (pair != IR_NONE && (pair >> (16u64 & 63u64)) == head) {
-          irSetScratch(w, k, irPair(pair, temp))
+        if (pair != IR_COPY_DONE && irCopySrc(pair) == head) {
+          irSetScratch(w, k, irCopyWord(irCopyDst(pair), temp, irCopyWide(pair)))
         }
       }
       irSetScratch(w, 1024u64 +% head, 0u64)
@@ -1541,6 +1541,8 @@ private fun irTable(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState
   jEmit(code, st, jitEncRRR(JO_ADD_R, true, JR_S0, JR_S0, JR_S1, 0u64, 0u64))
   jEmit(code, st, jitEncBr(JR_S0))
   val table = st.pos
+  // Allocation weights are dead. Only initialize labels this table reads.
+  jwWrite(w, IRW_GVN +% irSucc(w, b, n), 0u64)
   for (k in 0u64 until 2048u64) {
     if (k >= n) { break }
     val s = irSucc(w, b, k)
@@ -1548,24 +1550,23 @@ private fun irTable(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState
       if (ir.nPatches >= IR_MAX_PATCHES) { st.fnFailed = 1u64; return }
       val at = ir.nPatches *% 2u64
       irSetPatchWord(w, at, st.pos)
-      irSetPatchWord(w, at +% 1u64, jitPatchPack(JP_TAB32, irPair(s, 0u64) | (k << (12u64 & 63u64))))
+      irSetPatchWord(w, at +% 1u64, jitPatchPack(JP_TAB32, s | (k << IR_BLOCK_BITS)))
       ir.nPatches = ir.nPatches +% 1u64
       jEmit(code, st, 1u64)
-    } else { jEmit(code, st, 0u64) }
+    } else { jwWrite(w, IRW_GVN +% s, 0u64); jEmit(code, st, 0u64) }
   }
   // One edge stub per distinct successor, including the default.
-  var labels: Array<U32, 4096> = [0u32; 4096]
   for (k in 0u64 until 2049u64) {
     if (k > n || st.failed != 0u64 || st.fnFailed != 0u64) { break }
     val s = irSucc(w, b, k)
     if (k == n || jwRead(code, table +% k) == 0u64) {
-      if (labels[s & 4095u64] == 0u32) {
-        labels[s & 4095u64] = st.pos.truncU32()
+      if (jwRead(w, IRW_GVN +% s) == 0u64) {
+        jwWrite(w, IRW_GVN +% s, st.pos)
         st.immValid = 0u64
         jClearSlots(st)
         irJumpEdge(code, w, st, ir, b, s, IR_NO_BLK)
       }
-      val target = labels[s & 4095u64].toU64()
+      val target = jwRead(w, IRW_GVN +% s)
       if (k == n) { jPatchAt(code, st, def, target) }
       else { jwWrite(code, table +% k, (target -% table) *% 4u64) }
     }
@@ -1852,8 +1853,8 @@ fun irEmitArm64(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>
                    else if (kind == JP_TRAP) { st.trapOff[t & 15u64] }
                    else if (kind == JP_EPI) { st.epiOff } else if (t == 1u64) { recSlow } else { st.fbOff }
       if (kind == JP_TAB32) {
-        val table = at -% (t >> (12u64 & 63u64))
-        jwWrite(code, at, (irBlockPos(work, t & 4095u64) -% table) *% 4u64)
+        val table = at -% (t >> IR_BLOCK_BITS)
+        jwWrite(code, at, (irBlockPos(work, t & IR_BLOCK_MASK) -% table) *% 4u64)
       } else { jPatchAt(code, st, at, target) }
     }
   }

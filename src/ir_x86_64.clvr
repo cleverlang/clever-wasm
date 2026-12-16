@@ -413,7 +413,8 @@ private fun irxNumber(w: &mut Slice<U32>, ir: &mut IrState) {
       if (op == IR_PARAM) { start = 1u64 }
       // All result homes are written together immediately after the call.
       if (op == IR_CALL_RES) { start = irOrd(w, irA(w, i)) }
-      jwWrite(w, IRW_LIVE +% i, irPair(start, ord))
+      irSetStartOrd(w, i, start)
+      irSetEndOrd(w, i, ord)
       i = irNext(w, i)
     }
     // A terminator reads after the last result write, even for non-calls.
@@ -536,7 +537,7 @@ private fun irxHint(w: &Slice<U32>, i: U64, free: U64, vm: &Slice<U64>, sig: U64
 
 // Only a real spill has a slot below nSpills. Unassigned values have
 // spill=4095. Equal endpoints may coincide only for a dying phi input.
-private fun irxHintSlot(w: &Slice<U32>, ir: &IrState, ends: &Array<U16, 512>, h: U64, start: U64): U64 {
+private fun irxHintSlot(w: &Slice<U32>, ir: &IrState, ends: &Array<U32, 512>, h: U64, start: U64): U64 {
   if (h == IR_NONE || irReg(w, h) != IR_REG_NONE) { return IR_NONE }
   val s = irSpill(w, h)
   if (s >= ir.nSpills) { return IR_NONE }
@@ -544,7 +545,7 @@ private fun irxHintSlot(w: &Slice<U32>, ir: &IrState, ends: &Array<U16, 512>, h:
   if (end < start || (end == start && irEndOrd(w, h) == start && irStartOrd(w, h) < start)) { s } else { IR_NONE }
 }
 
-private fun irxAllocSlot(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U16, 512>, i: U64): Bool {
+private fun irxAllocSlot(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U32, 512>, i: U64): Bool {
   val start = irStartOrd(w, i)
   val blk = irBlock(w, i)
   val cold = irColdEntry(w, blk) != 0u64
@@ -567,11 +568,11 @@ private fun irxAllocSlot(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<
     if (s == ir.nSpills) { ir.nSpills = s +% 1u64 }
   }
   irSetSpill(w, i, s)
-  ends[s & 511u64] = irEndOrd(w, i).truncU16()
+  ends[s & 511u64] = irEndOrd(w, i).truncU32()
   true
 }
 
-private fun irxEvict(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U16, 512>, i: U64) {
+private fun irxEvict(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U32, 512>, i: U64) {
   if (irOp(w, i) == IR_CONST) { irSetReg(w, i, IR_REG_REMAT); return }
   irSetReg(w, i, IR_REG_NONE)
   if ((irAFlags(w, i) & IRA_CALL_SAVE) != 0u64) {
@@ -609,7 +610,7 @@ private fun irxPassesThrough(w: &Slice<U32>, p: U64, h: U64): Bool {
   through && feeds == irUses(w, p)
 }
 
-private fun irxScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U16, 512>, fp: Bool, vm: &Slice<U64>, sig: U64) {
+private fun irxScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U32, 512>, fp: Bool, vm: &Slice<U64>, sig: U64) {
   val caller = if (fp) { IRX_FCALLER } else { IRX_GCALLER }
   val saved = if (fp) { IRX_FSAVED } else { IRX_GSAVED }
   // Stable counting sort. Counts become insertion cursors, then bucket ends.
@@ -748,26 +749,26 @@ private fun irxSpillThrough(w: &mut Slice<U32>, ir: &IrState) {
 // within the body h is dead once copied into p: no read of h may be
 // reachable from p's block without passing through h's header again.
 // Any other occupant of the slot must not overlap p's interval.
-private fun irxSlotFree(w: &Slice<U32>, ir: &IrState, s: U64, p: U64, h: U64): Bool {
+private fun irxSlotFree(w: &mut Slice<U32>, ir: &IrState, s: U64, p: U64, h: U64): Bool {
   val ps = irStartOrd(w, p)
   val pe = irEndOrd(w, p)
   val hb = irBlock(w, h)
   val jb = irBlock(w, p)
   if (jb == hb || irLoopHeader(w, hb) != hb) { return false }
-  var seen: Array<U8, 4096> = [0u8; 4096]
-  var queue: Array<U16, 4096> = [0u16; 4096]
+  var seen: Array<U64, 128> = [0u64; 128]
+  // Interval closure no longer needs the ordinal map in UNDO.
   var n = 1u64
-  queue[0] = jb.truncU16()
-  seen[jb & 4095u64] = 1u8
-  for (q in 0u64 until 4096u64) {
+  jwWrite(w, IRW_UNDO, jb)
+  irMarkIndex(seen, jb)
+  for (q in 0u64 until IR_MAX_BLOCKS) {
     if (q >= n) { break }
-    val b = queue[q & 4095u64].toU64()
+    val b = jwRead(w, IRW_UNDO +% q)
     for (k in 0u64 until 2049u64) {
       if (k >= irSuccCount(w, b)) { break }
       val t = irSucc(w, b, k)
-      if (t < 4096u64 && t != hb && seen[t] == 0u8 && n < 4096u64) {
-        seen[t] = 1u8
-        queue[n & 4095u64] = t.truncU16()
+      if (t < IR_MAX_BLOCKS && t != hb && !irMarked(seen, t) && n < IR_MAX_BLOCKS) {
+        irMarkIndex(seen, t)
+        jwWrite(w, IRW_UNDO +% n, t)
         n = n +% 1u64
       }
     }
@@ -783,9 +784,9 @@ private fun irxSlotFree(w: &Slice<U32>, ir: &IrState, s: U64, p: U64, h: U64): B
           val arg = irArg(w, irImmLo(w, v) +% k)
           val eb = arg >> (16u64 & 63u64)
           // An edge leaving a block p reaches copies after p overwrote h.
-          if (irResolve(w, arg & IR_NONE) == h && eb < 4096u64 && seen[eb] != 0u8) { return false }
+          if (irResolve(w, arg & IR_NONE) == h && eb < IR_MAX_BLOCKS && irMarked(seen, eb)) { return false }
         }
-      } else if (vb < 4096u64 && seen[vb] != 0u8) {
+      } else if (vb < IR_MAX_BLOCKS && irMarked(seen, vb)) {
         if ((irHasA(op) && irResolve(w, irA(w, v)) == h) || (irHasB(op) && irResolve(w, irB(w, v)) == h) ||
             (irHasC(op) && irResolve(w, irC(w, v)) == h)) { return false }
         if (irHasArgs(op)) {
@@ -798,10 +799,10 @@ private fun irxSlotFree(w: &Slice<U32>, ir: &IrState, s: U64, p: U64, h: U64): B
     }
   }
   // Terminators and returns may also read h.
-  for (b in 0u64 until 4096u64) {
+  for (b in 0u64 until IR_MAX_BLOCKS) {
     if (b >= ir.nBlocks) { break }
-    if (seen[b] != 0u8 && irResolve(w, irCondVal(w, b)) == h) { return false }
-    if (seen[b] != 0u8 && irTermKind(w, b) == TERM_RET) {
+    if (irMarked(seen, b) && irResolve(w, irCondVal(w, b)) == h) { return false }
+    if (irMarked(seen, b) && irTermKind(w, b) == TERM_RET) {
       for (k in 0u64 until JIT_MAX_ARGS) {
         if (k >= irSucc1(w, b)) { break }
         if (irResolve(w, irArg(w, irSucc0(w, b) +% k) & IR_NONE) == h) { return false }
@@ -899,12 +900,12 @@ fun irxRegAlloc(work: &mut Slice<U32>, vm: &Slice<U64>, sig: U64, ir: &mut IrSta
   irxIntervals(work, ir)
   // Compact the final save set above the parallel-copy scratch area.
   var saves = 0u64
-  var ends: Array<U16, 512> = [0u16; 512]
+  var ends: Array<U32, 512> = [0u32; 512]
   irxScan(work, ir, ends, false, vm, sig)
   irxScan(work, ir, ends, true, vm, sig)
-  irxSpillThrough(work, ir)
+  if (ir.nInsts <= IR_EXPAND_LIMIT) { irxSpillThrough(work, ir) }
   for (b in 0u64 until IR_MAX_BLOCKS) {
-    if (b >= ir.nBlocks || ir.failed != 0u64) { break }
+    if (b >= ir.nBlocks || ir.failed != 0u64 || ir.nInsts > IR_EXPAND_LIMIT) { break }
     if (irTermKind(work, b) == TERM_JMP) { irxCoalesceLatch(work, b) }
     else if (irTermKind(work, b) == TERM_BR_IF) {
       irxConditionalLatch(work, ir, b, irSucc0(work, b))
@@ -1027,7 +1028,7 @@ private fun irxMove(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, dst
 // [1024,2048) counts remaining reads of each writable location.
 private fun irxCopy(w: &mut Slice<U32>, n: U64, dst: U64, src: U64, wide: Bool): U64 {
   if (dst == src) { return n }
-  irSetScratch(w, n, irPair(dst | (if (wide) { 32768u64 } else { 0u64 }), src))
+  irSetScratch(w, n, irCopyWord(dst, src, wide))
   irSetScratch(w, 1024u64 +% dst, 0u64)
   n +% 1u64
 }
@@ -1036,8 +1037,8 @@ private fun irxEmitCopyList(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut J
   var holdsIndex = false
   for (k in 0u64 until IR_MAX_VARS) {
     if (k >= n) { break }
-    if ((irScratch(w, k) & 32767u64) == XR_S1) { holdsIndex = true }
-    val src = irScratch(w, k) >> (16u64 & 63u64)
+    if (irCopyDst(irScratch(w, k)) == XR_S1) { holdsIndex = true }
+    val src = irCopySrc(irScratch(w, k))
     if (src < IRX_CONST) { irSetScratch(w, 1024u64 +% src, irScratch(w, 1024u64 +% src) +% 1u64) }
   }
   var pending = n
@@ -1048,13 +1049,13 @@ private fun irxEmitCopyList(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut J
     for (k in 0u64 until IR_MAX_VARS) {
       if (k >= n) { break }
       val pair = irScratch(w, k)
-      if (pair != IR_NONE) {
-        val dst = pair & 32767u64
-        val src = pair >> (16u64 & 63u64)
+      if (pair != IR_COPY_DONE) {
+        val dst = irCopyDst(pair)
+        val src = irCopySrc(pair)
         if (irScratch(w, 1024u64 +% dst) == 0u64) {
-          irxMove(code, w, st, dst, src, (pair & 32768u64) != 0u64)
+          irxMove(code, w, st, dst, src, irCopyWide(pair))
           if (src < IRX_CONST) { irSetScratch(w, 1024u64 +% src, irScratch(w, 1024u64 +% src) -% 1u64) }
-          irSetScratch(w, k, IR_NONE)
+          irSetScratch(w, k, IR_COPY_DONE)
           pending = pending -% 1u64
         } else { head = dst }
       }
@@ -1066,8 +1067,8 @@ private fun irxEmitCopyList(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut J
       for (k in 0u64 until IR_MAX_VARS) {
         if (k >= n) { break }
         val pair = irScratch(w, k)
-        if (pair != IR_NONE && (pair >> (16u64 & 63u64)) == head) {
-          irSetScratch(w, k, irPair(pair, temp))
+        if (pair != IR_COPY_DONE && irCopySrc(pair) == head) {
+          irSetScratch(w, k, irCopyWord(irCopyDst(pair), temp, irCopyWide(pair)))
         }
       }
       irSetScratch(w, 1024u64 +% head, 0u64)
@@ -2555,7 +2556,8 @@ private fun irxTable(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState
   xJmpReg(code, st, XR_S1)
   val table = st.pos
   xPatchRel32(code, st, site, table)
-  var labels: Array<U32, 4096> = [0u32; 4096]
+  // Allocation weights are dead. Only initialize labels this table reads.
+  jwWrite(w, IRW_GVN +% irSucc(w, b, n), 0u64)
   for (k in 0u64 until 2048u64) {
     if (k >= n) { break }
     val s = irSucc(w, b, k)
@@ -2563,20 +2565,20 @@ private fun irxTable(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState
       if (ir.nPatches >= IR_MAX_PATCHES) { st.fnFailed = 1u64; return }
       val at = ir.nPatches *% 2u64
       irSetPatchWord(w, at, st.pos)
-      irSetPatchWord(w, at +% 1u64, jitPatchPack(JP_TAB32, s | (k << 12u64)))
+      irSetPatchWord(w, at +% 1u64, jitPatchPack(JP_TAB32, s | (k << IR_BLOCK_BITS)))
       ir.nPatches = ir.nPatches +% 1u64
-      labels[s & 4095u64] = 0xFFFF_FFFFu32
-    }
+      jwWrite(w, IRW_GVN +% s, 0xFFFF_FFFFu64)
+    } else { jwWrite(w, IRW_GVN +% s, 0u64) }
     xU32(code, st, 0u64)
   }
   for (k in 0u64 until 2049u64) {
     if (k > n || st.failed != 0u64 || st.fnFailed != 0u64) { break }
     val s = irSucc(w, b, k)
-    var target = labels[s & 4095u64].toU64()
+    var target = jwRead(w, IRW_GVN +% s)
     if (target != 0xFFFF_FFFFu64 || k == n) {
       if (target == 0u64 || target == 0xFFFF_FFFFu64) {
         target = st.pos
-        labels[s & 4095u64] = target.truncU32()
+        jwWrite(w, IRW_GVN +% s, target)
         irxJumpEdge(code, w, st, ir, b, s, IR_NO_BLK)
       }
       if (k == n) { xPatchRel32(code, st, def, target) }
@@ -2638,8 +2640,8 @@ private fun irxLatchFirst(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut Jit
   for (k in 0u64 until 8u64) {
     if (k >= n) { break }
     val pair = irScratch(w, k)
-    if ((pair >> (16u64 & 63u64)) >= IRX_CONST ||
-        irxHomeLiveAt(w, ir, pair & 32767u64, irBlockStart(w, fall))) { return false }
+    if (irCopySrc(pair) >= IRX_CONST ||
+        irxHomeLiveAt(w, ir, irCopyDst(pair), irBlockStart(w, fall))) { return false }
   }
   irxEmitCopyList(code, w, st, n)
   irxBranch(code, w, st, ir, if (back == s1) { word } else { xjitInvertCond(word) }, JP_LABEL, back)
@@ -2886,8 +2888,8 @@ fun irxEmit(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st:
                    else if (kind == JP_TRAP) { st.trapOff[t & 15u64] }
                    else if (kind == JP_EPI) { st.epiOff } else { st.fbOff }
       if (kind == JP_TAB32) {
-        val table = at -% (t >> 12u64) *% 4u64
-        xPatchU32(code, st, at, irBlockPos(work, t & 4095u64) -% table)
+        val table = at -% (t >> IR_BLOCK_BITS) *% 4u64
+        xPatchU32(code, st, at, irBlockPos(work, t & IR_BLOCK_MASK) -% table)
       } else { xPatchRel32(code, st, at, target) }
     }
   }

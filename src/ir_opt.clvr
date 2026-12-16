@@ -760,10 +760,10 @@ private fun irCloneTestedBlock(w: &mut Slice<U32>, ir: &mut IrState, src: U64, d
 // the test. The original header remains as the loop guard.
 private fun irRotateLoops(w: &mut Slice<U32>, ir: &mut IrState): Bool {
   var changed = false
-  var dirty: Array<U8, 4096> = [0u8; 4096]
+  var dirty: Array<U64, 128> = [0u64; 128]
   for (h in 0u64 until IR_MAX_BLOCKS) {
     if (h >= ir.nBlocks) { break }
-    if (dirty[h & 4095u64] == 0u8 && irTermKind(w, h) == TERM_BR_IF && irSucc0(w, h) != h && irSucc1(w, h) != h) {
+    if (!irMarked(dirty, h) && irTermKind(w, h) == TERM_BR_IF && irSucc0(w, h) != h && irSucc1(w, h) != h) {
       // One entry from a dominating block and one to four back edges,
       // each an unconditional jump to h. The entry block is left alone.
       var back = IR_NO_BLK
@@ -774,7 +774,7 @@ private fun irRotateLoops(w: &mut Slice<U32>, ir: &mut IrState): Bool {
       for (k in 0u64 until IR_MAX_BLOCKS) {
         if (e == IR_NONE) { break }
         val p = irPredBlk(w, e)
-        if (p == h || dirty[p & 4095u64] != 0u8) { ok = false }
+        if (p == h || irMarked(dirty, p)) { ok = false }
         else if (irDominates(w, ir, h, p)) {
           if (irTermKind(w, p) != TERM_JMP || irSucc0(w, p) != h) { ok = false }
           backs = backs +% 1u64
@@ -792,14 +792,14 @@ private fun irRotateLoops(w: &mut Slice<U32>, ir: &mut IrState): Bool {
         val (cost, total) = irLoopSize(w, h, true)
         if (cost <= 12u64 && cost *% backs <= 24u64 && ir.nInsts +% total *% backs +% 512u64 <= IR_MAX_INSTS &&
             ir.nBlocks +% 8u64 <= IR_MAX_BLOCKS && ir.nEdges +% backs +% 1u64 < IR_MAX_EDGES) {
-          dirty[h & 4095u64] = 1u8
+          irMarkIndex(dirty, h)
           e = irPredHead(w, h)
           for (k in 0u64 until IR_MAX_BLOCKS) {
             if (e == IR_NONE || ir.failed != 0u64) { break }
             val p = irPredBlk(w, e)
             if (irDominates(w, ir, h, p)) {
               irCloneTestedBlock(w, ir, h, p)
-              dirty[p & 4095u64] = 1u8
+              irMarkIndex(dirty, p)
               ir.nEdges = ir.nEdges +% 1u64
             }
             e = irNextEdge(w, e)
@@ -810,7 +810,7 @@ private fun irRotateLoops(w: &mut Slice<U32>, ir: &mut IrState): Bool {
             irSetBlockPos(w, pb, irBlockPos(w, body))
             irSetTerm(w, pb, TERM_JMP, IR_NONE, body, IR_NO_BLK, 0u64)
             if (s0 == body) { irSetSucc0(w, h, pb) } else { irSetSucc1(w, h, pb) }
-            dirty[pb & 4095u64] = 1u8
+            irMarkIndex(dirty, pb)
             ir.nEdges = ir.nEdges +% 1u64
           }
           changed = true
@@ -1347,6 +1347,7 @@ private fun irSplitSharedHeaders(w: &mut Slice<U32>, ir: &mut IrState): Bool {
 }
 
 fun irExpandLoops(w: &mut Slice<U32>, ir: &mut IrState): Bool {
+  if (ir.nInsts > IR_EXPAND_LIMIT) { return true }
   if (irSplitSharedHeaders(w, ir)) { irRepairCFG(w, ir) }
   if (ir.failed != 0u64) { return false }
   // A rotation changes its neighbours' predecessors; repair, then try
@@ -1358,7 +1359,7 @@ fun irExpandLoops(w: &mut Slice<U32>, ir: &mut IrState): Bool {
   }
   if (irDuplicateLatches(w, ir)) { irRepairCFG(w, ir) }
   if (ir.failed != 0u64) { return false }
-  if (irUnrollLoops(w, ir)) { irRepairCFG(w, ir) }
+  if (ir.nInsts <= IR_EXPAND_LIMIT && irUnrollLoops(w, ir)) { irRepairCFG(w, ir) }
   ir.failed == 0u64
 }
 
@@ -1377,7 +1378,7 @@ private fun irFoldPhiJoin(w: &mut Slice<U32>, ir: &mut IrState, m: U64): Bool {
     i = irNext(w, i)
   }
   if (i != IR_NONE) { return false }
-  var seen: Array<U8, 4096> = [0u8; 4096]
+  var seen: Array<U64, 128> = [0u64; 128]
   var e = irPredHead(w, dst)
   var link = IR_NONE
   var prev = IR_NONE
@@ -1385,7 +1386,7 @@ private fun irFoldPhiJoin(w: &mut Slice<U32>, ir: &mut IrState, m: U64): Bool {
   for (k in 0u64 until IR_MAX_BLOCKS) {
     if (e == IR_NONE) { break }
     val p = irPredBlk(w, e)
-    seen[p & 4095u64] = 1u8
+    irMarkIndex(seen, p)
     if (p == m) { link = e } else if (link == IR_NONE) { prev = e }
     n = n +% 1u64
     e = irNextEdge(w, e)
@@ -1396,7 +1397,7 @@ private fun irFoldPhiJoin(w: &mut Slice<U32>, ir: &mut IrState, m: U64): Bool {
   e = irPredHead(w, m)
   for (k in 0u64 until IR_MAX_BLOCKS) {
     if (e == IR_NONE) { break }
-    if (seen[irPredBlk(w, e) & 4095u64] != 0u8) { return false }
+    if (irMarked(seen, irPredBlk(w, e))) { return false }
     last = e
     count = count +% 1u64
     e = irNextEdge(w, e)
@@ -1528,17 +1529,17 @@ private inline fun irHasSucc(w: &Slice<U32>, p: U64, t: U64): Bool =
 // for the rest of the pass.
 private fun irThreadBoolPhis(w: &mut Slice<U32>, ir: &mut IrState): Bool {
   var changed = false
-  var dirty: Array<U8, 4096> = [0u8; 4096]
+  var dirty: Array<U64, 128> = [0u64; 128]
   for (j in 1u64 until IR_MAX_BLOCKS) {
     if (j >= ir.nBlocks) { break }
     val p = irCondVal(w, j)
-    if ((irBFlags(w, j) & 4u64) != 0u64 && dirty[j & 4095u64] == 0u8 && irTermKind(w, j) == TERM_BR_IF &&
+    if ((irBFlags(w, j) & 4u64) != 0u64 && !irMarked(dirty, j) && irTermKind(w, j) == TERM_BR_IF &&
         p < IR_MAX_INSTS && irOp(w, p) == IR_PHI && irBlock(w, p) == j && irFirst(w, j) == p &&
         irNext(w, p) == IR_NONE && irUses(w, p) == 1u64 && irLoopHeader(w, j) != j) {
       val s0 = irSucc0(w, j)
       val s1 = irSucc1(w, j)
       if (s0 != s1 && s0 != j && s1 != j && irLoopHeader(w, s0) != s0 && irLoopHeader(w, s1) != s1 &&
-          dirty[s0 & 4095u64] == 0u8 && dirty[s1 & 4095u64] == 0u8 && ir.nEdges +% 8u64 < IR_MAX_EDGES) {
+          !irMarked(dirty, s0) && !irMarked(dirty, s1) && ir.nEdges +% 8u64 < IR_MAX_EDGES) {
         var e = irPredHead(w, j)
         for (k in 0u64 until IR_MAX_BLOCKS) {
           if (e == IR_NONE) { break }
@@ -1552,17 +1553,17 @@ private fun irThreadBoolPhis(w: &mut Slice<U32>, ir: &mut IrState): Bool {
               if (!irHasSucc(w, pr, t) && irAddPhiPred(w, ir, t, j, pr)) {
                 if (irSucc0(w, pr) == j) { irSetSucc0(w, pr, t) }
                 if (kind == TERM_BR_IF && irSucc1(w, pr) == j) { irSetSucc1(w, pr, t) }
-                dirty[j & 4095u64] = 1u8
-                dirty[t & 4095u64] = 1u8
+                irMarkIndex(dirty, j)
+                irMarkIndex(dirty, t)
                 changed = true
               }
             } else if (kind == TERM_JMP && irTy(w, v) == IR_TY_I32 &&
                        irAddPhiPred(w, ir, s0, j, pr) && irAddPhiPred(w, ir, s1, j, pr)) {
               irSetTerm(w, pr, TERM_BR_IF, v, s0, s1, 0u64)
               irUse(w, v)
-              dirty[j & 4095u64] = 1u8
-              dirty[s0 & 4095u64] = 1u8
-              dirty[s1 & 4095u64] = 1u8
+              irMarkIndex(dirty, j)
+              irMarkIndex(dirty, s0)
+              irMarkIndex(dirty, s1)
               changed = true
             }
           }
@@ -1687,7 +1688,7 @@ fun irFoldAndSimplify(w: &mut Slice<U32>, ir: &mut IrState) {
     if (!edges && !changed) { break }
   }
   irFlatten(w, ir)
-  irJumpThread(w, ir, false)
+  if (ir.nInsts <= IR_EXPAND_LIMIT) { irJumpThread(w, ir, false) }
 }
 
 private inline fun irImmutable(ir: &IrState, g: U64): Bool =
@@ -1697,7 +1698,7 @@ private inline fun irKey(w: &Slice<U32>, i: U64): U64 {
   val meta = jwRead(w, IRW_META +% i) & IR_NONE
   val x = (meta *% 65599u64 +% jwRead(w, IRW_AB +% i)) *% 65599u64 +% irC(w, i)
   val h = ((x *% 65599u64 +% irImmLo(w, i)) *% 65599u64 +% irImmHi(w, i)) *% 0x9E37_79B1u64
-  (h ^ (h >> (32u64 & 63u64))) & 16383u64
+  (h ^ (h >> (32u64 & 63u64))) & (IR_GVN_SIZE -% 1u64)
 }
 
 private inline fun irSame(w: &Slice<U32>, a: U64, b: U64): Bool =
@@ -1860,7 +1861,8 @@ fun irDominatorGVN(w: &mut Slice<U32>, st: &JitState, ir: &mut IrState) {
   // Other phases reuse this arena between functions. Clear on first
   // use as well as stamp wrap so stale entries cannot become candidates.
   // Keep the table size stable across passes as new address nodes appear.
-  val mask = if (st.codeLen <= 64u64) { 511u64 } else if (st.codeLen <= 128u64) { 2047u64 } else if (st.codeLen <= 512u64) { 4095u64 } else { 16383u64 }
+  val mask = if (st.codeLen <= 64u64) { 511u64 } else if (st.codeLen <= 128u64) { 2047u64 } else if (st.codeLen <= 512u64) { 4095u64 }
+             else if (st.codeLen <= IR_EXPAND_LIMIT) { 16383u64 } else { IR_GVN_SIZE -% 1u64 }
   if (ir.gvnStamp == 0u64 || ir.gvnStamp == IR_NONE) {
     for (k in 0u64 until IR_GVN_SIZE) {
       if (k > mask) { break }
@@ -2242,11 +2244,9 @@ private fun irNaturalLoop(w: &mut Slice<U32>, st: &JitState, ir: &mut IrState, h
   var aliasBase = IR_NONE
   var aliasLo = 0xFFFF_FFFFu64
   var aliasHi = 0u64
-  var last = h
   for (q in 0u64 until IR_MAX_BLOCKS) {
     if (q >= n) { break }
     val b = irScratch(w, queue +% q)
-    if (b > last) { last = b }
     if (irLoopDepth(w, b) == 255u64) { ir.failed = 1u64; return }
     if (irLoopDepth(w, b) == 0u64) { irSetLoopHeader(w, b, h) }
     irSetLoopDepth(w, b, irLoopDepth(w, b) +% 1u64)
@@ -2285,11 +2285,6 @@ private fun irNaturalLoop(w: &mut Slice<U32>, st: &JitState, ir: &mut IrState, h
     }
   }
   irSetBFlags(w, h, if (effect) { 7u64 } else { 5u64 })
-  for (q in 0u64 until IR_MAX_BLOCKS) {
-    if (q >= n) { break }
-    val b = irScratch(w, queue +% q)
-    if (irLoopHeader(w, b) == h) { irSetLoopEndBlk(w, b, last) }
-  }
   if (entries != 1u64) { pre = irIdom(w, h) }
   if (pre == IR_NO_BLK || irScratch(w, IR_MAX_BLOCKS +% pre) == h || irTermKind(w, pre) != TERM_JMP ||
       irSucc0(w, pre) != h || !irDominates(w, ir, pre, h)) { return }
@@ -3165,5 +3160,5 @@ fun irOptimizeFunc(work: &mut Slice<U32>, st: &JitState, ir: &mut IrState) {
   if (irIfConvert(work, ir) && ir.failed == 0u64) { irFoldAndSimplify(work, ir) }
   irDCE(work, ir)
   // Threading newly empty arms can remove the last use of a condition.
-  if (irJumpThread(work, ir, true) && ir.failed == 0u64) { irDCE(work, ir) }
+  if (ir.nInsts <= IR_EXPAND_LIMIT && irJumpThread(work, ir, true) && ir.failed == 0u64) { irDCE(work, ir) }
 }

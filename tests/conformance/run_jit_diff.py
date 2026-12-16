@@ -3111,20 +3111,41 @@ def adv_ir_loops():
 
 
 def adv_ir_arena():
-    # Cross both old limits, then exercise table patches above block 2047.
+    # Exercise 13-bit table patches, including repeated destinations above block 4095.
     chain = "i32.const 1 i32.add " * 10000
-    joins = "local.get 0 if local.get 1 i32.const 1 i32.add local.set 1 end " * 1100
+    joins = "local.get 0 if local.get 1 i32.const 1 i32.add local.set 1 end " * 3800
     return f"""(module
         (func (export "long") (param i32) (result i32)
           local.get 0 {chain} local.set 0
           loop local.get 0 i32.const 1 i32.sub local.tee 0 i32.const 10000 i32.gt_u br_if 0 end local.get 0)
         (func (export "joins") (param i32) (result i32) (local i32)
           {joins}
-          block block block local.get 0 br_table 0 1 0 1 0 1 0 1 2 end
+          block block block block local.get 0 br_table 0 1 2 0 2 1 0 2 3 end
             i32.const 11 local.set 1 end
+            local.get 1 i32.const 9 i32.xor local.set 1 end
             local.get 1 i32.const 7 i32.add local.set 1 end
-          loop local.get 1 i32.const 1 i32.sub local.tee 1 i32.const 1110 i32.gt_u br_if 0 end
-          local.get 1))""", [("long", [3], "ok")] + [("joins", [x], "ok") for x in (0, 1, 5, 8, M32)]
+          loop local.get 1 i32.const 1 i32.sub local.tee 1 i32.const 3810 i32.gt_u br_if 0 end
+          local.get 1))""", [("long", [3], "ok")] + [("joins", [x], "ok") for x in (0, 1, 2, 5, 8, M32)]
+
+
+def adv_ir_positions():
+    # Exceed 16-bit allocation positions (each block also needs an entry
+    # and an exit) while keeping the instruction IDs representable.
+    diamonds = "local.get 0 if i32.const 22 i32.load drop end " * 2000
+    chain = "i32.clz " * 59000
+    # The biased parallel-copy source for the final constant exceeds 65535.
+    high = "i32.const 9 i32.rotl i32.const 17 i32.xor " * 16375
+    # BC length is independent of the number of surviving SSA values.
+    reads = "local.get 0 drop " * 48000
+    once = "loop i32.const 0 br_if 0 end"
+    return f"""(module (memory 1)
+        (func (export "positions") (param i32) (result i32)
+          {once} {diamonds} local.get 0 {chain})
+        (func (export "high") (param i32) (result i32)
+          {once} local.get 0 {high} drop i32.const 4321)
+        (func (export "reads") (param i32) (result i32)
+          {once} {reads} i32.const 19))""", [
+        (name, [arg], "ok") for name in ("positions", "high", "reads") for arg in (0, M32)]
 
 
 def adv_ir_vectors():
@@ -3497,6 +3518,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("ir_groups", adv_ir_groups, True), ("ir_nan_bits", adv_ir_nan_bits, True),
                              ("ir_tail", adv_ir_tail, True), ("ir_memory_edges", adv_ir_memory_edges, True),
                              ("ir_loops", adv_ir_loops, True), ("ir_arena", adv_ir_arena, True),
+                             ("ir_positions", adv_ir_positions, True),
                              ("frame_restore", adv_frame_restore, True), ("cinc_wrap", adv_cinc_wrap, True),
                              ("const_uses", adv_const_uses, True)):
         wat, calls = fn()
