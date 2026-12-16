@@ -31,12 +31,14 @@
 #if defined(__APPLE__) && defined(__aarch64__)
 #define CW_UNK_KWEMU_JIT 1
 #include "unkernel_kwemu_jit.h"
+#include "../desktop/wasmdroid_virgl.h"
 #include <CommonCrypto/CommonDigest.h>
 #include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <sys/mount.h>
 #else
+#define CW_UNK_KWEMU_JIT 0
 #include <sys/random.h>
 #include <sys/statfs.h>
 #endif
@@ -64,7 +66,10 @@
 #include <time.h>
 #include <unistd.h>
 #if defined(__linux__)
+#include <linux/fs.h>
 #include <sys/syscall.h>
+#elif defined(__APPLE__)
+#include <sys/clonefile.h>
 #endif
 
 /* fiber_arm64.S spells its symbols the Mach-O way; ELF C symbols have no underscore. */
@@ -337,6 +342,7 @@ typedef enum {
     IMP_VIRTIO_QUEUE_SET,
     IMP_VIRTIO_INTERRUPT,
     IMP_VIRTIO_NOTIFY,
+    IMP_NET_SEND,
     IMP_FB_INIT,
     IMP_FB_MODE,
     IMP_FB_ATTACH,
@@ -406,6 +412,7 @@ static const struct { const char *name; ImpKind kind; } import_table[] = {
     {"unkernel.wasm_driver_input_read", IMP_INPUT_READ},
     {"unkernel.wasm_driver_input_state", IMP_INPUT_STATE},
     {"unkernel.wasm_driver_net_init", IMP_RET_ENODEV_I64},
+    {"unkernel.wasm_driver_net_send", IMP_NET_SEND},
     {"unkernel.wasm_driver_camera_init", IMP_RET_ENODEV_I64},
     {"unkernel.wasm_driver_sound_init", IMP_RET_ENODEV_I64},
     {"unkernel.wasm_driver_shm_init", IMP_RET_ENODEV_I32},
@@ -1013,13 +1020,18 @@ typedef struct {
     uint64_t magic;
     uint32_t version, header_bytes;
     uint8_t sha[32]; /* the kernel bundle */
-    uint32_t smp, cpus, pages, vsock_cid, vsock_rx_max, pad;
+    uint32_t smp, cpus, pages, vsock_cid, vsock_rx_max;
+    uint32_t disks;         /* bit i: the disk's contents then are in FILE.disk<i> */
     uint64_t mono_ns;       /* the guest's monotonic clock */
     uint64_t ram_off, stored_bytes;
     uint64_t dev_bytes, dev_check; /* the devices' state, behind the RAM */
+    uint64_t gpu_off, gpu_bytes;   /* the 3D renderer's, behind that; it checks its own */
     char prompt[128];
     uint64_t check;
 } SnapHeader;
+
+typedef struct GpuBlob GpuBlob;
+#define MAX_DISKS 4u
 
 typedef struct {
     SnapHeader h;
@@ -1028,11 +1040,13 @@ typedef struct {
     uint64_t *free_map;  /* pages that were free */
     uint64_t free_bits;
     uint8_t *dev;        /* h.dev_bytes of device state */
+    GpuBlob *gpu;        /* the 3D renderer's state, or NULL */
+    int disk[MAX_DISKS]; /* copies of the disks in h.disks */
     double pause_ms, write_ms;
 } Snapshot;
 
 #define SNAP_MAGIC 0x3150414e534b5543ull /* "CUKSNAP1" */
-#define SNAP_VERSION 2u
+#define SNAP_VERSION 3u
 
 typedef struct {
     char *host, *guest;
@@ -1069,17 +1083,20 @@ typedef struct Conn {
     uint32_t msize;
     Buffer in, out;
     size_t out_at;
+    char *tty_cmd; /* a command in the guest instead of a file server */
+    uint32_t tty_id;
+    int tty_done;
     NineFid *fids[256];
 } Conn;
 
 /* ---- devices with a picture: see the section below ---- */
-#define MAX_DISKS 4u
 #define SCREEN_MAX_BYTES (32u << 20)
 #define SCREEN_OFFSET 16384u
 #define SCREEN_MAGIC 0x43574642u
 
 typedef struct {
     int fd, writable;
+    char *cow_dir;     /* the machine writes to a copy of its own, made in this directory */
     uint64_t size, id; /* id: tells one content from another */
 } Disk;
 
@@ -1124,13 +1141,20 @@ typedef struct {
     /* input: open devices, and the keys each one saw pressed */
     uint32_t input_open;
     uint8_t keys[3][96];
+    uint32_t gl, pad; /* its GPU has 3D: gl_tables_save() follows the 2D resources */
 } DevState;
 
 typedef struct { uint16_t device, type, code, pad; int32_t value; } InputEvent;
 #define INPUT_QUEUE 4096u
 
+typedef struct Gl Gl;
+
 typedef struct {
     DevState s;
+    Gl *gl;                /* NULL: a GPU without 3D */
+    int disk[MAX_DISKS];   /* what the machine reads and writes */
+    uint64_t touched;      /* when a finger went down */
+    double touch_ms;       /* from then to the next picture */
     GpuRes *res;
     uint32_t full;         /* the next flush shows a whole new picture */
     uint32_t gpu_shown;
@@ -1153,7 +1177,7 @@ enum { SETUP_NONE, SETUP_RUNNING, SETUP_OK, SETUP_FAILED };
 enum { SNAP_NONE, SNAP_REQUESTED, SNAP_DONE, SNAP_FAILED };
 
 struct Sandbox;
-enum { NOTE_PROMPT, NOTE_SNAPSHOT, NOTE_SCREEN, NOTE_INPUT };
+enum { NOTE_PROMPT, NOTE_SNAPSHOT, NOTE_SCREEN, NOTE_INPUT, NOTE_PICTURE, NOTE_TOUCH };
 
 typedef struct {
     const char *cmd;      /* run at the prompt, then power off */
@@ -1175,7 +1199,10 @@ typedef struct {
     uint32_t ndisks;
     uint32_t display_w, display_h; /* 0: no display */
     Screen *screen;       /* where to show it; NULL: private memory */
+    const char *virgl;    /* virgl.wasm: a GPU with 3D */
     void (*note)(struct Sandbox *sb, int what, int error); /* the desktop app listens */
+    void (*exec_output)(struct Sandbox *sb, uint32_t id, const uint8_t *p, size_t n);
+    void (*exec_done)(struct Sandbox *sb, uint32_t id, int status, const char *error);
     int no_kwemu_jit;
     double timeout_ms;
 } RunOptions;
@@ -1206,6 +1233,7 @@ struct Sandbox {
     uint32_t vsock_cid, vsock_rx_max;
     Packet *rx_head, *rx_tail;
     Conn *conns;
+    pthread_mutex_t vs_lock; /* of the three above */
     Devices dev;
 
     int snap_state, snap_tries;
@@ -2035,10 +2063,17 @@ static int nine_serve(Sandbox *sb, Conn *c) {
     return 0;
 }
 
+#define TTY_CLOSED "the guest closed the connection"
+static int tty_serve(Sandbox *sb, Conn *c);
+static void tty_open(Sandbox *sb, Conn *c);
+static void tty_report(Sandbox *sb, Conn *c, int status, const char *error);
+
 static void conn_free(Sandbox *sb, Conn *c) {
     for (Conn **at = &sb->conns; *at; at = &(*at)->next)
         if (*at == c) { *at = c->next; break; }
     nine_reset(c);
+    if (c->tty_cmd) tty_report(sb, c, 255, TTY_CLOSED);
+    free(c->tty_cmd);
     buffer_free(&c->in);
     buffer_free(&c->out);
     free(c);
@@ -2064,9 +2099,12 @@ static void vs_packet(Sandbox *sb, const uint8_t *h, const uint8_t *data, uint32
     case VS_REQUEST:
         vs_send(sb, c, VS_RESPONSE, 0, NULL, 0);
         break;
+    case VS_RESPONSE:
+        if (c->tty_cmd) tty_open(sb, c);
+        break;
     case VS_RW:
         c->rx_count += len; /* consumed at once: requests are served here */
-        if (buffer_add(&c->in, data, len) || nine_serve(sb, c)) {
+        if (buffer_add(&c->in, data, len) || (c->tty_cmd ? tty_serve(sb, c) : nine_serve(sb, c))) {
             vs_send(sb, c, VS_RST, 0, NULL, 0);
             conn_free(sb, c);
             return;
@@ -2108,32 +2146,54 @@ static void vsock_close(Sandbox *sb) {
 static void blk_info(Vcpu *v, const uint64_t *a, uint64_t *res) {
     const RunOptions *o = v->sb->o;
     uint32_t dev = (uint32_t)a[0];
-    enum { F_RO = 1, F_FLUSH = 2, F_ANY_CPU = 16 };
+    enum { F_RO = 1, F_FLUSH = 2, F_DISCARD = 4, F_WRITE_ZEROES = 8, F_ANY_CPU = 16 };
     res[0] = (uint32_t)-LINUX_ENODEV;
     if (dev >= o->ndisks || !mem_ok(v, a[1], 16)) return;
     const Disk *d = &o->disks[dev];
     put_u64(v->jit.mem + a[1], d->size);
-    put_u32(v->jit.mem + a[1] + 8, F_ANY_CPU | (d->writable ? F_FLUSH : F_RO));
+    put_u32(v->jit.mem + a[1] + 8, F_ANY_CPU | (d->writable ? F_FLUSH | F_DISCARD | F_WRITE_ZEROES : F_RO));
     put_u32(v->jit.mem + a[1] + 12, 0);
     res[0] = 0;
+}
+
+/* The range reads as zeros from now on. */
+static int disk_zero(int fd, uint64_t at, uint64_t n) {
+#if defined(__APPLE__)
+    const uint64_t whole = align_up(at, 4096), end = (at + n) / 4096 * 4096;
+    if (whole < end) {
+        fpunchhole_t hole = {.fp_offset = (off_t)whole, .fp_length = (off_t)(end - whole)};
+        if (!fcntl(fd, F_PUNCHHOLE, &hole)) {
+            static const uint8_t zero[4096];
+            return write_at(fd, zero, whole - at, (off_t)at) || write_at(fd, zero, at + n - end, (off_t)end) ? -1 : 0;
+        }
+    }
+#elif defined(__linux__)
+    if (!fallocate(fd, 3 /* keep the size, punch a hole */, (off_t)at, (off_t)n)) return 0;
+#endif
+    static const uint8_t zeros[65536];
+    for (uint64_t k; n; at += k, n -= k)
+        if (write_at(fd, zeros, k = n < sizeof zeros ? n : sizeof zeros, (off_t)at)) return -1;
+    return 0;
 }
 
 static int blk_request(Vcpu *v, const uint8_t *r) {
     const RunOptions *o = v->sb->o;
     uint32_t dev = get_u32(r), op = get_u32(r + 4), nsegs = get_u32(r + 24);
     uint64_t sector = get_u64(r + 8), bytes = get_u64(r + 16);
-    enum { READ, WRITE, FLUSH };
-    if (dev >= o->ndisks || op > FLUSH) return -LINUX_EINVAL;
+    enum { READ, WRITE, FLUSH, DISCARD, WRITE_ZEROES };
+    if (dev >= o->ndisks || op > WRITE_ZEROES) return -LINUX_EINVAL;
     const Disk *d = &o->disks[dev];
+    const int fd = v->sb->dev.disk[dev];
     if (op != READ && !d->writable) return op == FLUSH ? 0 : -LINUX_EROFS;
-    if (op == FLUSH) return fsync(d->fd) ? -LINUX_EIO : 0;
+    if (op == FLUSH) return !d->cow_dir && fsync(fd) ? -LINUX_EIO : 0; /* a copy ends with its machine */
     if (nsegs > 128 || sector > d->size / 512 || bytes > d->size - sector * 512) return -LINUX_EINVAL;
+    if (op >= DISCARD) return disk_zero(fd, sector * 512, bytes) ? -LINUX_EIO : 0;
     uint64_t at = sector * 512, left = bytes;
     for (uint32_t i = 0; i < nsegs && left; i++) {
         uint64_t addr = get_u64(r + 32 + 16 * i), len = get_u64(r + 40 + 16 * i);
         if (len > left || !mem_ok(v, addr, len)) return -LINUX_EINVAL;
-        if (op == READ ? read_at(d->fd, v->jit.mem + addr, len, (off_t)at)
-                       : write_at(d->fd, v->jit.mem + addr, len, (off_t)at))
+        if (op == READ ? read_at(fd, v->jit.mem + addr, len, (off_t)at)
+                       : write_at(fd, v->jit.mem + addr, len, (off_t)at))
             return -LINUX_EIO;
         at += len;
         left -= len;
@@ -2146,15 +2206,12 @@ static int blk_request(Vcpu *v, const uint8_t *r) {
 /* The picture: copy rows to the screen, then count a frame. */
 static void screen_mode(Sandbox *sb, uint32_t w, uint32_t h) {
     Screen *s = sb->dev.screen;
-    if (s->width == w && s->height == h) return;
+    if (w) sb->dev.last_w = w, sb->dev.last_h = h;
+    if (s->width == w && s->height == h) return; /* a machine restored in place finds its mode here */
     __atomic_store_n(&s->width, 0, __ATOMIC_RELEASE); /* no reader sees half a mode */
     s->height = h;
     s->stride = w * 4;
-    if (w) {
-        memset((uint8_t *)s + SCREEN_OFFSET, 0, (size_t)w * h * 4);
-        sb->dev.last_w = w;
-        sb->dev.last_h = h;
-    }
+    if (w) memset((uint8_t *)s + SCREEN_OFFSET, 0, (size_t)w * h * 4);
     __atomic_store_n(&s->width, w, __ATOMIC_RELEASE);
     if (sb->o->note) sb->o->note(sb, NOTE_SCREEN, 0);
 }
@@ -2454,70 +2511,127 @@ static void gpu_cursor(Vcpu *v, const uint8_t *c, size_t n) {
 
 typedef struct { uint64_t addr; uint32_t len; } Span;
 
-/* Serve a virtqueue. Returns nonzero if the driver broke the protocol. */
-static int virtq_run(Vcpu *v, uint32_t index) {
-    Sandbox *sb = v->sb;
-    Virtq *q = &sb->dev.s.q[index];
-    uint8_t *mem = v->jit.mem;
-    Span in[256], out[256];
-    int pushed = 0, bad = 0;
-    uint8_t reply[GPU_REPLY];
-    while (q->num && !bad) {
-        uint16_t avail = __atomic_load_n((uint16_t *)(void *)(mem + q->avail + 2), __ATOMIC_ACQUIRE);
-        if (avail == (uint16_t)q->last) break;
-        uint32_t head = get_u16(mem + q->avail + 4 + 2 * (q->last % q->num)), i = head, nin = 0, nout = 0, flags = 1;
-        uint64_t total = 0;
-        q->last = (q->last + 1) & 0xffff;
-        for (uint32_t k = 0; flags & 1; k++) {
-            if (i >= q->num || k >= q->num) { bad = 1; break; }
-            uint8_t desc[16];
-            memcpy(desc, mem + q->desc + 16 * i, 16);
-            Span s = {get_u64(desc), get_u32(desc + 8)};
-            flags = get_u16(desc + 12);
-            i = get_u16(desc + 14);
-            if (flags & 4 || !mem_ok(v, s.addr, s.len) || (nout && !(flags & 2))) { bad = 1; break; }
-            if (flags & 2) out[nout++] = s;
-            else { in[nin++] = s; total += s.len; }
-        }
-        if (bad) break;
-        uint8_t small[256], *c = small;
-        uint32_t written = 0;
-        if (total > 8u << 20) { bad = 1; break; }
-        if (total > sizeof small && !(c = malloc(total))) { bad = 1; break; }
-        size_t n = 0;
-        for (uint32_t k = 0; k < nin; n += in[k++].len) memcpy(c + n, mem + in[k].addr, in[k].len);
-        if (index == 1) gpu_cursor(v, c, n);
-        else if (n >= GPU_HDR) {
-            uint32_t len = GPU_HDR;
-            memset(reply, 0, sizeof reply);
-            put_u32(reply, gpu_command(v, c, n, reply, &len));
-            uint32_t fence = get_u32(c + 4) & 3;
-            if (fence & 1) { /* hand the fence back: the command is finished */
-                put_u32(reply + 4, fence);
-                memcpy(reply + 8, c + 8, 13);
-            }
-            for (uint32_t k = 0; k < nout && written < len; k++) {
-                uint32_t m = out[k].len < len - written ? out[k].len : len - written;
-                memcpy(mem + out[k].addr, reply + written, m);
-                written += m;
-            }
-        }
-        if (c != small) free(c);
-        uint16_t *used = (uint16_t *)(void *)(mem + q->used + 2), at = *used;
-        uint8_t *e = mem + q->used + 4 + 8 * (at % q->num);
-        put_u32(e, head);
-        put_u32(e + 4, written);
-        __atomic_store_n(used, (uint16_t)(at + 1), __ATOMIC_SEQ_CST);
-        pushed = 1;
+/* A request of a virtqueue: what the driver sent, copied, and where its answer goes. */
+typedef struct {
+    uint32_t head, nout;
+    size_t n;
+    uint8_t *in, small[256];
+    Span out[256];
+} Request;
+
+static void request_free(Request *r) { if (r->in != r->small) free(r->in); }
+
+/* 1: there is one, 0: there is none, -1: the driver broke the protocol. */
+static int virtq_pop(Vcpu *v, Virtq *q, Request *r) {
+    const uint8_t *mem = v->jit.mem;
+    Span in[256];
+    if (!q->num) return 0;
+    uint16_t avail = __atomic_load_n((const uint16_t *)(const void *)(mem + q->avail + 2), __ATOMIC_ACQUIRE);
+    if (avail == (uint16_t)q->last) return 0;
+    uint32_t i = get_u16(mem + q->avail + 4 + 2 * (q->last % q->num)), nin = 0, flags = 1;
+    uint64_t total = 0;
+    q->last = (q->last + 1) & 0xffff;
+    r->head = i;
+    r->nout = 0;
+    for (uint32_t k = 0; flags & 1; k++) {
+        if (i >= q->num || k >= q->num) return -1;
+        uint8_t desc[16];
+        memcpy(desc, mem + q->desc + 16 * i, 16);
+        Span s = {get_u64(desc), get_u32(desc + 8)};
+        flags = get_u16(desc + 12);
+        i = get_u16(desc + 14);
+        if (flags & 4 || !mem_ok(v, s.addr, s.len) || (r->nout && !(flags & 2))) return -1;
+        if (flags & 2) r->out[r->nout++] = s;
+        else { in[nin++] = s; total += s.len; }
     }
-    if (pushed && !(__atomic_load_n((uint16_t *)(void *)(mem + q->avail), __ATOMIC_SEQ_CST) & 1)) {
-        __atomic_fetch_or(&sb->dev.s.isr, 1, __ATOMIC_SEQ_CST);
-        raise_irq(sb, IRQ_VIRTIO);
-    }
-    return bad;
+    if (total > 8u << 20 || !(r->in = total > sizeof r->small ? malloc(total) : r->small)) return -1;
+    r->n = 0;
+    for (uint32_t k = 0; k < nin; r->n += in[k++].len) memcpy(r->in + r->n, mem + in[k].addr, in[k].len);
+    return 1;
 }
 
-#define GPU_FEATURES (1ull << 32 | 1ull << 1) /* VERSION_1, EDID */
+static uint32_t virtq_reply(Vcpu *v, const Request *r, const uint8_t *reply, uint32_t len) {
+    uint32_t written = 0;
+    for (uint32_t k = 0; k < r->nout && written < len; k++) {
+        uint32_t m = r->out[k].len < len - written ? r->out[k].len : len - written;
+        memcpy(v->jit.mem + r->out[k].addr, reply + written, m);
+        written += m;
+    }
+    return written;
+}
+
+static void virtq_push(Vcpu *v, const Virtq *q, uint32_t head, uint32_t written) {
+    uint8_t *mem = v->jit.mem;
+    if (!q->num) return;
+    uint16_t *used = (uint16_t *)(void *)(mem + q->used + 2), at = *used;
+    uint8_t *e = mem + q->used + 4 + 8 * (at % q->num);
+    put_u32(e, head);
+    put_u32(e + 4, written);
+    __atomic_store_n(used, (uint16_t)(at + 1), __ATOMIC_SEQ_CST);
+}
+
+static void virtq_interrupt(Vcpu *v, const Virtq *q) {
+    Sandbox *sb = v->sb;
+    if (!q->num || __atomic_load_n((uint16_t *)(void *)(v->jit.mem + q->avail), __ATOMIC_SEQ_CST) & 1) return;
+    __atomic_fetch_or(&sb->dev.s.isr, 1, __ATOMIC_SEQ_CST);
+    raise_irq(sb, IRQ_VIRTIO);
+    if (sb->dev.gl) wake_cpu0(sb); /* from the GPU's thread */
+}
+
+/* Serve a virtqueue. Returns nonzero if the driver broke the protocol. */
+static int virtq_run(Vcpu *v, uint32_t index) {
+    Virtq *q = &v->sb->dev.s.q[index];
+    Request r;
+    int got, pushed = 0;
+    while ((got = virtq_pop(v, q, &r)) > 0) {
+        uint32_t written = 0;
+        if (index == 1) gpu_cursor(v, r.in, r.n);
+        else if (r.n >= GPU_HDR) {
+            uint8_t reply[GPU_REPLY] = {0};
+            uint32_t len = GPU_HDR;
+            put_u32(reply, gpu_command(v, r.in, r.n, reply, &len));
+            uint32_t fence = get_u32(r.in + 4) & 3;
+            if (fence & 1) { /* hand the fence back: the command is finished */
+                put_u32(reply + 4, fence);
+                memcpy(reply + 8, r.in + 8, 13);
+            }
+            written = virtq_reply(v, &r, reply, len);
+        }
+        request_free(&r);
+        virtq_push(v, q, r.head, written);
+        pushed = 1;
+    }
+    if (pushed) virtq_interrupt(v, q);
+    return got < 0;
+}
+
+#if CW_UNK_KWEMU_JIT
+#include "../desktop/wasmdroid_machine.h"
+#else /* 3D and what comes with it need macOS */
+struct GpuBlob { uint8_t *data; uint64_t len; double save_ms; };
+static int gl_create(Sandbox *sb) { (void)sb; errno = ENOTSUP; return -1; }
+static int gl_start(Sandbox *sb) { (void)sb; return -1; }
+static void gl_destroy(Sandbox *sb) { (void)sb; }
+static void gl_ring(Gl *g) { (void)g; }
+static void gl_lock(Gl *g) { (void)g; }
+static void gl_unlock(Gl *g) { (void)g; }
+static void gl_reset(Gl *g) { (void)g; }
+static void gl_pause(Gl *g) { (void)g; }
+static void gl_resume(Gl *g, GpuBlob *save) { (void)g; (void)save; }
+static int gl_tables_save(const Gl *g, Buffer *b) { (void)g; (void)b; return -1; }
+static int gl_tables_load(Vcpu *v, Gl *g, const uint8_t *p, const uint8_t *end) { (void)v; (void)g; (void)p; (void)end; return -1; }
+static void gl_restore_from(Gl *g, GpuBlob *b) { (void)g; (void)b; }
+static GpuBlob *blob_new(void) { return NULL; }
+static GpuBlob *blob_open(int fd, uint64_t off, uint64_t len) { (void)fd; (void)off; (void)len; return NULL; }
+static void blob_drop(GpuBlob *b) { (void)b; }
+static int blob_wait(GpuBlob *b) { (void)b; return -1; }
+static int tty_serve(Sandbox *sb, Conn *c) { (void)sb; (void)c; return -1; }
+static void tty_open(Sandbox *sb, Conn *c) { (void)sb; (void)c; }
+static void tty_report(Sandbox *sb, Conn *c, int status, const char *error) { (void)sb; (void)c; (void)status; (void)error; }
+static int tty_exec(Sandbox *sb, uint32_t id, const char *cmd) { (void)sb; (void)id; (void)cmd; return -1; }
+#endif
+
+#define GPU_FEATURES(sb) (1ull << 32 | 1ull << 1 | ((sb)->dev.gl ? 1 : 0)) /* VERSION_1, EDID, VIRGL */
 
 static void virtio_call(Vcpu *v, ImpKind kind, const uint64_t *a, uint64_t *res) {
     static const uint32_t size[2] = {256, 16};
@@ -2527,13 +2641,13 @@ static void virtio_call(Vcpu *v, ImpKind kind, const uint64_t *a, uint64_t *res)
     int present = !dev && sb->dev.screen;
     switch (kind) {
     case IMP_VIRTIO_INIT: res[0] = present ? 16 : 0; break;
-    case IMP_VIRTIO_FEATURES: res[0] = present ? GPU_FEATURES : 0; break;
+    case IMP_VIRTIO_FEATURES: res[0] = present ? GPU_FEATURES(sb) : 0; break;
     case IMP_VIRTIO_SET_FEATURES:
-        res[0] = (uint32_t)(!present ? -LINUX_ENODEV : a[1] & ~GPU_FEATURES ? -LINUX_EINVAL : 0);
+        res[0] = (uint32_t)(!present ? -LINUX_ENODEV : a[1] & ~GPU_FEATURES(sb) ? -LINUX_EINVAL : 0);
         if (!res[0]) s->features = a[1];
         break;
     case IMP_VIRTIO_CONFIG: { /* device, offset, buffer, length, write */
-        uint32_t off = (uint32_t)a[1], n = (uint32_t)a[3], cfg[4] = {s->events, 0, 1, 0};
+        uint32_t off = (uint32_t)a[1], n = (uint32_t)a[3], cfg[4] = {s->events, 0, 1, sb->dev.gl ? 2 : 0}; /* capsets */
         if (!present || !mem_ok(v, a[2], n)) break;
         uint8_t *p = v->jit.mem + a[2];
         if ((uint32_t)a[4]) {
@@ -2546,7 +2660,12 @@ static void virtio_call(Vcpu *v, ImpKind kind, const uint64_t *a, uint64_t *res)
     }
     case IMP_VIRTIO_STATUS:
         if (!present) break;
-        if (!(a[1] & 0xff)) gpu_reset(sb);
+        if (sb->dev.gl) gl_lock(sb->dev.gl);
+        if (!(a[1] & 0xff)) {
+            gpu_reset(sb);
+            if (sb->dev.gl) gl_reset(sb->dev.gl);
+        }
+        if (sb->dev.gl) gl_unlock(sb->dev.gl);
         __atomic_store_n(&s->status, (uint32_t)a[1] & 0xff, __ATOMIC_SEQ_CST);
         break;
     case IMP_VIRTIO_QUEUE_MAX: res[0] = present && q < 2 ? size[q] : 0; break;
@@ -2558,12 +2677,15 @@ static void virtio_call(Vcpu *v, ImpKind kind, const uint64_t *a, uint64_t *res)
         if (n && (n > size[q] || n & (n - 1) || (a[3] | a[4] | a[5]) & 1 || !mem_ok(v, a[3], 16ull * n) ||
                   !mem_ok(v, a[4], 6 + 2ull * n) || !mem_ok(v, a[5], 6 + 8ull * n)))
             break;
+        if (sb->dev.gl) gl_lock(sb->dev.gl);
         s->q[q] = n ? (Virtq){n, 0, a[3], a[4], a[5]} : (Virtq){0};
+        if (sb->dev.gl) gl_unlock(sb->dev.gl);
         res[0] = 0;
         break;
     }
     case IMP_VIRTIO_INTERRUPT: res[0] = present ? __atomic_exchange_n(&s->isr, 0, __ATOMIC_SEQ_CST) : 0; break;
     case IMP_VIRTIO_NOTIFY:
+        if (present && sb->dev.gl) { gl_ring(sb->dev.gl); break; }
         if (!present || q > 1 || !virtq_run(v, q)) break;
         log_err("the virtio-gpu driver broke its queue %u; the display stops", q);
         s->q[0] = s->q[1] = (Virtq){0};
@@ -2651,6 +2773,7 @@ static int input_event(Sandbox *sb, uint32_t device, uint32_t type, uint32_t cod
     if (!d->screen || device > 2 || type > 3 || code >= 768) return 0;
     pthread_mutex_lock(&d->lock);
     int open = d->s.input_open >> device & 1;
+    if (type == 1 && value && code == 0x110) __atomic_store_n(&d->touched, clock_ns(CLOCK_MONOTONIC), __ATOMIC_SEQ_CST);
     if (type == 1) {
         uint8_t *byte = &d->s.keys[device][code / 8], bit = (uint8_t)(1u << (code & 7));
         int down = *byte & bit;
@@ -2705,10 +2828,29 @@ static int devices_save(Sandbox *sb, uint8_t **out, uint64_t *len) {
     pthread_mutex_unlock(&d->lock);
     for (GpuRes *r = d->res, plain; r; r = r->next)
         bad |= (plain = *r, plain.next = NULL, plain.pages = NULL, buffer_add(&b, &plain, sizeof plain)) || buffer_add(&b, r->pages, r->npages * sizeof *r->pages);
+    if (d->gl) bad |= gl_tables_save(d->gl, &b);
     if (bad) { buffer_free(&b); return -1; }
     *out = b.p;
     *len = b.n;
     return 0;
+}
+
+/* A copy of the file that shares its blocks until one of them changes. It has no name. */
+static int disk_copy(int from, const char *dir) {
+    static uint32_t count;
+    char path[PATH_MAX];
+    snprintf(path, sizeof path, "%s/.clever-disk.%ld.%u", dir, (long)getpid(), __atomic_fetch_add(&count, 1, __ATOMIC_SEQ_CST));
+#if defined(__APPLE__)
+    if (fclonefileat(from, AT_FDCWD, path, 0)) return -1;
+    int fd = open(path, O_RDWR | O_CLOEXEC);
+#else
+    int fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd >= 0 && ioctl(fd, FICLONE, from)) { int e = errno; close(fd); errno = e; fd = -1; }
+#endif
+    int e = errno;
+    unlink(path);
+    errno = e;
+    return fd;
 }
 
 static int devices_create(Sandbox *sb, const Snapshot *snap) {
@@ -2726,10 +2868,17 @@ static int devices_create(Sandbox *sb, const Snapshot *snap) {
         }
         d->screen->magic = SCREEN_MAGIC;
     }
+    for (uint32_t i = 0; i < o->ndisks; i++) {
+        const Disk *k = &o->disks[i];
+        const int from = snap && snap->h.disks >> i & 1 ? snap->disk[i] : k->fd;
+        if ((d->disk[i] = k->cow_dir ? disk_copy(from, k->cow_dir) : k->fd) < 0) return -1;
+    }
+    if (o->virgl && gl_create(sb)) return -1;
     if (!snap) {
         d->s = (DevState){.display = o->display_w != 0, .ndisks = o->ndisks, .want_w = o->display_w, .want_h = o->display_h};
         for (uint32_t i = 0; i < o->ndisks; i++) d->s.disk_id[i] = o->disks[i].id;
-        return 0;
+        d->s.gl = d->gl != NULL;
+        return d->gl ? gl_start(sb) : 0;
     }
     /* A restored machine: its driver goes on with the queues and buffers it set up. */
     Vcpu *v = &sb->cpu[0];
@@ -2759,6 +2908,10 @@ static int devices_create(Sandbox *sb, const Snapshot *snap) {
         for (uint32_t k = 0; k < r->npages; k++)
             if (!mem_ok(v, r->pages[k].addr, r->pages[k].len)) return -1;
     }
+    if (d->gl) {
+        if (gl_tables_load(v, d->gl, p, end)) return -1;
+        gl_restore_from(d->gl, snap->gpu);
+    }
     if (!d->screen) return 0;
     const GpuRes *r = d->s.scan_id ? gpu_res(sb, d->s.scan_id) : NULL;
     if (r) {
@@ -2769,7 +2922,7 @@ static int devices_create(Sandbox *sb, const Snapshot *snap) {
         gpu_cursor_image(v);
         gpu_scan_mode(sb, d->s.scan_w, d->s.scan_h);
         gpu_flush(v, r, 0, 0, 0, 0);
-    } else if (!d->s.fb_addr)
+    } else if (!d->s.fb_addr && !d->gl)
         screen_mode(sb, 0, 0);
     if (d->s.fb_addr && (d->s.fb_w > 4096 || d->s.fb_h > 4096 || d->s.fb_stride < d->s.fb_w * 4 ||
                          (uint64_t)d->s.fb_w * d->s.fb_h * 4 > SCREEN_MAX_BYTES || !mem_ok(v, d->s.fb_addr, (uint64_t)d->s.fb_stride * d->s.fb_h)))
@@ -2778,12 +2931,15 @@ static int devices_create(Sandbox *sb, const Snapshot *snap) {
     if (d->s.isr) raise_irq(sb, IRQ_VIRTIO);
     for (uint32_t i = 0; i < 3; i++) input_release(sb, i);
     if (o->display_w != d->s.want_w || o->display_h != d->s.want_h) display_resize(sb, o->display_w, o->display_h);
-    return 0;
+    return d->gl ? gl_start(sb) : 0;
 }
 
 static void devices_destroy(Sandbox *sb) {
     Devices *d = &sb->dev;
+    gl_destroy(sb);
     if (d->screen) fb_stop(sb);
+    for (uint32_t i = 0; sb->o && i < sb->o->ndisks; i++)
+        if (sb->o->disks[i].cow_dir && d->disk[i] > 0) close(d->disk[i]);
     for (GpuRes *r; (r = d->res);) { d->res = r->next; gpu_free(r); }
     free(d->clean);
     if (d->own_screen) munmap(d->screen, SCREEN_OFFSET + SCREEN_MAX_BYTES);
@@ -2794,10 +2950,14 @@ static void devices_destroy(Sandbox *sb) {
 /* A snapshot goes on only with the devices it was taken with. NULL, or what is wrong. */
 static const char *devices_match(const Snapshot *snap, const RunOptions *o) {
     const DevState *s = (const DevState *)(const void *)snap->dev;
+    if (s->gl != (o->virgl != NULL)) return s->gl ? "its GPU has 3D: give --virgl" : "its GPU has no 3D";
     if (s->display != (o->display_w != 0)) return s->display ? "it has a display: give --display" : "it has no display";
     if (s->ndisks != o->ndisks) return "it was taken with another number of disks";
     for (uint32_t i = 0; i < o->ndisks; i++)
         if (o->disks[i].id != s->disk_id[i]) return "a disk is not the one it was taken with, or changed since";
+    if (snap->h.disks)
+        for (uint32_t i = 0; i < o->ndisks; i++)
+            if (snap->h.disks >> i & 1 && !o->disks[i].cow_dir) return "it has a disk's contents: give that one with :cow";
     return NULL;
 }
 
@@ -2805,7 +2965,8 @@ static int disk_open(const char *spec, Disk *d) {
     char path[PATH_MAX];
     size_t n = strlen(spec);
     d->writable = n > 3 && !strcmp(spec + n - 3, ":rw");
-    if (d->writable) n -= 3;
+    const int cow = n > 4 && !strcmp(spec + n - 4, ":cow");
+    n -= d->writable ? 3 : cow ? 4 : 0;
     if (n >= sizeof path) { log_err("the disk's path is too long"); return -1; }
     memcpy(path, spec, n);
     path[n] = 0;
@@ -2815,6 +2976,12 @@ static int disk_open(const char *spec, Disk *d) {
     if (!S_ISREG(st.st_mode) || st.st_size < 512) { log_err("the disk %s is not a disk image", path); return -1; }
     if (d->writable && flock(d->fd, LOCK_EX | LOCK_NB)) { log_err("the disk %s is in use", path); return -1; }
     d->size = (uint64_t)st.st_size / 512 * 512;
+    if (cow) {
+        char *slash = strrchr(path, '/');
+        if (slash) slash[slash == path] = 0;
+        if (!(d->cow_dir = strdup(slash ? path : "."))) return -1;
+        d->writable = 1;
+    }
 #if defined(__APPLE__)
     uint64_t key[4] = {(uint64_t)st.st_size, (uint64_t)st.st_mtimespec.tv_sec, (uint64_t)st.st_mtimespec.tv_nsec, st.st_ino};
 #else
@@ -2827,7 +2994,7 @@ static int disk_open(const char *spec, Disk *d) {
 static int display_size(const char *text, RunOptions *o) {
     char *end;
     unsigned long w = strtoul(text, &end, 10), h = *end == 'x' ? strtoul(end + 1, &end, 10) : 0;
-    if (*end || w < 64 || h < 64 || w > 3840 || h > 2160) return -1;
+    if (*end || w < 64 || h < 64 || w > 3840 || h > 3840) return -1;
     o->display_w = (uint32_t)w;
     o->display_h = (uint32_t)h;
     return 0;
@@ -2894,6 +3061,8 @@ static int screenshot(const Devices *d, const char *path) {
 static void snapshot_free(Snapshot *s) {
     if (s->base) munmap((void *)(uintptr_t)s->base, (size_t)s->h.pages * WASM_PAGE);
     if (s->fd >= 0) close(s->fd);
+    for (uint32_t i = 0; i < MAX_DISKS; i++) if (s->h.disks >> i & 1) close(s->disk[i]);
+    blob_drop(s->gpu);
     free(s->free_map);
     free(s->dev);
     *s = (Snapshot){.fd = -1};
@@ -2911,7 +3080,14 @@ static int snapshot_take(Vcpu *v, uint64_t free_map, uint64_t free_bits) {
                        .cpus = sb->ncpus, .pages = sb->pages, .vsock_cid = sb->vsock_cid,
                        .vsock_rx_max = sb->vsock_rx_max, .mono_ns = guest_mono(sb), .ram_off = ALIGN_FILE};
     memcpy(s.h.sha, sb->m->h.sha, 32);
-    if (devices_save(sb, &s.dev, &s.h.dev_bytes)) goto fail;
+    Gl *gl = sb->dev.gl;
+    if (gl) gl_pause(gl);
+    for (uint32_t i = 0; i < sb->o->ndisks; i++) {
+        if (!sb->o->disks[i].cow_dir) continue;
+        if ((s.disk[i] = disk_copy(sb->dev.disk[i], sb->o->disks[i].cow_dir)) < 0) goto fail;
+        s.h.disks |= 1u << i;
+    }
+    if ((gl && !(s.gpu = blob_new())) || devices_save(sb, &s.dev, &s.h.dev_bytes)) goto fail;
     s.h.dev_check = fnv1a(s.dev, s.h.dev_bytes);
     size_t at = sb->tail_len;
     while (at && sb->tail[at - 1] != '\n') at--;
@@ -2938,12 +3114,33 @@ static int snapshot_take(Vcpu *v, uint64_t free_map, uint64_t free_bits) {
     if (map == MAP_FAILED) goto fail;
     s.base = map;
 #endif
+    if (gl) gl_resume(gl, s.gpu);
     s.pause_ms = now_ms() - t;
     sb->snap = s;
     return 0;
 fail:
+    if (gl) gl_resume(gl, NULL);
     snapshot_free(&s);
     return -LINUX_EINVAL;
+}
+
+static void disk_name(char *out, size_t size, const char *path, uint32_t i) { snprintf(out, size, "%s.disk%u", path, i); }
+
+static int disks_write(const Snapshot *s, const char *path) {
+    char name[PATH_MAX];
+    for (uint32_t i = 0; i < MAX_DISKS; i++) {
+        if (!(s->h.disks >> i & 1)) continue;
+        disk_name(name, sizeof name, path, i);
+        if (unlink(name) && errno != ENOENT) return -1;
+#if defined(__APPLE__)
+        if (fclonefileat(s->disk[i], AT_FDCWD, name, 0)) return -1;
+#else
+        int fd = open(name, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600), bad = fd < 0 || ioctl(fd, FICLONE, s->disk[i]);
+        if (fd >= 0) close(fd);
+        if (bad) return -1;
+#endif
+    }
+    return 0;
 }
 
 /* Store a snapshot. Free and zero pages are holes. */
@@ -2956,12 +3153,17 @@ static int snapshot_write(Snapshot *s, const char *path) {
     SnapHeader h = s->h;
     h.ram_off = ALIGN_FILE;
     size_t n = (size_t)h.pages * WASM_PAGE;
+    if (s->gpu) { /* its renderer may still be writing it */
+        if (blob_wait(s->gpu)) { close(fd); unlink(tmp); errno = EBUSY; return -1; }
+        h.gpu_bytes = s->gpu->len;
+        h.gpu_off = align_up((size_t)(h.ram_off + n + h.dev_bytes), ALIGN_FILE);
+    }
     int64_t stored = ftruncate(fd, (off_t)(h.ram_off + n)) ? -1
                    : write_sparse(fd, s->base, n, (off_t)h.ram_off, s->free_map, s->free_bits);
     h.stored_bytes = stored < 0 ? 0 : (uint64_t)stored;
     h.check = fnv1a(&h, offsetof(SnapHeader, check));
     if (stored < 0 || write_at(fd, s->dev, h.dev_bytes, (off_t)(h.ram_off + n)) || write_at(fd, &h, sizeof h, 0) ||
-        rename(tmp, path)) {
+        (s->gpu && write_at(fd, s->gpu->data, h.gpu_bytes, (off_t)h.gpu_off)) || disks_write(s, path) || rename(tmp, path)) {
         int e = errno;
         close(fd);
         unlink(tmp);
@@ -2994,12 +3196,25 @@ static int snapshot_open(Snapshot *s, const char *path, const Module *m) {
     else if (h->smp != m->h.smp || !h->cpus || h->cpus > MAX_CPUS) why = "taken with another kernel variant (--cpus)";
     else if (h->pages < m->h.init_pages || h->pages > m->h.max_pages || h->pages > 65536 || h->ram_off != ALIGN_FILE ||
              h->dev_bytes < sizeof(DevState) || h->dev_bytes > 64u << 20 ||
-             (uint64_t)st.st_size != h->ram_off + (uint64_t)h->pages * WASM_PAGE + h->dev_bytes)
+             (uint64_t)st.st_size != (h->gpu_bytes ? h->gpu_off + h->gpu_bytes : h->ram_off + (uint64_t)h->pages * WASM_PAGE + h->dev_bytes) ||
+             h->gpu_off % ALIGN_FILE || h->disks >> MAX_DISKS ||
+             (h->gpu_bytes && h->gpu_off < h->ram_off + (uint64_t)h->pages * WASM_PAGE + h->dev_bytes))
         why = "damaged";
     else if (!(s->dev = malloc(h->dev_bytes)) ||
              read_at(s->fd, s->dev, h->dev_bytes, (off_t)(h->ram_off + (uint64_t)h->pages * WASM_PAGE)) ||
              h->dev_check != fnv1a(s->dev, h->dev_bytes))
         why = "damaged";
+    uint32_t disks = why ? 0 : h->disks;
+    if (why) h->disks = 0;
+    else if (h->gpu_bytes && !(s->gpu = blob_open(s->fd, h->gpu_off, h->gpu_bytes))) why = strerror(errno);
+    for (uint32_t i = 0; i < MAX_DISKS && !why; i++) {
+        char name[PATH_MAX];
+        if (!(disks >> i & 1)) continue;
+        disk_name(name, sizeof name, path, i);
+        if ((s->disk[i] = open(name, O_RDONLY | O_CLOEXEC)) >= 0) continue;
+        why = "a disk of it is missing";
+        h->disks &= (1u << i) - 1;
+    }
     if (!why) return 0;
     log_err("cannot restore %s: %s", path, why);
     snapshot_free(s);
@@ -3287,7 +3502,7 @@ static uint32_t host_call(void *ud, uint32_t func, const uint64_t *a, uint32_t n
     case IMP_SNAPSHOT_POINT: {
         int32_t result = (int32_t)a[0], rc = -LINUX_EINVAL;
         if (sb->snap_state != SNAP_REQUESTED) { res[0] = (uint32_t)rc; break; }
-        if (!result) rc = sb->rx_head ? -LINUX_EBUSY : snapshot_take(v, a[2], a[3]);
+        if (!result) rc = __atomic_load_n(&sb->rx_head, __ATOMIC_SEQ_CST) ? -LINUX_EBUSY : snapshot_take(v, a[2], a[3]);
         if (!result && !rc) {
             sb->snap_state = SNAP_DONE;
             if (sb->o->note) sb->o->note(sb, NOTE_SNAPSHOT, 0);
@@ -3325,24 +3540,30 @@ static uint32_t host_call(void *ud, uint32_t func, const uint64_t *a, uint32_t n
         uint32_t len = (uint32_t)a[2];
         res[0] = (uint32_t)-LINUX_EINVAL;
         if (!mem_ok(v, a[0], VS_HEADER) || (len && !mem_ok(v, a[1], len))) break;
+        pthread_mutex_lock(&sb->vs_lock);
         vs_packet(sb, mem + a[0], mem + a[1], len);
+        pthread_mutex_unlock(&sb->vs_lock);
         res[0] = 0;
         break;
     }
     case IMP_VSOCK_RX_LEN:
+        pthread_mutex_lock(&sb->vs_lock);
         res[0] = sb->rx_head ? sb->rx_head->len : 0;
+        pthread_mutex_unlock(&sb->vs_lock);
         break;
     case IMP_VSOCK_RECV: {
-        Packet *p = sb->rx_head;
         uint32_t max = (uint32_t)a[1];
         res[0] = 0;
-        if (!p) break;
-        uint32_t n = p->len < max ? p->len : max;
-        if (a[0] && !mem_ok(v, a[0], n)) break;
-        if (a[0]) memcpy(mem + a[0], p->data, n);
-        res[0] = p->len;
-        if (!(sb->rx_head = p->next)) sb->rx_tail = NULL;
-        free(p);
+        pthread_mutex_lock(&sb->vs_lock);
+        Packet *p = sb->rx_head;
+        uint32_t n = !p ? 0 : p->len < max ? p->len : max;
+        if (p && (!a[0] || mem_ok(v, a[0], n))) {
+            if (a[0]) memcpy(mem + a[0], p->data, n);
+            res[0] = p->len;
+            if (!(sb->rx_head = p->next)) sb->rx_tail = NULL;
+            free(p);
+        }
+        pthread_mutex_unlock(&sb->vs_lock);
         break;
     }
     case IMP_BLOCK_INFO:
@@ -3361,6 +3582,9 @@ static uint32_t host_call(void *ud, uint32_t func, const uint64_t *a, uint32_t n
     case IMP_VIRTIO_STATUS: case IMP_VIRTIO_QUEUE_MAX: case IMP_VIRTIO_QUEUE_SET: case IMP_VIRTIO_INTERRUPT:
     case IMP_VIRTIO_NOTIFY:
         virtio_call(v, kind, a, res);
+        break;
+    case IMP_NET_SEND: /* a restored machine may have a network card: its cable is out */
+        res[0] = (uint32_t)a[1];
         break;
     case IMP_FB_INIT: case IMP_INPUT_INIT:
         res[0] = sb->dev.screen ? 0 : (uint64_t)-(int64_t)LINUX_ENODEV;
@@ -3687,6 +3911,7 @@ static int sandbox_create(Sandbox *sb, const Module *m, const RunOptions *o, uin
     sb->snap.fd = sb->wake[0] = sb->wake[1] = -1;
     sb->pages = snap ? snap->h.pages : o->mem_mib * 16u;
     pthread_mutex_init(&sb->console_lock, NULL);
+    pthread_mutex_init(&sb->vs_lock, NULL);
     sb->ncpus = snap ? snap->h.cpus : o->cpus;
     sb->cpu = calloc(sb->ncpus, sizeof *sb->cpu);
     if (!sb->cpu || pipe(sb->wake) || sb->wake[0] >= FD_SETSIZE) return -1;
@@ -3958,9 +4183,14 @@ static void usage(FILE *f, const char *self) {
 "  --shell                 interactive shell (the default without --cmd); Ctrl-] ends it\n"
 "  --cmd COMMAND           run COMMAND at the shell prompt, then power off\n"
 "  --mount HOST:GUEST[:ro] share a host directory with the guest (repeatable; rw by default)\n"
-"  --disk FILE[:rw]        attach a disk image, read-only by default (/dev/wda, then wdb, ...;\n"
+"  --disk FILE[:rw|:cow]   attach a disk image, read-only by default (/dev/wda, then wdb, ...;\n"
+"                          with :cow the machine writes to a copy that ends with it;\n"
 "                          an erofs or ext4 image labelled kwroot becomes the root)\n"
 "  --display WxH           a screen of this size: /dev/dri/card0, /dev/fb0, keyboard, mouse\n"
+"  --virgl FILE            the GPU draws 3D with this virgl.wasm, on ANGLE and Metal (macOS)\n"
+"  --import-kwsnap FILE    turn an unpacked .kwsnap (- for stdin) into --snapshot FILE, and end\n"
+"  --exec COMMAND          run COMMAND in an Android guest, without its console; the machine\n"
+"                          ends after the last one (repeatable)\n"
 "  --screenshot FILE       write the screen's last picture as PNG when the machine ends\n"
 "  --mem MIB               guest memory (default 256)\n"
 "  --cpus N                virtual CPUs (default 1; more boots the bundle's SMP kernel)\n"
@@ -4204,13 +4434,64 @@ out:;
     return rc;
 }
 
+/* --exec: one command after the other. While Android boots nobody listens: try again. */
+typedef struct {
+    const char *cmd[64];
+    uint32_t n;
+    Sandbox *sb;
+    pthread_t thread;
+    pthread_mutex_t lock;
+    pthread_cond_t changed;
+    int done, over, status;
+    char error[200];
+} Execs;
+static Execs *execs_now;
+
+static void execs_output(Sandbox *sb, uint32_t id, const uint8_t *p, size_t n) {
+    (void)sb; (void)id;
+    write_all(STDOUT_FILENO, p, n);
+}
+static void execs_done(Sandbox *sb, uint32_t id, int status, const char *error) {
+    Execs *e = execs_now;
+    (void)sb; (void)id;
+    if (!e) return;
+    pthread_mutex_lock(&e->lock);
+    snprintf(e->error, sizeof e->error, "%s", error ? error : "");
+    e->status = status;
+    e->done = 1;
+    pthread_cond_signal(&e->changed);
+    pthread_mutex_unlock(&e->lock);
+}
+static void *execs_thread(void *arg) {
+    Execs *e = execs_now = arg;
+    int over = 0;
+    for (uint32_t i = 0; i < e->n && !over; i++)
+        for (;;) {
+            e->done = 0;
+            if (tty_exec(e->sb, i, e->cmd[i])) { log_err("cannot run a command in this guest"); break; }
+            pthread_mutex_lock(&e->lock);
+            while (!e->done && !e->over) pthread_cond_wait(&e->changed, &e->lock);
+            over = e->over;
+            pthread_mutex_unlock(&e->lock);
+            if (over || !e->error[0]) break;
+            if (strcmp(e->error, TTY_CLOSED)) { log_err("%s", e->error); break; }
+            usleep(200000);
+        }
+    if (!over) {
+        us_bus_stop(&e->sb->bus);
+        wake_cpu0(e->sb);
+    }
+    return NULL;
+}
+
 int main(int argc, char **argv) {
     const double t0 = now_ms();
     static Mount mounts[16];
     static Disk disks[MAX_DISKS];
     RunOptions o = {.prompt = " # ", .mem_mib = 256, .cpus = 1, .mounts = mounts, .disks = disks};
     const char *path = NULL, *initrd = NULL, *save = NULL, *restore = NULL, *cache_dir = NULL;
-    const char *append = "", *shot = NULL;
+    const char *append = "", *shot = NULL, *import = NULL;
+    static Execs execs = {.lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER};
     int no_cache = 0, shell = 0, want_bench = 0, quiet = 0, profile = 0;
     uint32_t nfork = 0, machine_set = 0;
 
@@ -4218,7 +4499,7 @@ int main(int argc, char **argv) {
         const char *a = argv[i], *value = i + 1 < argc ? argv[i + 1] : NULL;
         static const char *const with_value[] = {"--cmd", "--mount", "--mem", "--cpus", "--snapshot", "--restore", "--fork",
                                                  "--cache-dir", "--timeout", "--cmdline", "--initrd", "--prompt", "--disk", "--display",
-                                                 "--screenshot", "--append"};
+                                                 "--screenshot", "--append", "--virgl", "--import-kwsnap", "--exec"};
         int takes = 0;
         for (size_t k = 0; k < sizeof with_value / sizeof *with_value; k++) takes |= !strcmp(a, with_value[k]);
         if (takes && !value) { log_err("%s needs a value", a); return 2; }
@@ -4227,6 +4508,7 @@ int main(int argc, char **argv) {
         unsigned long number = takes ? strtoul(value, &end, 10) : 0;
         int is_number = takes && *value >= '0' && *value <= '9' && !*end;
         if (!strcmp(a, "--help") || !strcmp(a, "-h")) { usage(stdout, argv[0]); return 0; }
+        else if (!strcmp(a, "--snapshot-version")) { printf("%u\n", SNAP_VERSION); return 0; }
         else if (!strcmp(a, "--cmd")) o.cmd = value;
         else if (!strcmp(a, "--mount")) {
             if (o.nmounts == 16) { log_err("at most 16 mounts"); return 2; }
@@ -4252,9 +4534,15 @@ int main(int argc, char **argv) {
             if (disk_open(value, &disks[o.ndisks])) return 2;
             o.ndisks++;
         } else if (!strcmp(a, "--display")) {
-            if (display_size(value, &o)) { log_err("--display takes a size such as 1280x800, up to 3840x2160"); return 2; }
+            if (display_size(value, &o)) { log_err("--display takes a size such as 1280x800, up to 3840x3840"); return 2; }
         }
         else if (!strcmp(a, "--screenshot")) shot = value;
+        else if (!strcmp(a, "--virgl")) o.virgl = value;
+        else if (!strcmp(a, "--import-kwsnap")) import = value;
+        else if (!strcmp(a, "--exec")) {
+            if (execs.n == 64) { log_err("at most 64 commands"); return 2; }
+            execs.cmd[execs.n++] = value;
+        }
         else if (!strcmp(a, "--append")) append = value;
         else if (!strcmp(a, "--snapshot")) save = value;
         else if (!strcmp(a, "--restore")) restore = value;
@@ -4272,11 +4560,15 @@ int main(int argc, char **argv) {
         else { log_err("unknown option %s", a); usage(stderr, argv[0]); return 2; }
     }
     int writable = 0;
-    for (uint32_t i = 0; i < o.ndisks; i++) writable |= disks[i].writable;
+    for (uint32_t i = 0; i < o.ndisks; i++) writable |= disks[i].writable && !disks[i].cow_dir;
     const char *conflict = !path ? "no unkernel.wasm given"
         : shell && o.cmd ? "--shell and --cmd exclude each other"
         : nfork && (shell || save) ? "--fork runs --cmd; it takes no --shell or --snapshot"
         : nfork && !o.cmd ? "--fork needs --cmd"
+        : o.virgl && !CW_UNK_KWEMU_JIT ? "--virgl needs macOS on Apple silicon"
+        : o.virgl && !o.display_w ? "--virgl needs --display"
+        : import && (!save || !CW_UNK_KWEMU_JIT) ? "--import-kwsnap writes to --snapshot FILE, on macOS"
+        : execs.n && (shell || o.cmd || nfork || save) ? "--exec excludes --shell, --cmd, --fork and --snapshot"
         : save && restore ? "--snapshot saves a machine that was booted, not restored"
         : save && o.nmounts ? "mounts belong to a running machine: give --mount with --restore"
         : shot && (!o.display_w || nfork || want_bench) ? "--screenshot needs --display and one machine"
@@ -4296,6 +4588,13 @@ int main(int argc, char **argv) {
     }
     Module m;
     if (module_open(&m, path, smp, cache_dir, no_cache)) return (int)EXIT_HOST;
+#if CW_UNK_KWEMU_JIT
+    if (import) {
+        FILE *f = strcmp(import, "-") ? fopen(import, "rb") : stdin;
+        if (!f) { log_err("cannot read %s: %s", import, strerror(errno)); return (int)EXIT_HOST; }
+        return kws_import(f, save, &m, &o) ? (int)EXIT_HOST : 0;
+    }
+#endif
     char cmdline[sizeof m.h.cmdline + 1024];
     /* Start every CPU before the first program, which then sees them all. */
     if (snprintf(cmdline, sizeof cmdline, "%s%s%s%s", o.cmdline ? o.cmdline : m.h.cmdline, smp && !o.cmdline ? " kw.smp=boot" : "",
@@ -4331,7 +4630,12 @@ int main(int argc, char **argv) {
     o.want_snapshot = save != NULL;
     o.save_path = save;
     o.stop_at_snapshot = save && !o.cmd && !shell;
-    o.interactive = !o.cmd && !o.stop_at_snapshot;
+    o.interactive = !o.cmd && !o.stop_at_snapshot && !execs.n;
+    if (execs.n) {
+        o.quiet = quiet; /* its console is a log */
+        o.exec_output = execs_output;
+        o.exec_done = execs_done;
+    }
     o.raw_tty = o.interactive && isatty(STDIN_FILENO) && isatty(STDOUT_FILENO);
     Sandbox sb;
     if (o.raw_tty) tty_raw(); /* first: a restored machine shows its prompt at once */
@@ -4348,8 +4652,20 @@ int main(int argc, char **argv) {
         profile = prof.funcs && !pthread_create(&prof.thread, NULL, profile_thread, &prof);
     }
 #endif
+    if (execs.n) {
+        execs.sb = &sb;
+        if (pthread_create(&execs.thread, NULL, execs_thread, &execs)) execs.n = 0;
+    }
     sandbox_run(&sb);
     tty_restore();
+    if (execs.n) {
+        pthread_mutex_lock(&execs.lock);
+        execs.over = 1;
+        pthread_cond_signal(&execs.changed);
+        pthread_mutex_unlock(&execs.lock);
+        pthread_join(execs.thread, NULL);
+        if (!sb.exit_code) sb.exit_code = (uint32_t)execs.status;
+    }
 #if CW_UNK_KWEMU_JIT
     if (profile) {
         __atomic_store_n(&prof.stop, 1, __ATOMIC_RELEASE);
