@@ -4243,7 +4243,32 @@ out:;
     return rc;
 }
 
+/* --exec-mode wasm (this runner, the default) or hv: the Hypervisor.framework machine of
+ * out/cleverbox_hv next to this binary (jit/unkernel_hv.c, docs/CLEVERBOX_HYPERVISOR.md). */
+static int exec_mode(int argc, char **argv) {
+    for (int i = 1; i < argc; i++) {
+        int eq = !strncmp(argv[i], "--exec-mode=", 12);
+        const char *mode = eq ? argv[i] + 12 : !strcmp(argv[i], "--exec-mode") && i + 1 < argc ? argv[i + 1] : NULL;
+        if (!mode) continue;
+        if (!strcmp(mode, "hv")) {
+            char path[PATH_MAX];
+            const char *slash = strrchr(argv[0], '/');
+            snprintf(path, sizeof path, "%.*s/cleverbox_hv", slash ? (int)(slash - argv[0]) : 1, slash ? argv[0] : ".");
+            execv(path, argv);
+            log_err("--exec-mode hv: %s: %s (tools/build_hv.sh)", path, strerror(errno));
+            exit(EXIT_HOST);
+        }
+        if (strcmp(mode, "wasm")) { log_err("--exec-mode %s: wasm or hv", mode); exit(2); }
+        int n = eq ? 1 : 2;
+        memmove(argv + i, argv + i + n, (size_t)(argc - i - n + 1) * sizeof *argv);
+        argc -= n;
+        i--;
+    }
+    return argc;
+}
+
 int main(int argc, char **argv) {
+    argc = exec_mode(argc, argv);
     const double t0 = now_ms();
     static Mount mounts[16];
     static Disk disks[MAX_DISKS];
