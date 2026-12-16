@@ -59,6 +59,10 @@ private fun irPairSpill(code: &mut Slice<U32>, st: &mut JitState, opc: U64, r: U
   jPairMem(code, st, opc, r, JR_SP, slot, opc == JO_STR_X)
 }
 
+// Every i32 value is kept zero-extended in its X register (see Tier-1's
+// i64.extend_i32_u), so GPR copies of either width use the 64-bit MOV.
+// Apple cores eliminate MOV Xd, Xn at rename. MOV Wd, Wn costs an ALU
+// cycle of latency on every loop-carried phi copy.
 private fun irMove(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, dst: U64, src: U64, wide: Bool) {
   if (dst == src) { return }
   if (dst >= IRC_SLOT) {
@@ -86,8 +90,7 @@ private fun irMove(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, dst
     val cached = if (ctx) { 31u64 } else { jCachedSlot(st, slot) }
     if (cached < 31u64) {
       if (dst >= 32u64) { jEmit(code, st, jitEncFmovToFp(wide, dst -% 32u64, cached)) }
-      else if (dst != cached && wide) { jMov(code, st, dst, cached) }
-      else if (dst != cached) { jEmit(code, st, jitEncRRR(JO_ORR_R, false, dst, JR_ZR, cached, 0u64, 0u64)) }
+      else { jMov(code, st, dst, cached) }
       return
     }
     // Own spill slots always hold a full 64-bit store, and FP spills
@@ -104,8 +107,7 @@ private fun irMove(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, dst
     if (src >= 32u64) { jEmit(code, st, jitEncFpUn(0x1E20_4000u64, wide, dst, src)) }
     else { jEmit(code, st, jitEncFmovToFp(wide, dst, src)) }
   } else if (src >= 32u64) { jEmit(code, st, jitEncFmovFromFp(wide, dst, src)) }
-  else if (wide) { jMov(code, st, dst, src) }
-  else { jEmit(code, st, jitEncRRR(JO_ORR_R, false, dst, JR_ZR, src, 0u64, 0u64)) }
+  else { jMov(code, st, dst, src) }
 }
 
 // Scratch [0,448) packs (destination | width flag, source).
@@ -629,8 +631,11 @@ private fun irUnaryArm(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitSt
       val reverse = op == 0x68u64 || op == 0x7Au64
       if (reverse) { jEmit(code, st, jitEncDp1(JO_RBIT, wide, d, a)) }
       jEmit(code, st, jitEncDp1(JO_CLZ, wide, d, if (reverse) { d } else { a }))
-    } else if (op == 0xA7u64 || op == 0xADu64) {
+    } else if (op == 0xA7u64) {
       jEmit(code, st, jitEncRRR(JO_ORR_R, false, d, JR_ZR, a, 0u64, 0u64))
+    } else if (op == 0xADu64) {
+      // i64.extend_i32_u is the identity on a zero-extended i32.
+      jMov(code, st, d, a)
     } else {
       val top = if (op == 0xACu64 || op == 0xC4u64) { 31u64 } else if ((op & 1u64) == 0u64) { 7u64 } else { 15u64 }
       jEmit(code, st, jitEncBitfield(JO_SBFM, wide, d, a, 0u64, top))
@@ -866,14 +871,12 @@ private fun irGlobal(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, i
         jEmit(code, st, jitEncFmovFromFp(irWide(w, v), JR_GLOB0, r))
       } else {
         val r = irReadG(code, w, st, v, JR_S0)
-        if (irWide(w, v)) { jMov(code, st, JR_GLOB0, r) }
-        else { jEmit(code, st, jitEncRRR(JO_ORR_R, false, JR_GLOB0, JR_ZR, r, 0u64, 0u64)) }
+        jMov(code, st, JR_GLOB0, r)
       }
     } else {
       val wide = irWide(w, i)
       if (irFp(w, i)) { jEmit(code, st, jitEncFmovToFp(wide, d, JR_GLOB0)) }
-      else if (wide) { jMov(code, st, d, JR_GLOB0) }
-      else { jEmit(code, st, jitEncRRR(JO_ORR_R, false, d, JR_ZR, JR_GLOB0, 0u64, 0u64)) }
+      else { jMov(code, st, d, JR_GLOB0) }
     }
     return
   }
@@ -1037,7 +1040,12 @@ private fun irHelperCall(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut Jit
   jLdrCtx(code, st, JR_S0, slot)
   jEmit(code, st, jitEncBlr(JR_S0))
   if (irBulk(op)) { irBranch(code, w, st, ir, jitEncCbz(true, false, 0u64), JP_TRAP, 4u64) }
-  else { irMove(code, w, st, irHome(w, i), 0u64, false) }
+  else {
+    // The C helper returns 64 bits. Truncate them to the zero-extended i32 result.
+    val home = irHome(w, i)
+    jEmit(code, st, jitEncRRR(JO_ORR_R, false, if (home < 32u64) { home } else { 0u64 }, JR_ZR, 0u64, 0u64, 0u64))
+    if (home >= 32u64) { irMove(code, w, st, home, 0u64, false) }
+  }
 }
 
 private fun irSaveRestoreCallerRegs(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState,
@@ -1361,9 +1369,11 @@ private fun irTerm(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState,
       irBranch(code, w, st, ir, jInvertBranch(word), JP_LABEL, s0)
       irJumpEdge(code, w, st, ir, b, s1, fall)
     } else if (irEdge(w, st, b, if (s0 == fall) { s0 } else { s1 }) == 0u64 &&
+               irEdge(w, st, b, if (s0 == fall) { s1 } else { s0 }) != 0u64 &&
                irStaysInLoop(w, b, if (s0 == fall) { s1 } else { s0 }, fall) && (s0 == fall || s1 == fall)) {
       // A latch whose copy edge continues the loop while the fallthrough
       // leaves it: keep the copies inline so the hot path takes one branch.
+      // Without copies, the plain conditional branch below is the latch.
       val skip = st.pos
       val other = if (s0 == fall) { s1 } else { s0 }
       jEmit(code, st, if (s0 == fall) { jInvertBranch(word) } else { word })
