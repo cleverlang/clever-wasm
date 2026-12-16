@@ -1,0 +1,628 @@
+package clever_wasm
+
+// ---------------------------------------------------------------------------------------------
+// Wasm 3.0 stack switching: cont.new, cont.bind, suspend, resume, resume_throw, resume_throw_ref
+// and switch. Validation, lowering and execution in the verified interpreter.
+// Zero `unsafe`, zero heap allocation, 100% `@noabort(strict)`.
+//
+// A continuation is an object of the fixed GC arena (src/vm_gc.clvr), so its size is bounded by
+// the interpreter's value and call stacks and it is reclaimed like any other object:
+//   word 0: state (0..7) | call frames nC (8..31) | operand words nV (32..63)
+//   word 1: fresh: function index; suspended: pc (0..31) | code end (32..63)
+//   word 2: suspended: frame base relative to the stack base (0..31) | result count (32..63)
+//   then nV words of the value stack and 2 * nC words of the call stack
+// Arguments bound by cont.bind are operand words of the continuation.
+//
+// `resume` pushes the resumer's frame on the call stack with CF_PROMPT set and runs the
+// continuation above it. A suspension looks for the innermost prompt whose resume instruction
+// handles the tag and moves everything above it to a new object; nothing is copied for a
+// continuation that just returns or throws. The frame base of a captured frame is relative.
+// ---------------------------------------------------------------------------------------------
+
+const TRAP_UNHANDLED_TAG: U32 = 29u32  // suspend / switch without an enclosing handler for its tag
+const TRAP_CONT_CONSUMED: U32 = 30u32  // the continuation has been resumed or bound before
+
+const OP_CONT: U8 = 0xFDu8             // aux1 = CT_*, aux2 = operand words, aux3 = tag (resume_throw)
+const CT_NEW: U32              = 0u32
+const CT_BIND: U32             = 1u32
+const CT_SUSPEND: U32          = 2u32  // w1 = tag
+const CT_RESUME: U32           = 3u32  // w1 = handler clauses: br-table offset | count << 32
+const CT_RESUME_THROW: U32     = 4u32
+const CT_RESUME_THROW_REF: U32 = 5u32
+const CT_SWITCH: U32           = 6u32  // w1 = tag
+
+// contExec result: call the imported function W3X_R_AUX with its arguments at the new sp.
+const CONT_HOST_CALL: U32 = 0xFFFF_FFFFu32
+
+// Handler clauses: a branch entry and a clause word, like those of try_table.
+const HC_LABEL: U32  = 0u32
+const HC_SWITCH: U32 = 1u32
+
+const CS_CONSUMED: U32  = 0u32
+const CS_FRESH: U32     = 1u32
+const CS_SUSPENDED: U32 = 2u32
+const CONT_HDR: U64     = 3u64
+
+// ---- Word-level semantics (proved in src/wasm3_cont_laws.clvr) ----
+
+// Call-stack word 1: frame base (0..31) | result count (32..47) | CF_PROMPT.
+const CF_PROMPT: U64 = 0x8000_0000_0000_0000u64
+
+@noabort(strict)
+fun cfPack(fp: U32, nres: U32): U64 = fp.toU64() | ((nres.toU64() & 0xFFFFu64) << 32u64)
+@noabort(strict)
+fun cfFp(w: U64): U32 = (w & 0xFFFF_FFFFu64).truncU32()
+@noabort(strict)
+fun cfNres(w: U64): U32 = ((w >> 32u64) & 0xFFFFu64).truncU32()
+@noabort(strict)
+fun cfIsPrompt(w: U64): Bool = (w & CF_PROMPT) != 0u64
+
+// The same word with its frame base relative to `base`, and back.
+@noabort(strict)
+fun cfCapture(w: U64, base: U32): U64 = (w & 0xFFFF_FFFF_0000_0000u64) | (cfFp(w) -% base).toU64()
+@noabort(strict)
+fun cfRestore(w: U64, base: U32): U64 = (w & 0xFFFF_FFFF_0000_0000u64) | (cfFp(w) +% base).toU64()
+
+@noabort(strict)
+fun contHead(state: U32, nC: U32, nV: U32): U64 =
+  (state.toU64() & 0xFFu64) | ((nC.toU64() & 0xFF_FFFFu64) << 8u64) | (nV.toU64() << 32u64)
+@noabort(strict)
+fun contState(h: U64): U32 = (h & 0xFFu64).truncU32()
+@noabort(strict)
+fun contFrames(h: U64): U32 = ((h >> 8u64) & 0xFF_FFFFu64).truncU32()
+@noabort(strict)
+fun contWords(h: U64): U32 = (h >> 32u64).truncU32()
+
+// May `n` more words go on a stack of capacity `cap` filled up to `at`?
+@noabort(strict)
+fun stackFits(at: U32, n: U64, cap: U32): Bool = at <= cap && n <= (cap -% at).toU64()
+
+@noabort(strict)
+fun hcMatches(clause: U64, kind: U32, tag: U32): Bool = clause == ehClausePack(kind, tag)
+
+// ---------------------------------------------------------------------------------------------
+// Validation
+// ---------------------------------------------------------------------------------------------
+
+// Is [p1] -> [r1] a subtype of [p2] -> [r2]? Each list is (pool offset, length).
+@noabort(strict)
+private fun vSigSub(tt: &TypeTab, p1: U32, np1: U32, r1: U32, nr1: U32, p2: U32, np2: U32, r2: U32, nr2: U32): Bool =
+  np1 == np2 && nr1 == nr2 && ttListSub(tt, p2.toU64(), p1.toU64(), np1) && ttListSub(tt, r1.toU64(), r2.toU64(), nr1)
+
+@noabort(strict)
+private fun vPopList(st: &mut ValState, off: U32, n: U32): U32 {
+  for (k in 0u32 until n) {
+    val (_, e) = vPopT(st, st.tt.pool[(off +% n -% 1u32 -% k).toU64() & 8191u64])
+    if (e != WASM_OK) { return e }
+  }
+  WASM_OK
+}
+
+// Function type of tag `x`. Returns (typeidx, err).
+@noabort(strict)
+private fun vTagType(st: &ValState, x: U32): (U32, U32) {
+  if (x >= st.numTags || x >= 1024u32) { return (0u32, ERR_TAG_INDEX_OOB) }
+  (st.tagTypeIdx[x.toU64() & 1023u64].toU32() & 511u32, WASM_OK)
+}
+
+// Exceptions are thrown and caught by tags without results only.
+@noabort(strict)
+fun vExnTag(st: &ValState, x: U32): U32 {
+  val (t, e) = vTagType(st, x)
+  if (e != WASM_OK) { return e }
+  if (st.tt.rCnt[t.toU64() & 511u64] != 0u16) { ERR_BAD_TAG } else { WASM_OK }
+}
+
+// Handler clauses of a resume of a continuation with function type `f`. Returns (next, err).
+@noabort(strict)
+private fun vResumeTable(st: &ValState, buf: &Slice<U8>, pos: U64, end: U64, f: U32): (U64, U32) {
+  val (n, p0, ok) = decodeU32(buf, pos, end)
+  if (!ok) { return (pos, ERR_BAD_LEB128) }
+  val fi = f.toU64() & 511u64
+  val rOff = st.tt.rOff[fi].toU32()
+  val rCnt = st.tt.rCnt[fi].toU32()
+  var p = p0
+  for (k in 0u32 until n) {
+    if (p >= end || p >= buf.len) { return (pos, ERR_TRUNCATED) }
+    val kind = buf[p].toU32()
+    if (kind > HC_SWITCH) { return (pos, ERR_BAD_CATCH) }
+    val (x, p1, okX) = decodeU32(buf, p +% 1u64, end)
+    if (!okX) { return (pos, ERR_BAD_LEB128) }
+    val (t, eT) = vTagType(st, x)
+    if (eT != WASM_OK) { return (pos, eT) }
+    val ti = t.toU64() & 511u64
+    val tOff = st.tt.off[ti].toU32()
+    val tCnt = st.tt.cnt[ti].toU32()
+    val trOff = st.tt.rOff[ti].toU32()
+    val trCnt = st.tt.rCnt[ti].toU32()
+    p = p1
+    if (kind == HC_SWITCH) {
+      // The tag's type is equivalent to [] -> [results of the continuation].
+      if (tCnt != 0u32 || trCnt != rCnt || !ttListSub(st.tt, trOff.toU64(), rOff.toU64(), rCnt) ||
+          !ttListSub(st.tt, rOff.toU64(), trOff.toU64(), rCnt)) { return (pos, ERR_TYPE_MISMATCH) }
+    } else {
+      val (lbl, p2, okL) = decodeU32(buf, p, end)
+      if (!okL) { return (pos, ERR_BAD_LEB128) }
+      if (lbl >= st.ctrlSp) { return (pos, ERR_LABEL_INDEX_OOB) }
+      p = p2
+      // The label takes the tag's parameters and a continuation from the tag's results to the
+      // results of this one.
+      val target = st.ctrlSp -% 1u32 -% lbl
+      val want = tCnt +% 1u32
+      if (frameLabelCount(st, target) != want) { return (pos, ERR_TYPE_MISMATCH) }
+      val last = frameLabelAt(st, target, tCnt)
+      if (!tyIsConcrete(last) || !ttIsKind(st.tt, tyIdx(last), TK_CONT)) { return (pos, ERR_TYPE_MISMATCH) }
+      for (j in 0u32 until tCnt) {
+        if (!ttSub(st.tt, st.tt.pool[(tOff +% j).toU64() & 8191u64], frameLabelAt(st, target, j))) { return (pos, ERR_TYPE_MISMATCH) }
+      }
+      val ni = ttContFunc(st.tt, tyIdx(last)).toU64() & 511u64
+      if (!vSigSub(st.tt, trOff, trCnt, rOff, rCnt, st.tt.off[ni].toU32(), st.tt.cnt[ni].toU32(),
+                   st.tt.rOff[ni].toU32(), st.tt.rCnt[ni].toU32())) { return (pos, ERR_TYPE_MISMATCH) }
+    }
+  }
+  (p, WASM_OK)
+}
+
+// cont.new 0xE0, cont.bind 0xE1, suspend 0xE2, resume 0xE3, resume_throw 0xE4,
+// resume_throw_ref 0xE5, switch 0xE6. Returns (next, err).
+@noabort(strict)
+fun validateCont(st: &mut ValState, buf: &Slice<U8>, pos: U64, end: U64, op: U8): (U64, U32) {
+  ttFeat(st.tt, FEAT_CONT)
+  if (op == 0xE2u8) {
+    val (x, p1, ok) = decodeU32(buf, pos, end)
+    if (!ok) { return (pos, ERR_BAD_LEB128) }
+    val (t, eT) = vTagType(st, x)
+    if (eT != WASM_OK) { return (pos, eT) }
+    val eP = vPopTypeParams(st, t)
+    if (eP != WASM_OK) { return (pos, eP) }
+    return (p1, vPushTypeResults(st, t))
+  }
+  val (ct, p1, eC) = vReadKindIdx(st, buf, pos, end, TK_CONT)
+  if (eC != WASM_OK) { return (pos, eC) }
+  val f = ttContFunc(st.tt, ct)
+  val fi = f.toU64() & 511u64
+  val off = st.tt.off[fi].toU32()
+  val cnt = st.tt.cnt[fi].toU32()
+  if (op == 0xE0u8) {
+    val (_, e) = vPopT(st, tyOfIdx(f))
+    if (e != WASM_OK) { return (pos, e) }
+    return (p1, vPushT(st, tyNonNull(tyOfIdx(ct))))
+  }
+  if (op == 0xE1u8) {
+    val (ct2, p2, e2) = vReadKindIdx(st, buf, p1, end, TK_CONT)
+    if (e2 != WASM_OK) { return (pos, e2) }
+    val gi = ttContFunc(st.tt, ct2).toU64() & 511u64
+    val cnt2 = st.tt.cnt[gi].toU32()
+    if (cnt < cnt2) { return (pos, ERR_TYPE_MISMATCH) }
+    val nBind = cnt -% cnt2
+    if (!vSigSub(st.tt, off +% nBind, cnt2, st.tt.rOff[fi].toU32(), st.tt.rCnt[fi].toU32(),
+                 st.tt.off[gi].toU32(), cnt2, st.tt.rOff[gi].toU32(), st.tt.rCnt[gi].toU32())) { return (pos, ERR_TYPE_MISMATCH) }
+    val (_, eK) = vPopT(st, tyOfIdx(ct))
+    if (eK != WASM_OK) { return (pos, eK) }
+    val eA = vPopList(st, off, nBind)
+    if (eA != WASM_OK) { return (pos, eA) }
+    return (p2, vPushT(st, tyNonNull(tyOfIdx(ct2))))
+  }
+  var p = p1
+  if (op == 0xE4u8 || op == 0xE6u8) {
+    val (x, p2, ok) = decodeU32(buf, p, end)
+    if (!ok) { return (pos, ERR_BAD_LEB128) }
+    val (t, eT) = vTagType(st, x)
+    if (eT != WASM_OK) { return (pos, eT) }
+    p = p2
+    val (_, eK) = vPopT(st, tyOfIdx(ct))
+    if (eK != WASM_OK) { return (pos, eK) }
+    if (op == 0xE4u8) {
+      val eX = vExnTag(st, x)
+      if (eX != WASM_OK) { return (pos, eX) }
+      val eP = vPopTypeParams(st, t)
+      if (eP != WASM_OK) { return (pos, eP) }
+    } else {
+      // switch: the target's last parameter is the continuation of the current stack.
+      val ti = t.toU64() & 511u64
+      val trOff = st.tt.rOff[ti].toU32()
+      val trCnt = st.tt.rCnt[ti].toU32()
+      if (st.tt.cnt[ti] != 0u16 || cnt == 0u32) { return (pos, ERR_TYPE_MISMATCH) }
+      val last = st.tt.pool[(off +% cnt -% 1u32).toU64() & 8191u64]
+      if (!tyIsConcrete(last) || !ttIsKind(st.tt, tyIdx(last), TK_CONT)) { return (pos, ERR_TYPE_MISMATCH) }
+      val back = ttContFunc(st.tt, tyIdx(last))
+      val bi = back.toU64() & 511u64
+      if (st.tt.rCnt[fi].toU32() != trCnt || st.tt.rCnt[bi].toU32() != trCnt ||
+          !ttListSub(st.tt, st.tt.rOff[fi].toU64(), trOff.toU64(), trCnt) ||
+          !ttListSub(st.tt, trOff.toU64(), st.tt.rOff[bi].toU64(), trCnt)) { return (pos, ERR_TYPE_MISMATCH) }
+      val eA = vPopList(st, off, cnt -% 1u32)
+      if (eA != WASM_OK) { return (pos, eA) }
+      return (p, vPushTypeParams(st, back))
+    }
+  } else {
+    val (_, eK) = vPopT(st, tyOfIdx(ct))
+    if (eK != WASM_OK) { return (pos, eK) }
+    if (op == 0xE5u8) {
+      ttFeat(st.tt, FEAT_STD_EH)
+      val (_, eX) = vPopT(st, HT_EXN)
+      if (eX != WASM_OK) { return (pos, eX) }
+    } else {
+      val eP = vPopTypeParams(st, f)
+      if (eP != WASM_OK) { return (pos, eP) }
+    }
+  }
+  val (p3, eH) = vResumeTable(st, buf, p, end, f)
+  if (eH != WASM_OK) { return (pos, eH) }
+  (p3, vPushTypeResults(st, f))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lowering
+// ---------------------------------------------------------------------------------------------
+
+@noabort(strict)
+private fun emitCont(cs: &mut CompileState, vmBuf: &mut Slice<U64>, sub: U32, n: U32, aux3: U32, w1: U64, pops: U32, pushes: U32): U32 {
+  adjStack(cs, pops, pushes)
+  val (_, e) = emitInsn(cs, vmBuf, packInsn0(OP_CONT, sub, n, aux3), w1)
+  e
+}
+
+// Mark the v128 slots of the results (or parameters) of function type `f` on top of the stack.
+@noabort(strict)
+private fun markSig(cs: &mut CompileState, f: U32, n: U32, results: Bool) {
+  if (csLive(cs)) { csMarkBlock(cs, 0x1_0000u32 +% f, cs.curStackH -% n, results) }
+}
+
+// Handler clauses of a resume. Returns (clause word of the instruction, next, err).
+@noabort(strict)
+private fun compileHandlers(cs: &mut CompileState, vmBuf: &mut Slice<U64>, buf: &Slice<U8>, pos: U64, end: U64): (U64, U64, U32) {
+  val (n, p0, ok) = decodeU32(buf, pos, end)
+  if (!ok) { return (0u64, pos, ERR_BAD_LEB128) }
+  if (n > VM_BRTAB_CAP / 2u32 || cs.brTabLen > VM_BRTAB_CAP -% n *% 2u32) { return (0u64, pos, ERR_CAPACITY_EXCEEDED) }
+  val off = cs.brTabLen
+  cs.brTabLen = off +% n *% 2u32
+  var p = p0
+  for (k in 0u32 until n) {
+    if (p >= end || p >= buf.len) { return (0u64, pos, ERR_TRUNCATED) }
+    val kind = buf[p].toU32()
+    val (x, p1, _) = decodeU32(buf, p +% 1u64, end)
+    p = p1
+    val slot = off +% k *% 2u32
+    var ent = 0u64
+    if (kind == HC_LABEL) {
+      val (lbl, p2, okL) = decodeU32(buf, p, end)
+      if (!okL || lbl >= cs.cSp) { return (0u64, pos, ERR_LABEL_INDEX_OOB) }
+      p = p2
+      val target = cs.cSp -% 1u32 -% lbl
+      val tf = target.toU64() & 1023u64
+      val isLoop = cs.cKind[tf] == CTRL_LOOP
+      ent = packBrEntry(if (isLoop) { cs.cStartPc[tf] } else { 0u32 }, cs.cLabelArity[tf].toU32(), cs.cHeight[tf].toU32())
+      if (!isLoop) {
+        val ef = addFixup(cs, slot, target, 1u8)
+        if (ef != WASM_OK) { return (0u64, pos, ef) }
+      }
+    }
+    vmSet(vmBuf, OFF_BRTAB +% slot.toU64(), ent)
+    vmSet(vmBuf, OFF_BRTAB +% slot.toU64() +% 1u64, ehClausePack(kind, csTag(cs, x)))
+  }
+  (off.toU64() | (n.toU64() << 32u64), p, WASM_OK)
+}
+
+// Lower one validated stack-switching instruction. Returns (next, err).
+@noabort(strict)
+fun compileCont(cs: &mut CompileState, vmBuf: &mut Slice<U64>, buf: &Slice<U8>, pos: U64, end: U64, op: U8): (U64, U32) {
+  val (x, p1, ok) = decodeU32(buf, pos, end)
+  if (!ok) { return (pos, ERR_BAD_LEB128) }
+  if (op == 0xE2u8) {
+    val t = cs.tagType[x.toU64() & 1023u64].toU32() & 511u32
+    val n = cs.typeParamSlots[t.toU64() & 511u64].toU32()
+    val r = cs.typeResSlots[t.toU64() & 511u64].toU32()
+    val e = emitCont(cs, vmBuf, CT_SUSPEND, n, 0u32, csTag(cs, x).toU64(), n, r)
+    markSig(cs, t, r, true)
+    return (p1, e)
+  }
+  val f = ttContFunc(cs.tt, x) & 511u32
+  val fi = f.toU64() & 511u64
+  val np = cs.typeParamSlots[fi].toU32()
+  val nr = cs.typeResSlots[fi].toU32()
+  if (op == 0xE0u8) { return (p1, emitCont(cs, vmBuf, CT_NEW, 0u32, 0u32, 0u64, 1u32, 1u32)) }
+  if (op == 0xE1u8) {
+    val (y, p2, _) = decodeU32(buf, p1, end)
+    val n2 = cs.typeParamSlots[ttContFunc(cs.tt, y).toU64() & 511u64].toU32()
+    val n = if (np >= n2) { np -% n2 } else { 0u32 }
+    return (p2, emitCont(cs, vmBuf, CT_BIND, n, 0u32, 0u64, n +% 1u32, 1u32))
+  }
+  if (op == 0xE6u8) {
+    val (tag, p2, _) = decodeU32(buf, p1, end)
+    val last = cs.tt.pool[(cs.tt.off[fi].toU64() +% cs.tt.cnt[fi].toU64() -% 1u64) & 8191u64]
+    val back = ttContFunc(cs.tt, tyIdx(last)) & 511u32
+    val nb = cs.typeParamSlots[back.toU64() & 511u64].toU32()
+    val n = if (np > 0u32) { np -% 1u32 } else { 0u32 }
+    val e = emitCont(cs, vmBuf, CT_SWITCH, n, 0u32, csTag(cs, tag).toU64(), np, nb)
+    markSig(cs, back, nb, false)
+    return (p2, e)
+  }
+  var p = p1
+  var sub = CT_RESUME
+  var n = np
+  var tag = 0u32
+  if (op == 0xE4u8) {
+    val (tx, p2, _) = decodeU32(buf, p, end)
+    p = p2
+    sub = CT_RESUME_THROW
+    tag = csTag(cs, tx)
+    n = cs.tagParams[tx.toU64() & 1023u64].toU32()
+  } else if (op == 0xE5u8) {
+    sub = CT_RESUME_THROW_REF
+    n = 1u32
+    cs.hasRefCatch = true
+  }
+  val (clauses, p3, eH) = compileHandlers(cs, vmBuf, buf, p, end)
+  if (eH != WASM_OK) { return (pos, eH) }
+  val e = emitCont(cs, vmBuf, sub, n, tag, clauses, n +% 1u32, nr)
+  markSig(cs, f, nr, true)
+  (p3, e)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Execution
+// ---------------------------------------------------------------------------------------------
+
+@noabort(strict)
+private fun csWord(vmBuf: &Slice<U64>, i: U32, k: U64): U64 = vmGet(vmBuf, OFF_CSTACK +% i.toU64() *% 2u64 +% k)
+
+// Object of the continuation reference `v`. Returns (offset, trap).
+@noabort(strict)
+private fun contObj(vmBuf: &Slice<U64>, v: U64): (U64, U32) {
+  val o = gcObj(vmBuf, v)
+  if (o == 0u64) { return (0u64, TRAP_NULL_REF) }
+  (o, if (contState(vmGet(vmBuf, o +% GC_HDR_WORDS)) == CS_CONSUMED) { TRAP_CONT_CONSUMED } else { WASM_OK })
+}
+
+// A consumed continuation keeps nothing alive.
+@noabort(strict)
+private fun contConsume(vmBuf: &mut Slice<U64>, o: U64) {
+  vmSet(vmBuf, o +% GC_HDR_WORDS, contHead(CS_CONSUMED, 0u32, 0u32))
+  vmSet(vmBuf, o, vmGet(vmBuf, o) | GC_NOREF)
+}
+
+// Innermost prompt in [csp0, csp) with a clause (kind, tag). Returns (found, frame, branch entry).
+@noabort(strict)
+private fun contFindPrompt(vmBuf: &Slice<U64>, csp: U32, csp0: U32, kind: U32, tag: U32): (Bool, U32, U64) {
+  var q = csp
+  for (step in 0u32 until VM_CSTACK_CAP) {
+    if (q <= csp0) { break }
+    q = q -% 1u32
+    if (cfIsPrompt(csWord(vmBuf, q, 1u64))) {
+      // The resume instruction precedes the return address.
+      val pc = (csWord(vmBuf, q, 0u64) & 0xFFFF_FFFFu64) -% 1u64
+      val w1 = vmGet(vmBuf, OFF_CODE +% pc *% 2u64 +% 1u64)
+      val off = OFF_BRTAB +% (w1 & 0xFFFF_FFFFu64)
+      for (c in 0u64 until w1 >> 32u64) {
+        if (hcMatches(vmGet(vmBuf, off +% c *% 2u64 +% 1u64), kind, tag)) { return (true, q, vmGet(vmBuf, off +% c *% 2u64)) }
+      }
+    }
+  }
+  (false, 0u32, 0u64)
+}
+
+// Move everything above prompt `q` except the top `nTop` operands, which stay, to a new
+// continuation. Reads the registers in W3X_R_*. Returns (reference, stack base, trap).
+@noabort(strict)
+private fun contCapture(vmBuf: &mut Slice<U64>, q: U32, nTop: U32): (U64, U32, U32) {
+  val (pc, end, fp, sp, csp, nres) = regLoad(vmBuf)
+  val bottom = q +% 1u32
+  val base = if (bottom < csp) { cfFp(csWord(vmBuf, bottom, 1u64)) } else { fp }
+  if (bottom > csp || sp < nTop || sp -% nTop < base || fp < base) { return (VM_NULL_REF, 0u32, TRAP_VALUE_STACK_OVERFLOW) }
+  val nV = sp -% nTop -% base
+  val nC = csp -% bottom
+  val words = CONT_HDR +% nV.toU64() +% nC.toU64() *% 2u64
+  val (o, ref, tr) = gcAlloc(vmBuf, sp, 0u32, TK_CONT, false, words.truncU32(), words)
+  if (tr != WASM_OK) { return (VM_NULL_REF, 0u32, tr) }
+  val w = o +% GC_HDR_WORDS
+  vmSet(vmBuf, w, contHead(CS_SUSPENDED, nC, nV))
+  vmSet(vmBuf, w +% 1u64, pc.toU64() | (end.toU64() << 32u64))
+  vmSet(vmBuf, w +% 2u64, cfPack(fp -% base, nres))
+  for (k in 0u64 until nV.toU64()) { vmSet(vmBuf, w +% CONT_HDR +% k, vmGet(vmBuf, OFF_VSTACK +% base.toU64() +% k)) }
+  val cw = w +% CONT_HDR +% nV.toU64()
+  for (k in 0u32 until nC) {
+    vmSet(vmBuf, cw +% k.toU64() *% 2u64, csWord(vmBuf, bottom +% k, 0u64))
+    vmSet(vmBuf, cw +% k.toU64() *% 2u64 +% 1u64, cfCapture(csWord(vmBuf, bottom +% k, 1u64), base))
+  }
+  (ref, base, WASM_OK)
+}
+
+// Put the operand words of continuation `o` at `base`, followed by the `n` words now at `from`
+// (>= base). Returns (words placed, trap).
+@noabort(strict)
+private fun contPlace(vmBuf: &mut Slice<U64>, o: U64, base: U32, from: U32, n: U32): (U32, U32) {
+  val nV = contWords(vmGet(vmBuf, o +% GC_HDR_WORDS))
+  if (!stackFits(base, nV.toU64() +% n.toU64(), VM_VSTACK_CAP)) { return (0u32, TRAP_VALUE_STACK_OVERFLOW) }
+  val src = OFF_VSTACK +% from.toU64()
+  val dst = OFF_VSTACK +% base.toU64() +% nV.toU64()
+  for (k in 0u64 until n.toU64()) {
+    val j = if (dst > src) { n.toU64() -% 1u64 -% k } else { k }
+    vmSet(vmBuf, dst +% j, vmGet(vmBuf, src +% j))
+  }
+  for (k in 0u64 until nV.toU64()) {
+    vmSet(vmBuf, OFF_VSTACK +% base.toU64() +% k, vmGet(vmBuf, o +% GC_HDR_WORDS +% CONT_HDR +% k))
+  }
+  (nV +% n, WASM_OK)
+}
+
+// Continue `o` on the stack from `base` and call depth `csp` with the `n` words at `from`; the
+// registers in W3X_R_* become those of the continuation, which is consumed.
+@noabort(strict)
+private fun contEnter(vmBuf: &mut Slice<U64>, o: U64, base: U32, from: U32, n: U32, csp: U32): U32 {
+  val w = o +% GC_HDR_WORDS
+  val h = vmGet(vmBuf, w)
+  val (placed, tr) = contPlace(vmBuf, o, base, from, n)
+  if (tr != WASM_OK) { return tr }
+  val w1 = vmGet(vmBuf, w +% 1u64)
+  if (contState(h) == CS_FRESH) {
+    val cf = OFF_FUNCS +% w1 *% 2u64
+    val cw0 = vmGet(vmBuf, cf)
+    val sig = vmGet(vmBuf, cf +% 1u64)
+    val nLocals = ((sig >> 32u64) & 0xFFFFu64).truncU32()
+    if (!stackFits(base, nLocals.toU64(), VM_VSTACK_CAP)) { return TRAP_VALUE_STACK_OVERFLOW }
+    for (k in placed until nLocals) { vmSet(vmBuf, OFF_VSTACK +% (base +% k).toU64(), 0u64) }
+    regSave(vmBuf, (cw0 & 0xFFFF_FFFFu64).truncU32(), (cw0 >> 32u64).truncU32(), base, base +% nLocals, csp, (sig >> 48u64).truncU32())
+  } else {
+    val nC = contFrames(h)
+    if (!stackFits(csp, nC.toU64(), VM_CSTACK_CAP)) { return TRAP_CALL_STACK_OVERFLOW }
+    val cw = w +% CONT_HDR +% contWords(h).toU64()
+    for (k in 0u64 until nC.toU64()) {
+      val at = OFF_CSTACK +% (csp.toU64() +% k) *% 2u64
+      vmSet(vmBuf, at, vmGet(vmBuf, cw +% k *% 2u64))
+      vmSet(vmBuf, at +% 1u64, cfRestore(vmGet(vmBuf, cw +% k *% 2u64 +% 1u64), base))
+    }
+    val w2 = vmGet(vmBuf, w +% 2u64)
+    regSave(vmBuf, (w1 & 0xFFFF_FFFFu64).truncU32(), (w1 >> 32u64).truncU32(), cfFp(w2) +% base, base +% placed, csp +% nC, cfNres(w2))
+  }
+  contConsume(vmBuf, o)
+  WASM_OK
+}
+
+// Is `o` a fresh continuation of an imported function? It has no frame of its own: the host call
+// is made from the frame the continuation returns to.
+@noabort(strict)
+private fun contIsHost(vmBuf: &Slice<U64>, o: U64): Bool =
+  contState(vmGet(vmBuf, o +% GC_HDR_WORDS)) == CS_FRESH && vmGet(vmBuf, o +% GC_HDR_WORDS +% 1u64) < vmGet(vmBuf, HDR_NUM_IMPORTED_FUNCS)
+
+// Set up the host call of `o` from the frame in the given registers.
+@noabort(strict)
+private fun contHost(vmBuf: &mut Slice<U64>, o: U64, base: U32, from: U32, n: U32, pc: U32, end: U32, fp: U32, csp: U32, nres: U32): U32 {
+  val (_, tr) = contPlace(vmBuf, o, base, from, n)
+  if (tr != WASM_OK) { return tr }
+  w3Set(vmBuf, W3X_R_AUX, vmGet(vmBuf, o +% GC_HDR_WORDS +% 1u64))
+  contConsume(vmBuf, o)
+  regSave(vmBuf, pc, end, fp, base, csp, nres)
+  CONT_HOST_CALL
+}
+
+// resume, resume_throw and resume_throw_ref.
+@noabort(strict)
+private fun contResume(vmBuf: &mut Slice<U64>, sub: U32, n: U32, tag: U32, csp0: U32): U32 {
+  val (pc, end, fp, sp, csp, nres) = regLoad(vmBuf)
+  if (sp <= n) { return TRAP_VALUE_STACK_OVERFLOW }
+  val base = sp -% 1u32 -% n
+  val k = vmGet(vmBuf, OFF_VSTACK +% (sp -% 1u32).toU64())
+  var slot = EXN_NONE
+  if (sub == CT_RESUME_THROW_REF) {
+    val x = vmGet(vmBuf, OFF_VSTACK +% base.toU64())
+    if (!exnRefIs(x)) { return TRAP_NULL_EXNREF }
+    slot = exnRefSlot(x)
+  }
+  val (o0, tr) = contObj(vmBuf, k)
+  if (tr != WASM_OK) { return tr }
+  var o = o0
+  if (sub == CT_RESUME_THROW) {
+    slot = exnMake(vmBuf, sp, tag, OFF_VSTACK +% base.toU64(), n)
+    if (slot == EXN_NONE) { return TRAP_EXN_STORE_FULL }
+    // Making room for the exception may have moved the object.
+    o = gcObj(vmBuf, k)
+  }
+  val throwing = sub != CT_RESUME
+  if (throwing && contState(vmGet(vmBuf, o +% GC_HDR_WORDS)) == CS_FRESH) {
+    // A continuation that has not started has no handler of its own.
+    contConsume(vmBuf, o)
+    regSave(vmBuf, pc, end, fp, base, csp, nres)
+    return ehUnwind(vmBuf, slot, csp0)
+  }
+  if (!throwing && contIsHost(vmBuf, o)) { return contHost(vmBuf, o, base, base, n, pc, end, fp, csp, nres) }
+  if (csp >= VM_CSTACK_CAP) { return TRAP_CALL_STACK_OVERFLOW }
+  val at = OFF_CSTACK +% csp.toU64() *% 2u64
+  vmSet(vmBuf, at, pc.toU64() | (end.toU64() << 32u64))
+  vmSet(vmBuf, at +% 1u64, cfPack(fp, nres) | CF_PROMPT)
+  val e = contEnter(vmBuf, o, base, base, if (throwing) { 0u32 } else { n }, csp +% 1u32)
+  if (e != WASM_OK || !throwing) { return e }
+  ehUnwind(vmBuf, slot, csp0)
+}
+
+@noabort(strict)
+private fun contSuspend(vmBuf: &mut Slice<U64>, n: U32, tag: U32, csp0: U32): U32 {
+  val (_, _, _, sp, csp, _) = regLoad(vmBuf)
+  val (found, q, ent) = contFindPrompt(vmBuf, csp, csp0, HC_LABEL, tag)
+  if (!found) { return TRAP_UNHANDLED_TAG }
+  val (ref, _, tr) = contCapture(vmBuf, q, n)
+  if (tr != WASM_OK) { return tr }
+  // Branch to the handler's label in the resumer's frame: the tag's operands move down.
+  val w0 = csWord(vmBuf, q, 0u64)
+  val w1 = csWord(vmBuf, q, 1u64)
+  val to = cfFp(w1) +% ((ent >> 48u64) & 0xFFFFu64).truncU32()
+  if (!stackFits(to, n.toU64() +% 1u64, VM_VSTACK_CAP)) { return TRAP_VALUE_STACK_OVERFLOW }
+  for (k in 0u32 until n) { vmSet(vmBuf, OFF_VSTACK +% (to +% k).toU64(), vmGet(vmBuf, OFF_VSTACK +% (sp -% n +% k).toU64())) }
+  vmSet(vmBuf, OFF_VSTACK +% (to +% n).toU64(), ref)
+  regSave(vmBuf, (ent & 0xFFFF_FFFFu64).truncU32(), (w0 >> 32u64).truncU32(), cfFp(w1), to +% n +% 1u32, q, cfNres(w1))
+  WASM_OK
+}
+
+@noabort(strict)
+private fun contSwitch(vmBuf: &mut Slice<U64>, n: U32, tag: U32, csp0: U32): U32 {
+  val (_, _, _, sp, csp, _) = regLoad(vmBuf)
+  if (sp <= n) { return TRAP_VALUE_STACK_OVERFLOW }
+  val top = OFF_VSTACK +% (sp -% 1u32).toU64()
+  val k = vmGet(vmBuf, top)
+  val (_, tk) = contObj(vmBuf, k)
+  if (tk != WASM_OK) { return tk }
+  val (found, q, _) = contFindPrompt(vmBuf, csp, csp0, HC_SWITCH, tag)
+  if (!found) { return TRAP_UNHANDLED_TAG }
+  val (ref, base, tr) = contCapture(vmBuf, q, n +% 1u32)
+  if (tr != WASM_OK) { return tr }
+  // The captured stack takes the place of the target as its last argument.
+  vmSet(vmBuf, top, ref)
+  val o = gcObj(vmBuf, k)
+  val from = sp -% 1u32 -% n
+  if (contIsHost(vmBuf, o)) {
+    val w0 = csWord(vmBuf, q, 0u64)
+    val w1 = csWord(vmBuf, q, 1u64)
+    return contHost(vmBuf, o, base, from, n +% 1u32, (w0 & 0xFFFF_FFFFu64).truncU32(), (w0 >> 32u64).truncU32(), cfFp(w1), q, cfNres(w1))
+  }
+  contEnter(vmBuf, o, base, from, n +% 1u32, q +% 1u32)
+}
+
+// cont.new and cont.bind: a new continuation from the top of the stack.
+@noabort(strict)
+private fun contMake(vmBuf: &mut Slice<U64>, sub: U32, n: U32): U32 {
+  val (pc, end, fp, sp, csp, nres) = regLoad(vmBuf)
+  if (sp <= n) { return TRAP_VALUE_STACK_OVERFLOW }
+  val base = sp -% 1u32 -% n
+  val top = vmGet(vmBuf, OFF_VSTACK +% (sp -% 1u32).toU64())
+  var ref = VM_NULL_REF
+  if (sub == CT_NEW) {
+    if (top >= vmGet(vmBuf, HDR_NUM_FUNCS)) { return TRAP_NULL_REF }
+    val (o, r, tr) = gcAlloc(vmBuf, sp, 0u32, TK_CONT, true, CONT_HDR.truncU32(), CONT_HDR)
+    if (tr != WASM_OK) { return tr }
+    vmSet(vmBuf, o +% GC_HDR_WORDS, contHead(CS_FRESH, 0u32, 0u32))
+    vmSet(vmBuf, o +% GC_HDR_WORDS +% 1u64, top)
+    ref = r
+  } else {
+    val (o1, t1) = contObj(vmBuf, top)
+    if (t1 != WASM_OK) { return t1 }
+    val words = (vmGet(vmBuf, o1 +% 1u64) >> 32u64) +% n.toU64()
+    val (o, r, tr) = gcAlloc(vmBuf, sp, 0u32, TK_CONT, false, words.truncU32(), words)
+    if (tr != WASM_OK) { return tr }
+    val from = gcObj(vmBuf, top) +% GC_HDR_WORDS
+    val to = o +% GC_HDR_WORDS
+    val h = vmGet(vmBuf, from)
+    val keep = CONT_HDR +% contWords(h).toU64()
+    for (k in 0u64 until keep) { vmSet(vmBuf, to +% k, vmGet(vmBuf, from +% k)) }
+    for (k in 0u64 until n.toU64()) { vmSet(vmBuf, to +% keep +% k, vmGet(vmBuf, OFF_VSTACK +% base.toU64() +% k)) }
+    for (k in 0u64 until contFrames(h).toU64() *% 2u64) {
+      vmSet(vmBuf, to +% keep +% n.toU64() +% k, vmGet(vmBuf, from +% keep +% k))
+    }
+    vmSet(vmBuf, to, contHead(contState(h), contFrames(h), contWords(h) +% n))
+    contConsume(vmBuf, from -% GC_HDR_WORDS)
+    ref = r
+  }
+  vmSet(vmBuf, OFF_VSTACK +% base.toU64(), ref)
+  regSave(vmBuf, pc, end, fp, base +% 1u32, csp, nres)
+  WASM_OK
+}
+
+// Execute one OP_CONT instruction on the registers in W3X_R_* (pc after the instruction).
+// Returns WASM_OK, a trap, or CONT_HOST_CALL.
+@noabort(strict)
+fun contExec(vmBuf: &mut Slice<U64>, w0: U64, w1: U64, csp0: U32): U32 {
+  val sub = insnAux1(w0)
+  val n = insnAux2(w0)
+  if (sub == CT_NEW || sub == CT_BIND) { contMake(vmBuf, sub, n) }
+  else if (sub == CT_SUSPEND) { contSuspend(vmBuf, n, w1.truncU32(), csp0) }
+  else if (sub == CT_SWITCH) { contSwitch(vmBuf, n, w1.truncU32(), csp0) }
+  else { contResume(vmBuf, sub, n, insnAux3(w0), csp0) }
+}
