@@ -43,6 +43,13 @@ typedef struct CwComponentConfig {
     const char *const *invoke_args; /* WAVE text, one per parameter */
 } CwComponentConfig;
 
+/* The status cw_jit_compile returns for a module with features the JIT leaves to the verified
+ * interpreter by design. Not an error: the instance simply has no native image. */
+#define CW_JIT_DECLINED 24u
+
+/* Message for an engine trap or error code, worded like other runtimes' messages. */
+const char *cw_trap_name(uint32_t rc);
+
 /* 1 when the bytes start with a component header, 0 otherwise (e.g. a core module). */
 int cw_component_detect(const uint8_t *bytes, size_t len);
 

@@ -6,8 +6,8 @@
  *   clever-wasm run [--interp|--jit] [--dir HOST[:GUEST]] [--env K=V] [--invoke FN]
  *                   [--stats] <file.wasm> [--] [args...]
  *
- * Apple Silicon macOS uses the ARM64 JIT (jit/arm64_jit.h + jit/jit_host.c); Linux x86_64 uses
- * the x86_64 JIT (jit/x86_64_jit.h + jit/jit_host_x86_64.c). Both share the verified interpreter,
+ * AArch64 (Apple Silicon macOS, Linux, Android) uses the ARM64 JIT (jit/arm64_jit.h +
+ * jit/jit_host.c); Linux x86_64 uses the x86_64 JIT (jit/x86_64_jit.h + jit/jit_host_x86_64.c). Both share the verified interpreter,
  * which runs everything the JIT does not compile and the whole program under --interp.
  *
  * Exit status: the guest's proc_exit code (low 8 bits, as a POSIX process would see it), 0 when
@@ -18,14 +18,14 @@
 #else
 #define _GNU_SOURCE
 #endif
-#if defined(__aarch64__) && defined(__APPLE__)
+#if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
 #include "arm64_jit.h"
 #define CW_ARCH "arm64"
 #elif defined(__x86_64__)
 #include "x86_64_jit.h"
 #define CW_ARCH "x86_64"
 #else
-#error "clever-wasm: unsupported host (Apple Silicon macOS or x86_64 Linux required)"
+#error "clever-wasm: unsupported host (Apple Silicon macOS, or AArch64 / x86_64 Linux or Android required)"
 #endif
 #include "component_host.h"
 #include "cw_interp.h"
@@ -41,6 +41,7 @@
 
 #define WASM_PAGE 65536ull
 #define HDR_MEM_PAGES 5u
+#define HDR_W3X 31u /* extension header; its word 0 is nonzero when memory uses 1-byte pages */
 #define TRAP_EXIT_STATUS 134
 
 extern char **environ;
@@ -55,37 +56,16 @@ typedef struct {
 static uint8_t *guest_mem(void *ud, uint64_t *size) {
     MemView *v = ud;
     CwJit *j = v->jit;
-    uint64_t pages = j->vm[HDR_MEM_PAGES];
-    uint64_t bytes = pages <= 65536u ? pages * WASM_PAGE : 0;
-    if (bytes > j->mem_len) bytes = j->mem_len;
+    uint64_t pages = j->vm[HDR_MEM_PAGES], w3x = j->vm[HDR_W3X];
+    uint64_t unit = w3x && j->vm[w3x] ? 1 : WASM_PAGE;
+    uint64_t bytes = pages > j->mem_len / unit ? j->mem_len : pages * unit;
     if (!v->loading && j->ctx->reserved[0] < bytes) bytes = j->ctx->reserved[0];
     *size = bytes;
     return j->mem;
 }
 
 static const char *trap_name(uint32_t rc) {
-    switch (rc) {
-    case 1: return "wasm `unreachable` instruction executed";
-    case 2: return "integer divide by zero";
-    case 3: return "integer overflow";
-    case 4: return "out of bounds memory access";
-    case 5: return "all fuel consumed";
-    case 6: return "call stack exhausted";
-    case 7: return "value stack exhausted";
-    case 8: return "undefined element: out of bounds table access";
-    case 9: return "uninitialized element";
-    case 10: return "indirect call type mismatch";
-    case 11: return "out of bounds table access";
-    case 20: return "export not found";
-    case 21: return "argument count mismatch";
-    case 22: return "workspace too small";
-    case 23: return "memory buffer too small";
-    case 24: return "unsupported runtime operation";
-    case 25: return "output buffer too small";
-    case 26: return "bad function index";
-    case WASI_P1_BAD_CALL_RC: return "malformed WASI host call";
-    default: return rc >= 100 && rc < 200 ? "invalid module" : "unknown error";
-    }
+    return rc == WASI_P1_BAD_CALL_RC ? "malformed WASI host call" : cw_trap_name(rc);
 }
 
 static uint8_t *slurp(const char *path, size_t *len) {
@@ -117,6 +97,13 @@ static void usage(FILE *o) {
             "                        components: FN is `f` or `ns:pkg/iface#f`, args are WAVE values\n"
             "  --stats               print engine statistics to stderr\n"
             "  --mem-mib N           linear memory reservation cap (default 4096)\n");
+}
+
+/* A v128 occupies two 64-bit slots, low half first; every other value one. */
+static uint32_t slots(const char *sig, size_t n) {
+    uint32_t k = (uint32_t)n;
+    for (size_t i = 0; i < n; i++) k += sig[i] == 'v';
+    return k;
 }
 
 static int parse_arg(const char *s, char t, uint64_t *out) {
@@ -152,18 +139,41 @@ static int parse_arg(const char *s, char t, uint64_t *out) {
         memcpy(out, &v, 8);
         break;
     }
+    case 'v': { /* an unsigned 128-bit integer, decimal or 0x hexadecimal */
+        unsigned base = s[0] == '0' && (s[1] | 32) == 'x' ? 16 : 10;
+        unsigned __int128 v = 0, max = ~(unsigned __int128)0;
+        const char *p = s + (base == 16 ? 2 : 0);
+        if (!*p) return -1;
+        for (; *p; p++) {
+            unsigned d = *p >= '0' && *p <= '9' ? (unsigned)(*p - '0') : (*p | 32) >= 'a' && (*p | 32) <= 'f' ? (unsigned)((*p | 32) - 'a') + 10 : 16;
+            if (d >= base || v > (max - d) / base) return -1;
+            v = v * base + d;
+        }
+        out[0] = (uint64_t)v;
+        out[1] = (uint64_t)(v >> 64);
+        return 0;
+    }
     default: return -1;
     }
     return (end && *end == 0 && end != s) ? 0 : -1;
 }
 
-static void print_result(char t, uint64_t v) {
+static void print_result(char t, const uint64_t *r) {
+    uint64_t v = r[0];
     switch (t) {
     case 'i': printf("%" PRId32 "\n", (int32_t)(uint32_t)v); break;
     case 'I': printf("%" PRId64 "\n", (int64_t)v); break;
     case 'f': { float f; uint32_t b = (uint32_t)v; memcpy(&f, &b, 4); printf("%.9g\n", (double)f); break; }
     case 'F': { double d; memcpy(&d, &v, 8); printf("%.17g\n", d); break; }
-    default: printf("0x%016" PRIx64 "\n", v); break;
+    case 'v': { /* unsigned decimal, like wasmtime */
+        unsigned __int128 x = (unsigned __int128)r[1] << 64 | r[0];
+        char buf[40], *p = buf + sizeof buf - 1;
+        *p = 0;
+        do *--p = (char)('0' + (int)(x % 10)); while (x /= 10);
+        puts(p);
+        break;
+    }
+    default: puts(v == UINT64_MAX ? "null" : "<ref>"); break;
     }
 }
 
@@ -190,6 +200,7 @@ int main(int argc, char **argv) {
         const char *a = argv[ai];
         if (strcmp(a, "--") == 0) { ai++; break; }
         if (a[0] != '-' || a[1] == 0) { file = a; ai++; break; }
+        if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0) { usage(stdout); return 0; }
         if (strcmp(a, "--jit") == 0) use_jit = 1;
         else if (strcmp(a, "--interp") == 0) use_jit = 0;
         else if (strcmp(a, "--stats") == 0) stats = 1;
@@ -293,8 +304,6 @@ int main(int argc, char **argv) {
     WasiP1 *wasi = wasi_p1_new(&cfg, err, sizeof err);
     if (!wasi) { fprintf(stderr, "clever-wasm: %s\n", err); goto out; }
     if (wasi_p1_link(wasi, wasm, len, err, sizeof err)) { fprintf(stderr, "clever-wasm: link error: %s\n", err); goto out; }
-    uint32_t vrc = clever_wasm_validate(wasm, len);
-    if (vrc) { fprintf(stderr, "clever-wasm: invalid module (status %u)\n", vrc); goto out; }
 
     /* The interpreter's decoded workspace scales with the module: grow it until it fits. */
     uint64_t vm_words = 1ull << 22;
@@ -317,17 +326,24 @@ int main(int argc, char **argv) {
     }
     uint32_t code = 0;
     if (wasi_p1_exited(wasi, &code)) { status = (int)(code & 0xffu); goto out; }
+    /* cw_jit_load validates before anything else; 100+ is the validator's range, of which 145 and
+     * 146 are capacity limits rather than malformed input. */
+    if (rc >= 100u) {
+        fprintf(stderr, rc == 145u || rc == 146u ? "clever-wasm: module exceeds an engine limit (status %u)\n"
+                                                 : "clever-wasm: invalid module (status %u)\n", rc);
+        goto out;
+    }
     if (rc) {
         fprintf(stderr, "clever-wasm: instantiation failed: %s (status %u)\n", trap_name(rc), rc);
-        status = rc <= 11 ? TRAP_EXIT_STATUS : 1;
+        status = rc < 20 || (rc >= 27 && rc <= 30) ? TRAP_EXIT_STATUS : 1;
         goto out;
     }
 
     const char *mode = "interp";
     if (use_jit) {
         uint32_t crc = cw_jit_compile(&jit, wasm, len);
-        if (crc) fprintf(stderr, "clever-wasm: warning: JIT compilation failed (status %u); using the interpreter\n", crc);
-        else mode = "jit";
+        if (crc == 0) mode = "jit";
+        else if (crc != CW_JIT_DECLINED) fprintf(stderr, "clever-wasm: warning: JIT compilation failed (status %u); using the interpreter\n", crc);
     }
     uint32_t nimp = (uint32_t)wasi_p1_num_func_imports(wasm, len);
     if (stats) {
@@ -366,20 +382,21 @@ int main(int argc, char **argv) {
         fprintf(stderr, "clever-wasm: '%s' expects %u argument(s), got %u\n", entry, np, nargs);
         goto out;
     }
-    uint64_t *args = calloc(np + 1u, sizeof *args);
+    uint32_t arg_slots = slots(sig, np), res_slots = slots(gt + 1, nr_sig);
+    uint64_t *args = calloc(arg_slots + 1u, sizeof *args);
     if (!args) goto out;
-    for (uint32_t i = 0; i < np; i++) {
-        if (parse_arg(guest_argv[i + 1], sig[i], &args[i])) {
+    for (uint32_t i = 0, at = 0; i < np; at += slots(sig + i++, 1)) {
+        if (parse_arg(guest_argv[i + 1], sig[i], &args[at])) {
             fprintf(stderr, "clever-wasm: bad argument %u '%s' for type %c\n", i, guest_argv[i + 1], sig[i]);
             free(args);
             goto out;
         }
     }
     /* The interpreter writes every declared result (multi-value) into the caller's buffer. */
-    uint64_t *results = calloc(nr_sig > 8u ? nr_sig : 8u, sizeof *results);
+    uint64_t *results = calloc(res_slots > 8u ? res_slots : 8u, sizeof *results);
     if (!results) { free(args); goto out; }
     uint32_t nres = 0;
-    rc = cw_jit_call(&jit, fidx, args, np, 0, results, &nres);
+    rc = cw_jit_call(&jit, fidx, args, arg_slots, 0, results, &nres);
     free(args);
     if (stats) fprintf(stderr, "[clever-wasm] host_calls=%" PRIu64 " rc=%u\n", wasi_p1_calls(wasi), rc);
     if (wasi_p1_exited(wasi, &code)) {
@@ -390,7 +407,7 @@ int main(int argc, char **argv) {
     } else {
         if (invoke) {
             const char *rt = gt + 1;
-            for (uint32_t i = 0; i < nres && i < nr_sig; i++) print_result(rt[i], results[i]);
+            for (uint32_t i = 0, at = 0; i < nr_sig && at < nres; at += slots(rt + i++, 1)) print_result(rt[i], results + at);
             fflush(stdout);
         }
         status = 0;

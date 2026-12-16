@@ -738,6 +738,10 @@ static uint32_t wall_resolution(WasiP2 *w, CwReader *in, CwBuf *out) {
 
 /* ---- wasi:random ---- */
 static int fill_random(uint8_t *p, size_t n) {
+#if defined(__ANDROID__) /* getentropy() only from API 28 */
+    arc4random_buf(p, n);
+    return 0;
+#else
     while (n) {
         size_t k = n > 256 ? 256 : n;
         if (getentropy(p, k)) return -1;
@@ -745,7 +749,9 @@ static int fill_random(uint8_t *p, size_t n) {
         n -= k;
     }
     return 0;
+#endif
 }
+
 static uint32_t random_bytes(WasiP2 *w, CwReader *in, CwBuf *out) {
     uint64_t n = get64(in);
     if (n > MAX_RANDOM) return trap(w, "random byte request too large");

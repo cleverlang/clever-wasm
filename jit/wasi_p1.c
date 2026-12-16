@@ -498,16 +498,40 @@ static int rd_uleb(const uint8_t **p, const uint8_t *end, uint32_t *out) {
     return 0;
 }
 
-static char valtype_char(uint8_t t) {
+/* Skips one LEB128 integer of up to 64 bits (heap types and 64-bit limits). */
+static int skip_leb(const uint8_t **p, const uint8_t *end) {
+    for (int n = 0; n < 10 && *p < end; n++)
+        if (!(*(*p)++ & 0x80u)) return 1;
+    return 0;
+}
+
+/* Reads a value type as a signature character; every reference type is 'r'. 0: malformed. */
+static char rd_valtype(const uint8_t **p, const uint8_t *end) {
+    if (*p >= end) return 0;
+    uint8_t t = *(*p)++;
     switch (t) {
     case 0x7f: return 'i';
     case 0x7e: return 'I';
     case 0x7d: return 'f';
     case 0x7c: return 'F';
     case 0x7b: return 'v';
-    case 0x70: case 0x6f: return 'r';
-    default: return 0;
+    case 0x63: case 0x64: return skip_leb(p, end) ? 'r' : 0; /* (ref null? heaptype) */
+    default: return t >= 0x68 && t <= 0x75 ? 'r' : 0;        /* abstract heap type shorthands */
     }
+}
+
+/* Struct field or array element: storage type and mutability. */
+static int skip_field(const uint8_t **p, const uint8_t *end) {
+    if (*p < end && (**p == 0x77 || **p == 0x78)) (*p)++; /* i16, i8 */
+    else if (!rd_valtype(p, end)) return 0;
+    return (*p)++ < end;
+}
+
+/* Table or memory limits: 1 = maximum, 2 = shared, 4 = 64-bit, 8 = custom page size. */
+static int skip_limits(const uint8_t **p, const uint8_t *end) {
+    if (*p >= end) return 0;
+    uint8_t fl = *(*p)++;
+    return !(fl & ~15u) && skip_leb(p, end) && (!(fl & 1u) || skip_leb(p, end)) && (!(fl & 8u) || skip_leb(p, end));
 }
 
 typedef struct {
@@ -532,29 +556,51 @@ static int find_sections(const uint8_t *wasm, size_t len, Sections *s) {
     return 0;
 }
 
-/* Signature of type index `ti` as "params>results". */
+/* Signature of type index `ti` as "params>results"; -1 when it is not a function type. A recursive
+ * group (0x4e) defines one index per member. */
 static int type_sig(const Sections *s, uint32_t ti, char *buf, size_t cap) {
     if (!s->types) return -1;
     const uint8_t *p = s->types, *end = s->types_end;
-    uint32_t count;
-    if (!rd_uleb(&p, end, &count) || ti >= count) return -1;
-    for (uint32_t i = 0; i <= ti; i++) {
-        if (p >= end || *p++ != 0x60) return -1;
-        size_t n = 0;
-        for (int part = 0; part < 2; part++) {
-            uint32_t k;
-            if (!rd_uleb(&p, end, &k) || k > (size_t)(end - p)) return -1;
-            for (uint32_t j = 0; j < k; j++) {
-                char c = valtype_char(p[j]);
-                if (!c) return -1;
-                if (i == ti) { if (n + 2 >= cap) return -1; buf[n++] = c; }
-            }
-            p += k;
-            if (i == ti && part == 0) { if (n + 2 >= cap) return -1; buf[n++] = '>'; }
+    uint32_t entries, group = 0, k, x;
+    if (!rd_uleb(&p, end, &entries)) return -1;
+    for (uint32_t i = 0;; i++) {
+        while (group == 0) {
+            if (entries-- == 0) return -1;
+            if (p < end && *p == 0x4e) { p++; if (!rd_uleb(&p, end, &group)) return -1; }
+            else group = 1;
         }
-        if (i == ti) { buf[n] = 0; return 0; }
+        group--;
+        if (p < end && (*p == 0x50 || *p == 0x4f)) { /* sub, sub final: supertypes */
+            p++;
+            if (!rd_uleb(&p, end, &k)) return -1;
+            while (k--) if (!rd_uleb(&p, end, &x)) return -1;
+        }
+        if (p >= end) return -1;
+        uint8_t form = *p++;
+        if (i == ti && form != 0x60) return -1;
+        size_t n = 0;
+        switch (form) {
+        case 0x60:
+            for (int part = 0; part < 2; part++) {
+                if (!rd_uleb(&p, end, &k)) return -1;
+                while (k--) {
+                    char c = rd_valtype(&p, end);
+                    if (!c) return -1;
+                    if (i == ti) { if (n + 2 >= cap) return -1; buf[n++] = c; }
+                }
+                if (i == ti && part == 0) { if (n + 2 >= cap) return -1; buf[n++] = '>'; }
+            }
+            if (i == ti) { buf[n] = 0; return 0; }
+            break;
+        case 0x5f: /* struct */
+            if (!rd_uleb(&p, end, &k)) return -1;
+            while (k--) if (!skip_field(&p, end)) return -1;
+            break;
+        case 0x5e: if (!skip_field(&p, end)) return -1; break; /* array */
+        case 0x5d: if (!skip_leb(&p, end)) return -1; break;   /* cont */
+        default: return -1;
+        }
     }
-    return -1;
 }
 
 typedef int (*ImportVisit)(void *ud, const uint8_t *mod, uint32_t mlen, const uint8_t *name,
@@ -576,17 +622,9 @@ static int walk_imports(const Sections *s, ImportVisit visit, void *ud) {
         uint32_t ti = 0, x;
         switch (kind) {
         case 0: if (!rd_uleb(&p, end, &ti)) return -1; break;
-        case 1: /* table: reftype limits */
-            if (p >= end) return -1;
-            p++;
-            /* fallthrough */
-        case 2: { /* memory: limits */
-            uint32_t fl;
-            if (!rd_uleb(&p, end, &fl) || !rd_uleb(&p, end, &x)) return -1;
-            if ((fl & 1u) && !rd_uleb(&p, end, &x)) return -1;
-            break;
-        }
-        case 3: if (end - p < 2) return -1; p += 2; break;
+        case 1: if (rd_valtype(&p, end) != 'r' || !skip_limits(&p, end)) return -1; break; /* table */
+        case 2: if (!skip_limits(&p, end)) return -1; break; /* memory */
+        case 3: if (!rd_valtype(&p, end) || p++ >= end) return -1; break; /* global */
         case 4: if (p >= end) return -1; p++; if (!rd_uleb(&p, end, &x)) return -1; break; /* tag */
         default: return -1;
         }
@@ -821,7 +859,7 @@ static uint64_t now_ns(clockid_t c) {
 }
 
 static int fill_random(uint8_t *p, size_t n) {
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(__ANDROID__) /* Bionic has getrandom() only from API 28 */
     arc4random_buf(p, n);
     return 0;
 #else
