@@ -2513,16 +2513,23 @@ fun irMaterializeMemBases(w: &mut Slice<U32>, ir: &mut IrState, arm: Bool): Bool
         val shift = if (load) { jitLoadShift(op) } else { jitStoreShift(op) }
         val indexed = (irLoopDepth(w, b) != 0u64 || off >= 4096u64) &&
           (off >= (4096u64 << (shift & 63u64)) || (off & ((1u64 << (shift & 63u64)) -% 1u64)) != 0u64)
-        val multi = arm && a < IR_MAX_INSTS && irScratch(w, a) >= 2u64
+        val multi = arm && a < IR_MAX_INSTS && (irScratch(w, a) & IR_NONE) >= 2u64
         val hoistable = arm && irLoopDepth(w, irBlock(w, a)) < irLoopDepth(w, b)
         if (irScaledAddress(w, ir, i, shift, arm)) { added = true }
         else if (arm && irOp(w, a) != IR_CONST && (indexed || multi || hoistable)) {
-          val mb = irEmit(w, ir, b, if (indexed) { IR_MEM_OFF } else { IR_MEM_BASE }, IR_TY_I64, IR_PURE,
-                          if (indexed) { IR_NONE } else { a }, IR_NONE, IR_NONE, if (indexed) { off } else { 0u64 })
-          if (mb == IR_NONE) { return added }
-          added = true
-          irUnlinkInst(w, mb)
-          irInsertBefore(w, b, i, mb)
+          // The low half holds the use count, the high half a recent
+          // native base for this exact address. Same-block candidates
+          // precede i by construction. A sibling's cache entry is a miss.
+          var mb = irScratch(w, a) >> 16u64
+          if (indexed || mb == 0u64 || !irDominates(w, ir, irBlock(w, mb), b)) {
+            mb = irEmit(w, ir, b, if (indexed) { IR_MEM_OFF } else { IR_MEM_BASE }, IR_TY_I64, IR_PURE,
+                        if (indexed) { IR_NONE } else { a }, IR_NONE, IR_NONE, if (indexed) { off } else { 0u64 })
+            if (mb == IR_NONE) { return added }
+            added = true
+            irUnlinkInst(w, mb)
+            irInsertBefore(w, b, i, mb)
+            if (!indexed) { irSetScratch(w, a, irPair(irScratch(w, a), mb)) }
+          }
           irSetA(w, i, mb)
           if (indexed) {
             // Load(base,index,opcode), store(base,value,index,imm=opcode).
@@ -2538,10 +2545,14 @@ fun irMaterializeMemBases(w: &mut Slice<U32>, ir: &mut IrState, arm: Bool): Bool
   added
 }
 
-// Each instruction enters the queue at most once, including cyclic phis.
-private inline fun irMark(w: &mut Slice<U32>, v: U64, tail: U64): U64 {
-  if (v >= IR_MAX_INSTS || irScratch(w, v) != 0u64) { return tail }
-  irSetScratch(w, v, 1u64)
+// A nonzero mark is one plus the number of uses already seen. Count
+// operands while visiting the live graph, including repeated references
+// and cyclic phis. Side effects are roots, not additional operand reads.
+private inline fun irMark(w: &mut Slice<U32>, v: U64, tail: U64, use: U64): U64 {
+  if (v >= IR_MAX_INSTS) { return tail }
+  val mark = irScratch(w, v)
+  if (mark != 0u64) { irSetScratch(w, v, mark +% use); return tail }
+  irSetScratch(w, v, 1u64 +% use)
   irSetScratch(w, IR_MAX_INSTS +% tail, v)
   tail +% 1u64
 }
@@ -2555,18 +2566,18 @@ fun irDCE(w: &mut Slice<U32>, ir: &IrState) {
   for (b in 0u64 until IR_MAX_BLOCKS) {
     if (b >= ir.nBlocks) { break }
     if ((irBFlags(w, b) & 4u64) != 0u64) {
-      tail = irMark(w, irCondVal(w, b), tail)
+      tail = irMark(w, irCondVal(w, b), tail, 1u64)
       if (irTermKind(w, b) == TERM_RET) {
         for (k in 0u64 until JIT_MAX_ARGS) {
           if (k >= irSucc1(w, b)) { break }
-          tail = irMark(w, irArg(w, irSucc0(w, b) +% k), tail)
+          tail = irMark(w, irArg(w, irSucc0(w, b) +% k), tail, 1u64)
         }
       }
       var i = irFirst(w, b)
       for (j in 0u64 until IR_MAX_INSTS) {
         if (i == IR_NONE) { break }
         if ((irFlags(w, i) & (IR_MEM_WRITE | IR_CALL_FLAG | IR_TRAP)) != 0u64 || irOp(w, i) == IR_GSET) {
-          tail = irMark(w, i, tail)
+          tail = irMark(w, i, tail, 0u64)
         }
         i = irNext(w, i)
       }
@@ -2576,24 +2587,26 @@ fun irDCE(w: &mut Slice<U32>, ir: &IrState) {
     if (head >= tail) { break }
     val i = irScratch(w, IR_MAX_INSTS +% head)
     val op = irOp(w, i)
-    if (irHasA(op)) { tail = irMark(w, irA(w, i), tail) }
-    if (irHasB(op)) { tail = irMark(w, irB(w, i), tail) }
-    if (irHasC(op)) { tail = irMark(w, irC(w, i), tail) }
+    if (irHasA(op)) { tail = irMark(w, irA(w, i), tail, 1u64) }
+    if (irHasB(op)) { tail = irMark(w, irB(w, i), tail, 1u64) }
+    if (irHasC(op)) { tail = irMark(w, irC(w, i), tail, 1u64) }
     if (irHasArgs(op)) {
       for (k in 0u64 until IR_MAX_BLOCKS) {
         if (k >= irC(w, i)) { break }
-        tail = irMark(w, irArg(w, irImmLo(w, i) +% k) & IR_NONE, tail)
+        tail = irMark(w, irArg(w, irImmLo(w, i) +% k) & IR_NONE, tail, 1u64)
       }
     }
   }
   for (i in 0u64 until IR_MAX_INSTS) {
     if (i >= ir.nInsts) { break }
-    if (irScratch(w, i) == 0u64 && (irAFlags(w, i) & IRA_DEAD) == 0u64) {
+    val mark = irScratch(w, i)
+    if (mark != 0u64) { irSetUses(w, i, mark -% 1u64) }
+    else if ((irAFlags(w, i) & IRA_DEAD) == 0u64) {
+      irSetUses(w, i, 0u64)
       irSetAFlags(w, i, irAFlags(w, i) | IRA_DEAD)
       irUnlinkInst(w, i)
     }
   }
-  irCountUses(w, ir)
 }
 
 private inline fun irSinglePredIs(w: &Slice<U32>, b: U64, p: U64): Bool {
@@ -3148,14 +3161,14 @@ fun irOptimizeFunc(work: &mut Slice<U32>, st: &JitState, ir: &mut IrState) {
   val addedBases = irMaterializeMemBases(work, ir, st.nCanon == JIT_NCANON)
   if (ir.failed != 0u64) { return }
   if (addedBases) {
-    irDominatorGVN(work, st, ir)
-    if (ir.failed != 0u64) { return }
     if (ir.hasLoops != 0u64) {
       irDetectLoopsAndLICM(work, st, ir)
       if (ir.failed != 0u64) { return }
-      // Sibling blocks can hoist identical bases to a common preheader.
-      irDominatorGVN(work, st, ir)
     }
+    // Merge remaining indexed bases and siblings hoisted to the same
+    // preheader in a single dominator walk after motion.
+    irDominatorGVN(work, st, ir)
+    if (ir.failed != 0u64) { return }
   }
   if (irIfConvert(work, ir) && ir.failed == 0u64) { irFoldAndSimplify(work, ir) }
   irDCE(work, ir)

@@ -423,6 +423,9 @@ fun irEmit(w: &mut Slice<U32>, ir: &mut IrState, block: U64, op: U64, ty: U64,
 
 fun irReplace(w: &mut Slice<U32>, i: U64, value: U64) {
   irSetAlias(w, i, value)
+  // The first instruction initializes this word. The high half is a
+  // dirty bit for the alias table, independent of instruction 0's alias.
+  jwWrite(w, IRW_ALIAS, jwRead(w, IRW_ALIAS) | 0x1_0000u64)
   irSetAFlags(w, i, irAFlags(w, i) | IRA_DEAD)
   irUnlinkInst(w, i)
 }
@@ -465,35 +468,63 @@ inline fun irHasA(op: U64): Bool =
 inline fun irHasB(op: U64): Bool = op == IR_MAP || op == IR_LOAD_OFF || op == IR_STORE || op == IR_BINOP || op == IR_CMP || irHasC(op)
 inline fun irHasArgs(op: U64): Bool = op == IR_PHI || op == IR_CALL || op == IR_CALL_IND
 
-fun irResolveInputs(w: &mut Slice<U32>, i: U64) {
+// During GVN new replacements can be arbitrarily deep. After path
+// compression one table lookup suffices for every remaining operand.
+private inline fun irInput(w: &Slice<U32>, id: U64, flat: Bool): U64 =
+  if (!flat) { irResolve(w, id) } else if (id < IR_MAX_INSTS) { irAlias(w, id) } else { IR_NONE }
+
+private inline fun irRewriteInputs(w: &mut Slice<U32>, i: U64, flat: Bool) {
   val op = irOp(w, i)
-  if (irHasA(op)) { irSetA(w, i, irResolve(w, irA(w, i))) }
-  if (irHasB(op)) { irSetB(w, i, irResolve(w, irB(w, i))) }
-  if (irHasC(op)) { irSetC(w, i, irResolve(w, irC(w, i))) }
+  if (irHasA(op)) { irSetA(w, i, irInput(w, irA(w, i), flat)) }
+  if (irHasB(op)) { irSetB(w, i, irInput(w, irB(w, i), flat)) }
+  if (irHasC(op)) { irSetC(w, i, irInput(w, irC(w, i), flat)) }
   if (irHasArgs(op)) {
     for (k in 0u64 until IR_MAX_BLOCKS) {
       if (k >= irC(w, i)) { break }
       val at = irImmLo(w, i) +% k
       val x = irArg(w, at)
-      irSetArg(w, at, (x & 0xFFFF_0000u64) | irResolve(w, x & IR_NONE))
+      irSetArg(w, at, (x & 0xFFFF_0000u64) | irInput(w, x & IR_NONE, flat))
     }
   }
 }
 
+fun irResolveInputs(w: &mut Slice<U32>, i: U64) {
+  irRewriteInputs(w, i, false)
+}
+
 fun irFlatten(w: &mut Slice<U32>, ir: &IrState) {
+  if (ir.nInsts == 0u64 || (jwRead(w, IRW_ALIAS) & 0x1_0000u64) == 0u64) { return }
+  jwWrite(w, IRW_ALIAS, irAlias(w, 0u64))
+  // Collapse the whole path at once, including forward references
+  // from a removed phi. Each non-final link is rewritten at most once.
   for (i in 0u64 until IR_MAX_INSTS) {
     if (i >= ir.nInsts) { break }
-    if (irAlias(w, i) != i) { irSetAlias(w, i, irResolve(w, i)) }
-    irResolveInputs(w, i)
+    val v = irAlias(w, i)
+    if (v != i && v < IR_MAX_INSTS && irAlias(w, v) != v) {
+      val root = irResolve(w, v)
+      var cur = i
+      for (k in 0u64 until IR_MAX_INSTS) {
+        if (cur >= IR_MAX_INSTS) { break }
+        val next = irAlias(w, cur)
+        if (next == root) { break }
+        irSetAlias(w, cur, root)
+        cur = next
+      }
+    }
+  }
+  for (i in 0u64 until IR_MAX_INSTS) {
+    if (i >= ir.nInsts) { break }
+    if ((irAFlags(w, i) & IRA_DEAD) == 0u64) { irRewriteInputs(w, i, true) }
   }
   for (b in 0u64 until IR_MAX_BLOCKS) {
     if (b >= ir.nBlocks) { break }
-    irSetCondVal(w, b, irResolve(w, irCondVal(w, b)))
+    val cond = irCondVal(w, b)
+    if (cond < IR_MAX_INSTS) { irSetCondVal(w, b, irAlias(w, cond)) }
     if (irTermKind(w, b) == TERM_RET) {
       for (k in 0u64 until JIT_MAX_ARGS) {
         if (k >= irSucc1(w, b)) { break }
         val at = irSucc0(w, b) +% k
-        irSetArg(w, at, irResolve(w, irArg(w, at)))
+        irSetArg(w, at, irInput(w, irArg(w, at), true))
       }
     }
   }
