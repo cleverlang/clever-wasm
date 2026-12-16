@@ -46,8 +46,8 @@ private fun irRematBits(code: &mut Slice<U32>, st: &mut JitState, d: U64, bits: 
   jMovImm(code, st, d, bits)
 }
 
-// Merge an X spill store or reload with the one just emitted for an
-// adjacent slot. The slot cache still mapping that slot to the previous
+// Merge an X spill store with the one just emitted for an adjacent slot
+// (reloads stay single, see irMove). The slot cache still mapping that slot to the previous
 // register proves no label lies between them: every label clears it.
 private fun irPairSpill(code: &mut Slice<U32>, st: &mut JitState, opc: U64, r: U64, slot: U64): Bool {
   if (st.pos == 0u64 || st.pos > code.len || slot > 63u64) { return false }
@@ -56,8 +56,6 @@ private fun irPairSpill(code: &mut Slice<U32>, st: &mut JitState, opc: U64, r: U
   val ps = (prev >> 10u64) & 4095u64
   val pr = prev & 31u64
   if ((ps != slot +% 1u64 && slot != ps +% 1u64) || jCachedSlot(st, ps) != pr || pr >= 31u64) { return false }
-  // LDP needs distinct destinations.
-  if (opc == JO_LDR_X && pr == r) { return false }
   jPairMem(code, st, opc, r, JR_SP, slot, opc == JO_STR_X)
 }
 
@@ -92,11 +90,15 @@ private fun irMove(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, dst
       else if (dst != cached) { jEmit(code, st, jitEncRRR(JO_ORR_R, false, dst, JR_ZR, cached, 0u64, 0u64)) }
       return
     }
-    val base = if (dst >= 32u64) { if (wide) { 0xFD40_0000u64 } else { 0xBD40_0000u64 } }
+    // Own spill slots always hold a full 64-bit store, and FP spills
+    // clear the upper half of an f32. Reload the same width that was
+    // stored: Apple cores forward a narrower FP reload about two cycles
+    // later. Never pair reloads into LDP, which forgoes the near-zero
+    // latency forwarding a single GPR load gets from a recent store.
+    val full = wide || (dst >= 32u64 && !ctx)
+    val base = if (dst >= 32u64) { if (full) { 0xFD40_0000u64 } else { 0xBD40_0000u64 } }
                else if (wide) { JO_LDR_X } else { JO_LDR_W }
-    if (ctx || !wide || dst >= 32u64 || !irPairSpill(code, st, JO_LDR_X, dst, slot)) {
-      jEmit(code, st, jitEncLdStImm(base, dst, if (ctx) { JR_CTX } else { JR_SP }, if (wide) { slot } else { slot *% 2u64 }))
-    }
+    jEmit(code, st, jitEncLdStImm(base, dst, if (ctx) { JR_CTX } else { JR_SP }, if (full) { slot } else { slot *% 2u64 }))
     if (!ctx && wide && dst < 32u64) { jRememberSlot(st, slot, dst) }
   } else if (dst >= 32u64) {
     if (src >= 32u64) { jEmit(code, st, jitEncFpUn(0x1E20_4000u64, wide, dst, src)) }
@@ -2070,7 +2072,7 @@ private fun irTerm(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState,
 
 private fun irPrologue(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, paramSig: U64) {
   val start = st.pos
-  jEmit(code, st, jitEncPair(JO_LDP_X, JR_S0, JR_S1, JR_CTX, JCTX_DEPTH >> (3u64 & 63u64)))
+  jLdrDepth(code, st)
   val limit = if (ir.inlined != 0u64) { JIT_CSTACK_CAP +% 1u64 -% ir.inlineDepth } else { JIT_CSTACK_CAP }
   jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_S0, limit, false))
   if (st.guardChildren != 0u64) {
