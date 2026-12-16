@@ -87,7 +87,8 @@ def save(path, w, h, bgra):
         f.write(b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + part(b"IDAT", zlib.compress(bytes(rows), 6)) + part(b"IEND", b""))
 
 
-# ---- A CPU model of compositor.wgsl, written from its description in docs/CLEVERBOX_WEBGPU.md ----
+# ---- A second implementation of compositor.wgsl, in double precision ----
+# It shows that our compiler, the state machine and Metal do what the shader says, pixel by pixel.
 
 M = 0xFFFFFFFF
 clamp = lambda v, a=0.0, b=1.0: a if v < a else b if v > b else v
