@@ -235,6 +235,120 @@ private fun irRotatePair(w: &mut Slice<U32>, i: U64, a: U64, b: U64, wide: Bool,
   irSetC(w, i, shl +% 4u64)
 }
 
+// Byte-permutation descriptors: four bits per output byte (low byte
+// first) name the input byte, 8 means zero, 15 means unknown.
+private fun irPermIdentity(n: U64): U64 {
+  var d = 0u64
+  for (k in 0u64 until 8u64) {
+    val nib = if (k < n) { k } else { 8u64 }
+    d = d | (nib << ((k *% 4u64) & 63u64))
+  }
+  d
+}
+
+private inline fun irPermByte(d: U64, k: U64): U64 = (d >> ((k *% 4u64) & 63u64)) & 15u64
+
+// Apply one shift, rotate or byte mask to a descriptor of n bytes.
+// Returns 0xFFFF_FFFF_FFFF_FFFF when the step is not byte-granular.
+private fun irPermStep(d: U64, n: U64, c: U64, k: U64): U64 {
+  val fail = 0xFFFF_FFFF_FFFF_FFFFu64
+  val wide = n == 8u64
+  val bits = n *% 8u64
+  val shl = if (wide) { 0x86u64 } else { 0x74u64 }
+  val shr = if (wide) { 0x88u64 } else { 0x76u64 }
+  val rotl = if (wide) { 0x89u64 } else { 0x77u64 }
+  val rotr = if (wide) { 0x8Au64 } else { 0x78u64 }
+  val and = if (wide) { 0x83u64 } else { 0x71u64 }
+  var out = 0u64
+  if (c == and) {
+    for (b in 0u64 until 8u64) {
+      if (b >= n) { break }
+      val m = (k >> ((b *% 8u64) & 63u64)) & 255u64
+      if (m != 0u64 && m != 255u64) { return fail }
+      out = out | ((if (m == 0u64) { 8u64 } else { irPermByte(d, b) }) << ((b *% 4u64) & 63u64))
+    }
+    return out | (d & (0xFFFF_FFFF_FFFF_FFFFu64 << ((n *% 4u64) & 63u64)))
+  }
+  val amt = k & (bits -% 1u64)
+  if ((amt & 7u64) != 0u64) { return fail }
+  val by = amt >> 3u64
+  if (c != shl && c != shr && c != rotl && c != rotr) { return fail }
+  for (b in 0u64 until 8u64) {
+    if (b >= n) { break }
+    // Output byte b comes from input byte src.
+    val src = if (c == shl) { if (b >= by) { b -% by } else { 99u64 } }
+      else if (c == shr) { if (b +% by < n) { b +% by } else { 99u64 } }
+      else if (c == rotl) { (b +% n -% by) % n }
+      else { (b +% by) % n }
+    val nib = if (src == 99u64) { 8u64 } else { irPermByte(d, src) }
+    out = out | (nib << ((b *% 4u64) & 63u64))
+  }
+  out | (d & (0xFFFF_FFFF_FFFF_FFFFu64 << ((n *% 4u64) & 63u64)))
+}
+
+// An or-tree of byte shifts and masks of one value x that reverses its
+// bytes. Returns x, or IR_NONE.
+private fun irByteSwapRoot(w: &Slice<U32>, i: U64): U64 {
+  val wide = irC(w, i) == 0x84u64
+  val n = if (wide) { 8u64 } else { 4u64 }
+  val orOp = if (wide) { 0x84u64 } else { 0x72u64 }
+  var stack: Array<U64, 16> = [IR_NONE; 16]
+  var sp = 1u64
+  stack[0] = i
+  var acc = irPermIdentity(0u64) // all zero bytes
+  var root = IR_NONE
+  var leaves = 0u64
+  for (step in 0u64 until 24u64) {
+    if (sp == 0u64) { break }
+    sp = sp -% 1u64
+    val v = irResolve(w, stack[sp & 15u64])
+    if (irOp(w, v) == IR_BINOP && irC(w, v) == orOp) {
+      if (sp +% 2u64 > 16u64) { return IR_NONE }
+      stack[sp & 15u64] = irA(w, v)
+      stack[(sp +% 1u64) & 15u64] = irB(w, v)
+      sp = sp +% 2u64
+    } else {
+      // Peel up to three byte steps down to the leaf's root.
+      var chain: Array<U64, 4> = [0u64; 4]
+      var konst: Array<U64, 4> = [0u64; 4]
+      var depth = 0u64
+      var t = v
+      for (k in 0u64 until 4u64) {
+        if (irOp(w, t) != IR_BINOP || irOp(w, irResolve(w, irB(w, t))) != IR_CONST || depth >= 3u64) { break }
+        val step2 = irPermStep(irPermIdentity(n), n, irC(w, t), irImm(w, irResolve(w, irB(w, t))))
+        if (step2 == 0xFFFF_FFFF_FFFF_FFFFu64) { break }
+        chain[depth & 3u64] = irC(w, t)
+        konst[depth & 3u64] = irImm(w, irResolve(w, irB(w, t)))
+        depth = depth +% 1u64
+        t = irResolve(w, irA(w, t))
+      }
+      if (depth == 0u64 || (root != IR_NONE && t != root)) { return IR_NONE }
+      root = t
+      var d = irPermIdentity(n)
+      for (k in 0u64 until 4u64) {
+        if (k >= depth) { break }
+        d = irPermStep(d, n, chain[(depth -% 1u64 -% k) & 3u64], konst[(depth -% 1u64 -% k) & 3u64])
+        if (d == 0xFFFF_FFFF_FFFF_FFFFu64) { return IR_NONE }
+      }
+      for (b in 0u64 until 8u64) {
+        if (b >= n) { break }
+        val x = irPermByte(d, b)
+        if (x != 8u64) {
+          if (irPermByte(acc, b) != 8u64) { return IR_NONE }
+          acc = (acc & ((15u64 << ((b *% 4u64) & 63u64)) ^ 0xFFFF_FFFF_FFFF_FFFFu64)) | (x << ((b *% 4u64) & 63u64))
+        }
+      }
+      leaves = leaves +% 1u64
+    }
+  }
+  if (sp != 0u64 || leaves < 2u64 || root == IR_NONE || irTy(w, root) != irTy(w, i)) { return IR_NONE }
+  for (b in 0u64 until 8u64) {
+    if (b >= n) { break }
+    if (irPermByte(acc, b) != n -% 1u64 -% b) { return IR_NONE }
+  }
+  root
+}
+
 private fun irSimplify(w: &mut Slice<U32>, ir: &mut IrState, i: U64) {
   val op = irOp(w, i)
   if (op == IR_PHI) {
@@ -264,6 +378,17 @@ private fun irSimplify(w: &mut Slice<U32>, ir: &mut IrState, i: U64) {
   if (op == IR_UNOP) {
     if (irOp(w, a) == IR_CONST) { irMakeConst(w, i, irEval(c, irImm(w, a), 0u64)) }
     return
+  }
+  if ((c == 0x72u64 || c == 0x84u64) && irOp(w, a) != IR_CONST && irOp(w, b) != IR_CONST) {
+    // Byte reversal written as shifts and masks: i32/i64 bswap pseudo-ops.
+    val root = irByteSwapRoot(w, i)
+    if (root != IR_NONE) {
+      irSetOp(w, i, IR_UNOP)
+      irSetA(w, i, root)
+      irSetB(w, i, IR_NONE)
+      irSetC(w, i, if (c == 0x84u64) { 0xE1u64 } else { 0xE0u64 })
+      return
+    }
   }
   if (c == 0x72u64 && (irRangeTest(w, a, b) || irRangeTest(w, b, a))) {
     val hi = if (irC(w, a) == 0x4Eu64) { a } else { b }

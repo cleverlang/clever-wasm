@@ -1604,6 +1604,73 @@ def adv_bounds_fold():
     return wat, calls
 
 
+def adv_byte_swap():
+    # Byte reversals written as shift/mask/rotate trees become rev/bswap.
+    # Near misses (overlapping bytes, partial masks, odd shifts, two roots,
+    # a missing byte) must stay ordinary arithmetic.
+    wat = """(module
+      (func (export "s32") (param $x i32) (result i32)
+        (i32.or (i32.or (i32.shl (local.get $x) (i32.const 24)) (i32.shl (i32.and (local.get $x) (i32.const 0xff00)) (i32.const 8)))
+                (i32.or (i32.and (i32.shr_u (local.get $x) (i32.const 8)) (i32.const 0xff00)) (i32.shr_u (local.get $x) (i32.const 24)))))
+      (func (export "r32") (param $x i32) (result i32)
+        (i32.or (i32.and (i32.rotr (local.get $x) (i32.const 8)) (i32.const 0xff00ff00))
+                (i32.and (i32.rotl (local.get $x) (i32.const 8)) (i32.const 0x00ff00ff))))
+      (func (export "o32") (param $x i32) (result i32)
+        ;; overlapping: byte 1 twice
+        (i32.or (i32.or (i32.shl (local.get $x) (i32.const 24)) (i32.shl (i32.and (local.get $x) (i32.const 0xffff)) (i32.const 8)))
+                (i32.or (i32.and (i32.shr_u (local.get $x) (i32.const 8)) (i32.const 0xff00)) (i32.shr_u (local.get $x) (i32.const 24)))))
+      (func (export "p32") (param $x i32) (result i32)
+        ;; partial mask 0xf00
+        (i32.or (i32.or (i32.shl (local.get $x) (i32.const 24)) (i32.shl (i32.and (local.get $x) (i32.const 0xf00)) (i32.const 8)))
+                (i32.or (i32.and (i32.shr_u (local.get $x) (i32.const 8)) (i32.const 0xff00)) (i32.shr_u (local.get $x) (i32.const 24)))))
+      (func (export "h32") (param $x i32) (result i32)
+        ;; shift by 25: not byte granular
+        (i32.or (i32.or (i32.shl (local.get $x) (i32.const 25)) (i32.shl (i32.and (local.get $x) (i32.const 0xff00)) (i32.const 8)))
+                (i32.or (i32.and (i32.shr_u (local.get $x) (i32.const 8)) (i32.const 0xff00)) (i32.shr_u (local.get $x) (i32.const 24)))))
+      (func (export "t32") (param $x i32) (param $y i32) (result i32)
+        ;; two roots
+        (i32.or (i32.or (i32.shl (local.get $x) (i32.const 24)) (i32.shl (i32.and (local.get $y) (i32.const 0xff00)) (i32.const 8)))
+                (i32.or (i32.and (i32.shr_u (local.get $x) (i32.const 8)) (i32.const 0xff00)) (i32.shr_u (local.get $x) (i32.const 24)))))
+      (func (export "m32") (param $x i32) (result i32)
+        ;; byte 2 missing
+        (i32.or (i32.shl (local.get $x) (i32.const 24))
+                (i32.or (i32.and (i32.shr_u (local.get $x) (i32.const 8)) (i32.const 0xff00)) (i32.shr_u (local.get $x) (i32.const 24)))))
+      (func (export "s64") (param $x i64) (result i64) (local $t i64)
+        (local.set $t (i64.or (i64.and (i64.shr_u (local.get $x) (i64.const 8)) (i64.const 0x00ff00ff00ff00ff))
+                              (i64.and (i64.shl (local.get $x) (i64.const 8)) (i64.const 0xff00ff00ff00ff00))))
+        (local.set $t (i64.or (i64.and (i64.shr_u (local.get $t) (i64.const 16)) (i64.const 0x0000ffff0000ffff))
+                              (i64.and (i64.shl (local.get $t) (i64.const 16)) (i64.const 0xffff0000ffff0000))))
+        (i64.rotl (local.get $t) (i64.const 32)))
+      (func (export "w64") (param $x i64) (result i64)
+        (i64.or (i64.or (i64.or (i64.shl (local.get $x) (i64.const 56)) (i64.shl (i64.and (local.get $x) (i64.const 0xff00)) (i64.const 40)))
+                        (i64.or (i64.shl (i64.and (local.get $x) (i64.const 0xff0000)) (i64.const 24)) (i64.shl (i64.and (local.get $x) (i64.const 0xff000000)) (i64.const 8))))
+                (i64.or (i64.or (i64.and (i64.shr_u (local.get $x) (i64.const 8)) (i64.const 0xff000000)) (i64.and (i64.shr_u (local.get $x) (i64.const 24)) (i64.const 0xff0000)))
+                        (i64.or (i64.and (i64.shr_u (local.get $x) (i64.const 40)) (i64.const 0xff00)) (i64.shr_u (local.get $x) (i64.const 56))))))
+      (func (export "loop32") (param $n i32) (result i32) (local $i i32) (local $s i32) (local $v i32)
+        (block $d (loop $l
+          (br_if $d (i32.ge_u (local.get $i) (local.get $n)))
+          (local.set $v (i32.add (local.get $i) (i32.const 0x12345678)))
+          (local.set $s (i32.xor (i32.rotl (local.get $s) (i32.const 5))
+            (i32.or (i32.or (i32.shl (local.get $v) (i32.const 24)) (i32.shl (i32.and (local.get $v) (i32.const 0xff00)) (i32.const 8)))
+                    (i32.or (i32.and (i32.shr_u (local.get $v) (i32.const 8)) (i32.const 0xff00)) (i32.shr_u (local.get $v) (i32.const 24))))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $l)))
+        (local.get $s)))"""
+    calls = []
+    xs = (0, 1, 0x12345678, 0x80000001, 0xFFFFFFFF, 0xDEADBEEF, 0x00FF00FF)
+    for name in ("s32", "r32", "o32", "p32", "h32", "m32"):
+        for x in xs:
+            calls.append((name, [x], None))
+    for x in xs:
+        calls.append(("t32", [x, 0xCAFEBABE], None))
+    for x in (0, 1, 0x0123456789ABCDEF, 0xFFFFFFFFFFFFFFFF, 0x8000000000000001):
+        calls.append(("s64", [x], None))
+        calls.append(("w64", [x], None))
+    for n in (0, 1, 17, 300):
+        calls.append(("loop32", [n], None))
+    return wat, calls
+
+
 def adv_unique_table():
     wat = """(module
       (type $t (func (param i64) (result i64)))
@@ -2592,7 +2659,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("fastpaths", adv_fastpaths, True), ("arm64_abi", adv_arm64_abi, True),
                              ("ir", adv_ir, True), ("ir_edges", adv_ir_edges, True),
                              ("ir_frames", adv_ir_frames, True), ("ir_pressure", adv_ir_pressure, True),
-                             ("call_pressure", adv_call_pressure, True), ("pinned", adv_pinned, True), ("cold_holes", adv_cold_holes, True), ("bounds_fold", adv_bounds_fold, True),
+                             ("call_pressure", adv_call_pressure, True), ("pinned", adv_pinned, True), ("cold_holes", adv_cold_holes, True), ("bounds_fold", adv_bounds_fold, True), ("byte_swap", adv_byte_swap, True),
                              ("unique_table", adv_unique_table, True), ("changed_table", adv_changed_table, True),
                              ("ranges", adv_ranges, True), ("vectors", adv_vectors, True), ("flag_shift", adv_flag_shift, True),
                              ("dsp_tail", adv_dsp_tail, True),
