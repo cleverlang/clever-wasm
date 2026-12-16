@@ -1,0 +1,543 @@
+package clever_wasm
+
+// Machine-checked laws (`proof by bv`) for the native SIMD128 lowerings: src/jit_simd128_core.clvr,
+// src/jit_simd128_arm64.clvr and src/jit_simd128_x86_64.clvr. Each law is stated over the pure
+// helpers the compilers call and, where Wasm semantics are involved, over the scalar helpers of the
+// interpreter's lane operators (src/simd.clvr), against a separate model of what the CPU does with the bits:
+//   1. shared: lane replication, shift-count masking, shuffle patterns and bounds, memory range;
+//   2. NEON encodings decode back to the requested lane width, lane, shift and immediate;
+//   3. AVX2 / AVX-512 tables, shuffle control bytes and immediates;
+//   4. instruction sequences that stand for a missing x86 instruction equal the interpreter's lane.
+// Not stated here (bit-blasting does not reach them; the differential tests do): rounding of the
+// float <-> integer conversion sequences, float min / max, and the 64-bit product VPMULUDQ builds.
+
+// ==== Models ====================================================================================
+
+inline fun slB(x: U64, k: U64): U64 = (x >> ((k & 7u64) *% 8u64)) & 0xFFu64
+inline fun slMask(w: U64): U64 = 0xFFFF_FFFF_FFFF_FFFFu64 >> ((64u64 -% w) & 63u64)
+// Sign extension of the low w bits, written without the interpreter's helper.
+inline fun slSx(x: U64, w: U64): U64 {
+  val s = 1u64 << ((w -% 1u64) & 63u64)
+  ((x & slMask(w)) ^ s) -% s
+}
+inline fun slSlt(a: U64, b: U64): Bool = (a ^ 0x8000_0000_0000_0000u64) < (b ^ 0x8000_0000_0000_0000u64)
+inline fun slAsr(x: U64, n: U64): U64 {
+  val k = n & 63u64
+  if ((x >> 63u64) != 0u64) { ((x ^ 0xFFFF_FFFF_FFFF_FFFFu64) >> k) ^ 0xFFFF_FFFF_FFFF_FFFFu64 } else { x >> k }
+}
+// VPSRAW, VPSLLW and VPSRLW on one 16-bit lane, counts below 16.
+inline fun slSraw(x: U64, n: U64): U64 = slAsr(slSx(x, 16u64), n) & 0xFFFFu64
+inline fun slSllw(x: U64, n: U64): U64 = (x << (n & 15u64)) & 0xFFFFu64
+inline fun slSrlw(x: U64, n: U64): U64 = (x & 0xFFFFu64) >> (n & 15u64)
+// VPACKSSWB on one lane.
+inline fun slPackss(x: U64): U64 {
+  val s = slSx(x, 16u64)
+  (if (slSlt(127u64, s)) { 127u64 } else if (slSlt(s, 0xFFFF_FFFF_FFFF_FF80u64)) { 0x80u64 } else { s }) & 0xFFu64
+}
+// VPSHUFB: control bit 7 writes zero, else bits 0..3 select a byte of (lo, hi).
+inline fun slPshufb(lo: U64, hi: U64, ctl: U64): U64 =
+  if ((ctl & 0x80u64) != 0u64) { 0u64 } else if ((ctl & 8u64) == 0u64) { slB(lo, ctl) } else { slB(hi, ctl) }
+
+// ==== 1. Shared core ============================================================================
+
+// Wasm takes shift counts modulo the lane width; the result is always an in-range immediate.
+law sl_shift_count_is_modulo(c: U64, size: U64):
+  {
+    val w = 8u64 << (size & 3u64)
+    vsShiftCount(c, w) < w && ((c -% vsShiftCount(c, w)) & (w -% 1u64)) == 0u64 && vsShiftCount(c, w) <= c
+  }
+  proof by bv
+
+// Every lane of a replicated constant is the source lane.
+law sl_dup_every_lane(x: U64, size: U64, lane: U64):
+  {
+    val w = 8u64 << (size & 3u64)
+    val at = (lane *% w) & 63u64
+    ((vsDup64(x, w) >> at) & slMask(w)) == (x & slMask(w))
+  }
+  proof by bv
+
+// A shuffle selector never leaves the 32 source bytes.
+law sl_selector_bound(lo: U64, hi: U64, i: U64):
+  vsSel(lo, hi, i) < 32u64 && (i >= 16u64 || vsSel(lo, hi, i) == ((if (i < 8u64) { slB(lo, i) } else { slB(hi, i) }) & 31u64))
+  proof by bv
+
+// No two-source pattern selects outside both sources.
+law sl_pattern_bound(kind: U64, e: U64, i: U64):
+  vsPattern(1u64 +% kind % 7u64, if (kind % 7u64 == 6u64) { e & 15u64 } else { e & 3u64 }, i & 15u64) < 32u64
+  proof by bv
+
+// Interleave low / high (ZIP1 / PUNPCKL, ZIP2 / PUNPCKH): even elements come from the first
+// source, odd ones from the second, taken in order from the low or the high half.
+law sl_pattern_interleave(e0: U64, i0: U64, high: Bool):
+  {
+    val e = e0 & 3u64
+    val i = i0 & 15u64
+    val s = vsPattern(if (high) { VP_ZIP2 } else { VP_ZIP1 }, e, i)
+    val size = 1u64 << (e & 3u64)
+    val odd = (i & size) != 0u64
+    (s >= 16u64) == odd && (s & (size -% 1u64)) == (i & (size -% 1u64)) &&
+      (((s & 15u64) >> (e & 3u64)) *% 2u64 +% (if (odd) { 1u64 } else { 0u64 })) ==
+        (i >> (e & 3u64)) +% (if (high) { 16u64 >> (e & 3u64) } else { 0u64 })
+  }
+  proof by bv
+
+// Element reversal within containers of 2, 4, 8 bytes is an involution that stays in its container.
+law sl_pattern_reverse(k: U64, e0: U64, i0: U64):
+  {
+    val c = k % 3u64
+    val e = e0 % (c +% 1u64)
+    val i = i0 & 15u64
+    val s = vsPattern(VP_REV16 +% c, e, i)
+    val box = 2u64 << (c & 3u64)
+    (s & (0u64 -% box)) == (i & (0u64 -% box)) && vsPattern(VP_REV16 +% c, e, s) == i &&
+      (s & ((1u64 << (e & 3u64)) -% 1u64)) == (i & ((1u64 << (e & 3u64)) -% 1u64))
+  }
+  proof by bv
+
+// The selector words (bytes 0..7 and 8..15) of a broadcast and of a dword shuffle.
+inline fun slAt(x: U64, k: U64): U64 = (x & 31u64) << ((k & 7u64) *% 8u64)
+inline fun slBroadcastWord(first: U64, low: U64, base: U64): U64 =
+    slAt(first +% ((base +% 0u64) & low), 0u64) | slAt(first +% ((base +% 1u64) & low), 1u64) |
+    slAt(first +% ((base +% 2u64) & low), 2u64) | slAt(first +% ((base +% 3u64) & low), 3u64) |
+    slAt(first +% ((base +% 4u64) & low), 4u64) | slAt(first +% ((base +% 5u64) & low), 5u64) |
+    slAt(first +% ((base +% 6u64) & low), 6u64) | slAt(first +% ((base +% 7u64) & low), 7u64)
+inline fun slDwordWord(m: U64, base: U64): U64 =
+    slAt(vxDwordSel(m, base +% 0u64), 0u64) | slAt(vxDwordSel(m, base +% 1u64), 1u64) |
+    slAt(vxDwordSel(m, base +% 2u64), 2u64) | slAt(vxDwordSel(m, base +% 3u64), 3u64) |
+    slAt(vxDwordSel(m, base +% 4u64), 4u64) | slAt(vxDwordSel(m, base +% 5u64), 5u64) |
+    slAt(vxDwordSel(m, base +% 6u64), 6u64) | slAt(vxDwordSel(m, base +% 7u64), 7u64)
+const SL_SELECTORS: U64 = 0x1F1F_1F1F_1F1F_1F1Fu64
+
+// The compiler compares selectors with the pattern's selector word: byte i of it is vsPattern(i).
+law sl_pattern_word(kind: U64, e: U64, i: U64):
+  {
+    val k = 1u64 +% kind % 10u64
+    val n = if (k == VP_EXT) { e & 15u64 } else { e & 3u64 }
+    slB(vsPatternWord(k, n, i & 8u64), i & 7u64) == (vsPattern(k, n, i & 15u64) & 31u64)
+  }
+  proof by bv
+
+// Pattern recognition is exact: perturb the eight selectors of a pattern by any d; they are
+// recognised if and only if no significant bit changed (the source bit does not count when both
+// sources are one register, and is inverted when the sources are exchanged).
+law sl_match_is_exact(pattern: U64, d: U64, flip: Bool, one: Bool):
+  vsMatchWord(pattern, pattern ^ (if (flip) { 0x1010_1010_1010_1010u64 } else { 0u64 }) ^ d, flip, one) ==
+    ((d & (if (one) { SL_SELECTORS >> 1u64 & SL_SELECTORS } else { SL_SELECTORS })) == 0u64)
+  proof by bv
+
+// Broadcast recognition is exact: the selectors must all copy the element selector 0 starts, and
+// that element must be aligned.
+law sl_broadcast_is_exact(first: U64, e: U64, dlo: U64, dhi: U64):
+  {
+    val low = (1u64 << (e & 3u64)) -% 1u64
+    val f = first & 31u64
+    val d = dlo & SL_SELECTORS & 0xFFFF_FFFF_FFFF_FF00u64
+    vsIsBroadcast(slBroadcastWord(f, low, 0u64) ^ d, slBroadcastWord(f, low, 8u64) ^ (dhi & SL_SELECTORS), e & 3u64, 31u64) ==
+      ((f & low) == 0u64 && (d | (dhi & SL_SELECTORS)) == 0u64)
+  }
+  proof by bv
+
+// An unchecked 16-byte access at a 32-bit index plus a 32-bit offset ends inside the reservation
+// of 8 GiB + 64 KiB, so an access past the committed pages always faults.
+law sl_access_inside_reservation(index: U64, off: U64, n: U64):
+  index > 0xFFFF_FFFFu64 || off > 0xFFFF_FFFFu64 || n > 16u64 || index +% off +% n <= 0x2_0000_0000u64 +% 0x1_0000u64
+  proof by bv
+
+// The high half of a v128 global lies behind the bytecode and inside the VM buffer.
+law sl_global_high_half_in_bounds(x: U64, len: U64):
+  len < OFF_GLOBALS || !(x >= OFF_CODE && x < len -% OFF_GLOBALS) ||
+    (OFF_GLOBALS +% x < len && OFF_GLOBALS +% x >= OFF_GLOBALS +% OFF_CODE)
+  proof by bv
+
+// ==== 2. NEON encodings =========================================================================
+
+// SHL / SLI immh:immb: the highest set bit names the lane width and the rest is the count.
+law sl_neon_shl_immediate(size: U64, n: U64):
+  {
+    val w = 8u64 << (size & 3u64)
+    val f = vaShlImm(w, n) >> 16u64
+    (vaShlImm(w, n) & 0xFFFFu64) == 0u64 && f >= w && f < 2u64 *% w && f -% w == (n & (w -% 1u64))
+  }
+  proof by bv
+
+// SSHR / USHR: 2 * width - immh:immb is the count. Count 0 has no encoding (it would name the
+// next lane width); the lowering emits a move for it.
+law sl_neon_shr_immediate(size: U64, n: U64):
+  (n & 7u64) == 0u64 || {
+    val w = 8u64 << (size & 3u64)
+    val f = vaShrImm(w, n) >> 16u64
+    (vaShrImm(w, n) & 0xFFFFu64) == 0u64 && f >= w && f < 2u64 *% w && 2u64 *% w -% f == (n & (w -% 1u64))
+  }
+  proof by bv
+
+// imm5 of DUP / INS / UMOV: the lowest set bit is the lane width in bytes, above it the lane.
+law sl_neon_lane_immediate(size: U64, lane0: U64):
+  {
+    val e = size & 3u64
+    val w = 8u64 << e
+    val lane = lane0 & ((16u64 >> e) -% 1u64)
+    val f = vaImm5(w, lane) >> 16u64
+    vaLog2(w) == e && f < 32u64 && (f & (0u64 -% f)) == (1u64 << e) && (f >> (e +% 1u64)) == lane && (vaImm5(w, lane) & 0xFFFFu64) == 0u64
+  }
+  proof by bv
+
+// Register-offset form: bit 21 set, option UXTW (010) or LSL (011), S = 0, no unsigned-offset bit,
+// opcode, size and register fields untouched.
+law sl_neon_register_offset_form(immOp: U64, uxtw: Bool):
+  (immOp & 0x3FFC00u64) != 0u64 || immOp > 0xFFFF_FFFFu64 || {
+    val f = vaRegForm(immOp, uxtw)
+    ((f >> 13u64) & 7u64) == (if (uxtw) { 2u64 } else { 3u64 }) && ((f >> 12u64) & 1u64) == 0u64 &&
+      ((f >> 10u64) & 3u64) == 2u64 && ((f >> 21u64) & 1u64) == 1u64 && ((f >> 24u64) & 1u64) == 0u64 &&
+      ((f >> 16u64) & 31u64) == 0u64 && (f & 0xFEC0_03FFu64) == (immOp & 0xFEC0_03FFu64)
+  }
+  proof by bv
+
+// Two-operand instructions: 128-bit (Q = 1) and all three register fields empty, so ORing the
+// register numbers in cannot change the operation.
+law sl_neon_binary_fields(sub: U64):
+  vaBinOp(sub) == 0u64 || {
+    val op = vaBinOp(sub) & 0xFFFF_FFFFu64
+    (op & 0x001F_03FFu64) == 0u64 && (op >> 30u64) == 1u64 && (vaBinOp(sub) >> 34u64) == 0u64
+  }
+  proof by bv
+
+// Unary instructions leave Rd and Rn empty and never set bit 31.
+law sl_neon_unary_fields(sub: U64):
+  vaUnOp(sub) == 0u64 || ((vaUnOp(sub) & 0x3FFu64) == 0u64 && (vaUnOp(sub) >> 31u64) == 0u64)
+  proof by bv
+
+// Integer comparisons: the size field is the lane width, and the U bit is set exactly for
+// equality and the unsigned orders.
+law sl_neon_compare_fields(sub: U64):
+  sub < 35u64 || sub > 64u64 || {
+    val k = (sub -% 35u64) % 10u64
+    val op = vaBinOp(sub)
+    ((op >> 22u64) & 3u64) == (sub -% 35u64) / 10u64 &&
+      (((op >> 29u64) & 1u64) == 1u64) == (k <= 1u64 || (k & 1u64) == 1u64) &&
+      ((op & VA_NOT) != 0u64) == (k == 1u64) &&
+      ((op & VA_SWAP) != 0u64) == (k == 2u64 || k == 3u64 || k == 6u64 || k == 7u64)
+  }
+  proof by bv
+
+// The ten integer comparisons eq ne lt_s lt_u gt_s gt_u le_s le_u ge_s ge_u of w-bit lanes, from
+// the helpers the interpreter's laneIntBin uses for its operators 13..22.
+inline fun slCompare(k: U64, w: U64, a: U64, b: U64): Bool =
+  if (k == 0u64) { a == b } else if (k == 1u64) { a != b }
+  else if (k == 2u64) { sLt(vSext(a, w), vSext(b, w)) } else if (k == 3u64) { a < b }
+  else if (k == 4u64) { sLt(vSext(b, w), vSext(a, w)) } else if (k == 5u64) { b < a }
+  else if (k == 6u64) { !sLt(vSext(b, w), vSext(a, w)) } else if (k == 7u64) { a <= b }
+  else if (k == 8u64) { !sLt(vSext(a, w), vSext(b, w)) } else { b <= a }
+
+// CMEQ, CMGT / CMHI, CMGE / CMHS on one lane as the instruction word says, with the compiler's
+// swap and invert flags. Bits 0..1: the word is one of these instructions; bit 2: the result.
+inline fun slNeonCompare(op: U64, w: U64, a: U64, b: U64): U64 {
+  val swap = (op & VA_SWAP) != 0u64
+  val x = if (swap) { b } else { a }
+  val y = if (swap) { a } else { b }
+  val less = if (((op >> 29u64) & 1u64) == 1u64) { y < x } else { slSlt(slSx(y, w), slSx(x, w)) }
+  val code = (op >> 11u64) & 31u64
+  val r = if (code == 17u64) { x == y } else if (code == 6u64) { less } else { less || x == y }
+  val inverted = if ((op & VA_NOT) != 0u64) { !r } else { r }
+  (if (code == 17u64 || code == 6u64 || code == 7u64) { 3u64 } else { 0u64 }) | (if (inverted) { 4u64 } else { 0u64 })
+}
+
+// Every comparison the NEON table emits is vaCmpOp with the lane size ...
+law sl_neon_compare_table(k0: U64, size0: U64):
+  {
+    val k = k0 % 10u64
+    val size = size0 % 3u64
+    vaBinOp(35u64 +% size *% 10u64 +% k) == (vaCmpOp(k) | (size << 22u64))
+  }
+  proof by bv
+
+// ... and computes the interpreter's comparison.
+law sl_neon_compare_semantics_8(k0: U64, a0: U64, b0: U64):
+  slNeonCompare(vaCmpOp(k0 % 10u64), 8u64, a0 & slMask(8u64), b0 & slMask(8u64)) ==
+    (3u64 | (if (slCompare(k0 % 10u64, 8u64, a0 & slMask(8u64), b0 & slMask(8u64))) { 4u64 } else { 0u64 }))
+  proof by bv
+
+law sl_neon_compare_semantics_16(k0: U64, a0: U64, b0: U64):
+  slNeonCompare(vaCmpOp(k0 % 10u64), 16u64, a0 & slMask(16u64), b0 & slMask(16u64)) ==
+    (3u64 | (if (slCompare(k0 % 10u64, 16u64, a0 & slMask(16u64), b0 & slMask(16u64))) { 4u64 } else { 0u64 }))
+  proof by bv
+
+law sl_neon_compare_semantics_32(k0: U64, a0: U64, b0: U64):
+  slNeonCompare(vaCmpOp(k0 % 10u64), 32u64, a0 & slMask(32u64), b0 & slMask(32u64)) ==
+    (3u64 | (if (slCompare(k0 % 10u64, 32u64, a0 & slMask(32u64), b0 & slMask(32u64))) { 4u64 } else { 0u64 }))
+  proof by bv
+
+// SMULL / UMULL (2): Q = high half, U = unsigned, size = source lane width.
+law sl_neon_long_multiply_fields(k0: U64, size0: U64):
+  {
+    val k = k0 & 3u64
+    val size = size0 % 3u64
+    val op = vaLongMul(k, size)
+    ((op >> 30u64) & 1u64) == (k & 1u64) && ((op >> 29u64) & 1u64) == (k >> 1u64) && ((op >> 22u64) & 3u64) == size &&
+      (op & 0x9F3F_FFFFu64) == 0x0E20_C000u64
+  }
+  proof by bv
+
+// SSHLL / USHLL #0: immh:immb is exactly the source lane width.
+law sl_neon_extend_fields(k0: U64, size0: U64):
+  {
+    val k = k0 & 3u64
+    val size = size0 % 3u64
+    val op = vaLong(k, size)
+    ((op >> 30u64) & 1u64) == (k & 1u64) && ((op >> 29u64) & 1u64) == (k >> 1u64) && ((op >> 16u64) & 127u64) == (8u64 << (size & 3u64)) &&
+      (op & 0x9F80_FFFFu64) == 0x0F00_A400u64
+  }
+  proof by bv
+
+// FMUL by element: H:L (H for doubles) is the requested lane.
+law sl_neon_multiply_by_element(double: Bool, lane: U64):
+  lane >= (if (double) { 2u64 } else { 4u64 }) || {
+    val op = vaMulElem(double, lane)
+    val h = (op >> 11u64) & 1u64
+    val l = (op >> 21u64) & 1u64
+    (if (double) { h } else { h *% 2u64 +% l }) == lane && (!double || l == 0u64) &&
+      ((op >> 22u64) & 1u64) == (if (double) { 1u64 } else { 0u64 }) && (op & 0x001F_03FFu64) == 0u64
+  }
+  proof by bv
+
+// AdvSIMDExpandImm (Arm ARM J1.1.3) of the MOVI forms the compiler uses.
+inline fun slMovi(op: U64): U64 {
+  val imm8 = (((op >> 16u64) & 7u64) << 5u64) | ((op >> 5u64) & 31u64)
+  val cmode = (op >> 12u64) & 15u64
+  if (cmode == 14u64) { imm8 *% 0x0101_0101_0101_0101u64 }
+  else if ((cmode & 8u64) != 0u64) { (imm8 << ((cmode & 2u64) *% 4u64)) *% 0x0001_0001_0001_0001u64 }
+  else { (imm8 << ((cmode & 6u64) *% 4u64)) *% 0x0000_0001_0000_0001u64 }
+}
+
+// Whenever a constant is materialised by one MOVI, the CPU expands it to exactly that constant.
+law sl_neon_movi_expands_to_constant(v: U64):
+  vaMovi(v) == 0u64 || (slMovi(vaMovi(v)) == v && (vaMovi(v) & 31u64) == 0u64 && (vaMovi(v) & 0xFFF8_0C00u64) == 0x4F00_0400u64)
+  proof by bv
+
+// i8x16.bitmask, i16x8.bitmask, i32x4.bitmask: lane l of the weights is bit l of its group.
+law sl_neon_bitmask_weights(size: U64, lane0: U64):
+  {
+    val e = size % 3u64
+    val w = 8u64 << (e & 3u64)
+    val lane = lane0 & ((16u64 >> (e & 3u64)) -% 1u64)
+    ((vsBitmaskWeights(w, lane *% w >= 64u64) >> ((lane *% w) & 63u64)) & slMask(w)) ==
+      (1u64 << (if (e == 0u64) { lane & 7u64 } else { lane & 15u64 }))
+  }
+  proof by bv
+
+// ==== 3. AVX2 / AVX-512 tables and immediates ===================================================
+
+// Every table entry names a real opcode map (0F, 0F38, 0F3A), W = 0, and at most the swap flag.
+law sl_avx_binary_fields(sub: U64):
+  vxBinOp(sub) == 0u64 || {
+    val op = vxBinOp(sub)
+    val map = (op >> 12u64) & 15u64
+    map >= 1u64 && map <= 2u64 && (op & VX_W) == 0u64 && (op | VX_SWAP | 0xFFFFu64) == (VX_SWAP | 0xFFFFu64)
+  }
+  proof by bv
+
+law sl_avx_unary_fields(sub: U64):
+  {
+    val map = vxUnOp(sub) >> 12u64
+    map <= 2u64 && (map == 0u64) == (vxUnOp(sub) == 0u64)
+  }
+  proof by bv
+
+// VPCMPGT alone gives the signed orders; le, ge and the unsigned orders use min / max and equality.
+inline fun slMinMaxCompares(w: U64, a: U64, b: U64): Bool {
+  val less = sLt(vSext(a, w), vSext(b, w))
+  val more = sLt(vSext(b, w), vSext(a, w))
+  val lo = if (more) { b } else { a }     // min_s, max_s, min_u, max_u as laneIntBin defines them
+  val hi = if (less) { b } else { a }
+  val ulo = if (b < a) { b } else { a }
+  val uhi = if (a < b) { b } else { a }
+  (lo == a) == slCompare(6u64, w, a, b) && (hi == a) == slCompare(8u64, w, a, b) &&
+    (ulo == a) == slCompare(7u64, w, a, b) && (uhi == a) == slCompare(9u64, w, a, b) &&
+    (uhi != a) == slCompare(3u64, w, a, b) && (ulo != a) == slCompare(5u64, w, a, b)
+}
+
+law sl_avx_compare_by_min_max_8(a0: U64, b0: U64):
+  slMinMaxCompares(8u64, a0 & slMask(8u64), b0 & slMask(8u64))
+  proof by bv
+
+law sl_avx_compare_by_min_max_16(a0: U64, b0: U64):
+  slMinMaxCompares(16u64, a0 & slMask(16u64), b0 & slMask(16u64))
+  proof by bv
+
+law sl_avx_compare_by_min_max_32(a0: U64, b0: U64):
+  slMinMaxCompares(32u64, a0 & slMask(32u64), b0 & slMask(32u64))
+  proof by bv
+
+// CMPPS predicates over the four possible relations: 0 less, 1 equal, 2 greater, 3 unordered.
+inline fun slCmpps(imm: U64, rel: U64): Bool =
+  if (imm == 0u64) { rel == 1u64 } else if (imm == 1u64) { rel == 0u64 } else if (imm == 2u64) { rel <= 1u64 }
+  else if (imm == 3u64) { rel == 3u64 } else if (imm == 4u64) { rel != 1u64 }
+  else if (imm == 13u64) { rel == 1u64 || rel == 2u64 } else if (imm == 14u64) { rel == 2u64 } else { true }
+
+// eq, lt, gt, le, ge are false and ne is true on a NaN, as in Wasm.
+law sl_avx_float_compare_predicates(k0: U64, rel0: U64):
+  {
+    val k = k0 % 6u64
+    val rel = rel0 & 3u64
+    slCmpps(vxFcmp(k), rel) ==
+      (if (k == 0u64) { rel == 1u64 } else if (k == 1u64) { rel != 1u64 } else if (k == 2u64) { rel == 0u64 }
+       else if (k == 3u64) { rel == 2u64 } else if (k == 4u64) { rel == 0u64 || rel == 1u64 } else { rel == 1u64 || rel == 2u64 })
+  }
+  proof by bv
+
+// VROUND immediates: bit 3 suppresses the inexact flag, bit 2 (use MXCSR) is clear, bits 0..1 are
+// nearest, floor, ceil, trunc.
+law sl_avx_round_immediates(sub: U64):
+  vxRound(sub) ==
+    (if (sub == 103u64 || sub == 116u64) { 8u64 | 2u64 } else if (sub == 104u64 || sub == 117u64) { 8u64 | 1u64 }
+     else if (sub == 105u64 || sub == 122u64) { 8u64 | 3u64 } else if (sub == 106u64 || sub == 148u64) { 8u64 | 0u64 } else { 0u64 })
+  proof by bv
+
+// The lane widths that steer NaN canonicalisation are 0, 32 or 64, and only float instructions
+// leave a NaN behind.
+law sl_avx_nan_widths(sub: U64):
+  {
+    val i = vxFpIn(sub)
+    val o = vxFpOut(sub)
+    (i == 0u64 || i == 32u64 || i == 64u64) && (o == 0u64 || o == 32u64 || o == 64u64) && (o == 0u64 || i != 0u64)
+  }
+  proof by bv
+
+// Swizzle by a constant: index s < 16 reads byte s, any other index gives 0.
+law sl_avx_swizzle_constant(x: U64, k: U64, lo: U64, hi: U64):
+  k >= 8u64 || {
+    val s = slB(x, k)
+    slPshufb(lo, hi, slB(vxSwizzleCtl(x), k)) == (if (s < 8u64) { slB(lo, s) } else if (s < 16u64) { slB(hi, s) } else { 0u64 })
+  }
+  proof by bv
+
+// Swizzle by a variable: VPADDUSB 0x70 moves "index > 15" into the control bit VPSHUFB tests.
+law sl_avx_swizzle_saturating_bias(s: U64, lo: U64, hi: U64):
+  s >= 256u64 || {
+    val sum = s +% 0x70u64
+    slPshufb(lo, hi, if (sum > 255u64) { 255u64 } else { sum }) ==
+      (if (s < 8u64) { slB(lo, s) } else if (s < 16u64) { slB(hi, s) } else { 0u64 })
+  }
+  proof by bv
+
+// Two-source shuffle: exactly one half supplies each byte and the other gives zero.
+law sl_avx_shuffle_halves(x: U64, k: U64, alo: U64, ahi: U64, blo: U64, bhi: U64):
+  k >= 8u64 || (x & 0xE0E0_E0E0_E0E0_E0E0u64) != 0u64 || {
+    val s = slB(x, k)
+    val src = if (s < 8u64) { alo } else if (s < 16u64) { ahi } else if (s < 24u64) { blo } else { bhi }
+    (slPshufb(alo, ahi, slB(vxShuffleA(x), k)) | slPshufb(blo, bhi, slB(vxShuffleB(x), k))) == slB(src, s)
+  }
+  proof by bv
+
+// VPSHUFD / VSHUFPS recognition is exact, in the same sense, for each of the 1024 shuffle words.
+law sl_avx_dword_shuffle_is_exact(m0: U64, dlo: U64, dhi: U64):
+  {
+    val m = m0 & 0x3FFu64
+    vxIsDwords(slDwordWord(m, 0u64) ^ (dlo & SL_SELECTORS), slDwordWord(m, 8u64) ^ (dhi & SL_SELECTORS), m) ==
+      (((dlo | dhi) & SL_SELECTORS) == 0u64)
+  }
+  proof by bv
+
+// What VSHUFPS does with that word: result dword n = i / 4 is dword m[2n+1:2n] of source m[8 + n / 2].
+law sl_avx_dword_selector_model(m: U64, n0: U64, b0: U64):
+  {
+    val n = n0 & 3u64
+    val b = b0 & 3u64
+    vxDwordSel(m, n *% 4u64 +% b) ==
+      ((m >> ((8u64 +% n / 2u64) & 63u64)) & 1u64) *% 16u64 +% ((m >> ((2u64 *% n) & 63u64)) & 3u64) *% 4u64 +% b
+  }
+  proof by bv
+
+// VPTERNLOG looks (first, second, third) up in its immediate. All three operand orders compute
+// v128.bitselect, c ? a : b.
+inline fun slTernlog(imm: U64, x: Bool, y: Bool, z: Bool): Bool =
+  ((imm >> ((if (x) { 4u64 } else { 0u64 }) | (if (y) { 2u64 } else { 0u64 }) | (if (z) { 1u64 } else { 0u64 }))) & 1u64) != 0u64
+
+law sl_avx512_bitselect_tables(a: Bool, b: Bool, c: Bool):
+  {
+    val want = if (c) { a } else { b }
+    slTernlog(vxSelectImm(true, false), c, a, b) == want && slTernlog(vxSelectImm(false, true), b, c, a) == want &&
+      slTernlog(vxSelectImm(false, false), a, c, b) == want
+  }
+  proof by bv
+
+// ==== 4. Sequences for instructions x86 does not have ===========================================
+
+// i8x16.shl / shr_u by a constant: a 16-bit lane shift, then a byte mask.
+law sl_avx_shl_bytes(x: U64, n: U64, k: U64):
+  slB(slSllw(x, n & 7u64) & vxShlMask(n), k & 1u64) == ((slB(x, k & 1u64) << (n & 7u64)) & 0xFFu64)
+  proof by bv
+
+law sl_avx_shr_u_bytes(x: U64, n: U64, k: U64):
+  slB(slSrlw(x, n & 7u64) & vxShrMask(n), k & 1u64) == (slB(x, k & 1u64) >> (n & 7u64))
+  proof by bv
+
+// i8x16.shr_s by a constant: restore the sign with (y ^ m) - m, m = 0x80 >> n.
+law sl_avx_shr_s_bytes(x: U64, n: U64, k: U64):
+  {
+    val m = slB(vxSraBias(n), k & 1u64)
+    val y = slB(slSrlw(x, n & 7u64) & vxShrMask(n), k & 1u64)
+    (((y ^ m) -% m) & 0xFFu64) == (slAsr(slSx(slB(x, k & 1u64), 8u64), n & 7u64) & 0xFFu64)
+  }
+  proof by bv
+
+// i8x16 shifts by a variable: duplicate the byte into a word, shift by n + 8, narrow. The narrowing
+// never saturates.
+law sl_avx_shr_bytes_by_words(b0: U64, n0: U64):
+  {
+    val b = b0 & 0xFFu64
+    val n = n0 & 7u64
+    val w = b | (b << 8u64)
+    slPackss(slSraw(w, n +% 8u64)) == (slAsr(slSx(b, 8u64), n) & 0xFFu64) && slSrlw(w, n +% 8u64) == (b >> n)
+  }
+  proof by bv
+
+// i64x2.shr_s without AVX-512: the same sign repair on 64-bit lanes.
+law sl_avx_shr_s_quad(x: U64, n: U64):
+  n >= 64u64 || {
+    val m = 0x8000_0000_0000_0000u64 >> n
+    ((x >> n) ^ m) -% m == slAsr(x, n)
+  }
+  proof by bv
+
+// i64x2.abs without AVX-512: the sign bit selects 0 - x.
+law sl_avx_abs_quad(x: U64):
+  (if ((x >> 63u64) != 0u64) { 0u64 -% x } else { x }) == (if (sLt(vSext(x, 64u64), 0u64)) { 0u64 -% x } else { x })
+  proof by bv
+
+// i32x4.extadd_pairwise_i16x8_u: VPMADDWD is signed, so bias both halves and add 2^16 back.
+law sl_avx_extadd_pairwise_u16(a: U64, b: U64):
+  a > 0xFFFFu64 || b > 0xFFFFu64 ||
+    ((slSx(a ^ 0x8000u64, 16u64) +% slSx(b ^ 0x8000u64, 16u64) +% 0x1_0000u64) & 0xFFFF_FFFFu64) == a +% b
+  proof by bv
+
+// i16x8.q15mulr_sat_s: VPMULHRSW is right except for -1 * -1, where it wraps to 0x8000; inverting
+// lanes equal to 0x8000 saturates them, and no other product gives 0x8000.
+law sl_avx_q15mulr(a: U64, b: U64):
+  a > 0xFFFFu64 || b > 0xFFFFu64 || {
+    val p = slSx(a, 16u64) *% slSx(b, 16u64)
+    val r = ((slAsr(p, 14u64) +% 1u64) >> 1u64) & 0xFFFFu64
+    (if (r == 0x8000u64) { r ^ 0xFFFFu64 } else { r }) == (vSat(slAsr(p +% 0x4000u64, 15u64), 16u64, true) & 0xFFFFu64)
+  }
+  proof by bv
+
+// Relaxed dot product: sign-extended byte products in words, then a wrapping word addition. This
+// is the deterministic profile of the interpreter, not VPMADDUBSW (unsigned by signed, saturating).
+law sl_avx_dot_operands(a0: U64, a1: U64):
+  {
+    val a = (a0 & 0xFFu64) | ((a1 & 0xFFu64) << 8u64)
+    slSraw(a, 8u64) == (vSext(a1, 8u64) & 0xFFFFu64) && slSraw(slSllw(a, 8u64), 8u64) == (vSext(a0, 8u64) & 0xFFFFu64)
+  }
+  proof by bv
+
+// VPMULLW and VPADDW work modulo 2^16, and reduction modulo 2^16 commutes with products and sums,
+// so with the previous law the emitted lane is this sum, which is the interpreter's lane.
+law sl_avx_dot_lane_is_modular_sum(a0: U64, b0: U64, a1: U64, b1: U64):
+  relaxedDotLane(a0, b0, a1, b1) ==
+    (((vSext(a0, 8u64) *% vSext(b0, 8u64) & 0xFFFFu64) +% (vSext(a1, 8u64) *% vSext(b1, 8u64) & 0xFFFFu64)) & 0xFFFFu64)
+  proof by bv
+
+// i16x8.bitmask: narrowing with signed saturation keeps every sign bit for VPMOVMSKB.
+law sl_avx_bitmask_by_narrowing(x: U64):
+  (slPackss(x) >> 7u64) == ((x >> 15u64) & 1u64)
+  proof by bv
