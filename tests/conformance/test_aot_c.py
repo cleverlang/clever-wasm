@@ -9,7 +9,7 @@ Suites:
            trap, the result, the globals and a hash of linear memory must match the interpreter
   guard    -DCW_AOT_GUARD_MEM only: repeated traps, call stack exhaustion, traps in threads, host
            calls that trap or re-enter, host SIGSEGV handlers still called, cw_free / re-init
-  threads  instances on several threads, with multi-value calls
+  threads  instances share no state: tables, dropped segments, globals, multi-value results on threads
   imports  function imports (names, duplicates, results), refusal of every other import
   wasm3    tests/conformance/test_wasm3.py (wide arithmetic, 1-byte pages, branch hints, simd128,
            relaxed-simd) re-run with each set of C flags, including the portable SIMD fallback
@@ -492,8 +492,49 @@ int main(void) {
 """
 
 
+INSTANCES_WAT = """(module (memory 1) (type $t (func (result i32))) (table 2 funcref) (elem (i32.const 0) $one) (elem declare func $two)
+  (func $one (result i32) (i32.const 1)) (func $two (result i32) (i32.const 2)) (data $d "\\2a") (global $g (mut i32) (i32.const 7))
+  (func (export "swap") (table.set (i32.const 0) (ref.func $two)) (global.set $g (i32.const 8)) (data.drop $d))
+  (func (export "call") (param i32) (result i32) (call_indirect (type $t) (local.get 0)))
+  (func (export "data") (result i32) (memory.init $d (i32.const 0) (i32.const 0) (i32.const 1)) (i32.load8_u (i32.const 0)))
+  (func (export "glob") (result i32) (global.get $g)))"""
+
+INSTANCES_DRIVER = r"""
+#include MODC
+#include <stdio.h>
+#define CHECK(x) puts((x) ? "ok" : "FAIL: " #x)
+static cw_ctx_t a, b;
+int main(void) {
+#ifndef CW_AOT_GUARD_MEM
+  static uint8_t m[2][65536];
+  a.mem = m[0]; b.mem = m[1]; a.mem_len = b.mem_len = 65536;
+#endif
+  cw_init(&a); cw_exp_swap(&a); CHECK(a.trap == 0);
+  cw_init(&b);                                          /* a later instance does not reset an earlier one */
+  CHECK(cw_exp_call(&a, 0) == 2 && cw_exp_glob(&a) == 8 && a.trap == 0);
+  CHECK(cw_exp_call(&b, 0) == 1 && cw_exp_glob(&b) == 7 && cw_exp_data(&b) == 42 && b.trap == 0);
+  cw_exp_data(&a); CHECK(a.trap == 4);
+  cw_exp_swap(&b); cw_init(&a);
+  CHECK(cw_exp_call(&b, 0) == 2 && cw_exp_call(&a, 0) == 1 && cw_exp_data(&a) == 42);
+  cw_exp_call(&a, 1); CHECK(a.trap == 9); a.trap = 0; cw_exp_call(&a, 2); CHECK(a.trap == 8);
+  cw_free(&a); cw_free(&b);
+  return 0;
+}
+"""
+
+
 def suite_threads(rep, tools):
-    """Instances on different threads share nothing; -O0 keeps the multi-value calls from being inlined."""
+    """Instances share nothing, on one thread or several; -O0 keeps the multi-value calls from being inlined."""
+    st, c = tools.emit_c("instances", INSTANCES_WAT)
+    rep.check("threads", st == 0, f"instances: emit status {st}")
+    for mode in MODES if st == 0 else ():
+        r = sh([tools.build(f"instances.{mode}", c, INSTANCES_DRIVER, MODES[mode])], timeout=120)
+        rep.check("threads", r.returncode == 0 and r.stdout == "ok\n" * 7, f"instances, {mode}: exit {r.returncode} {r.stdout!r}")
+    for size in (0, 1):  # the smallest tables
+        st, c = tools.emit_c(f"table{size}", f'(module (table {size} funcref) (func (export "f") (param i32) (call_indirect (local.get 0))))')
+        main = f'#include MODC\nstatic cw_ctx_t c;\nint main(void) {{ cw_init(&c); cw_exp_f(&c, 0); return c.trap != {9 if size else 8}; }}\n'
+        ok = st == 0 and sh([tools.build(f"table{size}", c, main, [])], timeout=120).returncode == 0
+        rep.check("threads", ok, f"table of {size}: emit status {st}")
     st, c = tools.emit_c("threads", THREADS_WAT)
     rep.check("threads", st == 0, f"emit status {st}")
     for mode in ("checked", "guard") if st == 0 else ():
