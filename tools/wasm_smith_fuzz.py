@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Differential fuzzing of cleverWASM on modules from `wasm-tools smith`.
 
-    tools/wasm_smith_fuzz.py [--count 50000] [--start 0] [--jobs N] [--seed TEXT] [--no-asan]
-                             [--profiles mvp,gc,...] [--keep DIR] [--continuous]
+    tools/wasm_smith_fuzz.py [--arch arm64|x86_64] [--count 50000] [--start 0] [--jobs N] [--cpus 0,1,3]
+                             [--seed TEXT] [--no-asan] [--wasmtime PATH] [--profiles mvp,gc,...]
+                             [--keep DIR] [--tmp DIR] [--continuous]
+    tools/wasm_smith_fuzz.py --planted [--count 10000]
 
 Module i is a pure function of (--seed, i), so any reported index can be regenerated with
 `--start i --count 1 --keep DIR`. For each module:
@@ -11,27 +13,43 @@ Module i is a pure function of (--seed, i), so any reported index can be regener
      limits (status 145, 146, 22..24) are counted separately, every other refusal is a finding.
   2. Exported functions are called with up to four argument vectors each, until the module has had 24
      calls, on fresh instances, by
-     the verified interpreter and by the ARM64 JIT (tests/fuzz/smith_diff.c). Status, results,
+     the verified interpreter and by the JIT of this machine (tests/fuzz/smith_diff.c). Status, results,
      linear memory, memory size and all globals must be bit-identical, after traps too.
   3. The same calls run in V8 (tests/fuzz/smith_v8.mjs, node) and are compared with the
      interpreter: trap class, results, memory 0 (CRC-32), page count and exported numeric globals.
-  4. One mutant of the module (1..4 changed bytes) is only validated; the verdict is compared with
+  4. With --wasmtime, the same calls run in Wasmtime (tools/smith_wast.py, `wasmtime wast`) with the
+     same comparisons, also for v128 signatures and the `preview` profile, which V8 cannot do.
+  5. One mutant of the module (1..4 changed bytes) is only validated; the verdict is compared with
      V8 and, when the two differ, with `wasm-tools validate`.
-  5. Steps 1, 2 and 4 run again in an ASan + UBSan build of the generated C and the JIT host.
+  6. Steps 1, 2 and 5 run again in an ASan + UBSan build of the generated C and the JIT host.
 
-A difference from V8 is rechecked after every demote / promote (scalar and vector) in the module got the NaN
+Half of the modules with a 32-bit memory are warmed (see `warm`): the start of the memory holds random
+bytes, and loads and stores use small addresses and offsets. As generated, almost every access is
+skipped by a bounds guard or reads a zero, and a load with the wrong sign extension goes unseen.
+
+A difference from V8 or Wasmtime is rechecked after every demote / promote (scalar and vector) in the module got the NaN
 canonicalization that wasm-smith gives all other float instructions: the payload of those NaNs is
-unspecified (cleverWASM returns the canonical one), so a difference that this removes is counted
-under `v8_nan_payload`, not reported.
+unspecified (the interpreter returns the canonical one), so a difference that this removes is counted
+under `v8_nan_payload` / `wasmtime_nan_payload`, not reported. The x86_64 JIT also returns the NaN of
+the hardware there, so its differences from the interpreter get the same recheck (`jit_nan_payload`):
+all calls of the module must then agree in all engines. The ARM64 JIT must agree without it.
+The same recheck puts an explicit alignment test before memory.atomic.notify: at an unaligned address
+beyond 2^32 Wasmtime reports the other of the two traps (`wasmtime_unaligned_and_out_of_bounds`).
 
 With --continuous, rounds of --count modules follow each other (the index keeps rising) until ^C or
 the first round with a finding.
+
+--planted measures what step 2 finds: each single-instruction error of tests/fuzz/smith_mutants.json
+for this architecture is built into a copy of the JIT and --count modules run on it. It fails unless
+every error is reported. Needs CLEVER_BIN, or the C that --planted-emit wrote on another machine.
 
 Not compared, and counted: calls on which the fuel-metered interpreter runs out of fuel; V8 on
 v128 signatures, relaxed SIMD values and proposals V8 lacks; resource-limit traps; mutants that mix
 legacy and standard exception handling (refused by design, status 154).
 
-Needs: tools/build_jit_bin.sh output in out/ (run it first), wasm-tools ($WASM_TOOLS or PATH), node
+Needs: the generated C of the JIT and the interpreter, in out/jit for arm64 (tools/build_jit_bin.sh)
+or out/jit_x86_64 for x86_64 (`tools/build_cli.sh --emit-x86` where CleverLang is installed, then copy
+the directory); wasm-tools ($WASM_TOOLS or PATH); node
 ($NODE or PATH, optional). Writes out/fuzz/summary.json; failing modules go to out/fuzz/findings/.
 Exit status 0 iff there is no finding.
 """
@@ -42,15 +60,26 @@ import hashlib
 import json
 import os
 import pathlib
+import platform
 import random
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
 
+import smith_wast
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 OUT = ROOT / "out" / "fuzz"
+# arch: directory and name of the generated JIT C, its CleverLang entry, host runtime, compiler flag
+ARCHS = {
+    "arm64": ("out/jit", "cw_jit", "src/jit_api.clvr", ["jit/jit_host.c", "jit/jit_cache.c"], "-mcpu=native"),
+    "x86_64": ("out/jit_x86_64", "cw_jit_x86_64", "src/jit_x86_64_api.clvr",
+               ["jit/jit_host_x86_64.c", "jit/jit_cache_x86_64.c"], "-march=native"),
+}
+HOST_ARCH = {"aarch64": "arm64", "amd64": "x86_64"}.get(platform.machine().lower(), platform.machine().lower())
 BATCH = 40
 NUMERIC = {0x7F: "i", 0x7E: "l", 0x7D: "f", 0x7C: "d"}
 CAPACITY = {22, 23, 24, 145, 146}
@@ -104,11 +133,15 @@ INTERESTING = {
 }
 
 
+HEAPS = {0x70: "func", 0x73: "func", 0x6F: "extern", 0x72: "extern", 0x69: "exn", 0x74: "exn"}  # else "any"
+
+
 class Reader:
     """Just enough of the binary format to find signatures, exports, imports and global types."""
 
     def __init__(self, data):
         self.b, self.p = data, 0
+        self.heap = None  # of the last reference type: a hierarchy name or a type index
 
     def byte(self):
         self.p += 1
@@ -135,18 +168,22 @@ class Reader:
             return NUMERIC[c]
         if c == 0x7B:
             return "v"
+        self.heap = HEAPS.get(c, "any")
         if c in (0x63, 0x64):
-            self.leb(True)
+            h = self.leb(True)
+            self.heap = h if h >= 0 else HEAPS.get(h & 127, "any")
             return "r" if c == 0x63 else "n"
         return "r"  # abstract reference shorthands, and packed storage types (never in a signature)
 
     def limits(self):
+        """(minimum, 64-bit, shared, has a custom page size)"""
         flags = self.byte()
-        self.leb()
+        low = self.leb()
         if flags & 1:
             self.leb()
         if flags & 8:
             self.leb()
+        return low, bool(flags & 4), bool(flags & 2), bool(flags & 8)
 
     def const_expr(self):
         while True:
@@ -173,14 +210,19 @@ class Reader:
                 elif sub == 8:
                     self.leb(), self.leb()
 
-    def comptype(self, types):
+    def comptype(self, types, heaps):
         form = self.byte()
         if form in (0x4F, 0x50):
             for _ in range(self.leb()):
                 self.leb()
             form = self.byte()
+        heaps.append([])
         if form == 0x60:
-            types.append(tuple("".join(self.valtype() for _ in range(self.leb())) for _ in range(2)))
+            params = ""
+            for _ in range(self.leb()):
+                params += self.valtype()
+                heaps[-1].append(self.heap if params[-1] in "rn" else None)
+            types.append((params, "".join(self.valtype() for _ in range(self.leb()))))
         else:
             for _ in range(self.leb() if form == 0x5F else 1):
                 self.valtype(), self.byte()
@@ -190,7 +232,7 @@ class Reader:
 def describe(data):
     r = Reader(data)
     r.p = 8
-    types, funcs, imports, mems, globs, exports = [], [], [], 0, [], []
+    types, heaps, funcs, func_heaps, imports, mems, globs, exports = [], [], [], [], [], [], [], []
     while r.p < len(data):
         sec, size = r.byte(), r.leb()
         end = r.p + size
@@ -199,20 +241,25 @@ def describe(data):
                 if data[r.p] == 0x4E:
                     r.p += 1
                     for _ in range(r.leb()):
-                        r.comptype(types)
+                        r.comptype(types, heaps)
                 else:
-                    r.comptype(types)
+                    r.comptype(types, heaps)
         elif sec == 2:
             for _ in range(r.leb()):
                 mod, name, kind = r.name().decode(), r.name().decode(), r.byte()
                 if kind != 0:
                     raise ValueError("only functions are imported")
-                funcs.append(types[r.leb()])
+                t = r.leb()
+                funcs.append(types[t])
+                func_heaps.append(heaps[t])
                 imports.append([mod, name, *funcs[-1]])
         elif sec == 3:
-            funcs += [types[r.leb()] for _ in range(r.leb())]
+            for _ in range(r.leb()):
+                t = r.leb()
+                funcs.append(types[t])
+                func_heaps.append(heaps[t])
         elif sec == 5:
-            mems = r.leb()
+            mems = [r.limits() for _ in range(r.leb())]
         elif sec == 6:
             for _ in range(r.leb()):
                 globs.append(r.valtype())
@@ -223,7 +270,8 @@ def describe(data):
                 name = r.name()
                 exports.append((name, r.byte(), r.leb()))
         r.p = end
-    return funcs, imports, mems, globs, exports
+    top = lambda h: h if not isinstance(h, int) else "any" if types[h] is None else "func"
+    return funcs, [list(map(top, h)) for h in func_heaps], imports, mems, globs, exports
 
 
 def rng_for(seed, i, what):
@@ -245,7 +293,64 @@ def smith(opts, i, profile, path, tmp):
     if PROFILES[profile][3]:
         flags += ["--available-imports", str(tmp / "imports.wat")]
     p = subprocess.run([opts.wasm_tools, "smith", *flags, "-o", str(path)], input=data, capture_output=True)
-    return p.returncode == 0, p.stderr.decode(errors="replace")[-300:]
+    if p.returncode:
+        return None
+    rng = rng_for(opts.seed, i, "warm")
+    if profile not in WARMED or rng.random() >= 0.5:
+        return "cold"
+    text = subprocess.run([opts.wasm_tools, "print", str(path)], capture_output=True).stdout.decode()
+    wat = path.with_suffix(".wat")
+    wat.write_text(warm(text, rng))
+    subprocess.run([opts.wasm_tools, "parse", str(wat), "-o", str(path)], check=True)
+    return "warm"
+
+
+WARMED = {"mvp", "imports", "wasm2", "gc", "threads"}  # profiles with at most one, 32-bit memory
+WARM_BYTES = 8192
+ACCESS = re.compile(r"([ifv]\d+)\.(load|store)(\w*)(?: offset=(\d+))?( align=\d+)?")
+MEMORY = re.compile(r"\(memory \(;0;\) (\d+)")
+
+
+def access_size(valtype, kind):
+    """Bytes of a memory access: load8_s, store16, load32x2_u, load64_zero, ..."""
+    m = re.match(r"(\d+)(?:x(\d+))?", kind)
+    return int(m[1]) * int(m[2] or 1) // 8 if m else int(valtype[1:]) // 8
+
+
+def warm(text, rng):
+    """Make the memory accesses of a printed module observable.
+
+    The first WARM_BYTES of memory 0 get random bytes from an active data segment; the offsets of loads
+    and stores become small, often 0; and their addresses are masked. With --disallow-traps, wasm-smith
+    guards an access at address local $a with `memory.size * 65536 > offset + size + $a`: the mask then
+    goes before the `local.set $a`, and the constant of the guard is adjusted. The address of an
+    unguarded store is under its operand and stays as it is. Any such module is still valid."""
+    s = [x.strip() for x in text.split("\n")]
+    before = {}
+    for i, line in enumerate(s):
+        m = ACCESS.fullmatch(line)
+        if not m:
+            continue
+        valtype, kind, rest, old, align = m.groups()
+        size, old = access_size(valtype, rest), int(old or 0)
+        new = rng.choice([0, 0, 0, 0, rng.randrange(1, 32), rng.randrange(256), rng.randrange(4096), old])
+        mask = f"i32.const {rng.choice([0x3F, 0xFF, 0xFF8, 0xFFF, 0xFFC])} i32.and"
+        guard = next((k for k in range(i - 7, max(1, i - 24), -1) if s[k:k + 3] == ["memory.size", "i32.const 65536", "i32.mul"]), None)
+        if guard is not None and s[guard + 3] == f"i32.const {old + size}" and s[guard + 4].startswith("local.get "):
+            s[guard + 3] = f"i32.const {new + size}"
+            address = s[guard + 4].replace("get", "set")
+            at = next((k for k in range(guard - 1, max(0, guard - 4), -1) if s[k] == address), None)
+            if at is not None:
+                before[at] = mask
+        elif kind == "load":
+            before[i] = mask
+        s[i] = f"{valtype}.{kind}{rest} offset={new}{align or ''}"
+    out = "\n".join(f"{before[i]}\n{x}" if i in before else x for i, x in enumerate(s))
+    m = MEMORY.search(out)
+    if m and int(m[1]):
+        at = out.rindex(")")
+        out = f"{out[:at]}(data (i32.const 0) {smith_wast.quote(rng.randbytes(WARM_BYTES))})\n)"
+    return out
 
 
 def mutate(data, rng):
@@ -387,7 +492,6 @@ def read_driver(out, c, found):
 
 CANON = """  (func $cw_c32 (param f32) (result f32) f32.const nan local.get 0 local.get 0 local.get 0 f32.ne select)
   (func $cw_c64 (param f64) (result f64) f64.const nan local.get 0 local.get 0 local.get 0 f64.ne select)
-)
 """
 # The helpers of the vector forms are added only where used: the others must not need simd128.
 CANON_V = """  (func $cw_v32 (param v128) (result v128) v128.const f32x4 nan nan nan nan local.get 0 local.get 0 local.get 0 f32x4.ne v128.bitselect)
@@ -395,40 +499,56 @@ CANON_V = """  (func $cw_v32 (param v128) (result v128) v128.const f32x4 nan nan
 """
 
 
+NOTIFY = re.compile(r"memory\.atomic\.notify(?: offset=(\d+))?\n")
+
+
 def canonical_copy(opts, path, out):
-    """Rewrite `path` with canonical NaNs after demote / promote; False when it has neither."""
+    """Rewrite `path` so that all engines must agree on it exactly; False when there is nothing to rewrite.
+
+    Demote / promote get canonical NaNs. memory.atomic.notify gets an explicit alignment test: at an
+    unaligned address beyond 2^32 both traps are due, and Wasmtime reports the bounds."""
     text = subprocess.run([opts.wasm_tools, "print", str(path)], capture_output=True).stdout.decode()
     new = text.replace("f32.demote_f64\n", "f32.demote_f64 call $cw_c32\n").replace("f64.promote_f32\n", "f64.promote_f32 call $cw_c64\n")
     scalar = new
     new = new.replace("f32x4.demote_f64x2_zero\n", "f32x4.demote_f64x2_zero call $cw_v32\n")
     new = new.replace("f64x2.promote_low_f32x4\n", "f64x2.promote_low_f32x4 call $cw_v64\n")
+    vector, checks = new != scalar, []
+
+    def check(m):
+        offset = int(m[1] or 0) & 3
+        checks.append(f"(func $cw_notify{len(checks)} (param i32 i32) (result i32) (if (i32.and (i32.add (local.get 0) (i32.const {offset})) "
+                      f"(i32.const 3)) (then unreachable)) ({m[0].strip()} (local.get 0) (local.get 1)))\n")
+        return f"call $cw_notify{len(checks) - 1}\n"
+
+    new = NOTIFY.sub(check, new)
     if new == text:
         return False
     at = new.rindex(")")
     wat = out.with_suffix(".wat")
-    wat.write_text(new[:at] + (CANON_V if new != scalar else "") + CANON)
+    wat.write_text(new[:at] + (CANON_V if vector else "") + CANON + "".join(checks) + ")\n")
     return subprocess.run([opts.wasm_tools, "parse", str(wat), "-o", str(out)], capture_output=True).returncode == 0
 
 
 def run_batch(opts, indices):
     c = collections.Counter()
     findings = []
-    with tempfile.TemporaryDirectory(prefix="smith-") as d:
+    with tempfile.TemporaryDirectory(prefix="smith-", dir=opts.tmp) as d:
         tmp = pathlib.Path(d)
         (tmp / "imports.wat").write_text(IMPORT_WAT)
         plan, v8plan, info = [], [], {}
         for i in indices:
             profile = pick_profile(opts.seed, i, opts.profile_names)
             path = tmp / f"{i}.wasm"
-            ok, err = smith(opts, i, profile, path, tmp)
-            if not ok:
+            made = smith(opts, i, profile, path, tmp)
+            if not made:
                 c["smith_failed"] += 1
                 continue
+            c[f"modules_{made}"] += 1
             data = path.read_bytes()
             c["modules"] += 1
             c[f"profile:{profile}"] += 1
             c["bytes"] += len(data)
-            funcs, imports, mems, globs, exports = describe(data)
+            funcs, heaps, imports, mems, globs, exports = describe(data)
             rng = rng_for(opts.seed, i, "args")
             at = len(plan)
             plan.append(f"M {i} {path}")
@@ -447,7 +567,7 @@ def run_batch(opts, indices):
                     raw = []
                     for t in params:
                         raw += [rng.getrandbits(64), rng.getrandbits(64)] if t == "v" else [arg_bits(t, rng)]
-                    calls[cid] = (params, results)
+                    calls[cid] = (params, results, by_index[f], raw, heaps[f])
                     plan.append(f"C {cid} {by_index[f].hex() or '-'} {' '.join(map(str, raw))}".rstrip())
                     if "v" not in params + results:
                         v8calls.append([cid, by_index[f].decode(), params, results.replace("n", "r"), [f"{x:x}" for x in raw]])
@@ -459,6 +579,11 @@ def run_batch(opts, indices):
             exported = {x: n.decode() for n, kind, x in exports if kind == 3}
             gl = [] if "v" in globs else [(x, exported[x], t) for x, t in enumerate(globs) if x in exported and t in "ilfd"]
             info[str(i)] = {"profile": profile, "path": path, "calls": calls, "globals": gl, "plan": plan[at:]}
+            if opts.planted:
+                continue
+            info[str(i)]["imports"] = imports
+            # `pages` of the driver counts 64 KiB pages: no comparison with custom page sizes.
+            info[str(i)]["memory"] = (mem0, mems[0][1:3]) if mem0 is not None and not mems[0][3] else None
             mutant = tmp / f"{i}m.wasm"
             mutant.write_bytes(mutate(data, rng_for(opts.seed, i, "mutant")))
             plan.append(f"V {i}m {mutant}")
@@ -479,13 +604,13 @@ def run_batch(opts, indices):
                 shutil.copy(src, dst / f"{kind}-{base}.wasm")
 
         env = dict(os.environ)
-        out, crashes = run_driver(ROOT / "out/fuzz/smith_diff", plan, tmp, "plain", env)
+        out, crashes = run_driver(opts.driver, plan, tmp, "plain", env)
         for x in crashes:
             found("crash", x["id"], **{k: v for k, v in x.items() if k != "id"})
         if opts.asan:
             env["ASAN_OPTIONS"] = "handle_segv=0:handle_sigbus=0:allow_user_segv_handler=1:detect_stack_use_after_return=0"
             env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=0"
-            aout, acrashes = run_driver(ROOT / "out/fuzz/smith_diff_asan", plan, tmp, "asan", env)
+            aout, acrashes = run_driver(opts.driver_asan, plan, tmp, "asan", env)
             c["sanitized_lines"] += len(aout)
             for x in acrashes:
                 found("sanitizer", x["id"], **{k: v for k, v in x.items() if k != "id"})
@@ -493,24 +618,29 @@ def run_batch(opts, indices):
                 k = next(k for k, (a, b) in enumerate(zip(aout, out)) if a != b)
                 found("sanitized_build_differs", out[k].split()[1], plain=out[k][:400], asan=aout[k][:400])
 
-        ours, verdict, loaded = read_driver(out, c, found)
+        suspects, cleared, v8_text = [], {}, ""
+        suspect = lambda kind, ident, **d: suspects.append((kind, ident, d))
+        exact = opts.arch != "x86_64"
+        ours, verdict, loaded = read_driver(out, c, lambda kind, ident, **d:
+                                            (found if exact or kind != "jit_vs_interpreter" else suspect)(kind, ident, **d))
 
         if opts.node and v8plan:
-            text, err = run_v8(opts, v8plan, tmp)
+            v8_text, err = run_v8(opts, v8plan, tmp)
             if err:
                 found("harness", indices[0], stderr=err)
-            suspects = []
-            compare_v8(opts, tmp, text, ours, verdict, loaded, info, c, lambda kind, ident, **d: suspects.append((kind, ident, d)))
-            cleared = {}
-            for kind, ident, detail in suspects:
-                base = ident.split(".")[0]
-                if kind != "mutant_verdict":
-                    if base not in cleared:
-                        cleared[base] = agrees_when_canonical(opts, base, info, tmp)
-                    if cleared[base]:
-                        c["v8_nan_payload"] += 1
-                        continue
-                found(kind, ident, **detail)
+            compare_v8(opts, tmp, v8_text, ours, verdict, loaded, info, c, suspect)
+        if opts.wasmtime:
+            compare_wasmtime(opts, tmp, v8_text, ours, loaded, info, c, suspect)
+        for kind, ident, detail in suspects:
+            base = ident.split(".")[0]
+            if kind != "mutant_verdict":
+                if base not in cleared:
+                    cleared[base] = agrees_when_canonical(opts, base, info, tmp)
+                if cleared[base]:
+                    both = '"unaligned atomic")' in detail.get("directive", "") and "out of bounds memory access" in detail["error"]
+                    c["wasmtime_unaligned_and_out_of_bounds" if both else f"{kind.split('_')[0]}_nan_payload"] += 1
+                    continue
+            found(kind, ident, **detail)
         # The preview profile has no V8 verdict on mutants: ask wasm-tools directly.
         for ident, v in verdict.items():
             if ident.endswith("m") and not PROFILES[info[ident[:-1]]["profile"]][2] and v not in CAPACITY:
@@ -537,13 +667,54 @@ def agrees_when_canonical(opts, base, info, tmp):
     if not canonical_copy(opts, info[base]["path"], path):
         return False
     plan = [f"M {base} {path}"] + info[base]["plan"][1:]
-    out, crashes = run_driver(ROOT / "out/fuzz/smith_diff", plan, tmp, "canon", dict(os.environ))
+    out, crashes = run_driver(opts.driver, plan, tmp, "canon", dict(os.environ))
     again, bad = collections.Counter(), list(crashes)
     note = lambda kind, ident, **d: bad.append((kind, ident, d))
     ours, verdict, loaded = read_driver(out, again, note)
-    text, err = run_v8(opts, [{**info[base]["v8"], "path": str(path)}], tmp)
-    compare_v8(opts, tmp, text, ours, verdict, loaded, info, again, note)
-    return not bad and not err and again["v8_calls_compared"] > 0
+    copy = {base: {**info[base], "path": path}}
+    text = err = ""
+    if opts.node and "v8" in copy[base]:
+        text, err = run_v8(opts, [{**info[base]["v8"], "path": str(path)}], tmp)
+        compare_v8(opts, tmp, text, ours, verdict, loaded, copy, again, note)
+    if opts.wasmtime:
+        compare_wasmtime(opts, tmp, text, ours, loaded, copy, again, note)
+    return not bad and not err and again["calls_compared"] > 0
+
+
+def compare_wasmtime(opts, tmp, v8_text, ours, loaded, info, c, found):
+    """Run the calls of the batch in Wasmtime with the interpreter's outcomes as expectations."""
+    conversions = {r["call"] for r in map(json.loads, v8_text.splitlines()) if "call" in r and "float unrepresentable" in r.get("error", "")}
+    script = smith_wast.Script()
+    for ident, m in info.items():
+        rc = loaded.get(ident)
+        if rc is None or rc in CAPACITY or rc in RESOURCE_TRAPS:
+            c["wasmtime_module_not_compared"] += 1
+            continue
+        if rc and rc not in smith_wast.START_TRAPS:  # every module is valid, so no other status is right
+            found("wasmtime_start", ident, error=f"load status {rc}", interpreter=None)
+            continue
+        c["wasmtime_instantiations_compared"] += 1
+        script.module(ident, m["path"], m, rc)
+        if rc:
+            continue
+        for cid, (params, results, export, raw, heaps) in m["calls"].items():
+            f = ours.get(cid)
+            if not f or int(f["si"]) in RESOURCE_TRAPS or not script.call(cid, m, export, params, results, raw, heaps, f, cid in conversions):
+                c["wasmtime_call_not_compared"] += 1
+
+    def passed(ident, lines):
+        c["wasmtime_calls_compared"] += ident in ours
+        for _, what in lines:
+            c[f"wasmtime_checks:{what}"] += what != "harness"
+
+    def failed(ident, what, line, err):
+        if what in ("results", "trap") and ("stack overflow" in err or "stack exhausted" in err or "allocation size too large" in err):
+            c["wasmtime_resource"] += 1
+            return
+        found(f"wasmtime_{what}", ident, directive=line[-600:], error=err[-900:], interpreter=ours.get(ident))
+
+    if script.blocks:
+        smith_wast.run(opts.wasmtime, script, tmp / "batch.wast", passed, failed)
 
 
 def compare_v8(opts, tmp, text, ours, verdict, loaded, info, c, found):
@@ -595,7 +766,7 @@ def compare_v8(opts, tmp, text, ours, verdict, loaded, info, c, found):
         if bool(err) != bool(status) or (err and not v8_trap_matches(err, status)):
             found("v8_trap", ident, status=status, v8=err, line=f)
             continue
-        _, results = base["calls"][ident]
+        results = base["calls"][ident][1]
         res = [int(x, 16) for x in f["res"].split(",") if x]
         if not err and (len(res) != len(results) or not all(map(same_value, results.replace("n", "r"), res, r["res"]))):
             found("v8_results", ident, ours=f["res"], v8=r["res"], types=results)
@@ -608,39 +779,110 @@ def compare_v8(opts, tmp, text, ours, verdict, loaded, info, c, found):
             found("v8_globals", ident, ours=f["globals"], v8=r["globals"])
 
 
+def compile_c(output, sources, objects, flags, gen):
+    """Compile and link `sources` unless `output` is newer than all of them."""
+    inputs = [ROOT / x for x in [*sources, *objects]]
+    if output.exists() and all(x.stat().st_mtime < output.stat().st_mtime for x in inputs):
+        return output
+    output.parent.mkdir(parents=True, exist_ok=True)
+    cc = [os.environ.get("CC", "clang"), "-std=c11", f"-I{gen}", "-Ijit", "-Wall", "-Wextra", "-Wno-unknown-warning-option",
+          "-Wno-pass-failed", "-Wno-unused-function", "-Wno-unused-label", "-Wno-unused-variable", "-Wno-unused-but-set-variable"]
+    link = ["-c"] if output.suffix == ".o" else ["-lz", "-lm", "-lpthread"]
+    subprocess.run([*cc, *flags, *map(str, inputs), *link, "-o", str(output)], cwd=ROOT, check=True)
+    return output
+
+
 def build(opts):
-    OUT.mkdir(parents=True, exist_ok=True)
-    gen = ROOT / "out/jit"
-    need = [gen / n for n in ("cw_interp.c", "cw_interp.o", "cw_jit.c", "cw_jit.o", "jit_host.o", "jit_cache.o")]
-    if not all(p.exists() for p in need):
-        sys.exit("wasm_smith_fuzz: run tools/build_jit_bin.sh first")
-    common = ["clang", "-std=c11", "-mcpu=native", f"-I{gen}", "-Ijit", "-Wno-pass-failed", "-Wno-unused-function", "-Wno-unused-label",
-              "-Wno-unused-variable", "-Wno-unused-but-set-variable"]
+    gen, jit, _, host, cpu = ARCHS[opts.arch]
+    generated = [f"{gen}/cw_interp.c", f"{gen}/{jit}.c"]
+    if not all((ROOT / f"{c[:-2]}{x}").exists() for c in generated for x in (".c", ".h")):
+        sys.exit(f"wasm_smith_fuzz: no generated C in {gen}; see --help")
     driver = "tests/fuzz/smith_diff.c"
-    subprocess.run([*common, "-O2", "-Wall", "-Wextra", driver, *(str(gen / f"{n}.o") for n in ("cw_interp", "cw_jit", "jit_host", "jit_cache")),
-                    "-lz", "-o", str(OUT / "smith_diff")], cwd=ROOT, check=True)
-    asan = OUT / "smith_diff_asan"
-    sources = [ROOT / driver, gen / "cw_interp.c", gen / "cw_jit.c", ROOT / "jit/jit_host.c", ROOT / "jit/jit_cache.c"]
-    if opts.asan and (not asan.exists() or any(s.stat().st_mtime > asan.stat().st_mtime for s in sources)):
-        subprocess.run([*common, "-O1", "-g", "-fno-omit-frame-pointer", "-fsanitize=address,undefined", *map(str, sources), "-lz",
-                        "-o", str(asan)], cwd=ROOT, check=True)
+    objects = [compile_c(OUT / opts.arch / f"{pathlib.Path(c).stem}.o", [c], [], ["-O2", cpu], gen) for c in generated]
+    opts.driver = OUT / opts.arch / "smith_diff"
+    if not opts.planted:
+        compile_c(opts.driver, [driver, *host], objects, ["-O2", cpu], gen)
+    opts.driver_asan = OUT / opts.arch / "smith_diff_asan"
+    if opts.asan:
+        flags = ["-O1", "-g", "-fno-omit-frame-pointer", "-fsanitize=address,undefined", cpu]
+        # The JIT C is 20 MB of large functions: use-after-scope instrumentation makes the compiler need
+        # more than 13 GB for it. Without, it is 3 GB; every other check stays on.
+        jit_flags = [*flags, "-gline-tables-only", "-fno-sanitize-address-use-after-scope"]
+        sanitized = [compile_c(OUT / opts.arch / f"asan_{pathlib.Path(c).stem}.o", [c], [], f, gen) for c, f in zip(generated, (flags, jit_flags))]
+        compile_c(opts.driver_asan, [driver, *host], sanitized, flags, gen)
 
 
-def campaign(opts):
-    version = lambda *cmd: subprocess.run(cmd, capture_output=True, text=True).stdout.strip()
+def planted_bugs(opts):
+    """Run --count modules on each single-instruction error; 0 iff step 2 reports every one."""
+    gen, jit, entry, host, cpu = ARCHS[opts.arch]
+    bugs = [b for b in json.loads((ROOT / "tests/fuzz/smith_mutants.json").read_text()) if b["arch"] == opts.arch]
+    if opts.only:
+        bugs = [b for b in bugs if b["name"] in opts.only.split(",")]
+    compiler = os.environ.get("CLEVER_BIN")
+    missed, rows = [], []
+    for bug in bugs:
+        d = OUT / "planted" / opts.arch / bug["name"]
+        c_file = d / f"{jit}.c"
+        if compiler:
+            with tempfile.TemporaryDirectory(prefix="planted-", dir=opts.tmp) as t:
+                src = pathlib.Path(t) / "src"
+                shutil.copytree(ROOT / "src", src)
+                for e in bug["edits"]:
+                    f = pathlib.Path(t) / e["file"]
+                    text = f.read_text()
+                    if text.count(e["target"]) != 1:
+                        sys.exit(f"wasm_smith_fuzz: {bug['name']}: {e['target']!r} is in {e['file']} {text.count(e['target'])} times, not once")
+                    f.write_text(text.replace(e["target"], e["replacement"]))
+                d.mkdir(parents=True, exist_ok=True)
+                subprocess.run([compiler, "c", entry, "--require-noabort", "-o", str(c_file)], cwd=t, check=True, capture_output=True)
+        elif not c_file.exists():
+            sys.exit(f"wasm_smith_fuzz: {c_file} is missing and CLEVER_BIN is not set")
+        if opts.planted_emit:
+            print(f"emitted {c_file.relative_to(ROOT)}", flush=True)
+            continue
+        if c_file.read_bytes() == (ROOT / gen / f"{jit}.c").read_bytes():
+            sys.exit(f"wasm_smith_fuzz: {bug['name']} does not change the generated C")
+        obj = compile_c(d / f"{jit}.o", [c_file], [], ["-O1", cpu], gen)
+        opts.driver = compile_c(d / "smith_diff", ["tests/fuzz/smith_diff.c", *host], [OUT / opts.arch / "cw_interp.o", obj], ["-O2", cpu], gen)
+        total, findings = run_all(opts, quiet=True)
+        hits = {str(f["id"]).split(".")[0] for f in findings if f["kind"] in ("jit_vs_interpreter", "crash", "load_disagreement")}
+        first = min(map(int, hits)) if hits else None
+        rows.append({"name": bug["name"], "modules": total["modules"], "reported": len(hits), "first": first})
+        print(f"{bug['name']:28} {len(hits):6} of {total['modules']} modules" + (f", first {first}" if hits else "  MISSED"), flush=True)
+        if not hits:
+            missed.append(bug["name"])
+    if opts.planted_emit:
+        return 0
+    (OUT / f"planted-{opts.arch}.json").write_text(json.dumps({"seed": opts.seed, "count": opts.count, "bugs": rows}, indent=1) + "\n")
+    print(f"planted bugs: {len(bugs) - len(missed)}/{len(bugs)} reported" + (f"; missed: {', '.join(missed)}" if missed else ""))
+    return 1 if missed else 0
+
+
+def run_all(opts, quiet=False):
     total, findings, t0 = collections.Counter(), [], time.time()
     batches = [list(range(i, min(i + BATCH, opts.start + opts.count))) for i in range(opts.start, opts.start + opts.count, BATCH)]
     with concurrent.futures.ProcessPoolExecutor(opts.jobs) as pool:
         for k, job in enumerate(concurrent.futures.as_completed([pool.submit(run_batch, opts, b) for b in batches]), 1):
-            c, f = job.result()
+            try:
+                c, f = job.result()
+            except BaseException:
+                pool.shutdown(cancel_futures=True)
+                raise
             total += c
             findings += f
-            if k % 50 == 0 or k == len(batches):
+            if not quiet and (k % 50 == 0 or k == len(batches)):
                 print(f"{total['modules']} modules, {total['calls_compared']} calls, {len(findings)} findings, {time.time() - t0:.0f}s", flush=True)
-    findings.sort(key=lambda f: (f["kind"], str(f["id"])))
-    summary = {"seed": opts.seed, "start": opts.start, "count": opts.count, "profiles": opts.profile_names,
+    return total, sorted(findings, key=lambda f: (f["kind"], str(f["id"])))
+
+
+def campaign(opts):
+    version = lambda *cmd: subprocess.run(cmd, capture_output=True, text=True).stdout.strip()
+    t0 = time.time()
+    total, findings = run_all(opts)
+    summary = {"arch": opts.arch, "seed": opts.seed, "start": opts.start, "count": opts.count, "profiles": opts.profile_names,
                "wasm_tools": version(opts.wasm_tools, "--version"),
-               "v8": version(opts.node, "-p", "process.versions.v8") if opts.node else None, "sanitizers": opts.asan,
+               "v8": version(opts.node, "-p", "process.versions.v8") if opts.node else None,
+               "wasmtime": version(opts.wasmtime, "--version") if opts.wasmtime else None, "sanitizers": opts.asan,
                "seconds": round(time.time() - t0), "counters": dict(sorted(total.items())), "findings": findings}
     pathlib.Path(opts.summary).write_text(json.dumps(summary, indent=1) + "\n")
     print(json.dumps(summary["counters"], indent=1))
@@ -654,20 +896,48 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--count", type=int, default=50000)
     ap.add_argument("--start", type=int, default=0)
-    ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) - 2))
+    ap.add_argument("--arch", choices=ARCHS, default=HOST_ARCH, help="the JIT to test: it must be this machine's")
+    ap.add_argument("--jobs", type=int, help="default: the CPUs of --cpus, else all but two")
+    ap.add_argument("--cpus", help="run only on these CPUs, e.g. 0,1,3 (Linux)")
     ap.add_argument("--seed", default="cleverwasm-1")
     ap.add_argument("--profiles", default=",".join(PROFILES))
     ap.add_argument("--no-asan", dest="asan", action="store_false")
+    ap.add_argument("--wasmtime", metavar="PATH", help="also compare with this wasmtime command")
+    ap.add_argument("--no-v8", dest="v8", action="store_false")
+    ap.add_argument("--planted", action="store_true", help="check that errors planted in the JIT are found")
+    ap.add_argument("--planted-emit", action="store_true", help="only write the C of the planted errors")
+    ap.add_argument("--only", help="names of planted errors to run")
+    ap.add_argument("--tmp", help="directory for temporary files")
     ap.add_argument("--keep", help="copy every generated module and the driver output here")
     ap.add_argument("--summary", default=str(OUT / "summary.json"))
     ap.add_argument("--continuous", action="store_true", help="repeat with rising indices until ^C or a finding")
     opts = ap.parse_args()
     opts.wasm_tools = os.environ.get("WASM_TOOLS") or shutil.which("wasm-tools") or sys.exit("wasm_smith_fuzz: wasm-tools not found")
-    opts.node = os.environ.get("NODE") or shutil.which("node")
+    opts.node = (os.environ.get("NODE") or shutil.which("node")) if opts.v8 else None
+    if opts.planted_emit:
+        return planted_bugs(opts)
+    if opts.arch != HOST_ARCH:
+        sys.exit(f"wasm_smith_fuzz: --arch {opts.arch} needs an {opts.arch} machine, this one is {HOST_ARCH}")
+    if opts.cpus:
+        os.sched_setaffinity(0, set(map(int, opts.cpus.split(","))))
+    opts.jobs = opts.jobs or (len(opts.cpus.split(",")) if opts.cpus else max(1, (os.cpu_count() or 2) - 2))
+    if opts.tmp:
+        os.makedirs(opts.tmp, exist_ok=True)
+        tempfile.tempdir = os.environ["TMPDIR"] = os.path.abspath(opts.tmp)
+    if opts.planted:
+        opts.node = opts.wasmtime = None
+        opts.asan = False
     opts.profile_names = opts.profiles.split(",")
     if opts.keep:
         os.makedirs(opts.keep, exist_ok=True)
     build(opts)
+    if opts.planted:
+        return planted_bugs(opts)
+    if opts.wasmtime:
+        with tempfile.TemporaryDirectory(prefix="smith-") as d:
+            err = smith_wast.self_test(opts.wasmtime, pathlib.Path(d))
+        if err:
+            sys.exit(f"wasm_smith_fuzz: {err}")
     while True:
         status = campaign(opts)
         if status or not opts.continuous:

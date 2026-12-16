@@ -335,11 +335,12 @@ int main(void){{
 
 def main():
     os.makedirs(RESULTS_DIR, exist_ok=True)
-    # Compile cw_bench with clang -O3 -march=native
+    # Compile cw_bench with clang -O3 -march=native: against the generated C named by $CW_C (its header
+    # next to it, e.g. out/jit/cw_interp.c for the current sources), by default the dist/ release.
+    cw_c = os.path.abspath(os.environ.get("CW_C") or os.path.join(REPO, "dist/clever_wasm.c"))
     subprocess.run([
-        "clang", "-std=c11", "-O3", "-march=native",
-        os.path.join(REPO, "bench/cw_bench.c"),
-        os.path.join(REPO, "dist/clever_wasm.c"),
+        "clang", "-std=c11", "-O3", "-march=native", f'-DCW_HEADER="{cw_c[:-2]}.h"',
+        os.path.join(REPO, "bench/cw_bench.c"), cw_c,
         "-o", CW_BENCH,
     ], check=True)
 

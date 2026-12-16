@@ -1,4 +1,4 @@
-/* Batch driver of tools/wasm_smith_fuzz.py: validator, verified interpreter and ARM64 JIT.
+/* Batch driver of tools/wasm_smith_fuzz.py: validator, verified interpreter and the JIT of this machine.
  *
  *   smith_diff <plan> [fuel]
  *
@@ -16,7 +16,12 @@
  * and not run on the JIT. Every other call must agree on status, results, linear memory, memory
  * size and globals. Trapping calls compare memory and globals too. */
 #define _DARWIN_C_SOURCE
+#define _GNU_SOURCE
+#if defined(__x86_64__)
+#include "x86_64_jit.h"
+#else
 #include "arm64_jit.h"
+#endif
 #include "cw_interp.h"
 
 #include <stdio.h>
@@ -146,9 +151,12 @@ static void do_call(const char *id, const char *hex, const uint64_t *args, uint3
     uint64_t pi = ji.vm[HDR_MEM_PAGES], pj = jj.vm[HDR_MEM_PAGES];
     uint64_t bytes = pi * 65536u > ji.mem_len ? ji.mem_len : pi * 65536u;
     if (!diff && pi != pj) diff = "pages";
-    /* The host protects pages past the current size; with 1-byte pages `bytes` can reach them. */
+#if !defined(__x86_64__)
+    /* The host protects pages past the current size; with 1-byte pages `bytes` can reach them. The
+     * x86_64 host maps every byte of `pages` itself and relies on the rest staying protected. */
     mprotect(ji.mem, ji.mem_len, PROT_READ | PROT_WRITE);
     mprotect(jj.mem, jj.mem_len, PROT_READ | PROT_WRITE);
+#endif
     if (!diff && bytes && memcmp(ji.mem, jj.mem, bytes)) diff = "memory";
     uint64_t ng = ji.vm[HDR_NUM_GLOBALS];
     if (ng > 512) ng = 512;
@@ -161,6 +169,8 @@ static void do_call(const char *id, const char *hex, const uint64_t *args, uint3
     if (diff) {
         printf(" DIFF=%s jit_res=", diff);
         if (sj == 0) for (uint32_t i = 0; i < nj && i < MAX_IO; i++) printf("%s%llx", i ? "," : "", (unsigned long long)rj[i]);
+        printf(" jit_globals=");
+        for (uint64_t i = 0; i < ng; i++) printf("%s%llx", i ? "," : "", (unsigned long long)jj.vm[OFF_GLOBALS + i]);
     }
     printf("\n");
 }

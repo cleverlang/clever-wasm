@@ -14,7 +14,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "../../dist/clever_wasm.h"
+#ifndef CW_HEADER
+#define CW_HEADER "../../dist/clever_wasm.h"
+#endif
+#include CW_HEADER
+
+enum { ERR_WORKSPACE_TOO_SMALL = 22 }; // src/types.clvr
 
 static uint64_t rng_state = 0x9E3779B97F4A7C15ULL;
 static inline uint64_t xorshift64(void) {
@@ -41,7 +46,7 @@ static const uint8_t SEED_LOOP_MEM[] = {
   0x03,0x02,0x01,0x00,
   0x05,0x03,0x01,0x00,0x01,
   0x07,0x05,0x01,0x01,0x66,0x00,0x00,
-  0x0A,0x16,0x01,0x14,0x00,
+  0x0A,0x17,0x01,0x15,0x00,
     0x03,0x40,0x20,0x00,0x28,0x02,0x00,0x20,0x00,0x6A,0x21,0x00,0x20,0x00,0x0D,0x00,0x0B,
     0x20,0x00,0x0B
 };
@@ -119,14 +124,35 @@ static size_t gen_case(uint8_t *buf, size_t max_len, uint64_t iter) {
 int main(int argc, char **argv) {
   uint64_t total = (argc > 1) ? strtoull(argv[1], NULL, 10) : 300000ULL;
   uint8_t *buf = (uint8_t *)malloc(2048);
-  size_t vm_words = 16384;
-  uint64_t *vm_buf = (uint64_t *)calloc(vm_words, sizeof(uint64_t));
   size_t mem_len = 131072; // 2 pages
   uint8_t *mem = (uint8_t *)calloc(mem_len, 1);
+  // The smallest workspace differs between releases (src/vm_layout.clvr): double until the empty module
+  // loads, then leave as much again for the code of the fuzzed modules.
+  size_t vm_words = 8192;
+  uint64_t *vm_buf = NULL;
+  for (uint32_t rc = ERR_WORKSPACE_TOO_SMALL; rc == ERR_WORKSPACE_TOO_SMALL && vm_words < (1u << 26);) {
+    free(vm_buf);
+    vm_words *= 2;
+    vm_buf = (uint64_t *)calloc(vm_words, sizeof(uint64_t));
+    if (!vm_buf) return 2;
+    rc = clever_wasm_load(SEED_EMPTY, sizeof SEED_EMPTY, vm_buf, vm_words, mem, mem_len);
+  }
+  free(vm_buf);
+  vm_words *= 2;
+  vm_buf = (uint64_t *)calloc(vm_words, sizeof(uint64_t));
+  if (!vm_buf) return 2;
   size_t aot_cap = 32768;
   uint8_t *aot_out = (uint8_t *)malloc(aot_cap);
   uint64_t aot_len[1] = {0};
   uint64_t out_res[4] = {0};
+
+  // A seed that is not valid itself gives almost no valid mutants.
+  for (size_t i = 0; i < NUM_SEEDS; i++) {
+    if (clever_wasm_validate(SEEDS[i].data, SEEDS[i].len) != 0) {
+      fprintf(stderr, "FATAL: seed %zu is invalid\n", i);
+      return 1;
+    }
+  }
 
   uint64_t n_valid = 0, n_invalid = 0, n_exec_ok = 0, n_exec_trap = 0, n_aot_ok = 0;
 
@@ -169,5 +195,9 @@ int main(int argc, char **argv) {
   printf("  AOT-C emitted:  %llu\n", (unsigned long long)n_aot_ok);
 
   free(buf); free(vm_buf); free(mem); free(aot_out);
+  if (total >= 10000 && (n_exec_ok == 0 || n_exec_trap == 0 || n_aot_ok == 0)) {
+    fprintf(stderr, "FATAL: the interpreter or the AOT emitter was never exercised\n");
+    return 1;
+  }
   return 0;
 }
