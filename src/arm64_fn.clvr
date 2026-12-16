@@ -471,6 +471,13 @@ fun jScanSelfTailCall(work: &Slice<U32>, vmBuf: &Slice<U64>, st: &JitState): U64
 
 // Keep operand slots at SP. Split large frames only when the signed
 // pair displacement would overflow (or the SP adjustment needs two adds).
+private fun jFramePair(code: &mut Slice<U32>, st: &mut JitState, pop: Bool, a: U64, b: U64, slot: U64) {
+  if (pop) {
+    jEmit(code, st, jitEncLdStImm(JO_LDR_X, a, JR_SP, slot))
+    jEmit(code, st, jitEncLdStImm(JO_LDR_X, b, JR_SP, slot +% 1u64))
+  } else { jEmit(code, st, jitEncPair(JO_STP_X, a, b, JR_SP, slot)) }
+}
+
 fun jFrame(code: &mut Slice<U32>, st: &mut JitState, pop: Bool) {
   val ns = jSavedCount(st)
   val saves = ((ns +% 1u64) >> 1u64) +% st.fpPairs +% st.hasTailCall +% (1u64 -% st.leaf)
@@ -481,28 +488,34 @@ fun jFrame(code: &mut Slice<U32>, st: &mut JitState, pop: Bool) {
   var slot = if (split) { 0u64 } else { fb >> 3u64 }
   if (pop && split) { jAddImm(code, st, false, true, JR_SP, JR_SP, fb) }
   if (!pop && total != 0u64) { jAddImm(code, st, true, true, JR_SP, JR_SP, total) }
-  val pair = if (pop) { JO_LDP_X } else { JO_STP_X }
+  // Restores use single loads. Apple cores forward a GPR store to a later
+  // single LDR of the same bytes at near-zero latency (memory renaming), but
+  // not to an LDP, and an FP LDP from an STP is slower than two LDR/STR
+  // round trips and ties both restored values to the later store's data.
+  // A caller that keeps values in preserved registers around a call in a
+  // loop carries that latency on every iteration.
   if (st.hasTailCall != 0u64) {
-    jEmit(code, st, jitEncPair(pair, JR_S0, JR_S1, JR_SP, slot))
+    jFramePair(code, st, pop, JR_S0, JR_S1, slot)
     slot = slot +% 2u64
   }
   if (st.leaf == 0u64) {
-    jEmit(code, st, jitEncPair(pair, 29u64, 30u64, JR_SP, slot))
+    jFramePair(code, st, pop, 29u64, 30u64, slot)
     slot = slot +% 2u64
   }
   for (j in 0u64 until 5u64) {
     val k = j *% 2u64
     if (k >= ns) { break }
     val r = jSavedReg(st, k)
-    if (k +% 1u64 < ns) { jEmit(code, st, jitEncPair(pair, r, jSavedReg(st, k +% 1u64), JR_SP, slot)) }
-    else if (pop) { jLdrSp(code, st, r, slot) }
-    else { jStrSp(code, st, r, slot) }
+    if (k +% 1u64 < ns) { jFramePair(code, st, pop, r, jSavedReg(st, k +% 1u64), slot) }
+    else { jEmit(code, st, jitEncLdStImm(if (pop) { JO_LDR_X } else { JO_STR_X }, r, JR_SP, slot)) }
     slot = slot +% 2u64
   }
   for (j in 0u64 until 4u64) {
     if (j >= st.fpPairs) { break }
     val r = 8u64 +% j *% 2u64
-    jEmit(code, st, jitEncPair(if (pop) { 0x6D40_0000u64 } else { 0x6D00_0000u64 }, r, r +% 1u64, JR_SP, slot))
+    val op = if (pop) { 0xFD40_0000u64 } else { 0xFD00_0000u64 }
+    jEmit(code, st, jitEncLdStImm(op, r, JR_SP, slot))
+    jEmit(code, st, jitEncLdStImm(op, r +% 1u64, JR_SP, slot +% 1u64))
     slot = slot +% 2u64
   }
   if (pop && total != 0u64) { jAddImm(code, st, false, true, JR_SP, JR_SP, total) }
@@ -512,7 +525,7 @@ fun jFrame(code: &mut Slice<U32>, st: &mut JitState, pop: Bool) {
 private fun jEmitPrologue(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState, inlined: Bool): U64 {
   val start = st.pos
   // Exact call-stack limit: callee depth > 1024 traps like the interpreter's `call`.
-  jEmit(code, st, jitEncPair(JO_LDP_X, JR_S0, JR_S1, JR_CTX, JCTX_DEPTH >> 3u64))
+  jLdrDepth(code, st)
   jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_S0, JIT_CSTACK_CAP, false))
   if (inlined) { jEmitBranch(code, work, st, jitEncBcond(JC_HS), JP_FALLBACK, 0u64) }
   else { jTrapBranch(code, work, st, jitEncBcond(JC_HI), 6u64) }
@@ -525,7 +538,7 @@ private fun jEmitPrologue(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &
   val prefix = if (sig == 0u64 && jResSig(work, vmBuf, st.curFn) == 0u64 && st.nParams <= 8u64) { jEarlyReturn(code, work, vmBuf, st) } else { 0u64 }
   val before = st.pos
   jTryAssocTRE(code, work, vmBuf, st, prefix)
-  if (before != st.pos) { jEmit(code, st, jitEncPair(JO_LDP_X, JR_S0, JR_S1, JR_CTX, JCTX_DEPTH >> 3u64)) }
+  if (before != st.pos) { jLdrDepth(code, st) }
   jFrame(code, st, false)
   if (st.hasCalls != 0u64 && st.skipDepthUpdate == 0u64) { jUpdateDepth(code, st, st.nLocals, true) }
   // Tail-call re-entry: re-check leading early-return prefix (if any) and bind updated params.
@@ -1743,7 +1756,7 @@ private fun jCtxRegs(code: &mut Slice<U32>, st: &mut JitState, load: Bool, off: 
 
 private fun jEmitImportStub(code: &mut Slice<U32>, st: &mut JitState, f: U64, np: U64, nr: U64, sig: U64, res: U64) {
   val need = if (np > nr) { np } else { nr }
-  jEmit(code, st, jitEncPair(JO_LDP_X, JR_S0, JR_S1, JR_CTX, JCTX_DEPTH >> 3u64))
+  jLdrDepth(code, st)
   jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_S0, JIT_CSTACK_CAP, false))
   val depthAt = st.pos
   jEmit(code, st, jitEncBcond(JC_HI))

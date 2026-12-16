@@ -3360,6 +3360,77 @@ def vloop_arithmetic_outputs(name, args):
     return []
 
 
+def adv_frame_restore():
+    # Callee-saved restores and caller-save reloads use single LDRs, and FP
+    # spill reloads read the full 64-bit slot. Keep many values of both
+    # banks (odd counts, f32 NaN payloads, a >512-byte frame, self tail
+    # calls) live across calls whose callees use preserved registers. The
+    # NaN payloads are only moved, never computed on (x86 keeps native NaNs).
+    def live(prefix, ty, n):
+        return " ".join(f"(local ${prefix}{i} {ty})" for i in range(n))
+    gp = live("g", "i64", 14)
+    fp = live("d", "f64", 9) + " " + live("s", "f32", 9)
+    gp_body = " ".join(f"local.get 0 i64.const {i * 7 + 3} i64.mul i64.const {i} i64.rotl local.set $g{i}"
+                       for i in range(14))
+    gp_sum = "local.get $g0 " + " ".join(f"local.get $g{i} i64.xor" for i in range(1, 14))
+    fp_body = " ".join(f"local.get 1 f64.const {i}.75 f64.mul local.set $d{i}" for i in range(9)) + " " + \
+        " ".join(f"local.get 0 f32.const {i}.5 f32.add local.set $s{i}" for i in range(9))
+    fp_sum = "local.get $d0 " + " ".join(f"local.get $d{i} f64.add" for i in range(1, 9)) + \
+        " local.get $s0 " + " ".join(f"local.get $s{i} f32.mul" for i in range(1, 9)) + " f64.promote_f32 f64.add"
+    funcs = [f"""(func $leafg (param i64) (result i64) {gp} {gp_body} {gp_sum})""",
+             f"""(func $leaff (param f32 f64) (result f64) {fp} {fp_body}
+               local.get 1 i64.reinterpret_f64 call $leafg f64.reinterpret_i64 local.set $d4 {fp_sum})"""]
+    keep_g = " ".join(f"(local $k{i} i64)" for i in range(9))
+    keep_f = " ".join(f"(local $f{i} f32)" for i in range(7)) + " " + " ".join(f"(local $e{i} f64)" for i in range(5))
+    init = " ".join(f"local.get 1 i64.const {i + 1} i64.add local.set $k{i}" for i in range(9)) + " " + \
+        " ".join(f"local.get 2 f32.reinterpret_i32 local.set $f{i}" for i in range(7)) + " " + \
+        " ".join(f"local.get 1 f64.convert_i64_s f64.const {i}.25 f64.add local.set $e{i}" for i in range(5))
+    step = " ".join(f"local.get $k{i} local.get $k{(i + 1) % 9} i64.add local.set $k{i}" for i in range(9))
+    out = " ".join(f"i32.const {8 * i} local.get $k{i} i64.store" for i in range(9)) + " " + \
+        " ".join(f"i32.const {128 + 4 * i} local.get $f{i} f32.store" for i in range(7)) + " " + \
+        " ".join(f"i32.const {160 + 8 * i} local.get $e{i} f64.store" for i in range(5))
+    funcs.append(f"""(func (export "cross") (param $n i32) (param i64 i32) (result i64 f32 i32 f64)
+      (local $acc i64) (local $facc f64) {keep_g} {keep_f}
+      {init}
+      (loop $hot
+        local.get $acc local.get $k3 call $leafg i64.add local.set $acc
+        local.get $facc local.get $k2 f32.convert_i64_s local.get $e1 call $leaff f64.add local.set $facc
+        {step}
+        local.get $n i32.const 1 i32.sub local.tee $n br_if $hot)
+      {out}
+      local.get $acc local.get $k8 i64.add
+      local.get $f6
+      local.get $f3 i32.reinterpret_f32
+      local.get $facc local.get $e4 f64.add)""")
+    # A Tier-1 frame beyond 512 bytes splits its save area from the slots.
+    big = " ".join(f"(local $b{i} i64)" for i in range(80))
+    binit = " ".join(f"local.get 0 i64.extend_i32_u i64.const {i * 13 + 1} i64.mul local.set $b{i}" for i in range(80))
+    bstep = " ".join(f"local.get $b{i} local.get $b{(i + 3) % 80} i64.add local.set $b{i}" for i in range(80))
+    bsum = "local.get $b0 " + " ".join(f"local.get $b{i} i64.xor" for i in range(1, 80))
+    funcs.append(f"""(func (export "bigframe") (param i32) (result i64) (local $j i32) {big}
+      {binit} i32.const 3 local.set $j
+      (loop $l {bstep} local.get $b5 call $leafg local.set $b7
+        local.get $j i32.const 1 i32.sub local.tee $j br_if $l)
+      {bsum})""")
+    # Self tail recursion with FP and GP state crossing a non-tail call.
+    funcs.append("""(func $tc (export "tail") (param i32 i64 f32 f64) (result i64)
+      local.get 0 i32.eqz if local.get 1 local.get 2 i32.reinterpret_f32 i64.extend_i32_u i64.xor
+        local.get 3 i64.reinterpret_f64 i64.add return end
+      local.get 0 i32.const 1 i32.sub
+      local.get 1 local.get 1 call $leafg i64.add
+      local.get 2 local.get 2 f32.mul
+      local.get 3 local.get 2 local.get 3 call $leaff f64.add
+      call $tc)""")
+    calls = []
+    for n in (1, 2, 7, 33):
+        for x in (0, 5, M64):
+            for bits in (0x3FC00000, 0x7FA00001, 0xFFC12345, 0x00000001):
+                calls.append(("cross", [n, x, bits], "ok"))
+    calls.extend(("bigframe", [n], "ok") for n in (0, 1, 9, M32))
+    calls.extend(("tail", [n, x, 0x3F800001, 0x3FF0000000000001], "ok") for n in (0, 1, 5, 40) for x in (0, 3, M64))
+    return "(module (memory 1) " + "\n".join(funcs) + ")", calls
+
+
 def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
     for name, fn, native in (("memory", adv_memory, True), ("bigmem", adv_bigmem, True), ("div", adv_div, True),
                              ("control", adv_control, True), ("calls", adv_calls, False),
@@ -3379,7 +3450,8 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("ir_groups", adv_ir_groups, True), ("ir_nan_bits", adv_ir_nan_bits, True),
                              ("ir_tail", adv_ir_tail, True), ("ir_memory_edges", adv_ir_memory_edges, True),
                              ("ir_loops", adv_ir_loops, True), ("ir_arena", adv_ir_arena, True),
-                             ("ir_vloop", adv_ir_vloop, True)):
+                             ("ir_vloop", adv_ir_vloop, True),
+                             ("frame_restore", adv_frame_restore, True)):
         wat, calls = fn()
         p = wat2wasm(wat, td, f"adv_{name}")
         tally.add("adversarial", run_batch(jit_test, p, calls, require_native=native,
