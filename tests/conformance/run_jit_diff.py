@@ -1798,6 +1798,39 @@ def adv_block_merge():
     return wat, calls
 
 
+def adv_call_save_recolor():
+    # A call result coalesced into its join phi's register must not share it
+    # with a caller-saved value whose interval spans the call only because a
+    # later arm reads it: that value's reload after the call would clobber it.
+    funcs = ['(type $t (func (param i32) (result i32)))', '(table 2 funcref)', '(elem (i32.const 0) $g $g)',
+             '(func $g (param $x i32) (result i32) (i32.add (i32.mul (local.get $x) (i32.const 5)) (i32.const 1)))']
+    calls = []
+    for press in (8, 10, 12, 14):
+        for nu, fill in ((4, 0), (4, 6), (6, 0), (6, 6)):
+            name = f"cs{press}_{nu}_{fill}"
+            locs = " ".join(f"(local $p{k} i32)" for k in range(press))
+            body = "".join(f"(local.set $p{k} (i32.add (local.get $a) (i32.const {k * 17 + 3})))" for k in range(press))
+            body += "(local.set $u (i32.xor (i32.load (i32.and (local.get $a) (i32.const 60))) (local.get $a)))"
+            other = "(local.get $u)"
+            for k in range(1, nu):
+                other = f"(i32.add (i32.rotl {other} (i32.const {k})) (local.get $u))"
+                if k == 1:
+                    for f in range(fill):
+                        other = f"(i32.xor (i32.mul {other} (local.get $p{f % press})) (local.get $p{(f + 3) % press}))"
+            body += f"""(local.set $x (if (result i32) (i32.and (local.get $c) (i32.const 1))
+                (then (call_indirect (type $t) (local.get $a) (i32.shr_u (local.get $c) (i32.const 31))))
+                (else {other})))"""
+            res = "(local.get $x)"
+            for rep in range(3):
+                for k in range(press):
+                    res = f"(i32.xor (i32.rotl {res} (i32.const {rep + 1})) (local.get $p{k}))"
+            funcs.append(f"""(func (export "{name}") (param $a i32) (param $c i32) (result i32) (local $u i32) (local $x i32) {locs}
+              {body} {res})""")
+            for a, c in ((0, 1), (1, 0), (0x1234567, 1), (0x7FFFFFFF, 2), (77, 3)):
+                calls.append((name, [a, c], None))
+    return ('(module (memory 1) (data (i32.const 0) "\\13\\57\\9b\\df\\02\\46\\8a\\ce\\11\\22\\33\\44") ' +
+            " ".join(funcs) + ")", calls)
+
 def adv_bool_thread():
     # Short-circuit && / || and boolean flags: joins that only branch on a
     # phi of truth values are threaded. Non-0/1 truth values, i64-free
@@ -3022,7 +3055,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("fastpaths", adv_fastpaths, True), ("arm64_abi", adv_arm64_abi, True),
                              ("ir", adv_ir, True), ("ir_edges", adv_ir_edges, True),
                              ("ir_frames", adv_ir_frames, True), ("ir_pressure", adv_ir_pressure, True),
-                             ("call_pressure", adv_call_pressure, True), ("pinned", adv_pinned, True), ("cold_holes", adv_cold_holes, True), ("bounds_fold", adv_bounds_fold, True), ("byte_swap", adv_byte_swap, True), ("inline_chains", adv_inline_chains, True),("arm64_fusion", adv_arm64_fusion, True), ("block_merge", adv_block_merge, True), ("bool_thread", adv_bool_thread, True), ("bool_fold", adv_bool_fold, True),
+                             ("call_pressure", adv_call_pressure, True), ("pinned", adv_pinned, True), ("cold_holes", adv_cold_holes, True), ("bounds_fold", adv_bounds_fold, True), ("byte_swap", adv_byte_swap, True), ("inline_chains", adv_inline_chains, True),("arm64_fusion", adv_arm64_fusion, True), ("block_merge", adv_block_merge, True), ("bool_thread", adv_bool_thread, True), ("bool_fold", adv_bool_fold, True), ("call_save_recolor", adv_call_save_recolor, True),
                              ("unique_table", adv_unique_table, True), ("changed_table", adv_changed_table, True),
                              ("ranges", adv_ranges, True), ("vectors", adv_vectors, True), ("flag_shift", adv_flag_shift, True),
                              ("dsp_tail", adv_dsp_tail, True),
