@@ -46,6 +46,21 @@ private fun irRematBits(code: &mut Slice<U32>, st: &mut JitState, d: U64, bits: 
   jMovImm(code, st, d, bits)
 }
 
+// Merge an X spill store or reload with the one just emitted for an
+// adjacent slot. The slot cache still mapping that slot to the previous
+// register proves no label lies between them: every label clears it.
+private fun irPairSpill(code: &mut Slice<U32>, st: &mut JitState, opc: U64, r: U64, slot: U64): Bool {
+  if (st.pos == 0u64 || st.pos > code.len || slot > 63u64) { return false }
+  val prev = jwRead(code, st.pos -% 1u64)
+  if ((prev & 0xFFC0_03E0u64) != (opc | (JR_SP << 5u64))) { return false }
+  val ps = (prev >> 10u64) & 4095u64
+  val pr = prev & 31u64
+  if ((ps != slot +% 1u64 && slot != ps +% 1u64) || jCachedSlot(st, ps) != pr || pr >= 31u64) { return false }
+  // LDP needs distinct destinations.
+  if (opc == JO_LDR_X && pr == r) { return false }
+  jPairMem(code, st, opc, r, JR_SP, slot, opc == JO_STR_X)
+}
+
 private fun irMove(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, dst: U64, src: U64, wide: Bool) {
   if (dst == src) { return }
   if (dst >= IRC_SLOT) {
@@ -55,8 +70,10 @@ private fun irMove(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, dst
     else if (src >= IRC_SLOT) { jLdrSp(code, st, JR_S1, src -% IRC_SLOT); r = JR_S1 }
     val ctx = dst >= IRC_CTX
     val slot = if (ctx) { (JCTX_XARGS >> (3u64 & 63u64)) +% dst -% IRC_CTX } else { dst -% IRC_SLOT }
-    jEmit(code, st, jitEncLdStImm(if (r >= 32u64) { 0xFD00_0000u64 } else { JO_STR_X }, r,
-          if (ctx) { JR_CTX } else { JR_SP }, slot))
+    if (ctx || r >= 32u64 || !irPairSpill(code, st, JO_STR_X, r, slot)) {
+      jEmit(code, st, jitEncLdStImm(if (r >= 32u64) { 0xFD00_0000u64 } else { JO_STR_X }, r,
+            if (ctx) { JR_CTX } else { JR_SP }, slot))
+    }
     // A GPR store leaves the exact 64-bit slot contents in r until r changes.
     if (!ctx && r < 32u64) { jRememberSlot(st, slot, r) } else if (!ctx) { jForgetSlot(st, slot) }
   } else if (src >= IRC_CONST) {
@@ -77,7 +94,9 @@ private fun irMove(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, dst
     }
     val base = if (dst >= 32u64) { if (wide) { 0xFD40_0000u64 } else { 0xBD40_0000u64 } }
                else if (wide) { JO_LDR_X } else { JO_LDR_W }
-    jEmit(code, st, jitEncLdStImm(base, dst, if (ctx) { JR_CTX } else { JR_SP }, if (wide) { slot } else { slot *% 2u64 }))
+    if (ctx || !wide || dst >= 32u64 || !irPairSpill(code, st, JO_LDR_X, dst, slot)) {
+      jEmit(code, st, jitEncLdStImm(base, dst, if (ctx) { JR_CTX } else { JR_SP }, if (wide) { slot } else { slot *% 2u64 }))
+    }
     if (!ctx && wide && dst < 32u64) { jRememberSlot(st, slot, dst) }
   } else if (dst >= 32u64) {
     if (src >= 32u64) { jEmit(code, st, jitEncFpUn(0x1E20_4000u64, wide, dst, src)) }
@@ -738,19 +757,68 @@ private fun irMemory(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, i
     if (off == 0u64) { index = addr; reg = reg ^ 0x2000u64 }
     else { jEmit(code, st, jitEncAddExt(JR_S0, JR_MEMBASE, addr, 2u64, 0u64)); base = JR_S0 }
   }
+  val isPre = pre && kind != IR_LOAD_OFF && kind != IR_STORE_OFF
+  val proofBefore = if (isPre) { irMemProof(st, w, i, a) } else { 0u64 }
+  val width = 1u64 << (shift & 63u64)
   val scaled = off >> (shift & 63u64)
   if (index == IR_NONE && scaled < 4096u64 && (scaled << (shift & 63u64)) == off) {
     // Both scaled offsets of an encodable pair are at most 64.
     // A fixed memory base and one declared page cover even two doubles.
-    val safeStore = !load && base == JR_MEMBASE && ir.minBytes >= WASM_PAGE_SIZE
-    if (st.pos > irBlockPos(w, irBlock(w, i)) &&
+    // Through a materialized base, an access that ran in this block
+    // before the previous store must already reach past both stores,
+    // so the STP cannot fault and leave a partial write.
+    val proven = !load && isPre && st.lastStPos == st.pos && st.lastStBase == a &&
+      st.lastStProof >= st.lastStEnd && st.lastStProof >= off +% width
+    val safeStore = (!load && base == JR_MEMBASE && ir.minBytes >= WASM_PAGE_SIZE) || proven
+    val paired = st.pos > irBlockPos(w, irBlock(w, i)) &&
         (safeStore || (load && r != base && (jwRead(code, st.pos -% 1u64) & 31u64) != base)) &&
-        jPairMem(code, st, imm, r, base, scaled, safeStore)) { return }
-    jEmit(code, st, jitEncLdStImm(imm, r, base, scaled))
+        jPairMem(code, st, imm, r, base, scaled, safeStore)
+    if (!paired) { jEmit(code, st, jitEncLdStImm(imm, r, base, scaled)) }
+    if (isPre) {
+      if (!load) {
+        st.lastStPos = st.pos
+        st.lastStBase = a
+        st.lastStEnd = off +% width
+        st.lastStProof = proofBefore
+      }
+      irMemProve(st, a, off +% width)
+    }
   } else {
     if (index == IR_NONE) { jMovImm(code, st, JR_S1, off); index = JR_S1 }
     jEmit(code, st, jitEncLdStReg(reg, r, base, index))
   }
+}
+
+// Bytes past materialized base a that an access already executed in the
+// current block proved addressable. Memory never shrinks, but the table
+// restarts with each block so emission order is execution order.
+private fun irMemProof(st: &mut JitState, w: &Slice<U32>, i: U64, a: U64): U64 {
+  val b = irBlock(w, i)
+  if (st.memPBlk != b) {
+    st.memPBlk = b
+    st.memPNext = 0u64
+    st.lastStPos = 0u64
+    for (k in 0u64 until 8u64) { st.memPB[k] = 0xFFFF_FFFFu32 }
+  }
+  var best = 0u64
+  for (k in 0u64 until 8u64) {
+    if (st.memPB[k].toU64() == a && st.memPE[k].toU64() > best) { best = st.memPE[k].toU64() }
+  }
+  best
+}
+
+private fun irMemProve(st: &mut JitState, a: U64, end: U64) {
+  if (end > 0xFFFF_FFFFu64) { return }
+  for (k in 0u64 until 8u64) {
+    if (st.memPB[k].toU64() == a) {
+      if (st.memPE[k].toU64() < end) { st.memPE[k] = end.truncU32() }
+      return
+    }
+  }
+  val k = st.memPNext & 7u64
+  st.memPB[k] = a.truncU32()
+  st.memPE[k] = end.truncU32()
+  st.memPNext = k +% 1u64
 }
 
 private fun irGlobal(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, i: U64, d: U64) {
@@ -1308,6 +1376,8 @@ private fun irPrologue(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitSt
   jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_S2, JIT_VSTACK_CAP >> (12u64 & 63u64), true))
   irBranch(code, w, st, ir, jitEncBcond(JC_HI), JP_FALLBACK, 0u64)
   if (ir.inlined == 0u64 && ir.tailKind == 0u64) { st.fastDelta = st.pos -% start }
+  // The fast entry is a label as well.
+  jClearSlots(st)
   jFrame(code, st, false)
   if (ir.hasCalls != 0u64 && st.skipDepthUpdate == 0u64) { jUpdateDepth(code, st, st.nLocals, true) }
   for (pass in 0u64 until 2u64) {
@@ -1332,6 +1402,9 @@ fun irEmitArm64(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>
   val startPos = st.pos
   val startCalls = st.nCallPatches
   if (st.failed != 0u64 || ir.failed != 0u64) { return false }
+  st.memPBlk = JNOLOCAL
+  st.lastStPos = 0u64
+  jClearSlots(st)
   st.fnFailed = 0u64
   st.fastDelta = 0u64
   st.skipDepthUpdate = 0u64

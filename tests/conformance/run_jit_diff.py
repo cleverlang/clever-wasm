@@ -1812,6 +1812,25 @@ def adv_arm64_fusion():
                 for k in (0, 2):
                     calls.append((f"s{m}", [k], None))
                 m += 1
+    # Adjacent stores through one base near the end of memory: a pair may
+    # only form when an earlier access already proved both addressable.
+    for name, body in (
+        ("pd", "(i32.store offset=4 (local.get $p) (local.get $i)) (i32.store (local.get $p) (i32.const 77))"),
+        ("pa", "(i32.store (local.get $p) (local.get $i)) (i32.store offset=4 (local.get $p) (i32.const 77))"),
+        ("pq", "(i64.store (local.get $p) (i64.extend_i32_u (local.get $i))) (i64.store offset=8 (local.get $p) (i64.const -1))"),
+        ("pp", "(local.set $s (i32.add (local.get $s) (i32.load offset=12 (local.get $p)))) "
+               "(i32.store (local.get $p) (local.get $i)) (i32.store offset=4 (local.get $p) (i32.const 77)) "
+               "(i32.store offset=8 (local.get $p) (local.get $s))"),
+        ("pr", "(i32.store offset=8 (local.get $p) (local.get $i)) (i32.store offset=4 (local.get $p) (i32.const 5)) "
+               "(i32.store (local.get $p) (i32.const 6))")):
+        funcs.append(f"""(func (export "{name}") (param $p i32) (param $n i32) (result i32) (local $i i32) (local $s i32)
+        (loop $l
+          {body}
+          (local.set $p (i32.add (local.get $p) (i32.const 16)))
+          (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (local.get $n))))
+        (local.get $s))""")
+        for pv, nv in ((256, 3), (65536 - 48, 3), (65536 - 44, 3), (65536 - 40, 3), (65536 - 36, 3), (65536 - 8, 1), (65536 - 4, 1), (0xFFFFFFFC, 1)):
+            calls.append((name, [pv, nv], None))
     wat = """(module (memory 1)
       (data (i32.const 0) "\ff\ff\ff\7f\00\00\00\80\01\00\00\00\ff\ff\ff\ff\00\00\00\80\ff\ff\ff\7f\05\00\00\00\00\00\00\00\fe\ff\ff\ff\ff\ff\ff\ff\00\00\01\00\00\00\00\40\80\00\00\00\00\00\00\00\33\33\33\33\cc\cc\cc\cc")
       """ + "\n".join(funcs) + ")"
