@@ -2401,6 +2401,24 @@ def adv_ir_memory_edges():
           loop local.get 1 i32.const 1 i32.sub local.tee 1 br_if 0 end
           block block local.get 0 br_table {targets} 0 end i32.const 71 return end i32.const 81)''')
         calls.extend((f"table{n}", [x, 3], 0) for x in (0, 1, n-1, n, 32, 63, 64, 128, M32))
+    # Equal runs separated by a bit, single ranges and near misses.
+    for i, (lo, count, gap) in enumerate(((0, 6, 32), (7, 3, 8), (1, 1, 2), (0, 2, 4),
+                                           (4, 5, 8), (3, 5, 11), (1, 31, 0), (0, 64, 0))):
+        targets = " ".join(str(int(lo <= k < lo+count or lo+gap <= k < lo+gap+count)) for k in range(64))
+        funcs.append(f'''(func (export "runs{i}") (param i32 i32) (result i32)
+          loop local.get 1 i32.const 1 i32.sub local.tee 1 br_if 0 end
+          block block local.get 0 br_table {targets} 0 end i32.const 17 return end i32.const 19)''')
+        calls.extend((f"runs{i}", [x, 2], 0) for x in [*range(66), 128, M32])
+    # The exit phi takes a distinct value from each early exit. No copy
+    # should execute on the edge continuing the inner loop.
+    funcs.append('''(func (export "leave") (param i32 i32 i32) (result i32) (local i32)
+      block loop
+        local.get 0 local.get 2 i32.add local.tee 3 local.get 1 i32.eq br_if 1
+        local.get 3 i32.const 77 i32.xor local.set 3
+        local.get 0 local.get 1 i32.eq br_if 1
+        local.get 0 i32.const 1 i32.sub local.tee 0 br_if 0
+      end end local.get 3)''')
+    calls.extend(("leave", [n, x, y], 0) for n in (1, 4, 33) for x in (2, 5, 9, M32) for y in (1, 7, M32))
     funcs.append('''(func (export "exit") (param i32 i32) (result i32)
         loop local.get 1 i32.const 1 i32.sub local.tee 1 br_if 0 end
         local.get 0 if local.get 0 i32.const 37 i32.add return end i32.const 42)''')

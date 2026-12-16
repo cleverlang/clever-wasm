@@ -676,18 +676,18 @@ private fun irReadsValue(w: &Slice<U32>, i: U64, v: U64): Bool {
   false
 }
 
-private fun irLatchExitSafe(w: &Slice<U32>, ir: &IrState, b: U64, h: U64, phi: U64): Bool {
+fun irLatchExitSafe(w: &mut Slice<U32>, ir: &IrState, b: U64, h: U64, phi: U64): Bool {
   val exit = if (irSucc0(w, b) == h) { irSucc1(w, b) } else { irSucc0(w, b) }
   if (irEdgeReads(w, b, h, phi) || irEdgeReads(w, b, exit, phi)) { return false }
   if (exit == h || !irDominates(w, ir, h, exit)) { return true }
-  var seen: Array<U8, 4096> = [0u8; 4096]
-  var queue: Array<U16, 4096> = [0u16; 4096]
-  queue[0u64 & 4095u64] = exit.truncU16()
-  seen[exit & 4095u64] = 1u8
+  // Interval closure has finished. Reuse its ordinal map as a queue.
+  var seen: Array<U64, 64> = [0u64; 64]
+  jwWrite(w, IRW_UNDO, exit)
+  seen[(exit >> 6u64) & 63u64] = 1u64 << (exit & 63u64)
   var tail = 1u64
   for (head in 0u64 until IR_MAX_BLOCKS) {
     if (head >= tail) { break }
-    val dst = queue[head & 4095u64].toU64()
+    val dst = jwRead(w, IRW_UNDO +% head)
     if (dst == b || irCondVal(w, dst) == phi) { return false }
     var i = irFirst(w, dst)
     for (j in 0u64 until IR_MAX_INSTS) {
@@ -705,9 +705,11 @@ private fun irLatchExitSafe(w: &Slice<U32>, ir: &IrState, b: U64, h: U64, phi: U
       if (k >= irSuccCount(w, dst)) { break }
       val next = irSucc(w, dst, k)
       if (irEdgeReads(w, dst, next, phi)) { return false }
-      if (next != h && seen[next & 4095u64] == 0u8 && irDominates(w, ir, h, next)) {
-        seen[next & 4095u64] = 1u8
-        queue[tail & 4095u64] = next.truncU16()
+      val slot = (next >> 6u64) & 63u64
+      val bit = 1u64 << (next & 63u64)
+      if (next != h && (seen[slot] & bit) == 0u64 && irDominates(w, ir, h, next)) {
+        seen[slot] = seen[slot] | bit
+        jwWrite(w, IRW_UNDO +% tail, next)
         tail = tail +% 1u64
       }
     }
@@ -821,7 +823,17 @@ private inline fun irSplitUser(w: &Slice<U32>, i: U64): Bool {
     (irAFlags(w, i) & (IRA_FUSED | IRA_CARRY_CSET | IRA_CARRY_ADC | IRA_SET_FLAGS)) == 0u64
 }
 
-private fun irSplitSegment(w: &mut Slice<U32>, ir: &mut IrState, b: U64, first: U64, v: U64, pool: U64, pre: U64) {
+// Stack-operand machines can already read a spill in an integer ALU
+// instruction. A two-use split pays for a separate load but can save
+// at most one explicit reload when either use is foldable.
+private fun irStackOperand(w: &Slice<U32>, i: U64, v: U64): Bool {
+  if (irOp(w, i) != IR_BINOP || irFp(w, i)) { return false }
+  val k = irBinKind(w, i)
+  if (k > 2u64 && (k < 7u64 || k > 9u64)) { return false }
+  irB(w, i) == v || (k != 1u64 && irReg(w, irB(w, i)) < 16u64)
+}
+
+private fun irSplitSegment(w: &mut Slice<U32>, ir: &mut IrState, b: U64, first: U64, v: U64, pool: U64, pre: U64, stackAlu: Bool) {
   if (irReg(w, v) != IR_REG_NONE || irFp(w, v) || irFused(w, v) || ir.nInsts >= IR_MAX_INSTS) { return }
   val loopHome = pre != IR_NO_BLK && irStartOrd(w, v) <= irBlockEnd(w, pre) && irEndOrd(w, v) >= irBlockEnd(w, b)
   if (!loopHome && irUses(w, v) < 2u64) { return }
@@ -837,6 +849,8 @@ private fun irSplitSegment(w: &mut Slice<U32>, ir: &mut IrState, b: U64, first: 
     i = irNext(w, i)
   }
   if (!loopHome && last == first) { return }
+  if (stackAlu && !loopHome && uses == 2u64 &&
+      (irStackOperand(w, first, v) || irStackOperand(w, last, v))) { return }
   val lo = if (loopHome) { irBlockEnd(w, pre) } else { irOrd(w, first) }
   val hi = if (loopHome) { irBlockEnd(w, b) } else { irOrd(w, last) }
   if (hi -% lo >= 256u64) { return }
@@ -873,7 +887,7 @@ private fun irSplitSegment(w: &mut Slice<U32>, ir: &mut IrState, b: U64, first: 
   }
 }
 
-fun irSplitSpills(w: &mut Slice<U32>, ir: &mut IrState, pool: U64) {
+fun irSplitSpills(w: &mut Slice<U32>, ir: &mut IrState, pool: U64, stackAlu: Bool) {
   if (ir.nSpills == 0u64 || ir.failed != 0u64) { return }
   var found = false
   for (v in 0u64 until IR_MAX_INSTS) {
@@ -913,8 +927,8 @@ fun irSplitSpills(w: &mut Slice<U32>, ir: &mut IrState, pool: U64) {
     for (j in 0u64 until IR_MAX_INSTS) {
       if (i == IR_NONE) { break }
       if (irSplitUser(w, i)) {
-        irSplitSegment(w, ir, b, i, irA(w, i), pool, pre)
-        if (irHasB(irOp(w, i))) { irSplitSegment(w, ir, b, i, irB(w, i), pool, pre) }
+        irSplitSegment(w, ir, b, i, irA(w, i), pool, pre, stackAlu)
+        if (irHasB(irOp(w, i))) { irSplitSegment(w, ir, b, i, irB(w, i), pool, pre, stackAlu) }
       }
       i = irNext(w, i)
     }
@@ -940,7 +954,7 @@ fun irRegAlloc(work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &JitState, ir: &mu
       irConditionalLatch(work, ir, b, irSucc1(work, b))
     }
   }
-  irSplitSpills(work, ir, IR_GCALLER)
+  irSplitSpills(work, ir, IR_GCALLER, false)
   for (i in 0u64 until IR_MAX_INSTS) {
     if (i >= ir.nInsts) { break }
     val r = irReg(work, i)

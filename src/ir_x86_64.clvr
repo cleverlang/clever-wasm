@@ -554,74 +554,6 @@ private fun irxScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U16, 
 private inline fun irxRegBit(w: &Slice<U32>, v: U64): U64 =
   if (irReg(w, v) < 16u64) { 1u64 << ((irReg(w, v) +% (if (irFp(w, v)) { 16u64 } else { 0u64 })) & 63u64) } else { 0u64 }
 
-// Edge copies read phi arguments in the predecessor. Once control leaves
-// the header's dominance region, the old value cannot be read again
-// without passing through a new definition at the header.
-private fun irxEdgeReads(w: &Slice<U32>, b: U64, dst: U64, v: U64): Bool {
-  var i = irFirst(w, dst)
-  for (j in 0u64 until IR_MAX_VARS) {
-    if (i == IR_NONE || irOp(w, i) != IR_PHI) { break }
-    for (k in 0u64 until IR_MAX_BLOCKS) {
-      if (k >= irC(w, i)) { break }
-      if (irArg(w, irImmLo(w, i) +% k) == irPair(v, b)) { return true }
-    }
-    i = irNext(w, i)
-  }
-  false
-}
-
-private fun irxReadsValue(w: &Slice<U32>, i: U64, v: U64): Bool {
-  val op = irOp(w, i)
-  if ((irHasA(op) && irA(w, i) == v) || (irHasB(op) && irB(w, i) == v) ||
-      (irHasC(op) && irC(w, i) == v)) { return true }
-  if (op != IR_PHI && irHasArgs(op)) {
-    for (k in 0u64 until JIT_MAX_PARAMS) {
-      if (k >= irC(w, i)) { break }
-      if (irArg(w, irImmLo(w, i) +% k) == v) { return true }
-    }
-  }
-  false
-}
-
-private fun irxLatchExitSafe(w: &Slice<U32>, ir: &IrState, b: U64, h: U64, phi: U64): Bool {
-  val exit = if (irSucc0(w, b) == h) { irSucc1(w, b) } else { irSucc0(w, b) }
-  if (irxEdgeReads(w, b, h, phi) || irxEdgeReads(w, b, exit, phi)) { return false }
-  if (exit == h || !irDominates(w, ir, h, exit)) { return true }
-  var seen: Array<U8, 4096> = [0u8; 4096]
-  var queue: Array<U16, 4096> = [0u16; 4096]
-  queue[0u64 & 4095u64] = exit.truncU16()
-  seen[exit & 4095u64] = 1u8
-  var tail = 1u64
-  for (head in 0u64 until IR_MAX_BLOCKS) {
-    if (head >= tail) { break }
-    val dst = queue[head & 4095u64].toU64()
-    if (dst == b || irCondVal(w, dst) == phi) { return false }
-    var i = irFirst(w, dst)
-    for (j in 0u64 until IR_MAX_INSTS) {
-      if (i == IR_NONE) { break }
-      if (irxReadsValue(w, i, phi)) { return false }
-      i = irNext(w, i)
-    }
-    if (irTermKind(w, dst) == TERM_RET) {
-      for (k in 0u64 until JIT_MAX_ARGS) {
-        if (k >= irSucc1(w, dst)) { break }
-        if (irArg(w, irSucc0(w, dst) +% k) == phi) { return false }
-      }
-    }
-    for (k in 0u64 until 2049u64) {
-      if (k >= irSuccCount(w, dst)) { break }
-      val next = irSucc(w, dst, k)
-      if (irxEdgeReads(w, dst, next, phi)) { return false }
-      if (next != h && seen[next & 4095u64] == 0u8 && irDominates(w, ir, h, next)) {
-        seen[next & 4095u64] = 1u8
-        queue[tail & 4095u64] = next.truncU16()
-        tail = tail +% 1u64
-      }
-    }
-  }
-  true
-}
-
 // A spanning phi interval reserves its register through the terminator.
 // Walk the arithmetic tail backwards. Any later read of the old phi,
 // including an input to the fused test, prevents an in-place update.
@@ -639,7 +571,7 @@ private fun irxConditionalLatch(w: &mut Slice<U32>, ir: &IrState, b: U64, h: U64
         irFp(w, phi) == irFp(w, i) &&
         (irA(w, i) == phi || irB(w, i) == phi) && irxRegBit(w, phi) != 0u64 &&
         (busy & irxRegBit(w, phi)) == 0u64 && irEndOrd(w, phi) >= irBlockEnd(w, b) &&
-        irEndOrd(w, i) == irBlockEnd(w, b) && irxLatchExitSafe(w, ir, b, h, phi)) {
+        irEndOrd(w, i) == irBlockEnd(w, b) && irLatchExitSafe(w, ir, b, h, phi)) {
       for (k in 0u64 until IR_MAX_BLOCKS) {
         if (k >= irC(w, phi)) { break }
         if (irArg(w, irImmLo(w, phi) +% k) == irPair(i, b)) {
@@ -709,7 +641,7 @@ fun irxRegAlloc(work: &mut Slice<U32>, vm: &Slice<U64>, sig: U64, ir: &mut IrSta
       irxConditionalLatch(work, ir, b, irSucc1(work, b))
     }
   }
-  irSplitSpills(work, ir, IRX_GCALLER)
+  irSplitSpills(work, ir, IRX_GCALLER, true)
   for (i in 0u64 until IR_MAX_INSTS) {
     if (i >= ir.nInsts) { break }
     val r = irReg(work, i)
@@ -2274,6 +2206,28 @@ private fun irxTable(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState
   }
 }
 
+// A taken loop exit can require parallel phi copies. Keep the
+// continuation as fall-through, and execute those moves only on exit.
+// Each source has at most one such edge. Interval UNDO is dead here.
+const IRX_EDGE_COUNT: U64 = IRW_UNDO +% IR_MAX_BLOCKS *% 2u64
+
+private fun irxExitEdge(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState,
+                        b: U64, fall: U64, word: U64): Bool {
+  val s0 = irSucc0(w, b)
+  val s1 = irSucc1(w, b)
+  if (fall != s0 && fall != s1) { return false }
+  val dest = if (fall == s0) { s1 } else { s0 }
+  if (irLoopDepth(w, dest) >= irLoopDepth(w, b) || irLoopDepth(w, fall) < irLoopDepth(w, b) ||
+      irxEdge(w, st, b, dest) == 0u64 || irxEdge(w, st, b, fall) != 0u64) { return false }
+  val n = jwRead(w, IRX_EDGE_COUNT)
+  if (n >= IR_MAX_BLOCKS) { return false }
+  val site = xJccRel(code, st, if (fall == s0) { word } else { xjitInvertCond(word) })
+  jwWrite(w, IRW_UNDO +% n *% 2u64, site)
+  jwWrite(w, IRW_UNDO +% n *% 2u64 +% 1u64, irPair(b, dest))
+  jwWrite(w, IRX_EDGE_COUNT, n +% 1u64)
+  true
+}
+
 private fun irxTerm(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState,
                    b: U64, fall: U64, resSig: U64) {
   val t = irTermKind(w, b)
@@ -2303,6 +2257,7 @@ private fun irxTerm(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState,
       }
     }
     val word = irxFlags(code, w, st, c, false)
+    if (irLoopDepth(w, b) != 0u64 && irxExitEdge(code, w, st, b, fall, word)) { return }
     if (s1 == fall && irxEdge(w, st, b, s0) == 0u64) {
       irxBranch(code, w, st, ir, xjitInvertCond(word), JP_LABEL, s0)
       irxJumpEdge(code, w, st, ir, b, s1, fall)
@@ -2411,12 +2366,8 @@ private fun irxNopBytes(code: &mut Slice<U8>, st: &mut JitState, n: U64) {
 
 private fun irxAlign16(code: &mut Slice<U8>, st: &mut JitState) {
   val rem = (16u64 -% (st.pos & 15u64)) & 15u64
-  if (rem == 0u64) { return }
-  if (rem <= 8u64) { irxNopBytes(code, st, rem) }
-  else {
-    irxNopBytes(code, st, 8u64)
-    irxNopBytes(code, st, rem -% 8u64)
-  }
+  // Spend at most one decoded NOP on the incoming fall-through.
+  if (rem != 0u64 && rem <= 8u64) { irxNopBytes(code, st, rem) }
 }
 
 @noabort(strict)
@@ -2431,12 +2382,16 @@ fun irxEmit(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st:
   ir.nPatches = 0u64
   for (tc in 0u64 until 16u64) { st.trapOff[tc & 15u64] = 0u64 }
   val resSig = sig >> 8u64
+  jwWrite(work, IRX_EDGE_COUNT, 0u64)
   irxPrologue(code, work, st, ir, sig)
   for (idx in 0u64 until IR_MAX_BLOCKS) {
     if (idx >= ir.nBlocks || st.fnFailed != 0u64 || st.failed != 0u64) { break }
     val b = irBcBlk(work, idx)
     if (b == IR_NO_BLK) { break }
-    if (irLoopHeader(work, b) == b) { irxAlign16(code, st) }
+    // Only pad a tight single-block loop. In a multi-block loop the
+    // internal branches would all move relative to decode boundaries.
+    if (irLoopHeader(work, b) == b && irTermKind(work, b) == TERM_BR_IF &&
+        (irSucc0(work, b) == b || irSucc1(work, b) == b)) { irxAlign16(code, st) }
     irSetBlockPos(work, b, st.pos)
     var i = irFirst(work, b)
     for (j in 0u64 until IR_MAX_INSTS) {
@@ -2451,6 +2406,14 @@ fun irxEmit(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st:
     st.epiOff = st.pos
     irxFrame(code, st, ir, true)
     xRet(code, st)
+    val exits = jwRead(work, IRX_EDGE_COUNT)
+    for (k in 0u64 until IR_MAX_BLOCKS) {
+      if (k >= exits || st.failed != 0u64 || st.fnFailed != 0u64) { break }
+      val at = IRW_UNDO +% k *% 2u64
+      val edge = jwRead(work, at +% 1u64)
+      xPatchRel32(code, st, jwRead(work, at), st.pos)
+      irxJumpEdge(code, work, st, ir, edge & IR_NONE, edge >> 16u64, IR_NO_BLK)
+    }
     st.fbOff = st.pos
     xTypedFallback(code, st, sig)
     for (tc in 1u64 until 16u64) {

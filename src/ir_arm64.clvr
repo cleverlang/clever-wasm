@@ -1029,7 +1029,7 @@ private fun irJumpEdge(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitSt
 // A two-target br_table is set membership. Out-of-range selectors
 // must choose the default even though LSRV masks its shift count.
 private fun irTableBits(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState,
-                        ir: &mut IrState, b: U64, n: U64, r: U64): Bool {
+                        ir: &mut IrState, b: U64, n: U64, r: U64, fall: U64): Bool {
   val def = irSucc(w, b, n)
   var hit = IR_NO_BLK
   var bits = 0u64
@@ -1042,30 +1042,63 @@ private fun irTableBits(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitS
       bits = bits | (1u64 << (k & 63u64))
     }
   }
-  if (hit == IR_NO_BLK) { irJumpEdge(code, w, st, ir, b, def, IR_NO_BLK); return true }
-  val wide = n > 32u64
-  jMovImm(code, st, JR_S1, bits)
-  jEmit(code, st, jitEncDp2(JO_LSRV, wide, JR_S1, JR_S1, r))
-  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, r, n, false))
-  jEmit(code, st, jitEncCsel(JO_CSEL, false, JR_S1, JR_S1, JR_ZR, JC_LO))
-  jEmit(code, st, 0x7200_0000u64 | jLogicalMask(1u64, 32u64) | (JR_S1 << 5u64) | JR_ZR)
-  if (irEdge(w, st, b, hit) == 0u64) {
-    irBranch(code, w, st, ir, jitEncBcond(JC_NE), JP_LABEL, hit)
+  if (hit == IR_NO_BLK) { irJumpEdge(code, w, st, ir, b, def, fall); return true }
+  // A contiguous run, or two identical runs separated by a single
+  // address bit, costs only a range check. Subtract first in u32 so
+  // selectors below the first run go to the default.
+  val lo = i64Ctz(bits)
+  val shifted = bits >> (lo & 63u64)
+  val len = i64Ctz(shifted ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+  val run = shifted & ((shifted +% 1u64) ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+  val rest = shifted ^ run
+  val gap = i64Ctz(rest)
+  var cc = JC_LO
+  if (rest == 0u64 || (gap >= len && gap +% len <= 64u64 && (gap & (gap -% 1u64)) == 0u64 &&
+                        (rest >> (gap & 63u64)) == run)) {
+    var index = r
+    if (lo != 0u64) {
+      jEmit(code, st, jitEncAddSubImm(JO_SUB_I, false, JR_S1, r, lo, false))
+      index = JR_S1
+    }
+    if (rest != 0u64) {
+      val mf = jLogicalMask(0xFFFF_FFFFu64 ^ gap, 32u64)
+      jEmit(code, st, 0x1200_0000u64 | mf | (index << 5u64) | JR_S1)
+      index = JR_S1
+    }
+    jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, index, len, false))
+  } else {
+    val wide = n > 32u64
+    jMovImm(code, st, JR_S1, bits)
+    jEmit(code, st, jitEncDp2(JO_LSRV, wide, JR_S1, JR_S1, r))
+    jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, r, n, false))
+    jEmit(code, st, jitEncCsel(JO_CSEL, false, JR_S1, JR_S1, JR_ZR, JC_LO))
+    jEmit(code, st, 0x7200_0000u64 | jLogicalMask(1u64, 32u64) | (JR_S1 << 5u64) | JR_ZR)
+    cc = JC_NE
+  }
+  var taken = hit
+  var other = def
+  if (hit == fall && irEdge(w, st, b, def) == 0u64) {
+    taken = def
+    other = hit
+    cc = cc ^ 1u64
+  }
+  if (irEdge(w, st, b, taken) == 0u64) {
+    irBranch(code, w, st, ir, jitEncBcond(cc), JP_LABEL, taken)
   } else {
     val skip = st.pos
-    jEmit(code, st, jitEncBcond(JC_EQ))
-    irJumpEdge(code, w, st, ir, b, hit, IR_NO_BLK)
+    jEmit(code, st, jitEncBcond(cc ^ 1u64))
+    irJumpEdge(code, w, st, ir, b, taken, IR_NO_BLK)
     jPatchAt(code, st, skip, st.pos)
     st.immValid = 0u64
   }
-  irJumpEdge(code, w, st, ir, b, def, IR_NO_BLK)
+  irJumpEdge(code, w, st, ir, b, other, fall)
   true
 }
 
-private fun irTable(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, b: U64) {
+private fun irTable(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, b: U64, fall: U64) {
   val n = irSucc1(w, b) -% 1u64
   val r = irReadG(code, w, st, irCondVal(w, b), JR_S2)
-  if (n >= 4u64 && n <= 64u64 && irTableBits(code, w, st, ir, b, n, r)) { return }
+  if (n >= 4u64 && n <= 64u64 && irTableBits(code, w, st, ir, b, n, r, fall)) { return }
   if (n <= 4u64) {
     for (k in 0u64 until 4u64) {
       if (k >= n) { break }
@@ -1191,7 +1224,7 @@ private fun irTerm(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState,
       jPatchAt(code, st, skip, st.pos)
       irJumpEdge(code, w, st, ir, b, s0, fall)
     }
-  } else if (t == TERM_BR_TAB) { irTable(code, w, st, ir, b) }
+  } else if (t == TERM_BR_TAB) { irTable(code, w, st, ir, b, fall) }
   else if (t == TERM_RET) {
     var n = 0u64
     for (k in 0u64 until JIT_MAX_ARGS) {
@@ -1311,15 +1344,21 @@ fun irEmitArm64(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>
     st.immValid = 0u64
     val header = irLoopHeader(work, b)
     if (header == b) {
-      for (pad in 0u64 until 15u64) {
-        if ((st.pos & 15u64) == 0u64) { break }
+      // Bound the cost on a hot fall-through edge. Rounding every
+      // nested header to a full cache line executes up to 15 NOPs
+      // per entry and puts all the targets at the same line offset.
+      for (pad in 0u64 until 3u64) {
+        if ((st.pos & 3u64) == 0u64) { break }
         jEmit(code, st, 0xD503_201Fu64)
       }
     } else if (header < ir.nBlocks && irBlockStart(work, header) < irBlockStart(work, b) &&
                ((st.pos -% irBlockPos(work, header)) & 15u64) == 0u64) {
-      // Keep taken joins off the loop head's 64-byte line offset.
+      // De-alias a taken join only in dead space after an unconditional
+      // transfer. Never introduce a NOP on a loop's fall-through path.
       val e = irPredHead(work, b)
-      if (e != IR_NONE && irNextEdge(work, e) != IR_NONE) { jEmit(code, st, 0xD503_201Fu64) }
+      val prev = irBcBlk(work, idx -% 1u64)
+      if (e != IR_NONE && irNextEdge(work, e) != IR_NONE && irTermKind(work, prev) == TERM_JMP &&
+          irSucc0(work, prev) != b) { jEmit(code, st, 0xD503_201Fu64) }
     }
     irSetBlockPos(work, b, st.pos)
     var i = irFirst(work, b)
