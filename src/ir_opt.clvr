@@ -362,6 +362,158 @@ private fun irByteSwapRoot(w: &Slice<U32>, i: U64): U64 {
   root
 }
 
+// x when v is the low half of i64 x: x & 0xFFFF_FFFF or extend_u(wrap(x)).
+private fun irLo32Of(w: &Slice<U32>, v: U64): U64 {
+  val r = irResolve(w, v)
+  if (irOp(w, r) == IR_BINOP && irC(w, r) == 0x83u64) {
+    val m = irResolve(w, irB(w, r))
+    if (irOp(w, m) == IR_CONST && irImm(w, m) == 0xFFFF_FFFFu64) { return irResolve(w, irA(w, r)) }
+  }
+  if (irOp(w, r) == IR_UNOP && irC(w, r) == 0xADu64) {
+    val q = irResolve(w, irA(w, r))
+    if (irOp(w, q) == IR_UNOP && irC(w, q) == 0xA7u64) { return irResolve(w, irA(w, q)) }
+  }
+  IR_NONE
+}
+
+// x when v is i64 x >>u 32.
+private fun irHi32Of(w: &Slice<U32>, v: U64): U64 {
+  val r = irResolve(w, v)
+  if (irOp(w, r) != IR_BINOP || irC(w, r) != 0x88u64) { return IR_NONE }
+  val k = irResolve(w, irB(w, r))
+  if (irOp(w, k) == IR_CONST && (irImm(w, k) & 63u64) == 32u64) { irResolve(w, irA(w, r)) } else { IR_NONE }
+}
+
+// v is lo(x) * hi(y), in either operand order.
+private fun irCrossMul(w: &Slice<U32>, v: U64, x: U64, y: U64): Bool {
+  val r = irResolve(w, v)
+  if (irOp(w, r) != IR_BINOP || irC(w, r) != 0x7Eu64) { return false }
+  val p = irA(w, r)
+  val q = irB(w, r)
+  (irLo32Of(w, p) == x && irHi32Of(w, q) == y) || (irHi32Of(w, p) == y && irLo32Of(w, q) == x)
+}
+
+// The middle word of a 64x64-bit product built from 32-bit halves:
+// u = lo(t) + hi(x)*lo(y) with t = hi(ll) + lo(x)*hi(y) and ll =
+// lo(x)*lo(y) (compiler-rt __multi3, LLVM's MULHU expansion). Returns
+// x | y << 16 | t << 32 | ll << 48, or IR_NONE in the low field.
+private fun irMulMid(w: &Slice<U32>, u: U64): U64 {
+  val r = irResolve(w, u)
+  if (irOp(w, r) != IR_BINOP || irC(w, r) != 0x7Cu64) { return IR_NONE }
+  for (side in 0u64 until 2u64) {
+    val pt = if (side == 0u64) { irA(w, r) } else { irB(w, r) }
+    val c2 = if (side == 0u64) { irB(w, r) } else { irA(w, r) }
+    val t = irLo32Of(w, pt)
+    if (t != IR_NONE && irOp(w, t) == IR_BINOP && irC(w, t) == 0x7Cu64) {
+      for (side2 in 0u64 until 2u64) {
+        val q = if (side2 == 0u64) { irA(w, t) } else { irB(w, t) }
+        val c1 = if (side2 == 0u64) { irB(w, t) } else { irA(w, t) }
+        val ll = irHi32Of(w, q)
+        if (ll != IR_NONE && irOp(w, ll) == IR_BINOP && irC(w, ll) == 0x7Eu64) {
+          val x = irLo32Of(w, irA(w, ll))
+          val y = irLo32Of(w, irB(w, ll))
+          if (x != IR_NONE && y != IR_NONE &&
+              ((irCrossMul(w, c1, x, y) && irCrossMul(w, c2, y, x)) ||
+               (irCrossMul(w, c1, y, x) && irCrossMul(w, c2, x, y)))) {
+            return x | (y << (16u64 & 63u64)) | (t << (32u64 & 63u64)) | (ll << (48u64 & 63u64))
+          }
+        }
+      }
+    }
+  }
+  IR_NONE
+}
+
+// An i64 add tree hh + hi(t) + hi(u) + rest over irMulMid's u, where hh
+// is hi(x)*hi(y), is rest + mulhu(x, y). Rewrites i in place.
+private fun irMulHiRoot(w: &mut Slice<U32>, ir: &mut IrState, i: U64): Bool {
+  if (ir.nInsts +% 16u64 > IR_MAX_INSTS) { return false }
+  var leaves: Array<U16, 8> = [65535u16; 8]
+  var stack: Array<U16, 8> = [65535u16; 8]
+  var nl = 0u64
+  var ns = 2u64
+  stack[0] = irResolve(w, irA(w, i)).truncU16()
+  stack[1] = irResolve(w, irB(w, i)).truncU16()
+  for (step in 0u64 until 16u64) {
+    if (ns == 0u64) { break }
+    ns = ns -% 1u64
+    val v = stack[ns & 7u64].toU64()
+    if (irOp(w, v) == IR_BINOP && irC(w, v) == 0x7Cu64 && ns +% 2u64 <= 8u64) {
+      stack[ns & 7u64] = irResolve(w, irA(w, v)).truncU16()
+      stack[(ns +% 1u64) & 7u64] = irResolve(w, irB(w, v)).truncU16()
+      ns = ns +% 2u64
+    } else {
+      if (nl >= 8u64) { return false }
+      leaves[nl & 7u64] = v.truncU16()
+      nl = nl +% 1u64
+    }
+  }
+  if (ns != 0u64 || nl < 3u64) { return false }
+  for (j in 0u64 until 8u64) {
+    if (j >= nl) { break }
+    val mid = irMulMid(w, irHi32Of(w, leaves[j & 7u64].toU64()))
+    if ((mid & 65535u64) != IR_NONE) {
+      val x = mid & 65535u64
+      val y = (mid >> (16u64 & 63u64)) & 65535u64
+      val t = (mid >> (32u64 & 63u64)) & 65535u64
+      var kt = IR_NONE
+      var kh = IR_NONE
+      for (k in 0u64 until 8u64) {
+        if (k >= nl) { break }
+        val v = leaves[k & 7u64].toU64()
+        if (k != j && kt == IR_NONE && irHi32Of(w, v) == t) { kt = k }
+        else if (k != j && kh == IR_NONE && irOp(w, v) == IR_BINOP && irC(w, v) == 0x7Eu64 &&
+                 ((irHi32Of(w, irA(w, v)) == x && irHi32Of(w, irB(w, v)) == y) ||
+                  (irHi32Of(w, irA(w, v)) == y && irHi32Of(w, irB(w, v)) == x))) { kh = k }
+      }
+      if (kt != IR_NONE && kh != IR_NONE) {
+        val blk = irBlock(w, i)
+        val mh = irEmit(w, ir, blk, IR_BINOP, IR_TY_I64, IR_PURE, x, y, IR_MULHU, 0u64)
+        if (mh == IR_NONE) { return false }
+        irUnlinkInst(w, mh)
+        irInsertBefore(w, blk, i, mh)
+        var acc = IR_NONE
+        for (k in 0u64 until 8u64) {
+          if (k >= nl) { break }
+          if (k != j && k != kt && k != kh) {
+            val v = leaves[k & 7u64].toU64()
+            if (acc == IR_NONE) { acc = v }
+            else {
+              val s = irEmit(w, ir, blk, IR_BINOP, IR_TY_I64, IR_PURE, acc, v, 0x7Cu64, 0u64)
+              if (s == IR_NONE) { return false }
+              irUnlinkInst(w, s)
+              irInsertBefore(w, blk, i, s)
+              acc = s
+            }
+          }
+        }
+        if (acc == IR_NONE) { irReplace(w, i, mh) }
+        else { jwWrite(w, IRW_AB +% i, irPair(acc, mh)) }
+        return true
+      }
+    }
+  }
+  false
+}
+
+// (u << 32) | lo(ll), or +, over irMulMid's u and ll is x * y.
+private fun irMulLoRoot(w: &Slice<U32>, a: U64, b: U64): U64 {
+  for (side in 0u64 until 2u64) {
+    val sh = if (side == 0u64) { a } else { b }
+    val lo = if (side == 0u64) { b } else { a }
+    if (irOp(w, sh) == IR_BINOP && irC(w, sh) == 0x86u64) {
+      val k = irResolve(w, irB(w, sh))
+      if (irOp(w, k) == IR_CONST && (irImm(w, k) & 63u64) == 32u64) {
+        val mid = irMulMid(w, irA(w, sh))
+        if ((mid & 65535u64) != IR_NONE && irLo32Of(w, lo) == ((mid >> (48u64 & 63u64)) & 65535u64)) {
+          return mid & 0xFFFF_FFFFu64
+        }
+      }
+    }
+  }
+  IR_NONE
+}
+
 private fun irSimplify(w: &mut Slice<U32>, ir: &mut IrState, i: U64) {
   val op = irOp(w, i)
   if (op == IR_PHI) {
@@ -425,6 +577,17 @@ private fun irSimplify(w: &mut Slice<U32>, ir: &mut IrState, i: U64) {
       irSetC(w, i, base +% irNegCmpK(ac -% base))
     }
     return
+  }
+  if ((c == 0x7Cu64 || c == 0x84u64) && irOp(w, a) != IR_CONST && irOp(w, b) != IR_CONST) {
+    // A 64x64-bit product assembled from 32-bit halves: its low word is
+    // the i64 mul, its high word a mulhu.
+    val xy = irMulLoRoot(w, a, b)
+    if (xy != IR_NONE) {
+      irSetC(w, i, 0x7Eu64)
+      jwWrite(w, IRW_AB +% i, xy)
+      return
+    }
+    if (c == 0x7Cu64 && irMulHiRoot(w, ir, i)) { return }
   }
   if ((c == 0x72u64 || c == 0x84u64) && irOp(w, a) != IR_CONST && irOp(w, b) != IR_CONST) {
     // Byte reversal written as shifts and masks: i32/i64 bswap pseudo-ops.
