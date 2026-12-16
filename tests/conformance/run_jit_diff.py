@@ -1754,6 +1754,81 @@ def adv_byte_swap():
     return wat, calls
 
 
+def adv_mul_halves():
+    # 64x64-bit products assembled from 32-bit halves become mul + mulhu
+    # (UMULH / MULX). compiler-rt __multi3 and LLVM's inline expansion, both
+    # operand orders, extend_u(wrap) halves, extra addends, a pressure loop
+    # keeping many values live across the multiply, and near misses that
+    # must stay ordinary arithmetic.
+    def hi(x, y, c1, c2, tail, shift_ll="32"):
+        return f"""(local.set $ll (i64.mul (i64.and (local.get {x}) (i64.const 0xffffffff)) (i64.and (local.get {y}) (i64.const 0xffffffff))))
+        (local.set $t (i64.add (i64.shr_u (local.get $ll) (i64.const {shift_ll})) {c1}))
+        (local.set $u (i64.add (i64.and (local.get $t) (i64.const 0xffffffff)) {c2}))
+        {tail}"""
+    lo = lambda v: f"(i64.and (local.get {v}) (i64.const 0xffffffff))"
+    lox = lambda v: f"(i64.extend_i32_u (i32.wrap_i64 (local.get {v})))"
+    hi32 = lambda v: f"(i64.shr_u (local.get {v}) (i64.const 32))"
+    hh = f"(i64.mul {hi32('$x')} {hi32('$y')})"
+    hsum = f"(i64.add (i64.add {hh} (i64.shr_u (local.get $t) (i64.const 32))) (i64.shr_u (local.get $u) (i64.const 32)))"
+    locals_ = "(local $ll i64) (local $t i64) (local $u i64)"
+    wat = f"""(module (memory (export "mem") 1)
+      (func (export "multi3") (param i32 i64 i64 i64 i64) (local i64)
+        local.get 0 local.get 4 local.get 1 i64.mul local.get 2 local.get 3 i64.mul i64.add
+        local.get 3 i64.const 32 i64.shr_u local.tee 2 local.get 1 i64.const 32 i64.shr_u local.tee 4 i64.mul i64.add
+        local.get 3 i64.const 4294967295 i64.and local.tee 3 local.get 1 i64.const 4294967295 i64.and local.tee 1 i64.mul
+        local.tee 5 i64.const 32 i64.shr_u local.get 3 local.get 4 i64.mul i64.add local.tee 3 i64.const 32 i64.shr_u i64.add
+        local.get 3 i64.const 4294967295 i64.and local.get 2 local.get 1 i64.mul i64.add local.tee 1 i64.const 32 i64.shr_u i64.add
+        i64.store offset=8
+        local.get 0 local.get 1 i64.const 32 i64.shl local.get 5 i64.const 4294967295 i64.and i64.or i64.store)
+      (func (export "hi") (param $x i64) (param $y i64) (result i64) {locals_}
+        {hi('$x', '$y', f"(i64.mul {lo('$x')} {hi32('$y')})", f"(i64.mul {hi32('$x')} {lo('$y')})", hsum)})
+      (func (export "hi_swap") (param $x i64) (param $y i64) (result i64) {locals_}
+        {hi('$x', '$y', f"(i64.mul {hi32('$x')} {lox('$y')})", f"(i64.mul {hi32('$y')} {lox('$x')})",
+            f"(i64.add (i64.shr_u (local.get $u) (i64.const 32)) (i64.add (i64.shr_u (local.get $t) (i64.const 32)) (i64.mul {hi32('$y')} {hi32('$x')})))")})
+      (func (export "lo") (param $x i64) (param $y i64) (result i64) {locals_}
+        {hi('$x', '$y', f"(i64.mul {lo('$x')} {hi32('$y')})", f"(i64.mul {hi32('$x')} {lo('$y')})",
+            "(i64.or (i64.shl (local.get $u) (i64.const 32)) (i64.and (local.get $ll) (i64.const 0xffffffff)))")})
+      (func (export "lo_add") (param $x i64) (param $y i64) (result i64) {locals_}
+        {hi('$x', '$y', f"(i64.mul {lo('$x')} {hi32('$y')})", f"(i64.mul {hi32('$x')} {lo('$y')})",
+            "(i64.add (i64.and (local.get $ll) (i64.const 0xffffffff)) (i64.shl (local.get $u) (i64.const 32)))")})
+      (func (export "extra") (param $x i64) (param $y i64) (param $a i64) (param $b i64) (result i64) {locals_}
+        {hi('$x', '$y', f"(i64.mul {lo('$x')} {hi32('$y')})", f"(i64.mul {hi32('$x')} {lo('$y')})",
+            f"(i64.add (i64.add (i64.add (local.get $a) {hsum}) (local.get $b)) (local.get $u))")})
+      (func (export "miss_shift") (param $x i64) (param $y i64) (result i64) {locals_}
+        {hi('$x', '$y', f"(i64.mul {lo('$x')} {hi32('$y')})", f"(i64.mul {hi32('$x')} {lo('$y')})", hsum, shift_ll="31")})
+      (func (export "miss_cross") (param $x i64) (param $y i64) (result i64) {locals_}
+        {hi('$x', '$y', f"(i64.mul {lo('$x')} {hi32('$y')})", f"(i64.mul {hi32('$x')} {lo('$x')})", hsum)})
+      (func (export "miss_hh") (param $x i64) (param $y i64) (result i64) {locals_}
+        {hi('$x', '$y', f"(i64.mul {lo('$x')} {hi32('$y')})", f"(i64.mul {hi32('$x')} {lo('$y')})",
+            f"(i64.add (i64.add (i64.mul {hi32('$x')} {hi32('$x')}) (i64.shr_u (local.get $t) (i64.const 32))) (i64.shr_u (local.get $u) (i64.const 32)))")})
+      (func (export "loop") (param $n i32) (param $p i64) (param $q i64) (param $r i64) (param $s i64) (result i64)
+        (local $i i32) (local $x i64) (local $y i64) {locals_} (local $acc i64)
+        (local.set $x (local.get $q)) (local.set $y (local.get $r))
+        (block $d (loop $l
+          (br_if $d (i32.ge_u (local.get $i) (local.get $n)))
+          {hi('$x', '$y', f"(i64.mul {lo('$x')} {hi32('$y')})", f"(i64.mul {hi32('$x')} {lo('$y')})",
+              f"(local.set $acc (i64.xor (i64.rotl (local.get $acc) (i64.const 7)) (i64.add {hsum} (i64.add (local.get $p) (local.get $s)))))")}
+          (local.set $x (i64.add (i64.mul (local.get $x) (i64.const 0x9E3779B97F4A7C15)) (local.get $acc)))
+          (local.set $y (i64.xor (local.get $y) (i64.shl (local.get $x) (i64.const 13))))
+          (local.set $p (i64.add (local.get $p) (local.get $y)))
+          (local.set $s (i64.sub (local.get $s) (local.get $x)))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $l)))
+        (i64.add (i64.add (local.get $acc) (local.get $p)) (i64.add (local.get $s) (local.get $y)))))"""
+    vals = (0, 1, 0xFFFFFFFF, 0x100000000, 0xFFFFFFFFFFFFFFFF, 0x8000000000000000,
+            0x0123456789ABCDEF, 0xFFFFFFFF00000001, 0xDEADBEEFCAFEBABE)
+    calls = []
+    for a in vals:
+        for b in vals:
+            for name in ("hi", "hi_swap", "lo", "lo_add", "miss_shift", "miss_cross", "miss_hh"):
+                calls.append((name, [a, b], None))
+            calls.append(("extra", [a, b, 0x1111111111111111, 0xF0F0F0F0F0F0F0F0], None))
+            calls.append(("multi3", [16, a, b ^ 0x5555, b, a ^ 0xAAAA], None))
+    for n in (0, 1, 7, 100):
+        calls.append(("loop", [n, 3, 0x0123456789ABCDEF, 0xFEDCBA9876543210, 0xFFFFFFFF], None))
+    return wat, calls
+
+
 def adv_block_merge():
     # Constant-folded branches leave jump chains: the merged block must keep
     # phi predecessors, loop latches, br_table targets and traps right.
@@ -3259,7 +3334,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("fastpaths", adv_fastpaths, True), ("arm64_abi", adv_arm64_abi, True),
                              ("ir", adv_ir, True), ("ir_edges", adv_ir_edges, True),
                              ("ir_frames", adv_ir_frames, True), ("ir_pressure", adv_ir_pressure, True),
-                             ("call_pressure", adv_call_pressure, True), ("pinned", adv_pinned, True), ("cold_holes", adv_cold_holes, True), ("bounds_fold", adv_bounds_fold, True), ("byte_swap", adv_byte_swap, True), ("inline_chains", adv_inline_chains, True),("arm64_fusion", adv_arm64_fusion, True), ("block_merge", adv_block_merge, True), ("bool_thread", adv_bool_thread, True), ("bool_fold", adv_bool_fold, True), ("call_save_recolor", adv_call_save_recolor, True),("eqz_cmp", adv_eqz_cmp, True),
+                             ("call_pressure", adv_call_pressure, True), ("pinned", adv_pinned, True), ("cold_holes", adv_cold_holes, True), ("bounds_fold", adv_bounds_fold, True), ("byte_swap", adv_byte_swap, True), ("mul_halves", adv_mul_halves, True), ("inline_chains", adv_inline_chains, True),("arm64_fusion", adv_arm64_fusion, True), ("block_merge", adv_block_merge, True), ("bool_thread", adv_bool_thread, True), ("bool_fold", adv_bool_fold, True), ("call_save_recolor", adv_call_save_recolor, True),("eqz_cmp", adv_eqz_cmp, True),
                              ("unique_table", adv_unique_table, True), ("changed_table", adv_changed_table, True),
                              ("ranges", adv_ranges, True), ("vectors", adv_vectors, True), ("flag_shift", adv_flag_shift, True),
                              ("dsp_tail", adv_dsp_tail, True),
