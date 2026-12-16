@@ -294,6 +294,16 @@ static void kw_jit_destroy(KwJit *kw, int report) {
 }
 #endif
 
+#if CW_UNK_KWEMU_JIT
+#include "unkernel_arm64_sfi.c" /* here, so that every program built from this file has the mode */
+#else
+typedef struct Sfi Sfi;
+static uint32_t sfi_host_caps(const Sfi *s) { (void)s; return 0; }
+static int sfi_host_compile(Sfi *s, uint64_t ptr, uint64_t len, uint32_t slot) { (void)s; (void)ptr; (void)len; (void)slot; return -1; }
+static void sfi_host_free(Sfi *s, uint32_t slot) { (void)s; (void)slot; }
+static void sfi_destroy(Sfi *s, int report) { (void)s; (void)report; }
+#endif
+
 #if defined(__x86_64__)
 /* As the ARM64 host's: expose `pages` of zero-filled guest RAM. */
 static int cw_jit_set_mem_pages(CwJit *j, uint32_t pages) {
@@ -1003,6 +1013,7 @@ typedef struct {
     CwJitImage *image; /* private view of the shared image, with this vCPU's code address */
     uint8_t *code;
     KwJit *kw;
+    Sfi *sfi; /* --exec-mode arm64-sfi */
     CwJitFn fn_entry, fn_fork;
     uint64_t entry_arg;
     uint64_t *slots; /* targets of the function-table thunks */
@@ -1186,6 +1197,7 @@ typedef struct {
     Screen *screen;       /* where to show it; NULL: private memory */
     void (*note)(struct Sandbox *sb, int what, int error); /* the desktop app listens */
     int no_kwemu_jit;
+    const char *exec_mode; /* wasm (default) or arm64-sfi; NULL: $CW_EXEC_MODE */
     double timeout_ms;
 } RunOptions;
 
@@ -3278,12 +3290,14 @@ static uint32_t host_call(void *ud, uint32_t func, const uint64_t *a, uint32_t n
     if (quit_flag) leave(v, 128u + (uint32_t)quit_flag, "stopped by a signal");
     switch (kind) {
     case IMP_KW_CAPS:
-        res[0] = kw_host_jit_caps(v->kw);
+        res[0] = v->sfi ? sfi_host_caps(v->sfi) : kw_host_jit_caps(v->kw);
         break;
     case IMP_KW_COMPILE:
-        res[0] = (uint32_t)kw_host_jit_compile(v->kw, a[0], a[1], (uint32_t)a[2], (uint32_t)a[3]);
+        if (v->sfi && !sfi_host_compile(v->sfi, a[0], a[1], (uint32_t)a[2])) res[0] = 0;
+        else res[0] = (uint32_t)kw_host_jit_compile(v->kw, a[0], a[1], (uint32_t)a[2], (uint32_t)a[3]);
         break;
     case IMP_KW_FREE:
+        if (v->sfi) sfi_host_free(v->sfi, (uint32_t)a[0]);
         kw_host_jit_free(v->kw, (uint32_t)a[0]);
         break;
     case IMP_SWITCH_TO:
@@ -3660,9 +3674,12 @@ static int vcpu_create(Sandbox *sb, uint32_t id, const Snapshot *snap, uint32_t 
         v->slots[k] = (uint64_t)(uintptr_t)(v->code + 4ull * v->image->meta[CW_META_ENTRY(m->thunks[k])]);
     j->ctx->reserved[KW_CTX_SLOTS_WORD] = (uint64_t)(uintptr_t)v->slots;
     KwSlots table = {h->nthunks, (const uint16_t *)(const void *)(m->thunks + KW_MAX_THUNKS), v->slots};
+    const char *mode = sb->o->exec_mode ? sb->o->exec_mode : getenv("CW_EXEC_MODE");
+    const uint32_t sfi_bytes = mode && !strcmp(mode, "arm64-sfi") ? SFI_CODE_BYTES : 0;
     v->kw = kw_jit_create(j, sb->o->no_kwemu_jit, table, (uint32_t)(h->text_bytes / 4),
-                          (uint32_t)((CODE_MAP_BYTES - h->text_bytes) / 4));
+                          (uint32_t)((CODE_MAP_BYTES - sfi_bytes - h->text_bytes) / 4));
     if (!v->kw) return -1;
+    if (sfi_bytes && !(v->sfi = sfi_create(j, table, (uint8_t *)v->code + CODE_MAP_BYTES - sfi_bytes))) return -1;
 #endif
     if (entry == NO_FUNC || cw_jit_prepare(j, entry, &v->fn_entry) || cw_jit_prepare(j, h->f_fork, &v->fn_fork)) return -1;
     return 0;
@@ -3670,6 +3687,7 @@ static int vcpu_create(Sandbox *sb, uint32_t id, const Snapshot *snap, uint32_t 
 
 static void vcpu_destroy(Vcpu *v, int report) {
     if (!v->sb) return;
+    sfi_destroy(v->sfi, report);
     kw_jit_destroy(v->kw, report);
     free(v->slots);
     if (v->cur) fiber_free(v->cur);
@@ -4014,6 +4032,8 @@ static void usage(FILE *f, const char *self) {
 "  --timeout SECONDS       stop the machine after this long (exit status 124)\n"
 "  --profile               report which kernel functions and guest code took the time\n"
 "  --cmdline STR  --append STR  --initrd FILE  --prompt STR  --no-kwemu-jit  --quiet\n"
+        "  --exec-mode wasm|arm64-sfi  how guest programs run: through Wasm (default) or, on Apple\n"
+        "                        Silicon, natively in a software sandbox (docs/ARM64_DIRECT_SFI.md)\n"
 "\n"
 "Exit status: the guest's (0 after poweroff), 124 timeout, 255 host error.\n", self);
 }
@@ -4257,7 +4277,7 @@ int main(int argc, char **argv) {
         const char *a = argv[i], *value = i + 1 < argc ? argv[i + 1] : NULL;
         static const char *const with_value[] = {"--cmd", "--mount", "--mem", "--cpus", "--snapshot", "--restore", "--fork",
                                                  "--cache-dir", "--timeout", "--cmdline", "--initrd", "--prompt", "--disk", "--display",
-                                                 "--screenshot", "--append"};
+                                                 "--screenshot", "--append", "--exec-mode"};
         int takes = 0;
         for (size_t k = 0; k < sizeof with_value / sizeof *with_value; k++) takes |= !strcmp(a, with_value[k]);
         if (takes && !value) { log_err("%s needs a value", a); return 2; }
@@ -4307,6 +4327,11 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--bench")) want_bench = 1;
         else if (!strcmp(a, "--no-cache")) no_cache = 1;
         else if (!strcmp(a, "--no-kwemu-jit")) o.no_kwemu_jit = 1;
+        else if (!strcmp(a, "--exec-mode")) {
+            o.exec_mode = value;
+            if (strcmp(value, "wasm") && strcmp(value, "arm64-sfi")) { log_err("--exec-mode: wasm or arm64-sfi"); return 2; }
+            if (!CW_UNK_KWEMU_JIT && strcmp(value, "wasm")) { log_err("--exec-mode arm64-sfi needs Apple Silicon"); return 2; }
+        }
         else if (!strcmp(a, "--quiet")) quiet = 1;
         else if (!strcmp(a, "--profile")) profile = 1;
         else if (*a != '-' && !path) path = a;
