@@ -41,8 +41,6 @@ def arithmetic_outputs(name, args):
     A zero count marks a reinterpreted scalar result. Raw literals, integer
     streams, sign operations on raw inputs and untouched lanes stay exact.
     """
-    if name.startswith("vlf"):
-        return base.vloop_arithmetic_outputs(name, args)
     if name == "observe":
         return [(4, 0, 0)]
     if name.startswith("reduce"):
