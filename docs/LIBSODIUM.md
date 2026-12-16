@@ -734,7 +734,7 @@ a whole, the C compiler or the signal handling. Those are tested:
 
 ```sh
 export CLEVER_BIN=/path/to/clever                       # 0.3.1
-tools/verify_all_proofs.sh src/aot_c_laws.clvr          # not in the script's default list
+tools/verify_all_proofs.sh src/aot_c_laws.clvr          # without a file name: every law file
 python3 tests/conformance/test_aot_c.py                 # every mode against the interpreter and V8
 ```
 
