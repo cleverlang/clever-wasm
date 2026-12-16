@@ -314,6 +314,7 @@ private fun irxIntervals(w: &mut Slice<U32>, ir: &IrState) {
     if (b >= ir.nBlocks) { break }
     val end = irBlockEnd(w, b)
     val depth = irLoopDepth(w, b)
+    val coldEnd = irColdEntry(w, b)
     irxLiveUse(w, irCondVal(w, b), end, depth)
     if (irTermKind(w, b) == TERM_RET) {
       for (k in 0u64 until JIT_MAX_ARGS) {
@@ -327,9 +328,9 @@ private fun irxIntervals(w: &mut Slice<U32>, ir: &IrState) {
       if (i == IR_NONE) { break }
       val op = irOp(w, i)
       val at = if (irFused(w, i)) { irEndOrd(w, i) } else { irOrd(w, i) }
-      if (irHasA(op)) { irxLiveUse(w, irA(w, i), at, depth) }
-      if (irHasB(op)) { irxLiveUse(w, irB(w, i), at, depth) }
-      if (irHasC(op)) { irxLiveUse(w, irC(w, i), at, depth) }
+      if (irHasA(op) && !irColdUse(w, b, coldEnd, irA(w, i), at)) { irxLiveUse(w, irA(w, i), at, depth) }
+      if (irHasB(op) && !irColdUse(w, b, coldEnd, irB(w, i), at)) { irxLiveUse(w, irB(w, i), at, depth) }
+      if (irHasC(op) && !irColdUse(w, b, coldEnd, irC(w, i), at)) { irxLiveUse(w, irC(w, i), at, depth) }
       if (irHasArgs(op)) {
         for (k in 0u64 until IR_MAX_BLOCKS) {
           if (k >= irC(w, i)) { break }
@@ -339,7 +340,7 @@ private fun irxIntervals(w: &mut Slice<U32>, ir: &IrState) {
             val pred = arg >> (16u64 & 63u64)
             irxLiveUse(w, v, irBlockEnd(w, pred), irLoopDepth(w, pred))
             irSetScratch(w, IRS_HINT +% v, irPair(i, irxUseDepth(w, v)))
-          } else { irxLiveUse(w, v, at, depth) }
+          } else if (!irColdUse(w, b, coldEnd, v, at)) { irxLiveUse(w, v, at, depth) }
         }
       }
       i = irPrev(w, i)
@@ -402,18 +403,22 @@ private fun irxHintSlot(w: &Slice<U32>, ir: &IrState, ends: &Array<U16, 512>, h:
 
 private fun irxAllocSlot(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U16, 512>, i: U64): Bool {
   val start = irStartOrd(w, i)
+  val blk = irBlock(w, i)
+  val cold = irColdEntry(w, blk) != 0u64
   var s = irxHintSlot(w, ir, ends, irScratch(w, IRS_HINT +% i) & IR_NONE, start)
+  if (cold && s != IR_NONE && irColdLiveSlot(w, blk, s)) { s = IR_NONE }
   if (irOp(w, i) == IR_PHI) {
     for (k in 0u64 until IR_MAX_BLOCKS) {
       if (s != IR_NONE || k >= irC(w, i)) { break }
       s = irxHintSlot(w, ir, ends, irArg(w, irImmLo(w, i) +% k) & IR_NONE, start)
+      if (cold && s != IR_NONE && irColdLiveSlot(w, blk, s)) { s = IR_NONE }
     }
   }
   if (s == IR_NONE) {
     s = ir.nSpills
     for (k in 0u64 until 480u64) {
       if (k >= ir.nSpills) { break }
-      if (ends[k & 511u64].toU64() < start) { s = k; break }
+      if (ends[k & 511u64].toU64() < start && (!cold || !irColdLiveSlot(w, blk, k))) { s = k; break }
     }
     if (s >= 480u64) { return false }
     if (s == ir.nSpills) { ir.nSpills = s +% 1u64 }
@@ -487,9 +492,12 @@ private fun irxScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U16, 
     if (k >= count || ir.failed != 0u64) { break }
     val i = irScratch(w, IRS_SORT +% k)
     val cross = (irAFlags(w, i) & IRA_CROSS_CALL) != 0u64
-    val pool = if (cross) { saved } else { saved | caller }
+    // Inside a cold block, keep the homes of the hot values it reads.
+    val blk = irBlock(w, i)
+    val coldRegs = if (irColdEntry(w, blk) != 0u64) { irColdLiveRegs(w, blk, fp) } else { 0u64 }
+    val pool = (if (cross) { saved } else { saved | caller }) & (coldRegs ^ 0xFFFF_FFFFu64)
     var free = pool
-    var extra = if (fp) { IRX_FSAVE_CALLER } else { IRX_GSAVE_CALLER }
+    var extra = (if (fp) { IRX_FSAVE_CALLER } else { IRX_GSAVE_CALLER }) & (coldRegs ^ 0xFFFF_FFFFu64)
     var keep = 0u64
     var victim = IR_NONE
     var far = irEndOrd(w, i)

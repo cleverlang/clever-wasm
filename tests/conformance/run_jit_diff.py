@@ -1446,6 +1446,61 @@ def adv_pinned():
     return wat, calls
 
 
+def adv_cold_holes():
+    # Cold panic blocks read hot loop values. Their homes may be reused
+    # between the entering branch and the block. The panic helpers write
+    # memory before the trap, so every argument is observable.
+    body = []
+    for k in range(10):
+        body.append(f"local.get $t{k} local.get $v i32.const {2*k+3} i32.mul i32.add local.get $t{(k+3)%10} i32.const {k%5+1} i32.rotl i32.xor local.set $t{k}")
+    mix = "\n".join(body)
+    fold = " ".join(f"local.get $t{k} i32.xor" for k in range(10))
+    locs = " ".join(f"(local $t{k} i32)" for k in range(10))
+    wat = f"""(module
+      (memory 1)
+      (data (i32.const 0) "\01\02\03\04\05\06\07\08\09\0a\0b\0c\0d\0e\0f\10")
+      (func $panic (param i32 i32 i32 i32)
+        i32.const 4096 local.get 0 i32.store i32.const 4100 local.get 1 i32.store
+        i32.const 4104 local.get 2 i32.store i32.const 4108 local.get 3 i32.store)
+      (func $note (param i32) i32.const 4112 local.get 0 i32.store)
+      (func $fpanic (param f64 f64) i32.const 4120 local.get 0 f64.store i32.const 4128 local.get 1 f64.store)
+      (func (export "scan") (param $n i32) (param $lim i32) (result i32)
+        (local $i i32) (local $v i32) {locs}
+        i32.const 7 local.set $t0
+        (block $done (loop $top
+          local.get $i local.get $n i32.ge_u br_if $done
+          local.get $i local.get $lim i32.ge_u
+          if local.get $i local.get $lim local.get $t1 local.get $t7 call $panic unreachable end
+          local.get $i i32.const 15 i32.and i32.load8_u local.set $v
+          {mix}
+          local.get $i local.get $t4 i32.const 100 i32.rem_u i32.ge_u
+          if local.get $i call $note local.get $t2 local.get $t9 local.get $i local.get $v call $panic unreachable end
+          local.get $i i32.const 1 i32.add local.set $i br $top))
+        i32.const 0 {fold})
+      (func (export "fscan") (param $n i32) (param $lim i32) (result f64)
+        (local $i i32) (local $a f64) (local $b f64) (local $best f64) (local $at i32) (local $s f64)
+        f64.const -1e300 local.set $best i32.const -1 local.set $at
+        (block $done (loop $top
+          local.get $i local.get $n i32.ge_u br_if $done
+          local.get $i i32.const 15 i32.and i32.load8_u f64.convert_i32_u local.set $s
+          local.get $a local.get $s f64.add local.set $a
+          local.get $b local.get $a f64.mul f64.const 0.5 f64.add local.set $b
+          local.get $i local.get $lim i32.ge_u
+          if local.get $a local.get $b call $fpanic unreachable end
+          local.get $s local.get $best f64.gt
+          local.set $v
+          local.get $s local.get $best local.get $v select local.set $best
+          local.get $i local.get $at local.get $v select local.set $at
+          local.get $i i32.const 1 i32.add local.set $i br $top))
+        local.get $best local.get $at f64.convert_i32_s f64.add local.get $b f64.add))"""
+    wat = wat.replace("(local $s f64)", "(local $s f64) (local $v i32)")
+    calls = []
+    for n, lim in ((0, 0), (1, 5), (16, 64), (64, 64), (65, 64), (200, 13), (300, 1000), (5, 2)):
+        calls.append(("scan", [n, lim], None))
+        calls.append(("fscan", [n, lim], 1 if n > lim else 0))
+    return wat, calls
+
+
 def adv_unique_table():
     wat = """(module
       (type $t (func (param i64) (result i64)))
@@ -2434,7 +2489,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("fastpaths", adv_fastpaths, True), ("arm64_abi", adv_arm64_abi, True),
                              ("ir", adv_ir, True), ("ir_edges", adv_ir_edges, True),
                              ("ir_frames", adv_ir_frames, True), ("ir_pressure", adv_ir_pressure, True),
-                             ("call_pressure", adv_call_pressure, True), ("pinned", adv_pinned, True),
+                             ("call_pressure", adv_call_pressure, True), ("pinned", adv_pinned, True), ("cold_holes", adv_cold_holes, True),
                              ("unique_table", adv_unique_table, True), ("changed_table", adv_changed_table, True),
                              ("ranges", adv_ranges, True), ("vectors", adv_vectors, True), ("flag_shift", adv_flag_shift, True),
                              ("dsp_tail", adv_dsp_tail, True),
