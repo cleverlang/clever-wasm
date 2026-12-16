@@ -29,6 +29,7 @@ case $host in
     flags=(-std=c11 -O3 "${cpu[@]}" "-I$o/jit" -Ijit)
     "$cc" "${flags[@]}" -c jit/fiber_arm64.S -o "$o/jit/fiber_arm64.o"
     id=$(build_id "$o/jit/cw_interp.c" "$o/jit/cw_jit.c")
+    echo "$id" >"$o/jit/unkernel.id" # build_cleverbox.sh: the app shares the cache
     "$cc" "${flags[@]}" -Wall -Wextra -Werror "-DCW_UNK_BUILD_ID=\"$id\"" -c jit/unkernel_host.c -o "$o/jit/unkernel_host.o"
     "$cc" "${flags[@]}" -Wall -Wextra -Werror -c jit/unkernel_smp.c -o "$o/jit/unkernel_smp.o"
     "$cc" "${flags[@]}" -Wall -Wextra -Werror -c jit/unkernel_kwemu_jit.c -o "$o/jit/unkernel_kwemu_jit.o"

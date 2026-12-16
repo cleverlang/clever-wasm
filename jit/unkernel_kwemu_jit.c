@@ -23,6 +23,10 @@ enum {
     MAX_WORDS = 262144,
     MAX_LOCALS = 1024,
     MAX_STACK = 1024,
+    MAX_POOL = 8192,
+    MAX_BLOCKS = 16384,
+    MAX_CASES = 64,
+    MAX_CALLS = 8192,
     I32 = 0x7f,
     I64 = 0x7e,
     F32 = 0x7d,
@@ -36,6 +40,7 @@ enum {
     KW_CAP_MEM32 = 2,
     KW_CAP_TABLE = 16,
     KW_CAP_SIMD = 32,
+    KW_CAP_FMA = 64, /* relaxed multiply-adds are fused: FMLA and FMLS */
     KW_CAP_TAIL = 128,
     KW_CAP_CHAIN = 512,
     KW_CAP_WIDE_MUL = 1024
@@ -63,17 +68,28 @@ typedef struct {
 } Local;
 
 enum { VK_CONST_I32, VK_CONST_I64, VK_LOCAL, VK_FLAGS, VK_REG, VK_FREG, VK_SPILL, VK_ZERO_BRANCH,
-       VK_LOCAL_W32, VK_WRAP_REG, VK_SHIFT, VK_VECTOR };
+       VK_LOCAL_W32, VK_WRAP_REG, VK_SHIFT, VK_SHIFT_REG, VK_VECTOR, VK_VLOCAL };
 
 typedef struct {
     U type, kind;
     W val;
-    U shift; /* A64 shifted operand including Rm, val holds the source local */
+    U shift; /* A64 shifted operand including Rm: a local (val) or the window register */
 } Value;
 
 typedef struct {
-    U op, height, type, start, links, otherwise, dead, entry_dead;
+    U op, height, type, start, links, otherwise, dead, entry_dead, id, reached;
 } Block;
+
+/* An arm of an `if` that rarely runs: its code goes behind the rest of the function. */
+typedef struct {
+    U at, from, to, type, parent, back; /* the branch to it, its instructions, where it rejoins */
+} Cold;
+
+/* 16 bytes loaded relative to the pc, stored behind the code. */
+typedef struct {
+    U at;
+    W lo, hi;
+} Constant;
 
 typedef struct {
     jmp_buf fail;
@@ -87,6 +103,20 @@ typedef struct {
     Value stack[MAX_STACK];
     Block blocks[MAX_STACK];
     U depth, sp, spills, base, saved, temps, frame_patch, canon;
+    U vsaved, vhomes; /* d8, d9... to save; caller-saved or half-saved vector homes */
+    Constant pool[MAX_POOL];
+    U npool, calls_at[MAX_CALLS], ncalls;
+    /* Every block by number, so that cold arms find their labels again: the code address of the
+     * label, the operands below it and its parent. */
+    struct {
+        U label, height, type, parent;
+    } label[MAX_BLOCKS];
+    U nblocks;
+    Cold cold[MAX_BLOCKS];
+    U ncold;
+    /* kwemu enters a region's blocks through a br_table at the head of a loop. Once a case has
+     * its address, a jump to the loop with a constant index goes there at once. */
+    U switch_loop, switch_local, switch_depth, switch_cases, switch_table, switch_at[MAX_CASES];
     KwJit *kw;
 } Compiler;
 
@@ -100,6 +130,7 @@ struct KwJit {
     Slot slots[MAX_TABLE];
     uint16_t owner[CW_JIT_MAX_FUNCS]; /* slot + 1, zero for unpatched */
     W compiled, failed, freed, emitted, ns;
+    U rejects[5][256]; /* compiles that failed at an opcode: plain, 0xFC, 0xFD < 256, 0xFD >= 256, 0xFE */
 };
 
 /* Nothing is published until both decoding and code generation succeed. */
@@ -229,19 +260,77 @@ static void module(Compiler *c) {
     CHECK(0);
 }
 
-/* Binary integer SIMD opcodes supported by this backend. Reject other
- * extensions before emission so kwemu can use its interpreter. */
-static const U vector_binary[256] = {
-    [14] = 0x4e000000, [35] = 0x6e208c00, [45] = 0x6e608c00, [55] = 0x6ea08c00,
-    [78] = 0x4e201c00, [79] = 0x4e601c00, [80] = 0x4ea01c00, [81] = 0x6e201c00,
-    [0x6e] = 0x4e208400, [0x8e] = 0x4e608400, [0xae] = 0x4ea08400, [0xce] = 0x4ee08400,
-    [0x71] = 0x6e208400, [0x91] = 0x6e608400, [0xb1] = 0x6ea08400, [0xd1] = 0x6ee08400,
-    [0x73] = 0x6e202c00, [0x93] = 0x6e602c00, [0x77] = 0x6e206c00, [0x79] = 0x6e206400,
-    [0x99] = 0x6e606400, [0xb9] = 0x6ea06400
+/* The SIMD instructions that are one AArch64 instruction, or two with an inverted result.
+ * Everything else is in vector_op(). */
+enum { VF_NONE, VF_OTHER, VF_UNARY, VF_BINARY, VF_SWAPPED, VF_INVERTED };
+typedef struct {
+    U word, form;
+} VecOp;
+#define UN(w) {w, VF_UNARY}
+#define BIN(w) {w, VF_BINARY}
+#define SWAP(w) {w, VF_SWAPPED}
+#define INV(w) {w, VF_INVERTED}
+#define OTHER {0, VF_OTHER}
+#define COMPARE(sz) INV(0x6e208c00 | sz), SWAP(0x4e203400 | sz), SWAP(0x6e203400 | sz), BIN(0x4e203400 | sz), \
+                    BIN(0x6e203400 | sz), SWAP(0x4e203c00 | sz), SWAP(0x6e203c00 | sz), BIN(0x4e203c00 | sz), \
+                    BIN(0x6e203c00 | sz)
+#define FCOMPARE(sz) BIN(0x4e20e400 | sz), INV(0x4e20e400 | sz), SWAP(0x6ea0e400 | sz), BIN(0x6ea0e400 | sz), \
+                     SWAP(0x6e20e400 | sz), BIN(0x6e20e400 | sz)
+#define EXTEND(sz) UN(0x0f00a400 | sz), UN(0x4f00a400 | sz), UN(0x2f00a400 | sz), UN(0x6f00a400 | sz)
+#define EXTMUL(sz) BIN(0x0e20c000 | sz), BIN(0x4e20c000 | sz), BIN(0x2e20c000 | sz), BIN(0x6e20c000 | sz)
+#define B8 0u
+#define H16 (1u << 22)
+#define S32 (2u << 22)
+#define D64 (3u << 22)
+#define FD (1u << 22)
+static const VecOp vec_ops[256] = {
+    [0x00] = OTHER, OTHER, OTHER, OTHER, OTHER, OTHER, OTHER, OTHER, OTHER, OTHER, OTHER, OTHER, /* loads, store */
+    [0x0c] = OTHER, OTHER, BIN(0x4e000000), OTHER, OTHER, OTHER, OTHER, /* const, shuffle, swizzle (tbl), splats */
+    [0x13] = UN(0x4e040400), UN(0x4e080400), /* f32x4.splat, f64x2.splat: see vector_op */
+    [0x15] = OTHER, OTHER, OTHER, OTHER, OTHER, OTHER, OTHER, OTHER, OTHER, OTHER, OTHER, OTHER, OTHER, OTHER,
+    [0x23] = BIN(0x6e208c00), COMPARE(B8),
+    [0x2d] = BIN(0x6e608c00), COMPARE(H16),
+    [0x37] = BIN(0x6ea08c00), COMPARE(S32),
+    [0x41] = FCOMPARE(0u), FCOMPARE(FD),
+    [0x4d] = UN(0x6e205800), BIN(0x4e201c00), BIN(0x4e601c00), BIN(0x4ea01c00), BIN(0x6e201c00),
+    [0x52] = OTHER, OTHER, /* bitselect, any_true */
+    [0x54] = OTHER, OTHER, OTHER, OTHER, OTHER, OTHER, OTHER, OTHER, OTHER, OTHER, /* lane and zero loads, lane stores */
+    [0x5e] = UN(0x0e616800), UN(0x0e617800), /* fcvtn, fcvtl */
+    [0x60] = UN(0x4e20b800), UN(0x6e20b800), UN(0x4e205800), OTHER, {0, VF_NONE}, OTHER, OTHER,
+    [0x67] = UN(0x4ea18800), UN(0x4e219800), UN(0x4ea19800), UN(0x4e218800), /* f32x4 ceil, floor, trunc, nearest */
+    [0x6b] = OTHER, OTHER, OTHER, BIN(0x4e208400), BIN(0x4e200c00), BIN(0x6e200c00), BIN(0x6e208400),
+             BIN(0x4e202c00), BIN(0x6e202c00),
+    [0x74] = UN(0x4ee18800), UN(0x4e619800), /* f64x2 ceil, floor */
+    [0x76] = BIN(0x4e206c00), BIN(0x6e206c00), BIN(0x4e206400), BIN(0x6e206400),
+    [0x7a] = UN(0x4ee19800), BIN(0x6e201400), /* f64x2 trunc, i8x16 avgr_u */
+    [0x7c] = UN(0x4e202800), UN(0x6e202800), UN(0x4e602800), UN(0x6e602800), /* extadd_pairwise */
+    [0x80] = UN(0x4e60b800), UN(0x6e60b800), BIN(0x6e60b400), OTHER, {0, VF_NONE}, OTHER, OTHER,
+    [0x87] = EXTEND(8u << 16), OTHER, OTHER, OTHER, BIN(0x4e608400), BIN(0x4e600c00), BIN(0x6e600c00),
+             BIN(0x6e608400), BIN(0x4e602c00), BIN(0x6e602c00),
+    [0x94] = UN(0x4e618800), BIN(0x4e609c00), BIN(0x4e606c00), BIN(0x6e606c00), BIN(0x4e606400), BIN(0x6e606400),
+    [0x9b] = BIN(0x6e601400), EXTMUL(B8),
+    [0xa0] = UN(0x4ea0b800), UN(0x6ea0b800),
+    [0xa3] = OTHER,
+    [0xa7] = EXTEND(16u << 16), OTHER, OTHER, OTHER, BIN(0x4ea08400),
+    [0xb1] = BIN(0x6ea08400),
+    [0xb5] = BIN(0x4ea09c00), BIN(0x4ea06c00), BIN(0x6ea06c00), BIN(0x4ea06400), BIN(0x6ea06400), OTHER,
+    [0xbc] = EXTMUL(H16), UN(0x4ee0b800), UN(0x6ee0b800),
+    [0xc3] = OTHER,
+    [0xc7] = EXTEND(32u << 16), OTHER, OTHER, OTHER, BIN(0x4ee08400),
+    [0xd1] = BIN(0x6ee08400),
+    [0xd5] = OTHER, BIN(0x6ee08c00), INV(0x6ee08c00), SWAP(0x4ee03400), BIN(0x4ee03400), SWAP(0x4ee03c00), BIN(0x4ee03c00),
+    [0xdc] = EXTMUL(S32),
+    [0xe0] = UN(0x4ea0f800), UN(0x6ea0f800), {0, VF_NONE}, UN(0x6ea1f800), BIN(0x4e20d400), BIN(0x4ea0d400), BIN(0x6e20dc00),
+             BIN(0x6e20fc00), BIN(0x4ea0f400), BIN(0x4e20f400), OTHER, OTHER,
+    [0xec] = UN(0x4ee0f800), UN(0x6ee0f800), {0, VF_NONE}, UN(0x6ee1f800), BIN(0x4e60d400), BIN(0x4ee0d400), BIN(0x6e60dc00),
+             BIN(0x6e60fc00), BIN(0x4ee0f400), BIN(0x4e60f400), OTHER, OTHER,
+    [0xf8] = UN(0x4ea1b800), UN(0x6ea1b800), UN(0x4e21d800), UN(0x6e21d800), OTHER, OTHER, OTHER, OTHER
 };
 
-static int vector_extend(U k) {
-    return k >= 0x87 && k <= 0xca && (k & 31) >= 7 && (k & 31) <= 10;
+/* Atomics come in runs of i32, i64, i32 8, i32 16, i64 8, i64 16, i64 32: log2 of the bytes. */
+static U atomic_size(U sub) {
+    static const uint8_t sizes[] = {2, 3, 0, 1, 0, 1, 2};
+    return sizes[(sub - 0x10) % 7];
 }
 
 /* Decode once into compact records. Branch tables live out of line.
@@ -256,12 +345,17 @@ static void decode(Compiler *c) {
         if (op >= 2 && op <= 4) {
             in->a = byte(c);
             CHECK(in->a == VOID || (in->a >= F64 && in->a <= I32));
+            c->blocks[depth].start = c->ni - 1;
             c->blocks[depth++].op = op;
             loops += op == 3;
             seen_block |= op != 4;
+        } else if (op == 5) {
+            CHECK(depth > 1);
+            c->ins[c->blocks[depth - 1].start].imm |= (W)(c->ni - 1) << 32;
         } else if (op == 11) {
             depth--;
             if (depth && c->blocks[depth].op == 3) loops--;
+            if (depth) c->ins[c->blocks[depth].start].imm |= c->ni - 1; /* of an if: else << 32 | end */
         } else if (op == 12 || op == 13) {
             in->a = u32(c);
             CHECK(in->a < depth);
@@ -306,23 +400,40 @@ static void decode(Compiler *c) {
         } else if (op == 253) {
             U sub = in->a = u32(c);
             c->vectors = 1;
-            if (!sub || sub == 11 || sub == 92 || sub == 93) {
-                CHECK(u32(c) <= (sub == 92 ? 2u : sub == 93 ? 3u : 4u));
+            CHECK(sub < 256 ? vec_ops[sub].form != VF_NONE : sub >= 0x105 && sub <= 0x108);
+            if (sub <= 11 || (sub >= 0x54 && sub <= 0x5d)) {
+                static const uint8_t align[] = {4, 3, 3, 3, 3, 3, 3, 0, 1, 2, 3, 4};
+                CHECK(u32(c) <= (sub <= 11 ? align[sub] : sub >= 0x5c ? sub - 0x5a : (sub - 0x54) & 3));
                 in->imm = u32(c);
+                if (sub >= 0x54 && sub <= 0x5b) {
+                    U lane = byte(c);
+                    CHECK(lane < 16u >> ((sub - 0x54) & 3));
+                    in->imm |= (W)lane << 32;
+                }
             } else if (sub == 12 || sub == 13) {
                 CHECK(c->end - c->p >= 16);
                 in->imm = (uintptr_t)c->p;
+                for (U i = 0; i < 16; i++) CHECK(sub == 12 || c->p[i] < 32);
                 c->p += 16;
-            } else if (sub >= 21 && sub <= 30)
+            } else if (sub >= 21 && sub <= 34) {
+                static const uint8_t lanes[] = {16, 16, 16, 8, 8, 8, 4, 4, 2, 2, 4, 4, 2, 2};
                 in->imm = byte(c);
-            else
-                CHECK((sub >= 15 && sub <= 18) || sub == 77 || sub == 82 || sub == 83 ||
-                      sub == 98 || vector_extend(sub) || (sub < 256 && vector_binary[sub]));
+                CHECK(in->imm < lanes[sub - 21]);
+            }
+        } else if (op == 254) {
+            U sub = in->a = u32(c);
+            CHECK(sub == 3 || (sub >= 0x10 && sub <= 0x4e)); /* no wait or notify: compiled code never blocks */
+            if (sub == 3)
+                expect(c, 0);
+            else {
+                CHECK(u32(c) == atomic_size(sub));
+                in->imm = u32(c);
+            }
         } else if (op == 252) {
             in->a = u32(c);
             CHECK(in->a <= 7 || in->a == 21 || in->a == 22);
         } else
-            CHECK(op <= 1 || op == 5 || op == 15 || op == 26 || op == 27 || (op >= 69 && op <= 196));
+            CHECK(op <= 1 || op == 15 || op == 26 || op == 27 || (op >= 69 && op <= 196));
     }
     CHECK(!depth);
     c->ins[c->ni] = (Ins){0};
@@ -391,8 +502,16 @@ static void mov(Compiler *c, U d, U a) {
     if (d != a) emit(c, rr(0xaa000000, d, 31, a));
 }
 
+static int encode_logical_imm(W v, U bits);
+
 static void literal(Compiler *c, U d, W v) {
-    int neg = (v >> 48) == 65535;
+    U parts = 0;
+    for (U i = 0; i < 64; i += 16) parts += (v >> i & 65535) != 0 && (v >> i & 65535) != 65535;
+    int neg = (v >> 48) == 65535, mask = parts > 1 ? encode_logical_imm(v, 64) : -1;
+    if (mask >= 0) {
+        emit(c, 0xb20003e0 | mask | d); /* orr d, xzr, #mask */
+        return;
+    }
     if (neg) v = ~v;
     U first = 1;
     for (U i = 0; i < 4; i++, v >>= 16) {
@@ -470,12 +589,14 @@ static void vector_io(Compiler *c, U reg, U slot, int load) {
 }
 
 static U vector_reg(Compiler *c, U i) {
+    Value *v = &c->stack[i];
+    if (v->kind == VK_VLOCAL) return c->local[v->val].reg;
     U r = 16 + scratch(i);
-    if (c->stack[i].kind == VK_SPILL) {
+    if (v->kind == VK_SPILL) {
         vector_io(c, r, spill_slot(c, i), 1);
-        c->stack[i].kind = VK_VECTOR;
+        v->kind = VK_VECTOR;
     }
-    CHECK(c->stack[i].kind == VK_VECTOR);
+    CHECK(v->kind == VK_VECTOR);
     return r;
 }
 
@@ -484,7 +605,7 @@ static void vector_move(Compiler *c, U d, U a) {
 }
 
 static int references(Value v, U l) {
-    return (v.kind == VK_LOCAL || v.kind == VK_LOCAL_W32 || v.kind == VK_SHIFT) && v.val == l;
+    return (v.kind == VK_LOCAL || v.kind == VK_LOCAL_W32 || v.kind == VK_SHIFT || v.kind == VK_VLOCAL) && v.val == l;
 }
 
 static void invalidate(Compiler *c, U l) {
@@ -503,10 +624,15 @@ static void materialize(Compiler *c, U i, U r) {
         emit(c, rr(0x2a000000, r, 31, scratch(i)));
         break;
     case VK_SHIFT:
-        emit(c, (v->type == I64 ? 0xaa0003e0 : 0x2a0003e0) | v->shift | r);
+    case VK_SHIFT_REG: {
+        U by = v->shift >> 10 & 63, src = v->shift >> 16 & 31, kind = v->shift >> 22 & 3;
+        U sf = v->type == I64 ? 0x80400000 : 0, bits = sf ? 64 : 32;
+        U first = kind ? by : bits - by, last = kind ? bits - 1 : bits - 1 - by;
+        emit(c, sf | (kind == 2 ? 0x13000000 : 0x53000000) | first << 16 | last << 10 | src << 5 | r);
         break;
+    }
     case VK_FREG:
-        emit(c, (v->type == F32 ? 0x1e260000 : 0x9e660000) | (scratch(i) << 5) | r);
+        emit(c, (v->type == F32 || v->type == I32 ? 0x1e260000 : 0x9e660000) | (scratch(i) << 5) | r);
         break;
     case VK_LOCAL_W32: {
         Local *l = &c->local[v->val];
@@ -549,7 +675,7 @@ static U fp(Compiler *c, U i) {
     U r = scratch(i);
     if (v->kind != VK_FREG) {
         U src = gp(c, i);
-        emit(c, (v->type == F32 ? 0x1e270000 : 0x9e670000) | (src << 5) | r);
+        emit(c, (v->type == F32 || v->type == I32 ? 0x1e270000 : 0x9e670000) | (src << 5) | r);
         v->kind = VK_FREG;
     }
     return r;
@@ -559,8 +685,8 @@ static void spill(Compiler *c, U i) {
     Value *v = &c->stack[i];
     if (v->kind == VK_SPILL) return;
     if (c->spills <= i) c->spills = i + 1;
-    if (v->kind == VK_VECTOR)
-        vector_io(c, 16 + scratch(i), spill_slot(c, i), 0);
+    if (v->kind == VK_VECTOR || v->kind == VK_VLOCAL)
+        vector_io(c, vector_reg(c, i), spill_slot(c, i), 0);
     else if (v->kind == VK_LOCAL && c->local[v->val].reg)
         slot_io(c, c->local[v->val].reg, spill_slot(c, i), 0);
     else if (v->kind == VK_REG)
@@ -582,7 +708,7 @@ static void flush(Compiler *c) {
 static void reserve(Compiler *c, U i) {
     if (i >= 7) {
         U k = c->stack[i - 7].kind;
-        if (k == VK_REG || k == VK_WRAP_REG || k == VK_VECTOR || k == VK_FREG) spill(c, i - 7);
+        if (k == VK_REG || k == VK_WRAP_REG || k == VK_SHIFT_REG || k == VK_VECTOR || k == VK_FREG) spill(c, i - 7);
     }
 }
 
@@ -594,7 +720,10 @@ static void snapshot(Compiler *c, U l) {
             /* A lazy local outside the register window needs a permanent spill. */
             if (i + 7 <= c->sp)
                 spill(c, i);
-            else {
+            else if (v->kind == VK_VLOCAL) {
+                vector_move(c, 16 + scratch(i), c->local[l].reg);
+                v->kind = VK_VECTOR;
+            } else {
                 U src = gp(c, i);
                 mov(c, scratch(i), src);
                 v->kind = VK_REG;
@@ -617,6 +746,8 @@ static void frame(Compiler *c, int restore) {
     if (restore) {
         for (U i = 0; i < c->saved; i += 2)
             pair(c, 19 + i, i + start, 1);
+        for (U i = 0; i < c->vsaved; i += 2) /* ldp d8, d9... */
+            emit(c, 0x6d4003e0 | ((start + c->saved + i) << 15) | ((9 + i) << 10) | (8 + i));
         if (c->calls) pair(c, 29, 0, 1);
     }
     /* Thread the frame fixups through the placeholder instructions. */
@@ -626,10 +757,31 @@ static void frame(Compiler *c, int restore) {
         if (c->calls) pair(c, 29, 0, 0);
         for (U i = 0; i < c->saved; i += 2)
             pair(c, 19 + i, i + start, 0);
+        for (U i = 0; i < c->vsaved; i += 2)
+            emit(c, 0x6d0003e0 | ((start + c->saved + i) << 15) | ((9 + i) << 10) | (8 + i));
     }
 }
 
-/* Frame slots: FP/LR, saved register pairs, caller-save homes, cold
+/* Homes of vector locals, hottest first: q23..q29, then q8..q15, whose low halves the caller
+ * wants back. q16..q22 are the operand window, q7, q30 and q31 scratch. */
+static void vector_homes(Compiler *c) {
+    U used = 0, n = 0;
+    for (U i = 0; i < c->nlocal; i++)
+        if (c->local[i].type == V128 && c->local[i].reg) used++; /* a second pass over a small function */
+    for (n = used; n < 15; n++) {
+        Local *best = NULL;
+        for (U i = 0; i < c->nlocal; i++) {
+            Local *l = &c->local[i];
+            if (l->type == V128 && !l->reg && l->heat && (!best || l->heat > best->heat)) best = l;
+        }
+        if (!best) break;
+        best->reg = n < 7 ? 23 + n : n + 1;
+    }
+    c->vhomes = n;
+    c->vsaved = n > 7 ? (n - 7 + 1) & ~1u : 0;
+}
+
+/* Frame slots: FP/LR, saved register pairs, saved vector halves, caller-save homes, cold
  * locals, then one spill slot per operand depth. */
 static void prologue(Compiler *c) {
     U used = 0;
@@ -644,17 +796,16 @@ static void prologue(Compiler *c) {
     }
     c->saved = used < 8 ? (used + 1) & ~1u : 8;
     c->temps = c->calls && used > 8 ? used - 8 : 0;
-    c->base = 2 * c->calls + c->saved + c->temps;
+    vector_homes(c);
+    c->base = 2 * c->calls + c->saved + c->vsaved + c->temps;
+    if (c->calls && c->vhomes) c->base = ((c->base + 1) & ~1u) + 2 * c->vhomes;
     frame(c, 0);
-    U q = 23;
     for (U i = 0; i < c->nlocal; i++) {
         Local *l = &c->local[i];
         if (!l->heat) continue;
         if (l->type == V128) {
             c->vectors = 1;
-            if (!c->calls && q < 32)
-                l->reg = q++;
-            else {
+            if (!l->reg) {
                 l->slot = (c->base + 1) & ~1u;
                 c->base = l->slot + 2;
             }
@@ -685,7 +836,7 @@ static void indirect(Compiler *c, int tail) {
      * conflicting sources before writing x0..x3. */
     for (U i = 0; i < 4; i++) {
         U p = base + i;
-        if (c->stack[p].kind == VK_REG && scratch(p) < i) spill(c, p);
+        if ((c->stack[p].kind == VK_REG || c->stack[p].kind == VK_SHIFT_REG) && scratch(p) < i) spill(c, p);
     }
     for (U i = 0; i < 4; i++)
         materialize(c, base + i, i);
@@ -724,13 +875,30 @@ static void indirect(Compiler *c, int tail) {
         emit(c, 0xd61f0200);
         return;
     }
-    for (U i = 0; i < c->temps; i++)
-        slot_io(c, 9 + i, 2 + c->saved + i, 0);
-    emit(c, 0xd63f0200);
-    for (U i = 0; i < c->temps; i++)
-        slot_io(c, 9 + i, 2 + c->saved + i, 1);
+    /* The homes that a call destroys are saved and restored by a subroutine behind the code:
+     * calls are many and rarely run. */
+    U homes = c->temps || c->vhomes;
+    CHECK(c->ncalls < MAX_CALLS);
+    if (homes) c->calls_at[c->ncalls++] = c->n;
+    emit(c, homes ? 0x94000000 : 0xd63f0200); /* bl, or blr x16 */
     mov(c, scratch(base), 0);
     push(c, I64, VK_REG, 0);
+}
+
+/* The subroutine of indirect(): save the homes, call x16, load them again, return. x0..x3 are
+ * the arguments; its return address waits in x29, which the frame saved. */
+static void call_stub(Compiler *c) {
+    if (!c->ncalls) return;
+    for (U i = 0; i < c->ncalls; i++)
+        c->words[c->calls_at[i]] |= disp(c, c->calls_at[i], c->n, 26);
+    U at = 2 + c->saved + c->vsaved, v = (at + c->temps + 1) & ~1u;
+    mov(c, 29, 30);
+    for (int load = 0; load < 2; load++) {
+        for (U i = 0; i < c->temps; i++) slot_io(c, 9 + i, at + i, load);
+        for (U i = 0; i < c->vhomes; i++) vector_io(c, i < 7 ? 23 + i : i + 1, v + 2 * i, load);
+        if (!load) emit(c, 0xd63f0200); /* blr x16 */
+    }
+    emit(c, 0xd65f03a0);                /* ret x29 */
 }
 
 /* Branches carry the result in x0/d0. Live prefixes always occupy the
@@ -769,7 +937,18 @@ static U condition(Compiler *c, U i, int invert) {
     return (invert ? 0x34000000 : 0x35000000) | gp(c, i);
 }
 
-static void control(Compiler *c, Ins in) {
+static U new_label(Compiler *c, U at, U height, U type, U parent) {
+    CHECK(c->nblocks < MAX_BLOCKS);
+    U id = c->nblocks++;
+    c->label[id].label = at;
+    c->label[id].height = height;
+    c->label[id].type = type;
+    c->label[id].parent = parent;
+    return id;
+}
+
+static void control(Compiler *c, U n) {
+    const Ins in = c->ins[n];
     Block *b = &c->blocks[c->depth - 1];
     U op = in.op;
     c->cache_valid = 0;
@@ -785,7 +964,8 @@ static void control(Compiler *c, Ins in) {
                         .type = in.a,
                         .start = c->n,
                         .dead = b->dead,
-                        .entry_dead = b->dead};
+                        .entry_dead = b->dead,
+                        .id = new_label(c, c->n, c->sp, op == 3 ? VOID : in.a, b->id)};
         if (cond) {
             emit(c, cond);
             next->otherwise = c->n;
@@ -809,8 +989,11 @@ static void control(Compiler *c, Ins in) {
         }
         CHECK(b->op != 4 || b->type == VOID);
         if (b->otherwise) patch(c, b->otherwise - 1, c->n);
-        int reaches = !b->dead || b->links || b->otherwise;
+        int reaches = !b->dead || b->links || b->otherwise || b->reached;
         resolve(c, b->links);
+        if (b->op != 3) c->label[b->id].label = c->n;
+        U nest = c->depth - 1 - c->switch_depth; /* the cases are the labels of the table's blocks */
+        if (c->switch_loop && nest < c->switch_cases && !c->switch_at[nest]) c->switch_at[nest] = c->n;
         if (!--c->depth) {
             frame(c, 1);
             emit(c, 0xd65f03c0);
@@ -845,6 +1028,19 @@ static void control(Compiler *c, Ins in) {
         return;
     }
     if (op == 14) {
+        /* loop, blocks, local.get, i32.wrap_i64, br_table */
+        U i = n - 2, blocks = 0;
+        if (n > 2 && !c->switch_loop && c->ins[i].op == 32 && c->ins[n - 1].op == 167) {
+            while (i && c->ins[i - 1].op == 2) i--, blocks++;
+            if (i && c->ins[i - 1].op == 3 && blocks < c->depth && blocks <= MAX_CASES) {
+                c->switch_depth = c->depth - blocks;
+                c->switch_loop = c->blocks[c->switch_depth - 1].id;
+                c->switch_local = c->ins[n - 2].a;
+                c->switch_cases = blocks;
+                c->switch_table = n;
+                memset(c->switch_at, 0, sizeof c->switch_at);
+            }
+        }
         U idx = pop(c, I32);
         mov(c, 16, gp(c, idx));
         flush(c);
@@ -876,6 +1072,17 @@ static void control(Compiler *c, Ins in) {
             link_branch(c, &target->links, cond);
         return;
     }
+    if (op == 12 && c->switch_loop && target->id == c->switch_loop && n > 1 && c->ins[n - 1].op == 33 &&
+        c->ins[n - 1].a == c->switch_local && c->ins[n - 2].op == 66) {
+        const Ins *table = &c->ins[c->switch_table];
+        U k = (U)c->ins[n - 2].imm, label = c->labels[table->imm + (k < table->a ? k : table->a)];
+        U to = label < c->switch_cases ? c->switch_at[c->switch_cases - 1 - label] : 0;
+        if (to) {
+            emit(c, 0x14000000 | disp(c, c->n, to, 26));
+            dead(c);
+            return;
+        }
+    }
     /* Void br_if keeps the fallthrough window intact. All target
      * prefixes were spilled on entry, and NZCV is only live at top. */
     flush(c);
@@ -894,6 +1101,10 @@ static int constant(Value v) {
     return v.kind == VK_CONST_I32 || v.kind == VK_CONST_I64;
 }
 
+static int shifted_value(Value v) {
+    return v.kind == VK_SHIFT || v.kind == VK_SHIFT_REG;
+}
+
 static U destination(Compiler *c, Ins next, U t) {
     if (next.op != 33 && next.op != 34) return 0;
     Local *l = &c->local[next.a];
@@ -905,11 +1116,19 @@ static U destination(Compiler *c, Ins next, U t) {
 
 static int finish(Compiler *c, Ins next, U t, U direct) {
     if (direct) {
-        invalidate(c, next.a);
-        if (next.op == 34) push(c, t, VK_LOCAL, next.a);
+        if (t != V128) invalidate(c, next.a);
+        if (next.op == 34) push(c, t, t == V128 ? VK_VLOCAL : VK_LOCAL, next.a);
     } else
-        push(c, t, VK_REG, 0);
+        push(c, t, t == V128 ? VK_VECTOR : VK_REG, 0);
     return direct != 0;
+}
+
+/* The register that holds a memory32 index, for a UXTW operand: the upper half may be anything. */
+static U index_reg(Compiler *c, U i) {
+    Value v = c->stack[i];
+    return v.kind == VK_WRAP_REG ? scratch(i)
+           : v.kind == VK_LOCAL_W32 && c->local[v.val].reg ? c->local[v.val].reg
+           : gp(c, i);
 }
 
 static int memory(Compiler *c, Ins in, Ins next) {
@@ -937,9 +1156,7 @@ static int memory(Compiler *c, Ins in, Ins next) {
     U hi = (off >> shift) < 4096 ? 0 : off & ~4095u;
     int cache = off && scaled && v.kind == VK_LOCAL_W32;
     if (!cache || !c->cache_valid || c->cache_local != v.val || c->cache_hi != hi) {
-        U a = v.kind == VK_WRAP_REG ? scratch(idx)
-              : v.kind == VK_LOCAL_W32 && c->local[v.val].reg ? c->local[v.val].reg
-              : gp(c, idx);
+        U a = index_reg(c, idx);
         if (!off)
             emit(c, rr((op - 0x1000000) | 0x204800, data, 27, a));
         else {
@@ -978,7 +1195,7 @@ static void compare(Compiler *c, U op, U next) {
             c->sp++;
             return;
         }
-        if (k && c->stack[i].kind == VK_SHIFT && c->stack[j].kind != VK_SHIFT) {
+        if (k && shifted_value(c->stack[i]) && !shifted_value(c->stack[j]) && !constant(c->stack[j])) {
             U tmp = i;
             i = j;
             j = tmp;
@@ -991,7 +1208,7 @@ static void compare(Compiler *c, U op, U next) {
         }
         if (!k)
             cmpimm(c, a, 0, sf);
-        else if (c->stack[j].kind == VK_SHIFT)
+        else if (shifted_value(c->stack[j]))
             emit(c, sf | 0x6b00001f | (a << 5) | c->stack[j].shift);
         else if (constant(c->stack[j]))
             cmpimm(c, a, c->stack[j].val, sf);
@@ -1057,21 +1274,42 @@ static int integer(Compiler *c, U op, Ins next) {
     int shifted = k == 3 || k == 4 || logical;
     if (k == 3 || k == 5 || logical) {
         Value lhs = c->stack[i], rhs = c->stack[j];
-        if ((constant(lhs) && !constant(rhs) && !(shifted && rhs.kind == VK_SHIFT)) ||
-            (shifted && lhs.kind == VK_SHIFT && rhs.kind != VK_SHIFT)) {
+        if ((constant(lhs) && !constant(rhs)) ||
+            (shifted && shifted_value(lhs) && !shifted_value(rhs) && !constant(rhs))) {
             U tmp = i;
             i = j;
             j = tmp;
         }
     }
-    if (!direct && k >= 13 && k <= 15 && constant(c->stack[j]) && c->stack[i].kind == VK_LOCAL) {
-        U l = c->stack[i].val, reg = c->local[l].reg;
+    if (!direct && k >= 13 && k <= 15 && constant(c->stack[j])) {
+        Value v = c->stack[i];
+        U own = v.kind == VK_REG || (v.kind == VK_WRAP_REG && !wide);
+        U reg = own ? scratch(i) : v.kind == VK_LOCAL ? c->local[v.val].reg : 0;
         U amt = c->stack[j].val & (wide ? 63 : 31);
-        if (reg && amt) {
+        if ((reg || own) && amt) {
             U kind = k == 13 ? 0 : k == 14 ? 2 : 1;
-            push(c, t, VK_SHIFT, l);
+            push(c, t, own ? VK_SHIFT_REG : VK_SHIFT, v.val);
             c->stack[i].shift = (reg << 16) | (kind << 22) | (amt << 10);
             return 0;
+        }
+    }
+    if (k == 10 && constant(c->stack[j]) && shifted_value(c->stack[i]) && (c->stack[i].shift >> 22 & 3) == 1) {
+        /* (x >> by) & (a run of ones): a bit-field extract, with the field's place in the result
+         * left as a pending shift. The TLB index of every guest access is one. */
+        U bits = wide ? 64 : 32, by = c->stack[i].shift >> 10 & 63, src = c->stack[i].shift >> 16 & 31;
+        W v = wide ? c->stack[j].val : (U)c->stack[j].val;
+        U low = v ? __builtin_ctzll(v) : 0, len = v ? 64 - __builtin_clzll(v) - low : 0;
+        if (v && !(v >> low & (v >> low) + 1) && by + low < bits) {
+            U first = by + low, last = first + len > bits ? bits - 1 : first + len - 1;
+            emit(c, (wide ? 0xd3400000 : 0x53000000) | first << 16 | last << 10 | src << 5 | d);
+            if (low && direct)
+                folded(c, 13, sf, d, d, low);
+            else if (low) {
+                push(c, t, VK_SHIFT_REG, 0);
+                c->stack[c->sp - 1].shift = d << 16 | low << 10;
+                return 0;
+            }
+            return finish(c, next, t, direct);
         }
     }
     U a = gp(c, i);
@@ -1090,7 +1328,7 @@ static int integer(Compiler *c, U op, Ins next) {
         static const U ops[] = {0,          0,          0,          0x0b000000, 0x4b000000, 0x1b007c00,
                                 0x1ac00c00, 0x1ac00800, 0x1ac00c00, 0x1ac00800, 0x0a000000, 0x2a000000,
                                 0x4a000000, 0x1ac02000, 0x1ac02800, 0x1ac02400, 0x1ac02c00, 0x1ac02c00};
-        if (shifted && c->stack[j].kind == VK_SHIFT) {
+        if (shifted && shifted_value(c->stack[j])) {
             emit(c, sf | ops[k] | d | (a << 5) | c->stack[j].shift);
             return finish(c, next, t, direct);
         }
@@ -1206,118 +1444,577 @@ static void convert(Compiler *c, Ins in) {
     } else if (op >= 188 && op <= 191) {
         static const U from[] = {F32, F64, I32, I64}, to[] = {I32, I64, F32, F64};
         U i = pop(c, from[op - 188]);
-        gp(c, i);
+        if (c->stack[i].kind != VK_FREG) gp(c, i); /* a value in an FP register stays there */
         c->stack[i].type = to[op - 188];
         c->sp++;
     } else {
-        U t = op >= 194 ? I64 : I32, i = pop(c, t), a = gp(c, i), d = scratch(i);
-        U out = op == 192 || op == 193 ? I32 : I64;
-        if (op == 173)
-            emit(c, rr(0x2a000000, d, 31, a));
-        else {
-            U n = op == 172 || op == 196 ? 31 : op == 192 || op == 194 ? 7 : 15;
-            emit(c, (out == I64 ? 0x93400000 : 0x13000000) | (n << 10) | (a << 5) | d);
+        U t = op >= 194 ? I64 : I32, i = pop(c, t);
+        if (op == 173) {
+            /* Every i32 in a register or slot has a zero upper half, but for a pending wrap. */
+            Value *v = &c->stack[i];
+            if (v->kind == VK_CONST_I32)
+                *v = (Value){I64, VK_CONST_I64, (U)v->val, 0};
+            else if (v->kind != VK_REG && v->kind != VK_LOCAL && v->kind != VK_SPILL) {
+                gp(c, i);
+            }
+            v->type = I64;
+            c->sp++;
+            return;
         }
+        U a = gp(c, i), d = scratch(i), out = op == 192 || op == 193 ? I32 : I64;
+        U n = op == 172 || op == 196 ? 31 : op == 192 || op == 194 ? 7 : 15;
+        emit(c, (out == I64 ? 0x93400000 : 0x13000000) | (n << 10) | (a << 5) | d);
         push(c, out, VK_REG, 0);
     }
 }
 
-/* Integer SIMD emitted by kwemu. q16..q22 mirror the operand window,
- * q23..q31 are leaf locals. q0..q6 are reserved for scalar FP. */
-static void vector_literal(Compiler *c, U d, const uint8_t *p) {
-    W v[2];
-    memcpy(v, p, sizeof v);
-    literal(c, 17, v[0]);
-    emit(c, 0x9e670220 | d);
-    literal(c, 17, v[1]);
-    emit(c, 0x4e181e20 | d);
+/* x17 = the address of operand i plus `off`. Returns what is left of the offset for the
+ * instruction's scaled immediate (none with `exact`). x7 is scratch. */
+static U address(Compiler *c, U i, U off, U shift, int exact) {
+    emit(c, rr(0x8b204000, 17, 27, index_reg(c, i)));
+    if (!off || (!exact && !(off & ((1u << shift) - 1)) && (off >> shift) < 4096)) return off;
+    if (immediate(off) >= 0)
+        emit(c, 0x91000231 | immediate(off));
+    else {
+        literal(c, 7, off);
+        emit(c, rr(0x8b000000, 17, 17, 7));
+    }
+    return 0;
 }
 
-static void vector_op(Compiler *c, Ins in) {
-    U k = in.a;
-    if (!k || k == 11 || k == 92 || k == 93) {
-        U data = k == 11 ? vector_reg(c, pop(c, V128)) : 0;
-        U i = pop(c, I32), a = gp(c, i), off = in.imm;
-        U scale = k == 92 ? 2 : k == 93 ? 3 : 4;
-        U op = k == 11 ? 0x3d800000 : k == 92 ? 0xbd400000 : k == 93 ? 0xfd400000 : 0x3dc00000;
-        emit(c, rr(0x8b204000, 17, 27, a));
-        if (off & ((1u << scale) - 1) || (off >> scale) >= 4096) {
-            literal(c, 7, off);
-            emit(c, rr(0x8b000000, 17, 17, 7));
-            off = 0;
-        }
-        if (k != 11) data = 16 + scratch(i);
-        emit(c, op | ((off >> scale) << 10) | (17 << 5) | data);
-        if (k == 11) return;
-    } else if (k == 12)
-        vector_literal(c, 16 + scratch(c->sp), (const uint8_t *)(uintptr_t)in.imm);
-    else if (k >= 15 && k <= 18) {
-        U a = gp(c, pop(c, k == 18 ? I64 : I32));
-        emit(c, 0x4e000c00 | (1u << (16 + k - 15)) | (a << 5) | (16 + scratch(c->sp)));
-    } else if (k >= 21 && k <= 30) {
-        U size = k <= 23 ? 0 : k <= 26 ? 1 : k <= 28 ? 2 : 3;
-        CHECK(in.imm < (16u >> size));
-        U lane = (2 * in.imm + 1) << (16 + size);
-        U t = size == 3 ? I64 : I32;
-        if (k == 23 || k == 26 || k == 28 || k == 30) {
-            U a = gp(c, pop(c, t)), d = vector_reg(c, pop(c, V128));
-            emit(c, 0x4e001c00 | lane | (a << 5) | d);
-        } else {
-            U a = vector_reg(c, pop(c, V128));
-            U op = k == 21 || k == 24 ? 0x0e002c00 : k == 29 ? 0x4e003c00 : 0x0e003c00;
-            emit(c, op | lane | (a << 5) | scratch(c->sp));
-            push(c, t, VK_REG, 0);
-            return;
-        }
-    } else if (k == 83) {
-        U a = vector_reg(c, pop(c, V128)), d = scratch(c->sp);
-        emit(c, 0x6e30a800 | (a << 5) | a); /* umaxv */
-        emit(c, 0x0e013c00 | (a << 5) | d);
-        cmpimm(c, d, 0, 0);
-        push(c, I32, VK_FLAGS, 1);
+/* One load or store of a vector register; `op` is the unsigned-immediate form. */
+static void vector_access(Compiler *c, U op, U shift, U i, U off, U data) {
+    if (!off) {
+        emit(c, rr((op - 0x1000000) | 0x204800, data, 27, index_reg(c, i)));
         return;
-    } else if (vector_extend(k)) {
-        /* extend_{low,high}: SSHLL/USHLL with a zero shift. */
-        U a = vector_reg(c, pop(c, V128)), variant = (k & 31) - 7;
-        U size = (k - 0x87) >> 5;
-        emit(c, 0x0f00a400 | ((variant & 1) << 30) | ((variant >> 1) << 29) |
-                    (8u << (16 + size)) | (a << 5) | a);
-    } else if (k == 77 || k == 98) {
-        U a = vector_reg(c, pop(c, V128));
-        emit(c, (k == 77 ? 0x6e205800 : 0x4e205800) | (a << 5) | a);
-    } else {
-        U mask = k == 82 ? vector_reg(c, pop(c, V128)) : 0;
-        U b = vector_reg(c, pop(c, V128)), a = vector_reg(c, pop(c, V128));
-        if (k == 13) {
-            const uint8_t *p = (const uint8_t *)(uintptr_t)in.imm;
-            for (U i = 0; i < 16; i++) CHECK(p[i] < 32);
-            /* TBL needs consecutive registers even at window wrap. */
-            if (b != a + 1) {
-                vector_move(c, 7, a + 1);
-                vector_move(c, a + 1, b);
-                vector_literal(c, b, p);
-                emit(c, rr(0x4e002000, a, a, b));
-                vector_move(c, a + 1, 7);
-            } else {
-                vector_literal(c, 7, p);
-                emit(c, rr(0x4e002000, a, a, 7));
+    }
+    off = address(c, i, off, shift, 0);
+    emit(c, op | ((off >> shift) << 10) | (17 << 5) | data);
+}
+
+static void vector_constant(Compiler *c, U d, const uint8_t *p) {
+    W v[2];
+    memcpy(v, p, sizeof v);
+    if (!(v[0] | v[1]))
+        emit(c, 0x4f000400 | d); /* movi #0 */
+    else if ((v[0] & v[1]) == UINT64_MAX)
+        emit(c, 0x6f07e7e0 | d); /* movi #-1 */
+    else {
+        CHECK(c->npool < MAX_POOL);
+        c->pool[c->npool++] = (Constant){c->n, v[0], v[1]};
+        emit(c, 0x9c000000 | d);
+    }
+}
+
+static U element(U lane, U size) {
+    return (2 * lane + 1) << (16 + size);
+}
+
+/* A shuffle that one instruction does. With a == b only the low 4 bits of an index count. */
+static int permute(Compiler *c, U d, U a, U b, const uint8_t *p) {
+    static const U ops[] = {0x4e003800, 0x4e007800, 0x4e001800, 0x4e005800, 0x4e002800, 0x4e006800};
+    U mask = a == b ? 15 : 31, run = 1, one = 1, two = 1;
+    for (U i = 0; i < 16; i++) {
+        run &= (p[i] & mask) == ((p[0] + i) & mask);
+        one &= p[i] < 16;
+        two &= p[i] >= 16;
+    }
+    if (run) {
+        U s = p[0] & mask;
+        if (!(s & 15))
+            vector_move(c, d, s ? b : a);
+        else
+            emit(c, rr(0x6e000000, d, s < 16 ? a : b, s < 16 ? b : a) | (s & 15) << 11); /* ext */
+        return 1;
+    }
+    for (U size = 4; size--;) {
+        U n = 16u >> size, lane[16], whole = 1;
+        for (U i = 0; i < n; i++) {
+            lane[i] = (p[i << size] & mask) >> size;
+            for (U j = 0; j < 1u << size; j++) whole &= (p[(i << size) + j] & mask) == (lane[i] << size) + j;
+        }
+        if (!whole) continue;
+        U m = mask >> size;
+        for (U k = 0; k < 6; k++) { /* zip1, zip2, uzp1, uzp2, trn1, trn2 */
+            U ok = 1, odd = k & 1;
+            for (U i = 0; i < n; i++) {
+                U want = k < 2   ? (i >> 1) + (odd ? n / 2 : 0) + (i & 1 ? n : 0)
+                         : k < 4 ? 2 * i + odd
+                                 : (i & ~1u) + odd + (i & 1 ? n : 0);
+                ok &= lane[i] == (want & m);
             }
-        } else if (k == 82)
-            emit(c, rr(0x6ee01c00, a, b, mask)); /* bif */
+            if (ok) {
+                emit(c, rr(ops[k] | size << 22, d, a, b));
+                return 1;
+            }
+        }
+        U same = 1, differ = 0, at = 0;
+        for (U i = 0; i < n; i++) {
+            same &= lane[i] == lane[0];
+            if (lane[i] != i) differ++, at = i;
+        }
+        if (same) { /* dup */
+            U src = lane[0] < n ? a : b;
+            emit(c, 0x4e000400 | element(lane[0] & (n - 1), size) | src << 5 | d);
+            return 1;
+        }
+        if (differ == 1) { /* ins */
+            U src = lane[at] < n ? a : b;
+            if (src == d && d != a) {
+                vector_move(c, 7, src);
+                src = 7;
+            } /* with d == a an element of a is read before it is written */
+            vector_move(c, d, a);
+            emit(c, 0x6e000400 | element(at, size) | (lane[at] & (n - 1)) << (11 + size) | src << 5 | d);
+            return 1;
+        }
+        if (size < 3 && (one || two || a == b))
+            for (U r = 8u >> size; r > 1; r >>= 1) { /* rev64, rev32, rev16 */
+                U ok = 1;
+                for (U i = 0; i < n; i++) ok &= (lane[i] & (n - 1)) == (i ^ (r - 1));
+                if (!ok) continue;
+                U bytes = r << size;
+                emit(c, (bytes == 8 ? 0x4e200800 : bytes == 4 ? 0x6e200800 : 0x4e201800) | size << 22 |
+                            (one || a == b ? a : b) << 5 | d);
+                return 1;
+            }
+    }
+    return 0;
+}
+
+static void shuffle(Compiler *c, U d, U a, U b, const uint8_t *p) {
+    U one = 1, two = 1;
+    if (permute(c, d, a, b, p)) return;
+    for (U i = 0; i < 16; i++) {
+        one &= p[i] < 16;
+        two &= p[i] >= 16;
+    }
+    if (one || two || a == b) {
+        uint8_t q[16];
+        for (U i = 0; i < 16; i++) q[i] = p[i] & 15;
+        vector_constant(c, 7, q);
+        emit(c, rr(0x4e000000, d, two ? b : a, 7));
+        return;
+    }
+    U first = a;
+    if (b != a + 1) {
+        first = 30;
+        vector_move(c, 30, a);
+        vector_move(c, 31, b);
+    }
+    vector_constant(c, 7, p);
+    emit(c, rr(0x4e002000, d, first, 7));
+}
+
+/* Where a vector result goes: straight into the local of a following set or tee, else into the
+ * operand window. An operand may live in the same register. */
+static U vector_target(Compiler *c, Ins next, U *direct) {
+    *direct = destination(c, next, V128);
+    return *direct ? *direct : 16 + scratch(c->sp);
+}
+
+/* SIMD instruction n. q16..q22 mirror the operand window, q0..q6 are the scalar FP window, q7,
+ * q30 and q31 scratch; locals have the others. Returns how many of the following instructions
+ * it did as well. */
+static U vector_op(Compiler *c, U n) {
+    const Ins in = c->ins[n];
+    Ins next = c->ins[n + 1];
+    U k = in.a, off = (U)in.imm, d, direct, used = 0;
+    VecOp op = k < 256 ? vec_ops[k] : (VecOp)OTHER;
+    if (k == 0x13 || k == 0x14) op.form = VF_OTHER; /* their operand is a scalar */
+
+    if (op.form == VF_UNARY) {
+        U a = vector_reg(c, pop(c, V128));
+        d = vector_target(c, next, &direct);
+        emit(c, op.word | a << 5 | d);
+        return finish(c, next, V128, direct);
+    }
+    if (op.form >= VF_BINARY) {
+        U b = vector_reg(c, pop(c, V128)), a = vector_reg(c, pop(c, V128));
+        d = vector_target(c, next, &direct);
+        emit(c, op.form == VF_SWAPPED ? rr(op.word, d, b, a) : rr(op.word, d, a, b));
+        if (op.form == VF_INVERTED) emit(c, 0x6e205800 | d << 5 | d);
+        return finish(c, next, V128, direct);
+    }
+
+    if (k <= 10 || k == 0x5c || k == 0x5d) { /* loads */
+        U i = pop(c, I32);
+        d = vector_target(c, next, &direct);
+        if (k >= 7 && k <= 10) { /* ld1r */
+            address(c, i, off, 0, 1);
+            emit(c, 0x4d40c220 | (k - 7) << 10 | d);
+        } else {
+            U shift = !k ? 4 : k == 0x5c ? 2 : 3;
+            vector_access(c, !k ? 0x3dc00000 : k == 0x5c ? 0xbd400000 : 0xfd400000, shift, i, off, d);
+            if (k && k < 7) /* sshll, ushll #0 */
+                emit(c, 0x0f00a400 | (k & 1 ? 0 : 1u << 29) | 8u << (16 + (k - 1) / 2) | d << 5 | d);
+        }
+        return finish(c, next, V128, direct);
+    }
+    if (k == 11) {
+        U data = vector_reg(c, pop(c, V128));
+        vector_access(c, 0x3d800000, 4, pop(c, I32), off, data);
+        return 0;
+    }
+    if (k >= 0x54 && k <= 0x5b) { /* one lane from or to memory */
+        static const U forms[] = {0x0d000220, 0x0d004220, 0x0d008220, 0x0d008620};
+        U size = (k - 0x54) & 3, at = (U)(in.imm >> 32) << size;
+        U form = forms[size] | (at >> 3) << 30 | (at & 7) << 10;
+        U a = vector_reg(c, pop(c, V128)), i = pop(c, I32);
+        address(c, i, off, 0, 1);
+        if (k >= 0x58) {
+            emit(c, form | a);
+            return 0;
+        }
+        d = vector_target(c, next, &direct);
+        vector_move(c, d, a);
+        emit(c, form | 1u << 22 | d);
+        return finish(c, next, V128, direct);
+    }
+    if (k == 12) {
+        d = vector_target(c, next, &direct);
+        vector_constant(c, d, (const uint8_t *)(uintptr_t)in.imm);
+        return finish(c, next, V128, direct);
+    }
+    if (k == 13) {
+        U b = vector_reg(c, pop(c, V128)), a = vector_reg(c, pop(c, V128));
+        d = vector_target(c, next, &direct);
+        shuffle(c, d, a, b, (const uint8_t *)(uintptr_t)in.imm);
+        return finish(c, next, V128, direct);
+    }
+    if (k >= 15 && k <= 20) { /* splats */
+        static const uint8_t types[] = {I32, I32, I32, I64, F32, F64}, sizes[] = {0, 1, 2, 3, 2, 3};
+        U size = sizes[k - 15], i = pop(c, types[k - 15]);
+        int float_reg = k >= 19 || (size >= 2 && c->stack[i].kind == VK_FREG);
+        U a = float_reg ? fp(c, i) : gp(c, i);
+        /* splat and a zero into lane 1: how the guest writes a D register */
+        if (size == 3 && next.op == 66 && !next.imm && c->ins[n + 2].op == 253 && c->ins[n + 2].a == 0x1e &&
+            c->ins[n + 2].imm == 1) {
+            next = c->ins[n + 3];
+            d = vector_target(c, next, &direct);
+            emit(c, (float_reg ? 0x1e604000 : 0x9e670000) | a << 5 | d); /* fmov */
+            return 2 + finish(c, next, V128, direct);
+        }
+        d = vector_target(c, next, &direct);
+        emit(c, (float_reg ? 0x4e000400 : 0x4e000c00) | element(0, size) | a << 5 | d);
+        return finish(c, next, V128, direct);
+    }
+    if (k >= 21 && k <= 34) { /* extract_lane, replace_lane */
+        static const uint8_t sizes[] = {0, 0, 0, 1, 1, 1, 2, 2, 3, 3, 2, 2, 3, 3};
+        U size = sizes[k - 21], lane = element((U)in.imm, size), real = k >= 31;
+        U t = real ? (size == 3 ? F64 : F32) : size == 3 ? I64 : I32;
+        if (k == 23 || k == 26 || k == 28 || k == 30 || k == 32 || k == 34) {
+            U i = pop(c, t);
+            if (k == 30 && in.imm && constant(c->stack[i]) && !c->stack[i].val) {
+                U a = vector_reg(c, pop(c, V128)); /* zero the upper half: fmov d, d */
+                d = vector_target(c, next, &direct);
+                emit(c, 0x1e604000 | a << 5 | d);
+                return finish(c, next, V128, direct);
+            }
+            real |= size >= 2 && c->stack[i].kind == VK_FREG;
+            U from = real ? fp(c, i) : gp(c, i), a = vector_reg(c, pop(c, V128));
+            d = vector_target(c, next, &direct);
+            vector_move(c, d, a);
+            emit(c, (real ? 0x6e000400 : 0x4e001c00) | lane | from << 5 | d);
+            return finish(c, next, V128, direct);
+        }
+        U a = vector_reg(c, pop(c, V128));
+        if (size == 3 && next.op == 167 && c->ins[n + 2].op == 190) { /* the low word, as a float */
+            size = 2;
+            lane = element(2 * (U)in.imm, 2);
+            t = I32;
+            real = used = 1;
+        } else if (size >= 2 && (next.op == 190 || next.op == 191))
+            real = 1;
+        if (real) {
+            emit(c, 0x5e000400 | lane | a << 5 | scratch(c->sp)); /* dup (scalar) */
+            push(c, t, VK_FREG, 0);
+            return used;
+        }
+        direct = destination(c, next, t);
+        d = direct ? direct : scratch(c->sp);
+        U form = k == 21 || k == 24 ? 0x0e002c00 : size == 3 ? 0x4e003c00 : 0x0e003c00;
+        emit(c, form | lane | a << 5 | d);
+        return finish(c, next, t, direct);
+    }
+    if (k == 0x53 || k == 0x63 || k == 0x83 || k == 0xa3 || k == 0xc3) { /* any_true, all_true */
+        U a = vector_reg(c, pop(c, V128)), all = k != 0x53;
+        if (all) {
+            emit(c, 0x4e209800 | ((k - 0x63) >> 5) << 22 | a << 5 | 7); /* cmeq #0 */
+            a = 7;
+        }
+        emit(c, rr(0x6ea0a400, 7, a, a)); /* umaxp */
+        emit(c, 0x9e6600f1);              /* fmov x17, d7 */
+        cmpimm(c, 17, 0, 0x80000000);
+        push(c, I32, VK_FLAGS, !all);
+        return 0;
+    }
+    if (k == 0x6b || k == 0x6c || k == 0x6d || k == 0x8b || k == 0x8c || k == 0x8d || k == 0xab ||
+        k == 0xac || k == 0xad || k == 0xcb || k == 0xcc || k == 0xcd) {
+        U size = (k - 0x6b) >> 5, kind = (k - 0x6b) & 31, bits = 8u << size, i = pop(c, I32);
+        U by = constant(c->stack[i]) ? (U)c->stack[i].val & (bits - 1) : bits;
+        if (by == bits) {
+            emit(c, 0x12000011 | (2 + size) << 10 | gp(c, i) << 5); /* and w17, w, #bits-1 */
+            if (kind) emit(c, 0x4b1103f1);                          /* neg */
+            emit(c, 0x4e000c00 | element(0, size) | 17 << 5 | 7);
+        }
+        U a = vector_reg(c, pop(c, V128));
+        d = vector_target(c, next, &direct);
+        if (by == bits)
+            emit(c, rr((kind == 2 ? 0x6e204400 : 0x4e204400) | size << 22, d, a, 7)); /* sshl, ushl */
+        else if (!by)
+            vector_move(c, d, a);
+        else if (!kind)
+            emit(c, 0x4f005400 | (bits + by) << 16 | a << 5 | d); /* shl */
+        else
+            emit(c, (kind == 1 ? 0x4f000400 : 0x6f000400) | (2 * bits - by) << 16 | a << 5 | d);
+        return finish(c, next, V128, direct);
+    }
+    if (k >= 0xfc && k < 256) { /* between two doubles and two words */
+        U a = vector_reg(c, pop(c, V128)), uns = (k & 1) << 29;
+        d = vector_target(c, next, &direct);
+        if (k < 0xfe) {
+            emit(c, 0x4ee1b800 | uns | a << 5 | d);          /* fcvtzs, fcvtzu */
+            emit(c, (uns ? 0x2ea14800 : 0x0ea14800) | d << 5 | d); /* sqxtn, uqxtn */
+        } else {
+            emit(c, 0x0f20a400 | uns | a << 5 | d);
+            emit(c, 0x4e61d800 | uns | d << 5 | d);
+        }
+        return finish(c, next, V128, direct);
+    }
+
+    if (k == 0x52 || k > 255) { /* three operands */
+        U z = vector_reg(c, pop(c, V128)), b = vector_reg(c, pop(c, V128)), a = vector_reg(c, pop(c, V128));
+        d = vector_target(c, next, &direct);
+        if (k > 255) { /* fmla, fmls: z + a * b, z - a * b */
+            U to = z != d && (a == d || b == d) ? 7 : d, word = k & 1 ? 0x4e20cc00 : 0x4ea0cc00;
+            vector_move(c, to, z);
+            emit(c, rr(word | (k >= 0x107) << 22, to, a, b));
+            vector_move(c, d, to);
+        } else if (d == z)
+            emit(c, rr(0x6e601c00, d, a, b)); /* bsl */
+        else if (d == b)
+            emit(c, rr(0x6ea01c00, d, a, z)); /* bit */
         else {
-            emit(c, rr(vector_binary[k], a, a, b));
+            vector_move(c, d, a);
+            emit(c, rr(0x6ee01c00, d, b, z)); /* bif */
+        }
+        return finish(c, next, V128, direct);
+    }
+    U b = vector_reg(c, pop(c, V128)), a = vector_reg(c, pop(c, V128));
+    d = vector_target(c, next, &direct);
+    if (k == 0x65 || k == 0x66 || k == 0x85 || k == 0x86) { /* sqxtn, sqxtun and their upper halves */
+        U word = (k & 1 ? 0x0e214800 : 0x2e212800) | (k >> 7) << 22, to = d == b ? 7 : d;
+        emit(c, word | a << 5 | to);
+        emit(c, word | 1u << 30 | b << 5 | to);
+        vector_move(c, d, to);
+    } else if (k == 0xba) { /* dot_i16x8_s */
+        emit(c, rr(0x0e60c000, 30, a, b));
+        emit(c, rr(0x4e60c000, 31, a, b));
+        emit(c, rr(0x4ea0bc00, d, 30, 31));
+    } else if (k == 0xd5) { /* i64x2.mul: the cross products, then the low one */
+        emit(c, 0x4ea00800 | b << 5 | 7);  /* rev64 */
+        emit(c, rr(0x4ea09c00, 7, 7, a));  /* mul */
+        emit(c, 0x6ea02800 | 7 << 5 | 7);  /* uaddlp */
+        emit(c, 0x4f605400 | 7 << 5 | 7);  /* shl #32 */
+        emit(c, 0x0ea12800 | a << 5 | 30); /* xtn */
+        emit(c, 0x0ea12800 | b << 5 | 31);
+        emit(c, rr(0x2ea08000, 7, 30, 31)); /* umlal */
+        vector_move(c, d, 7);
+    } else {
+        CHECK(k == 0xea || k == 0xeb || k == 0xf6 || k == 0xf7); /* pmin: b < a ? b : a, pmax: a < b ? b : a */
+        U word = 0x6ea0e400 | (k >= 0xf6) << 22;
+        emit(c, k & 1 ? rr(word, 7, b, a) : rr(word, 7, a, b));
+        emit(c, rr(0x6e601c00, 7, b, a));
+        vector_move(c, d, 7);
+    }
+    return finish(c, next, V128, direct);
+}
+
+/* The atomics of the threads proposal that kwemu emits, for a guest with more than one CPU. */
+static int atomic_op(Compiler *c, Ins in, Ins next) {
+    if (in.a == 3) {
+        emit(c, 0xd5033bbf); /* dmb ish */
+        return 0;
+    }
+    U form = (in.a - 0x10) % 7, kind = (in.a - 0x10) / 7, size = atomic_size(in.a);
+    U t = form == 0 || form == 2 || form == 3 ? I32 : I64, word = size << 30 | 17 << 5;
+    U v = 31, old = 31;
+    if (kind) {
+        U i = pop(c, t);
+        if (!constant(c->stack[i]) || c->stack[i].val) v = gp(c, i);
+    }
+    if (kind == 8) old = gp(c, pop(c, t));
+    U i = pop(c, I32);
+    address(c, i, (U)in.imm, 0, 1);
+    if (size) {
+        emit(c, 0xf240023f | (size - 1) << 10); /* tst x17, #size-1 */
+        guard(c, 0, 4);
+    }
+    if (kind == 1) {
+        emit(c, 0x089ffc00 | word | v); /* stlr */
+        return 0;
+    }
+    U direct = destination(c, next, t), d = direct ? direct : scratch(i);
+    if (!kind)
+        emit(c, 0x08dffc00 | word | d); /* ldar */
+    else if (kind == 8) {
+        U skip = 0;
+        if (form > 1) { /* an expected value wider than the cell never matches */
+            c->cache_valid = 0;
+            emit(c, 0xd3400010 | ((8u << size) - 1) << 10 | old << 5); /* ubfx x16 */
+            emit(c, rr((t == I64) << 31 | 0x6b00001f, 31, 16, old));
+            emit(c, 0x54000060); /* b.eq */
+            emit(c, 0x08dffc00 | word | 7);
+            skip = c->n;
+            emit(c, 0x14000000);
+        }
+        mov(c, 7, old);
+        emit(c, 0x08e0fc00 | word | 7 << 16 | v); /* casal */
+        if (skip) patch(c, skip, c->n);
+        mov(c, d, 7);
+    } else {
+        static const U ops[] = {0x38e00000, 0x38e00000, 0x38e01000, 0x38e03000, 0x38e02000, 0x38e08000};
+        if (kind == 3) emit(c, rr(0xcb000000, 7, 31, v)), v = 7; /* sub: add the negated value */
+        if (kind == 4) emit(c, rr(0xaa200000, 7, 31, v)), v = 7; /* and: clear the inverted one */
+        emit(c, ops[kind - 2] | word | v << 16 | d);
+    }
+    return finish(c, next, t, direct);
+}
+
+/* Whether ins[from..to) is plain code; `far` says if it may have branches, and to where: labels of
+ * void blocks with no operands below them. Reports a call, and an end that is not reached. */
+static int plain(const Compiler *c, U from, U to, int far, U *call, U *leaves) {
+    U depth = 0;
+    *call = *leaves = 0;
+    for (U n = from; n < to; n++) {
+        const Ins *in = &c->ins[n];
+        U op = in->op;
+        if (op == 17) *call = 1;
+        if (op == 3 || op == 14 || op == 15 || op == 19) return 0;
+        if (op == 2 || op == 4) depth++;
+        if (op == 11) depth--;
+        if ((op <= 13 && op != 1) && !far) return 0;
+        if ((op == 12 || op == 13) && in->a > depth) {
+            U up = in->a - depth - 1; /* 0: the block around the if */
+            if (up >= c->depth) return 0;
+            const Block *b = &c->blocks[c->depth - 1 - up];
+            if (c->label[b->id].type != VOID || b->height || !(c->depth - 1 - up)) return 0;
+            if (n + 1 == to && op == 12) *leaves = c->depth - 1 - up; /* the block's depth */
         }
     }
-    push(c, V128, VK_VECTOR, 0);
+    return 1;
+}
+
+static void code(Compiler *c, U from, U to);
+
+/* An `if` with an arm that rarely runs: one that leaves through the exit block (the outermost: a
+ * TLB miss, an event) or that calls the kernel. The other arm, if any, must be straight. The
+ * operands under an arm that comes back must be gone, since it uses their registers. Returns
+ * the instruction to go on after, or 0. */
+static U cold_if(Compiler *c, U n) {
+    const Ins in = c->ins[n];
+    U end = (U)in.imm, other = (U)(in.imm >> 32), call, leaves, call2 = 0, leaves2 = 0, invert = 0;
+    U from = n + 1, to = other ? other : end, height = c->sp - 1;
+    if (!other) {
+        if (in.a != VOID || !plain(c, from, to, 1, &call, &leaves)) return 0;
+        if (leaves != 1 && (!call || height)) return 0;
+    } else {
+        U a = plain(c, from, to, 1, &call, &leaves), b = plain(c, other + 1, end, 1, &call2, &leaves2);
+        if (!a || !b || height || call == call2) return 0;
+        invert = call2;
+        if (invert) from = other + 1, to = end;
+        U hot = invert ? n + 1 : other + 1, hot_end = invert ? other : end;
+        if (!plain(c, hot, hot_end, 0, &call, &leaves2)) return 0;
+    }
+    U cond = condition(c, pop(c, I32), invert), at = c->n, k = c->ncold++;
+    CHECK(k < MAX_BLOCKS);
+    emit(c, cond);
+    c->cold[k] = (Cold){at, from, to, in.a, c->blocks[c->depth - 1].id, 0};
+    for (U i = from, depth = 0; i < to; i++) { /* the labels it jumps to have code behind them */
+        U op = c->ins[i].op, l = c->ins[i].a;
+        depth += (op == 2 || op == 4) - (U)(op == 11);
+        if ((op == 12 || op == 13) && l > depth) c->blocks[c->depth - (l - depth)].reached = 1;
+    }
+    if (other) {
+        code(c, invert ? n + 1 : other + 1, invert ? other : end);
+        if (in.a != VOID) { /* the result meets the other arm's in x0 or d0 */
+            U i = c->sp - 1;
+            CHECK(c->sp == height + 1 && c->stack[i].type == in.a);
+            if (in.a == F32 || in.a == F64)
+                fp(c, i);
+            else {
+                U r = gp(c, i);
+                mov(c, 0, r);
+                c->stack[i].kind = VK_REG;
+            }
+        }
+    }
+    if (other || leaves != 1) c->cache_valid = 0;
+    c->cold[k].back = c->n;
+    return end;
+}
+
+/* The arms that cold_if() put off, each as a block of its own among labels that are all known. */
+static void cold_arms(Compiler *c) {
+    for (U k = 0; k < c->ncold; k++) { /* an arm may add more */
+        Cold arm = c->cold[k];
+        U depth = 1;
+        for (U id = arm.parent; id; id = c->label[id].parent) depth++;
+        CHECK(depth + 1 < MAX_STACK);
+        c->depth = depth;
+        for (U id = arm.parent;; id = c->label[id].parent) {
+            c->blocks[--depth] = (Block){.op = 3, .start = c->label[id].label, .id = id,
+                                         .height = c->label[id].height, .type = c->label[id].type};
+            if (!depth) break;
+        }
+        c->sp = c->cache_valid = 0;
+        U id = new_label(c, 0, 0, arm.type, arm.parent);
+        c->blocks[c->depth++] = (Block){.op = 2, .type = arm.type, .id = id};
+        patch(c, arm.at, c->n);
+        code(c, arm.from, arm.to);
+        Block *b = &c->blocks[c->depth - 1];
+        CHECK(b->id == id);
+        if (!b->dead) result(c, b->type);
+        resolve(c, b->links);
+        c->label[id].label = c->n;
+        if (!b->dead || b->links) emit(c, 0x14000000 | disp(c, c->n, arm.back, 26));
+    }
+}
+
+static int same_swap(const Compiler *c, U n, U local, U by, W mask) {
+    const Ins *in = &c->ins[n];
+    return n + 11 < c->ni && in[0].op == 32 && in[0].a == local && in[1].op == 66 && in[1].imm == by &&
+           in[2].op == 136 && in[3].op == 66 && in[3].imm == mask && in[4].op == 131 && in[5].op == 32 &&
+           in[5].a == local && in[6].op == 66 && in[6].imm == mask && in[7].op == 131 && in[8].op == 66 &&
+           in[8].imm == by && in[9].op == 134 && in[10].op == 132 && in[11].op == 33 && in[11].a == local;
+}
+
+/* kwemu spells out RBIT, REV and REV16 as swaps of neighbouring fields of a local. Returns how
+ * many instructions it did, or 0. */
+static U bit_reverse(Compiler *c, U n) {
+    static const W masks[] = {0x5555555555555555, 0x3333333333333333, 0x0f0f0f0f0f0f0f0f,
+                              0x00ff00ff00ff00ff, 0x0000ffff0000ffff};
+    U l = c->ins[n].a, first = 0, k;
+    while (first < 4 && !same_swap(c, n, l, 1u << first, masks[first])) first += 3;
+    if (first > 3) return 0;
+    for (k = first; k < 5 && same_swap(c, n + 12 * (k - first), l, 1u << k, masks[k]);) k++;
+    if (k < 4 || (!first && k < 5)) return 0;
+    U used = 12 * (k - first), i = c->sp;
+    snapshot(c, l);
+    push(c, I64, VK_LOCAL, l);
+    U a = gp(c, i), home = c->local[l].reg, d = home ? home : scratch(i);
+    emit(c, (first ? k == 4 ? 0xdac00400 : 0xdac00800 : 0xdac00000) | a << 5 | d); /* rev16, rev32, rbit */
+    if (!first) emit(c, 0x93c00000 | d << 16 | 32 << 10 | d << 5 | d); /* the words stay in place */
+    if (!home) slot_io(c, d, c->local[l].slot, 0);
+    c->sp--;
+    return used;
 }
 
 /* Pass two handles unreachable arms structurally, without reading
  * operands from the polymorphic part of the Wasm value stack. */
-static void generate(Compiler *c) {
-    prologue(c);
-    c->blocks[0] = (Block){.type = I64};
-    c->depth = 1;
-    for (U n = 0; n < c->ni; n++) {
+static void code(Compiler *c, U from, U to) {
+    for (U n = from; n < to; n++) {
         Ins in = c->ins[n], next = c->ins[n + 1];
         U op = in.op;
         if (c->blocks[c->depth - 1].dead && op != 2 && op != 3 && op != 4 && op != 5 && op != 11)
@@ -1327,8 +2024,22 @@ static void generate(Compiler *c) {
         if (c->sp && c->stack[c->sp - 1].kind == VK_FLAGS && op != 4 && op != 13 && op != 27 &&
             op != 28 && op != 69)
             gp(c, c->sp - 1);
+        if (op == 4 && !c->blocks[c->depth - 1].dead) {
+            U end = cold_if(c, n);
+            if (end) {
+                n = end;
+                continue;
+            }
+        }
+        if (op == 32 && next.op == 66) {
+            U used = bit_reverse(c, n);
+            if (used) {
+                n += used - 1;
+                continue;
+            }
+        }
         if (op <= 19)
-            control(c, in);
+            control(c, n);
         else if (op == 26)
             pop(c, 0);
         else if (op == 27 || op == 28)
@@ -1338,15 +2049,18 @@ static void generate(Compiler *c) {
             if (t == V128) {
                 Local *l = &c->local[in.a];
                 if (op == 32) {
-                    U d = 16 + scratch(c->sp);
-                    if (l->reg) vector_move(c, d, l->reg);
-                    else vector_io(c, d, l->slot, 1);
-                    push(c, t, VK_VECTOR, 0);
+                    if (!l->reg) vector_io(c, 16 + scratch(c->sp), l->slot, 1);
+                    push(c, t, l->reg ? VK_VLOCAL : VK_VECTOR, in.a);
                 } else {
-                    U a = vector_reg(c, pop(c, t));
+                    U i = pop(c, t);
+                    if (l->reg) snapshot(c, in.a);
+                    U a = vector_reg(c, i);
                     if (l->reg) vector_move(c, l->reg, a);
                     else vector_io(c, a, l->slot, 0);
-                    if (op == 34) c->sp++;
+                    if (op == 34) {
+                        c->sp++;
+                        if (l->reg) c->stack[i] = (Value){V128, VK_VLOCAL, in.a, 0};
+                    }
                 }
                 continue;
             }
@@ -1357,8 +2071,14 @@ static void generate(Compiler *c) {
                 Value v = c->stack[i];
                 if (l->reg)
                     materialize(c, i, l->reg);
-                else
-                    assign(c, in.a, constant(v) && !v.val ? 31 : gp(c, i));
+                else {
+                    U r = constant(v) && !v.val ? 31 : gp(c, i);
+                    assign(c, in.a, r);
+                    if (op == 34 && r == scratch(i)) { /* still in its register: no reload */
+                        c->sp++;
+                        continue;
+                    }
+                }
             }
             if (op != 33) push(c, t, VK_LOCAL, in.a);
         } else if (op <= 62)
@@ -1372,19 +2092,45 @@ static void generate(Compiler *c) {
         else if (op <= 166)
             floating(c, op);
         else if (op == 253)
-            vector_op(c, in);
+            n += vector_op(c, n);
+        else if (op == 254)
+            n += atomic_op(c, in, next);
         else if (op == 252 && in.a >= 21)
             wide_mul(c, in.a);
         else
             convert(c, in);
     }
+}
+
+static void generate(Compiler *c) {
+    c->nblocks = c->ncold = c->switch_loop = 0;
+    prologue(c);
+    c->blocks[0] = (Block){.type = I64, .id = new_label(c, 0, 0, I64, 0)};
+    c->depth = 1;
+    code(c, 0, c->ni);
     CHECK(!c->depth);
+    cold_arms(c);
+    call_stub(c);
+    if (c->npool) {
+        /* The code starts on a 64-byte boundary. */
+        while (c->n & 3) emit(c, 0);
+        for (U i = 0; i < c->npool; i++) {
+            Constant *k = &c->pool[i];
+            U same = 0;
+            while (same < i && (c->pool[same].lo != k->lo || c->pool[same].hi != k->hi)) same++;
+            U to = same < i ? c->pool[same].at : c->n; /* `at` of a placed constant is its place */
+            c->words[k->at] |= disp(c, k->at, to, 19) << 5;
+            k->at = to;
+            if (same < i) continue;
+            for (U j = 0; j < 4; j++) emit(c, (U)((j < 2 ? k->lo : k->hi) >> (j % 2 * 32)));
+        }
+    }
     U bytes = ((spill_slot(c, c->spills) + 1) & ~1u) * 8;
     /* A function with no saved registers, slots or spills needs no
      * adjustments. Re-emit this rare case to keep branch offsets exact. */
     if (!bytes && !c->frameless) {
         c->frameless = 1;
-        c->n = c->nr = c->frame_patch = c->cache_valid = 0;
+        c->n = c->nr = c->frame_patch = c->cache_valid = c->npool = c->ncalls = 0;
         generate(c);
         return;
     }
@@ -1436,7 +2182,7 @@ KwJit *kw_jit_create(CwJit *j, int disabled, KwSlots table, U arena_start, U are
     if (!kw->compiler) return kw;
     const char *caps = getenv("CW_KWEMU_JIT_CAPS");
     kw->caps = caps ? (U)strtoul(caps, NULL, 0)
-                    : KW_CAP_AVAILABLE | KW_CAP_MEM32 | KW_CAP_TABLE | KW_CAP_SIMD | KW_CAP_TAIL | KW_CAP_CHAIN |
+                    : KW_CAP_AVAILABLE | KW_CAP_MEM32 | KW_CAP_TABLE | KW_CAP_SIMD | KW_CAP_FMA | KW_CAP_TAIL | KW_CAP_CHAIN |
                           KW_CAP_WIDE_MUL;
     return kw;
 }
@@ -1527,12 +2273,16 @@ int kw_host_jit_compile(KwJit *kw, W ptr, W len, U slot, U flags) {
         c->end = c->p + len;
         c->n = c->ni = c->nlabels = c->nlocal = c->table = c->calls = c->nr = 0;
         c->sp = c->spills = c->frame_patch = c->cache_valid = c->vectors = c->frameless = 0;
+        c->npool = c->ncalls = 0;
         rc = install(c, slot);
     }
     kw->ns += clock_gettime_nsec_np(CLOCK_MONOTONIC) - start;
-    if (rc)
+    if (rc) {
+        Ins *in = kw->compiler->ni ? &kw->compiler->ins[kw->compiler->ni - 1] : NULL;
+        U page = !in ? 0 : in->op == 252 ? 1 : in->op == 253 ? 2 + (in->a > 255) : in->op == 254 ? 4 : 0;
+        if (in) kw->rejects[page][(page ? in->a : in->op) & 255]++;
         kw->failed++;
-    else
+    } else
         kw->compiled++;
     return rc;
 }
@@ -1564,6 +2314,11 @@ void kw_jit_destroy(KwJit *kw, int report) {
                 "emitted, %.2f MiB peak\n",
                 kw->caps, kw->compiled, kw->failed, kw->freed, kw->ns / 1e6, kw->emitted / 262144.,
                 kw->peak / 262144.);
+    static const char *const prefix[] = {"", "FC ", "FD ", "FD 1", "FE "};
+    for (U page = 0; report && kw->failed && page < 5; page++)
+        for (U op = 0; op < 256; op++)
+            if (kw->rejects[page][op])
+                fprintf(stderr, "    rejected at opcode %s%02x: %u\n", prefix[page], op, kw->rejects[page][op]);
     free(kw->compiler);
     free(kw);
 }
