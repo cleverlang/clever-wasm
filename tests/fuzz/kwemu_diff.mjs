@@ -313,6 +313,12 @@ function gen() {
     const b = [];
     for (let i = 0; i < n; i++) {
       const r = rnd(20);
+      if (rnd(24) === 0) { // a delay loop's body: the second tier keeps its steps, and what follows must not fold them
+        const x = rnd(regs), step = [...G(XR(x)), ...K(pick([1, 1, 4, -1, 4096])), 0x7c, ...(rnd(2) ? [...K(0xffffffffn), 0x83] : []), ...S(XR(x))];
+        for (let k = 12 + rnd(60); k--;) b.push(...step);
+        if (rnd(2)) b.push(...G(XR(x)), ...K(1), 0x7c, ...S(XR(x)));
+        continue;
+      }
       if (r < 8) b.push(...value(1 + rnd(3)), ...sg());
       else if (r < 11) b.push(...setflags());
       else if (r < 14 && vregs) b.push(...vec());
