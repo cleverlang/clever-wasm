@@ -1501,6 +1501,109 @@ def adv_cold_holes():
     return wat, calls
 
 
+def adv_bounds_fold():
+    # Signed bounds checks the nonnegative fold must keep, next to the
+    # shapes it removes, and base + k forwarding where the i32 add wraps.
+    wat = """(module
+      (memory 1)
+      (data (i32.const 0) "\01\02\03\04\05\06\07\08\09\0a\0b\0c\0d\0e\0f\10")
+      (func (export "neg_iv") (param $i i32) (param $n i32) (result i32) (local $s i32)
+        (block $d (loop $l
+          (br_if $d (i32.ge_s (local.get $i) (local.get $n)))
+          (if (i32.lt_s (local.get $i) (i32.const 0)) (then unreachable))
+          (local.set $s (i32.add (local.get $s) (i32.load8_u (i32.and (local.get $i) (i32.const 15)))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $l)))
+        (local.get $s))
+      (func (export "wrap_iv") (param $i i32) (param $n i32) (result i32) (local $s i32)
+        ;; Unsigned guard: i + 1 can reach 2^31 and the signed test must trap.
+        (block $d (loop $l
+          (br_if $d (i32.ge_u (local.get $i) (local.get $n)))
+          (if (i32.lt_s (local.get $i) (i32.const 0)) (then unreachable))
+          (local.set $s (i32.add (local.get $s) (local.get $i)))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $l)))
+        (local.get $s))
+      (func (export "pair_iv") (param $n i32) (param $m i32) (result i32) (local $i i32) (local $j i32) (local $s i32)
+        ;; Double step through if-result joins; the inner guard is unsigned
+        ;; against m, so j may be negative when m is huge.
+        (local.set $i (local.get $m))
+        (local.set $i (i32.const 0))
+        (block $d (loop $l
+          (br_if $d (i32.ge_s (local.get $i) (local.get $n)))
+          (if (i32.lt_s (local.get $i) (i32.const 0)) (then unreachable))
+          (if (if (result i32) (i32.eq (i32.load8_u (i32.and (local.get $i) (i32.const 15))) (i32.const 3))
+                (then (if (result i32) (i32.lt_s (local.tee $j (i32.add (local.get $i) (i32.const 1))) (local.get $n))
+                  (then (if (i32.lt_s (local.get $j) (i32.const 0)) (then unreachable)) (i32.const 1))
+                  (else (i32.const 0))))
+                (else (i32.const 0)))
+            (then (local.set $i (i32.add (local.get $i) (i32.const 1)))))
+          (if (i32.lt_u (local.get $i) (local.get $m)) (then
+            (local.set $j (i32.add (local.get $i) (i32.const 1)))
+            (if (i32.lt_s (local.get $j) (i32.const 0)) (then unreachable))))
+          (local.set $s (i32.add (local.get $s) (local.get $i)))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $l)))
+        (local.get $s))
+      (func (export "back1") (param $n i32) (param $guard i32) (result i32) (local $i i32) (local $s i32)
+        ;; i - 1 is negative at i = 0 unless the guard skips it.
+        (block $d (loop $l
+          (br_if $d (i32.ge_s (local.get $i) (local.get $n)))
+          (if (i32.or (local.get $i) (i32.eqz (local.get $guard))) (then
+            (if (i32.gt_s (i32.sub (local.get $i) (i32.const 1)) (i32.sub (local.get $n) (i32.const 1))) (then unreachable))
+            (if (i32.lt_s (i32.sub (local.get $i) (i32.const 1)) (i32.const 0)) (then unreachable))
+            (local.set $s (i32.add (local.get $s) (local.get $i)))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $l)))
+        (local.get $s))
+      (func (export "le_rel") (param $n i32) (result i32) (local $i i32) (local $s i32)
+        ;; A non-strict guard admits i = n, where (i-1) >=s (n-1) holds.
+        (block $d (loop $l
+          (br_if $d (i32.gt_s (local.get $i) (local.get $n)))
+          (if (i32.ge_s (i32.sub (local.get $i) (i32.const 1)) (i32.sub (local.get $n) (i32.const 1))) (then
+            (local.set $s (i32.add (local.get $s) (i32.const 1000)))))
+          (local.set $s (i32.add (local.get $s) (local.get $i)))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $l)))
+        (local.get $s))
+      (func (export "fwd_wrap") (param $p i32) (param $v i32) (result i32)
+        ;; p + 16 wraps for p near 2^32: the store lands low, the load at
+        ;; p offset 16 must trap rather than see the stored value.
+        (i32.store (i32.add (local.get $p) (i32.const 16)) (local.get $v))
+        (i32.load offset=16 (local.get $p)))
+      (func (export "fwd_norm") (param $p i32) (param $v i64) (result i64)
+        (i32.store offset=88 (local.get $p) (i32.const 0))
+        (i64.store offset=8 (i32.add (local.get $p) (i32.const 32)) (local.get $v))
+        (i32.store8 offset=41 (local.get $p) (i32.const 171))
+        (i64.add (i64.load offset=40 (local.get $p))
+                 (i64.load offset=8 (i32.add (local.get $p) (i32.const 32)))))
+      (func (export "fwd_arm") (param $p i32) (param $c i32) (result i32) (local $x i32)
+        (local.set $x (i32.load (local.get $p)))
+        (if (local.get $c) (then
+          (i32.store (local.get $p) (i32.add (local.get $x) (i32.const 5)))
+          (return (i32.load (local.get $p)))))
+        (i32.add (local.get $x) (i32.load (local.get $p)))))"""
+    calls = []
+    for a, n in ((-3, 5), (0, 5), (0, 0), (2147483646, 2147483647), (-2147483648, -2147483647)):
+        calls.append(("neg_iv", [a & 0xFFFFFFFF, n & 0xFFFFFFFF], None))
+    for a, n in ((0, 9), (0x7FFFFFFD, 0x80000004), (0x7FFFFFFF, 0x80000001), (5, 3)):
+        calls.append(("wrap_iv", [a, n], None))
+    for n, m in ((40, 0), (40, 40), (40, 0xFFFFFFFF), (0, 7), (17, 3)):
+        calls.append(("pair_iv", [n, m], None))
+    for n, g in ((5, 1), (5, 0), (1, 0), (0, 0), (9, 1)):
+        calls.append(("back1", [n, g], None))
+    for n in (0, 3, 10, 0x7FFFFFFE):
+        if n < 100:
+            calls.append(("le_rel", [n], None))
+    for p in (100, 0xFFFFFFF8, 0xFFFFFFF0, 65520, 65536 - 20):
+        calls.append(("fwd_wrap", [p, 0x1234], None))
+    for p in (200, 65536 - 96, 65536 - 40, 0xFFFFFFE8):
+        calls.append(("fwd_norm", [p, 0x0102030405060708], None))
+    for c in (0, 1):
+        calls.append(("fwd_arm", [64, c], None))
+    return wat, calls
+
+
 def adv_unique_table():
     wat = """(module
       (type $t (func (param i64) (result i64)))
@@ -2489,7 +2592,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("fastpaths", adv_fastpaths, True), ("arm64_abi", adv_arm64_abi, True),
                              ("ir", adv_ir, True), ("ir_edges", adv_ir_edges, True),
                              ("ir_frames", adv_ir_frames, True), ("ir_pressure", adv_ir_pressure, True),
-                             ("call_pressure", adv_call_pressure, True), ("pinned", adv_pinned, True), ("cold_holes", adv_cold_holes, True),
+                             ("call_pressure", adv_call_pressure, True), ("pinned", adv_pinned, True), ("cold_holes", adv_cold_holes, True), ("bounds_fold", adv_bounds_fold, True),
                              ("unique_table", adv_unique_table, True), ("changed_table", adv_changed_table, True),
                              ("ranges", adv_ranges, True), ("vectors", adv_vectors, True), ("flag_shift", adv_flag_shift, True),
                              ("dsp_tail", adv_dsp_tail, True),
