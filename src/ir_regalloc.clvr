@@ -420,6 +420,119 @@ fun irColdLiveSlot(w: &Slice<U32>, b: U64, s: U64): Bool {
   false
 }
 
+// Flag every hot value a cold block reads at [IRS_SORT + v]. Their homes
+// are also protected inside the block, so recoloring must leave them alone.
+private fun irMarkColdInputs(w: &mut Slice<U32>, ir: &IrState) {
+  for (v in 0u64 until IR_MAX_INSTS) {
+    if (v >= ir.nInsts) { break }
+    irSetScratch(w, IRS_SORT +% v, 0u64)
+  }
+  for (b in 0u64 until IR_MAX_BLOCKS) {
+    if (b >= ir.nBlocks) { break }
+    if (irColdEntry(w, b) != 0u64) {
+      var i = irFirst(w, b)
+      for (n in 0u64 until 65u64) {
+        if (i == IR_NONE) { break }
+        val op = irOp(w, i)
+        for (q in 0u64 until 3u64) {
+          val has = if (q == 0u64) { irHasA(op) } else if (q == 1u64) { irHasB(op) } else { irHasC(op) }
+          val v = if (q == 0u64) { irA(w, i) } else if (q == 1u64) { irB(w, i) } else { irC(w, i) }
+          if (has && irColdInput(w, b, v)) { irSetScratch(w, IRS_SORT +% v, 1u64) }
+        }
+        if (op != IR_PHI && irHasArgs(op)) {
+          for (k in 0u64 until JIT_MAX_PARAMS) {
+            if (k >= irC(w, i)) { break }
+            val v = irArg(w, irImmLo(w, i) +% k) & IR_NONE
+            if (irColdInput(w, b, v)) { irSetScratch(w, IRS_SORT +% v, 1u64) }
+          }
+        }
+        i = irNext(w, i)
+      }
+    }
+  }
+}
+
+// Move v into register r if r is free over v's whole interval, endpoints
+// included. Scratch [0, nTotalOrd] holds the occupancy of one bank.
+private fun irRecolor(w: &mut Slice<U32>, v: U64, r: U64, fp: Bool, saved: U64): Bool {
+  if (v >= IR_MAX_INSTS || irReg(w, v) >= 32u64 || irReg(w, v) == r || irFp(w, v) != fp) { return false }
+  val af = irAFlags(w, v)
+  if ((af & (IRA_DEAD | IRA_FUSED | IRA_CALL_SAVE)) != 0u64 || irScratch(w, IRS_SORT +% v) != 0u64 ||
+      (irBFlags(w, irBlock(w, v)) & IRB_COLD_TRAP) != 0u64) { return false }
+  val bit = 1u64 << (r & 63u64)
+  if ((af & IRA_CROSS_CALL) != 0u64 && (saved & bit) == 0u64) { return false }
+  val start = irStartOrd(w, v)
+  val end = irEndOrd(w, v)
+  if (end < start || end -% start > 4096u64) { return false }
+  for (k in 0u64 until 4097u64) {
+    if (start +% k > end) { break }
+    if ((irScratch(w, start +% k) & bit) != 0u64) { return false }
+  }
+  irSetReg(w, v, r)
+  for (k in 0u64 until 4097u64) {
+    if (start +% k > end) { break }
+    irSetScratch(w, start +% k, irScratch(w, start +% k) | bit)
+  }
+  true
+}
+
+// Linear scan assigns a phi before or after its inputs, so a free hint is
+// often unavailable at that moment. Afterwards, give each input the phi's
+// register, or the phi an input's register, whenever the target is free
+// over the entire interval. Each success removes one edge copy. Occupancy
+// only grows, so every later check stays conservative.
+fun irCoalescePhis(w: &mut Slice<U32>, ir: &IrState, gSaved: U64, fSaved: U64) {
+  if (ir.failed != 0u64 || ir.nTotalOrd >= IRS_SORT) { return }
+  irMarkColdInputs(w, ir)
+  for (bank in 0u64 until 2u64) {
+    val fp = bank == 1u64
+    val saved = if (fp) { fSaved } else { gSaved }
+    for (k in 0u64 until IRS_SORT) {
+      if (k > ir.nTotalOrd) { break }
+      irSetScratch(w, k, 0u64)
+    }
+    for (v in 0u64 until IR_MAX_INSTS) {
+      if (v >= ir.nInsts) { break }
+      val r = irReg(w, v)
+      if (r < 32u64 && irFp(w, v) == fp && (irAFlags(w, v) & (IRA_DEAD | IRA_FUSED)) == 0u64) {
+        val start = irStartOrd(w, v)
+        val end = irEndOrd(w, v)
+        for (j in 0u64 until IRS_SORT) {
+          if (start +% j > end) { break }
+          irSetScratch(w, start +% j, irScratch(w, start +% j) | (1u64 << (r & 63u64)))
+        }
+      }
+    }
+    for (b in 0u64 until IR_MAX_BLOCKS) {
+      if (b >= ir.nBlocks) { break }
+      if (irColdEntry(w, b) != 0u64) {
+        val live = irColdLiveRegs(w, b, fp)
+        for (j in 0u64 until IRS_SORT) {
+          if (irBlockStart(w, b) +% j > irBlockEnd(w, b)) { break }
+          val at = irBlockStart(w, b) +% j
+          irSetScratch(w, at, irScratch(w, at) | live)
+        }
+      }
+    }
+    for (round in 0u64 until 2u64) {
+      var changed = false
+      for (p in 0u64 until IR_MAX_INSTS) {
+        if (p >= ir.nInsts) { break }
+        if (irOp(w, p) == IR_PHI && irFp(w, p) == fp && irReg(w, p) < 32u64) {
+          for (k in 0u64 until IR_MAX_BLOCKS) {
+            if (k >= irC(w, p)) { break }
+            val v = irArg(w, irImmLo(w, p) +% k) & IR_NONE
+            if (v < IR_MAX_INSTS && irReg(w, v) < 32u64 && irReg(w, v) != irReg(w, p)) {
+              if (irRecolor(w, v, irReg(w, p), fp, saved) || irRecolor(w, p, irReg(w, v), fp, saved)) { changed = true }
+            }
+          }
+        }
+      }
+      if (!changed) { break }
+    }
+  }
+}
+
 // Record a use at ordinal at in block b. A cold block's read of a hot value
 // extends it only to the entry branch coldEnd and weighs as a cold use.
 // A cold call before the read still pins the value across that call.
@@ -1062,6 +1175,7 @@ fun irRegAlloc(work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &JitState, ir: &mu
       irConditionalLatch(work, ir, b, irSucc1(work, b))
     }
   }
+  irCoalescePhis(work, ir, (if (st.pinGlobal0 != 0u64) { IR_GSAVED & 0xFBFF_FFFFu64 } else { IR_GSAVED }) | 0x2000_0000u64, IR_FSAVED)
   irSplitSpills(work, ir, IR_GCALLER, false)
   for (i in 0u64 until IR_MAX_INSTS) {
     if (i >= ir.nInsts) { break }
