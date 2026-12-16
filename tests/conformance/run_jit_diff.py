@@ -1915,6 +1915,74 @@ def adv_bool_fold():
     return wat, calls
 
 
+def adv_eqz_cmp():
+    # eqz of an integer comparison folds to the negated comparison, for every
+    # i32/i64 predicate, as a value, a branch, a select, a double eqz and the
+    # exit test of a counted loop. FP comparisons must not fold (NaN makes
+    # eqz(lt) differ from ge), and neither must eqz of a non-comparison.
+    funcs = []
+    calls = []
+    i32v = [0, 1, 2, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF]
+    i64v = [0, 1, 0xFFFFFFFF, 0x100000000, (1 << 63) - 1, 1 << 63, M64]
+    for ty, vals in (("i32", i32v), ("i64", i64v)):
+        for op in ("eq", "ne", "lt_s", "lt_u", "gt_s", "gt_u", "le_s", "le_u", "ge_s", "ge_u"):
+            n = f"{ty}_{op}"
+            c = f"({ty}.{op} (local.get $a) (local.get $b))"
+            funcs.append(f"""(func (export "{n}") (param $a {ty}) (param $b {ty}) (result i32)
+        (local $r i32)
+        (if (i32.eqz {c}) (then (local.set $r (i32.const 100))) (else (local.set $r (i32.const 7))))
+        (i32.add (local.get $r)
+          (i32.add (i32.mul (i32.eqz {c}) (i32.const 1000))
+            (i32.add (select (i32.const 20) (i32.const 30) (i32.eqz {c}))
+                     (i32.mul (i32.eqz (i32.eqz {c})) (i32.const 3))))))""")
+            for a in vals:
+                for b in vals[::2] + [a]:
+                    calls.append((n, [a, b], None))
+    for ty in ("f32", "f64"):
+        for op in ("eq", "ne", "lt", "gt", "le", "ge"):
+            n = f"{ty}_{op}"
+            c = f"({ty}.{op} (local.get $a) (local.get $b))"
+            funcs.append(f"""(func (export "{n}") (param $a {ty}) (param $b {ty}) (result i32)
+        (if (result i32) (i32.eqz {c}) (then (i32.add (i32.const 50) (i32.eqz {c}))) (else (i32.eqz {c}))))""")
+    fp = {"f32": [0, 0x3F800000, 0x7FC00000, 0xFF800000, 0x80000000],
+          "f64": [0, 0x3FF0000000000000, 0x7FF8000000000000, 0xFFF0000000000000, 1 << 63]}
+    for ty, vals in fp.items():
+        for op in ("eq", "ne", "lt", "gt", "le", "ge"):
+            for a in vals:
+                for b in vals:
+                    calls.append((f"{ty}_{op}", [a, b], None))
+    # Byte copy whose exit test is eqz(eq), with either step direction.
+    funcs.append("""(func (export "move") (param $d i32) (param $s i32) (param $n i32) (result i32)
+        (local $i i32) (local $step i32) (local $end i32) (local $h i32)
+        (if (i32.gt_u (local.get $d) (local.get $s))
+          (then (local.set $i (i32.sub (local.get $n) (i32.const 1)))
+                (local.set $step (i32.const -1)) (local.set $end (i32.const -1)))
+          (else (local.set $step (i32.const 1)) (local.set $end (local.get $n))))
+        (loop $l
+          (if (i32.eqz (i32.eq (local.get $i) (local.get $end)))
+            (then (i32.store8 (i32.add (local.get $d) (local.get $i))
+                    (i32.load8_u (i32.add (local.get $s) (local.get $i))))
+                  (local.set $i (i32.add (local.get $i) (local.get $step)))
+                  (br $l))))
+        (local.set $i (i32.const 0))
+        (block $x (loop $m
+          (br_if $x (i32.eqz (i32.lt_u (local.get $i) (i32.const 64))))
+          (local.set $h (i32.add (i32.mul (local.get $h) (i32.const 31)) (i32.load8_u (local.get $i))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $m)))
+        (local.get $h))
+      (func (export "notcmp") (param $a i32) (result i32)
+        (i32.add (i32.eqz (i32.and (local.get $a) (i32.const 6))) (i32.eqz (i32.sub (local.get $a) (i32.const 1)))))""")
+    data = "".join("\\%02x" % ((k * 37 + 11) & 255) for k in range(64))
+    wat = f"""(module (memory 1) (data (i32.const 0) "{data}")
+      {chr(10).join(funcs)})"""
+    for d, s, n in ((0, 8, 20), (8, 0, 20), (3, 3, 5), (10, 0, 0), (0, 1, 63), (1, 0, 63), (40, 2, 24), (2, 40, 24)):
+        calls.append(("move", [d, s, n], None))
+    for a in (0, 1, 2, 6, 7, 8, 0xFFFFFFFF):
+        calls.append(("notcmp", [a], None))
+    return wat, calls
+
+
 def adv_arm64_fusion():
     # Shifted compare operands, constant select arms and paired stores.
     # Every body sits in a loop so Tier-2 compiles it.
@@ -3055,7 +3123,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("fastpaths", adv_fastpaths, True), ("arm64_abi", adv_arm64_abi, True),
                              ("ir", adv_ir, True), ("ir_edges", adv_ir_edges, True),
                              ("ir_frames", adv_ir_frames, True), ("ir_pressure", adv_ir_pressure, True),
-                             ("call_pressure", adv_call_pressure, True), ("pinned", adv_pinned, True), ("cold_holes", adv_cold_holes, True), ("bounds_fold", adv_bounds_fold, True), ("byte_swap", adv_byte_swap, True), ("inline_chains", adv_inline_chains, True),("arm64_fusion", adv_arm64_fusion, True), ("block_merge", adv_block_merge, True), ("bool_thread", adv_bool_thread, True), ("bool_fold", adv_bool_fold, True), ("call_save_recolor", adv_call_save_recolor, True),
+                             ("call_pressure", adv_call_pressure, True), ("pinned", adv_pinned, True), ("cold_holes", adv_cold_holes, True), ("bounds_fold", adv_bounds_fold, True), ("byte_swap", adv_byte_swap, True), ("inline_chains", adv_inline_chains, True),("arm64_fusion", adv_arm64_fusion, True), ("block_merge", adv_block_merge, True), ("bool_thread", adv_bool_thread, True), ("bool_fold", adv_bool_fold, True), ("call_save_recolor", adv_call_save_recolor, True),("eqz_cmp", adv_eqz_cmp, True),
                              ("unique_table", adv_unique_table, True), ("changed_table", adv_changed_table, True),
                              ("ranges", adv_ranges, True), ("vectors", adv_vectors, True), ("flag_shift", adv_flag_shift, True),
                              ("dsp_tail", adv_dsp_tail, True),
