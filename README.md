@@ -41,7 +41,7 @@ Full **`wasm.fyi` 152-workload**, **Linux 7.3.8 `unkernel`**, **13-engine**, and
 |---|---|
 | **ARM64 JIT** (`src/arm64_{enc,state,alu,mem,fp,simd,inline_call,fn}.clvr`) | Native Apple Silicon WebAssembly JIT with NEON loop vectorization — zero `unsafe`, zero heap, zero trap sites. |
 | **x86_64 JIT** (`src/x86_64_{enc,fp,avx2,emit}.clvr`, `src/jit_x86_64_opt.clvr`) | Native Linux x86_64 / AMD Zen 5 JIT with VEX AVX + strict IEEE-754 256-bit AVX2 — zero `unsafe`, zero heap, zero trap sites. |
-| **VM & Validator** (`src/vm_{layout,compile,exec}.clvr`, `src/validator.clvr`, `src/float_ops.clvr`) | Strict Wasm 2.0 + tail-call/extended-const + Wasm 3.0 `multi-memory`/`memory64` validator & deterministic fuel-metered IEEE-754 VM (`17,929/18,218` official spec, `2,184/2,184` invalid/malformed; official `multi-memory` `626` pass / `0` fail, `memory64` `6,169` pass / `0` fail via `tests/conformance/run_wasm3_spec.py`). |
+| **VM & Validator** (`src/vm_{layout,compile,exec}.clvr`, `src/validator.clvr`, `src/float_ops.clvr`) | Strict Wasm 2.0 + tail-call/extended-const + Wasm 3.0 `multi-memory`/`memory64` validator & deterministic fuel-metered IEEE-754 VM (official Wasm 3.0 spec suite: `63,583` pass / `0` fail / `1,844` not executable by the harness, via `tests/conformance/run_wasm3_spec.py`). |
 | **Component Model** (`src/component_model.clvr`, `src/component_laws.clvr`) | Component binary decoder + validator and Canonical ABI lift/lower engine (UTF-8 / UTF-16 / Latin-1 strings, lists, records, variants, flags, options, results, own/borrow handle tables) — zero `unsafe`, zero heap, zero trap sites, `39` BV laws. |
 | **WASI CLI Runner** (`jit/clever_wasm_cli.c`, `jit/wasi_p1.c`, `jit/component_host.c`, `jit/wasi_p2.c`) | `clever-wasm run foo.wasm` runs core modules (WASI Preview 1) and components (WASI Preview 2: `wasi:cli`, `io`, `clocks`, `random`, `filesystem`) on either JIT, with sandboxed preopens. Host C, not formally verified. |
 | **Linux 7.3.8 Fiber Host** (`jit/unkernel_host.c`, `jit/fiber_arm64.S`, `tools/build_unkernel.sh`) | Native 25-instruction ARM64 fiber context-switching host booting `unkernel.wasm` (Linux 7.3.8 + BusyBox) in `29.3 ms`. |
@@ -55,7 +55,7 @@ Full **`wasm.fyi` 152-workload**, **Linux 7.3.8 `unkernel`**, **13-engine**, and
 - **Zero panics or traps** — `0` trap sites across both the ARM64 and x86_64 JITs (`@noabort(strict)`, `--require-noabort`, `CLEVER_TV=strict`).
 - **Zero `unsafe`, zero heap** — `0` `unsafe` blocks and `0` allocator calls (`malloc`/`calloc`/`realloc`/`free`) in generated C.
 - **300 formal proofs** — `128` VM/validator + `110` ARM64 JIT + `43` x86_64/VEX/BMI2/AVX2/AVX-512 EVEX + `19` Wasm 3.0 multi-memory/memory64 BV laws (`0` failed, `0` vacuous).
-- **Spec, Fuzz & Real-World Validation** — `17,929/18,218` official `WebAssembly/spec` core tests (`2,184/2,184` invalid/malformed, `5,376/5,376` bulk-memory), `56,784/56,784` differential fuzz calls per arch (`0` disagreements), `1,321` Wago corpus binaries (`0` crashes), `152/152` `wasm.fyi` + `152/152` `ocorp`, and real Linux 7.3.8 (`15,849/15,849` native functions).
+- **Spec, Fuzz & Real-World Validation** — `63,583` official `WebAssembly/spec` and stack-switching assertions pass, `0` fail (`1,844` skipped with a reason), `56,784/56,784` differential fuzz calls per arch (`0` disagreements), `1,321` Wago corpus binaries (`0` crashes), `152/152` `wasm.fyi` + `152/152` `ocorp`, and real Linux 7.3.8 (`15,849/15,849` native functions).
 
 Full safety gates, proof breakdown, fuzzing, and mutation testing receipts: **[`VERIFICATION.md`](VERIFICATION.md)**.
 
@@ -84,15 +84,15 @@ python3 tests/conformance/test_wasi_p2.py
 ```c
 #include "dist/clever_wasm.h"
 
-static uint64_t vm_buf[65536];
+static uint64_t vm_buf[1 << 20];    // workspace: load returns 22 if the module needs more
 static uint8_t  guest_mem[1024 * 1024];
 
 uint32_t rc = clever_wasm_validate(wasm_bytes, wasm_len);
-rc = clever_wasm_load(wasm_bytes, wasm_len, vm_buf, 65536, guest_mem, sizeof(guest_mem));
-uint32_t fn = clever_wasm_find_export(wasm_bytes, wasm_len, vm_buf, 65536, (const uint8_t *)"fib", 3);
+rc = clever_wasm_load(wasm_bytes, wasm_len, vm_buf, 1 << 20, guest_mem, sizeof(guest_mem));
+uint32_t fn = clever_wasm_find_export(wasm_bytes, wasm_len, vm_buf, 1 << 20, (const uint8_t *)"fib", 3);
 
 uint64_t args[1] = { 20 }, res[1] = { 0 };
-rc = clever_wasm_call(vm_buf, 65536, guest_mem, sizeof(guest_mem), fn, args, 1, 1, 1000000ULL, res, 1);
+rc = clever_wasm_call(vm_buf, 1 << 20, guest_mem, sizeof(guest_mem), fn, args, 1, 1, 1000000ULL, res, 1);
 ```
 
 ---

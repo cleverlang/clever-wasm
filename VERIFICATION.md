@@ -8,15 +8,16 @@ Every release build of `clever-wasm` clears mechanical, formal, and differential
 
 | Gate | Scope | Result |
 |---|---|---|
-| **Zero-Trap Compilation** (`--require-noabort`) | `src/jit_api.clvr` (ARM64) & `src/jit_x86_64_api.clvr` (x86_64) | **PASS** — `0` trap sites (`0` Flow instructions), `@noabort(strict)` |
-| **Zero `unsafe` & Zero Heap** (`tools/jit_gate.py`) | CleverLang sources + linked C | **PASS** — `unsafe=0`, `heap=0`, `__builtin_trap/abort/exit/malloc/calloc/realloc/free = 0` |
+| **Zero-Trap Compilation** (`--require-noabort`) | `src/jit_api.clvr` (ARM64), `src/jit_x86_64_api.clvr` (x86_64), `src/api.clvr` (interpreter), Component Model, WebGPU core | **PASS** — `0` trap sites (`0` Flow instructions), `@noabort(strict)` |
+| **Zero `unsafe`, Zero Heap & Zero FMA** (`tools/jit_gate.py safety`) | All 62 CleverLang sources, the trust reports and the generated C of all 6 programs | **PASS** — `unsafe=0`, `heap=0`, `__builtin_trap/abort/exit/malloc/calloc/realloc/free/fma = 0`, every source attributed to a checked program |
+| **Official Spec Suite** (`tests/conformance/run_wasm3_spec.py`) | WebAssembly/spec `test/core` (Wasm 3.0), legacy exceptions, stack switching | **63,583 pass, 0 fail**, `0` interpreter/JIT disagreements; 1,844 skipped, see [Official spec suite](#official-spec-suite) |
 | **Formal Proofs (Empty Cache)** | `tools/verify_all_proofs.sh`: all 18 `src/*laws.clvr` files | **1,155 / 1,155 PROVEN** (1,143 by `bv`, 12 by Lean; `0` failed, `0` vacuous), see [Proof inventory](#proof-inventory) |
 | **ARM64 Differential Conformance** (`--fuzz 1000`) | Bit-exact status, results, memory, globals vs verified interpreter | **59,181 / 59,181 PASS** (`0` disagreements) |
 | **x86_64 Differential Conformance** (`--fuzz 1000`) | Bit-exact status, results, memory, globals vs verified interpreter | **59,181 / 59,181 PASS** (`0` disagreements) |
 | **Freestanding C11 Audit** | `clang -std=c11 -ffreestanding -nostdlib -fno-builtin -O2 -Wall -Wextra -Werror -c dist/clever_wasm.c` | **PASS** — `0` warnings, `0` undefined symbols |
 | **Validation & Execution Conformance** | 389 valid & adversarial `.wasm` modules vs `wabt` & V8 + interpreter + AOT-C | **100% PASS** (`385/385` vs `wabt`, `385/385` vs V8, `94/94` interp, `27/27` AOT-C) |
 | **Wasm-in-Wasm Self-Host** (`tests/wasm/test.mjs`) | `dist/clever_wasm.wasm` (`0` imports) validating itself & running guest Wasm | **PASS** |
-| **ASan + UBSan Fuzzing** (`tests/fuzz/fuzz_wasm.c`) | 300,000 mutated, structured, and random `.wasm` inputs | **PASS** — `0` crashes, `0` sanitizer errors, `0` leaks |
+| **ASan + UBSan Fuzzing** (`tests/fuzz/fuzz_wasm.c`) | 300,000 mutated, structured, and random `.wasm` inputs (3,566 valid; 834 interpreter runs, 3,560 AOT-C outputs) | **PASS** — `0` crashes, `0` sanitizer errors, `0` leaks |
 | **`wasm-smith` Differential Fuzzing** (`tools/wasm_smith_fuzz.py`, ARM64) | 250,000 random valid modules: validator, interpreter, JIT, V8, ASan + UBSan | **PASS** — `0` disagreements in 3,293,344 calls, `0` crashes, `0` sanitizer errors |
 | **Mutation Testing** (`tests/mutants.json`) | 30 planted validator & runtime security bypasses | **30 / 30 KILLED (100%)** |
 
@@ -34,6 +35,38 @@ Run identically on both Apple M5 Max (ARM64) and AMD EPYC Zen 5 (x86_64) (`--fuz
 | Differential fuzzing (1,000 modules) | 4,000 | 4,000 | **0** |
 | **Per-arch Total** | **59,181** | **59,181** | **0** |
 | **Combined (ARM64 + x86_64)** | **118,362** | **118,362** | **0** |
+
+---
+
+## Official spec suite
+
+`WASM_TOOLS=... python3 tests/conformance/run_wasm3_spec.py` (WebAssembly/spec `c92c47a`, WebAssembly/stack-switching `f0b43ef`, wasm-tools
+1.264.0, wast2json 1.0.42, Apple Silicon). An assertion passes only if the interpreter and the JIT instance both agree with the script.
+
+| Suite | Files | Pass | Fail | Skipped |
+|---|---:|---:|---:|---:|
+| `core` | 97 | 20,243 | **0** | 1,005 |
+| `simd` | 59 | 25,479 | **0** | 518 |
+| `memory64` (with `table64`) | 26 | 8,506 | **0** | 119 |
+| `bulk-memory` | 8 | 7,369 | **0** | 0 |
+| `gc` | 17 | 785 | **0** | 20 |
+| `multi-memory` | 41 | 691 | **0** | 159 |
+| `legacy-exceptions` | 5 | 164 | **0** | 7 |
+| `stack-switching` | 4 | 149 | **0** | 10 |
+| `exceptions` | 5 | 118 | **0** | 6 |
+| `relaxed-simd` | 7 | 79 | **0** | 0 |
+| **Total** | **269** | **63,583** | **0** | **1,844** |
+
+The runner also has `typed-funcrefs` (1,340 pass, a subset of `core`) and `clever-wasm` (83 pass, this repository's scripts); neither is in the total.
+
+**Skips are not passes.** 1,291 are `assert_malformed` on text-format modules (there is no text parser), 206 are `assert_unlinkable`, and 347
+need memories, tables or globals shared between linked instances, which the one-module harness does not do.
+
+**The 31 failures this suite used to report** (15 `core`, the same 14 again in `typed-funcrefs`, 2 `memory64`) appeared when `wasm-tools` was missing and the runner
+fell back to wabt. No engine result was wrong. wabt writes a bare `(ref.func)` result, which means any function, as `funcref` value `"0"`, and the runner compared
+it with a function index (26 assertions); and wabt marks `(module definition ...)` with a flag the runner ignored, so it instantiated modules
+that are only to be validated, such as `(memory 65536)` (5 modules). Both are fixed in the runner. Without `wasm-tools` there are now 0 failures too, but wabt cannot
+convert 34 files of these suites (GC, stack switching, annotations), so the gate still fails and asks for it.
 
 ---
 

@@ -43,19 +43,19 @@ Every exported function and every reachable internal helper is annotated `@noabo
 
 ## 3. Compiled-Bytecode VM Layout (`vmBuf`)
 
-The interpreter operates entirely inside a caller-owned `U64` workspace (`vmBuf`, minimum `12,288` words / 96 KiB; `131,072` words / 1 MiB recommended):
+The interpreter operates entirely inside a caller-owned `U64` workspace (`vmBuf`, minimum `VM_MIN_WORDS` = `167,968` words; `1,048,576` words / 8 MiB is what the JIT hosts use). The code, table, SIMD and GC areas follow the fixed part and grow with the module: `clever_wasm_load` returns `22` (`ERR_WORKSPACE_TOO_SMALL`) when they do not fit, and the caller retries with a larger buffer. The constants are in `src/vm_layout.clvr`:
 
 ```text
-[    0 ..    32)  Header (magic, counts, mem pages/max, start func, fuel remaining)
-[   32 ..   288)  Canonical type IDs (structural equivalence for call_indirect)
-[  288 ..  1312)  Function descriptors (codeStart|codeEnd, canonType|nParams|nLocals|nRes)
-[ 1312 ..  1824)  Export table (nameOff|nameLen, kind|idx)
-[ 1824 ..  2080)  Globals (up to 256 x 64-bit)
-[ 2080 ..  3104)  Function table 0 (up to 1024 funcref entries; VM_NULL_REF sentinel)
-[ 3104 ..  7200)  Unified local + operand value stack (4096 words; zero-copy call frames)
-[ 7200 ..  7712)  Call frame stack (up to 256 nested calls)
-[ 7712 ..  9760)  Pre-resolved br_table entries (targetPc | arity<<32 | targetHeight<<48)
-[ 9760 ..   len)  Compiled flat bytecode (2 U64 words / instruction: packed meta + 64-bit imm)
+[     0 ..     32)  Header (magic, counts, mem pages/max, start func, fuel remaining)
+[    32 ..    544)  Globals (up to 512 x 64-bit)
+[   544 ..  16928)  Function table 0 (up to 16384 funcref entries; VM_NULL_REF sentinel)
+[ 16928 ..  82464)  Function descriptors (up to 32768: codeStart|codeEnd, canonType|nParams|nLocals|nRes)
+[ 82464 ..  82976)  Canonical type IDs (structural equivalence for call_indirect)
+[ 82976 ..  84000)  Export table (up to 512: nameOff|nameLen, kind|idx)
+[ 84000 .. 100384)  Unified local + operand value stack (16384 words; zero-copy call frames)
+[100384 .. 102432)  Call frame stack (up to 1024 nested calls)
+[102432 .. 167968)  Pre-resolved br_table entries (targetPc | arity<<32 | targetHeight<<48)
+[167968 ..    len)  Compiled flat bytecode (2 U64 words / instruction: packed meta + 64-bit imm)
 ```
 
 On `call` / `call_indirect`, the callee's frame pointer is set directly to `sp - nParams`, so caller arguments on the operand stack become the callee's parameter locals in place with zero copying.

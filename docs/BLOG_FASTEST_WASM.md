@@ -406,7 +406,7 @@ tools/build_unkernel.sh
 | Machine-checked laws | **478** declared; 477 re-proven from an empty cache on the dev machine (one pre-existing x86_64 law times out at 60 s), 0 vacuous | `tools/verify_all_proofs.sh` |
 | Differential conformance | 118,362 / 118,362 (ARM64 + x86_64) | `VERIFICATION.md` |
 | Tier-2 differential at merge | 57,790 / 57,790 | `d457a30` |
-| Official spec tests | 17,929 / 18,218 (2,184 / 2,184 invalid/malformed) | `README.md` |
+| Official spec tests | 63,583 pass, 0 fail, 1,844 skipped | `VERIFICATION.md` |
 | ASan+UBSan fuzzing | 300,000 inputs, 0 findings | `VERIFICATION.md` |
 | Mutation testing | 30 / 30 planted bypasses killed | `VERIFICATION.md` |
 | `wasm.fyi` + `ocorp` | 152/152 + 152/152 bit-exact | `BENCHMARKS.md` |
