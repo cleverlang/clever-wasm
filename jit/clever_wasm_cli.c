@@ -1,4 +1,7 @@
-/* clever-wasm: standalone WASI Preview 1 runner on the verified CleverLang JIT / interpreter.
+/* clever-wasm: standalone WASI runner on the verified CleverLang JIT / interpreter.
+ *
+ * Core modules run against WASI Preview 1 (jit/wasi_p1.c). Files with a Component Model header are
+ * detected automatically and run against WASI Preview 2 (jit/component_host.c + jit/wasi_p2.c).
  *
  *   clever-wasm run [--interp|--jit] [--dir HOST[:GUEST]] [--env K=V] [--invoke FN]
  *                   [--stats] <file.wasm> [--] [args...]
@@ -24,6 +27,7 @@
 #else
 #error "clever-wasm: unsupported host (Apple Silicon macOS or x86_64 Linux required)"
 #endif
+#include "component_host.h"
 #include "cw_interp.h"
 #include "wasi_p1.h"
 
@@ -99,7 +103,8 @@ static uint8_t *slurp(const char *path, size_t *len) {
 
 static void usage(FILE *o) {
     fprintf(o,
-            "clever-wasm (" CW_ARCH ") - run WebAssembly with WASI Preview 1 on the verified CleverLang JIT\n\n"
+            "clever-wasm (" CW_ARCH ") - run WebAssembly modules (WASI Preview 1) and\n"
+            "components (WASI Preview 2) on the verified CleverLang JIT\n\n"
             "usage: clever-wasm run [options] <file.wasm> [--] [args...]\n\n"
             "options:\n"
             "  --jit                 compile with the verified native JIT (default)\n"
@@ -108,7 +113,8 @@ static void usage(FILE *o) {
             "                        use HOST::GUEST when HOST itself contains ':'\n"
             "  --env K=V             set a guest environment variable (repeatable)\n"
             "  --inherit-env         pass the host environment to the guest\n"
-            "  --invoke FN           call export FN with the remaining args (numbers), print results\n"
+            "  --invoke FN           call export FN with the remaining args (numbers), print results;\n"
+            "                        components: FN is `f` or `ns:pkg/iface#f`, args are WAVE values\n"
             "  --stats               print engine statistics to stderr\n"
             "  --mem-mib N           linear memory reservation cap (default 4096)\n");
 }
@@ -249,6 +255,28 @@ int main(int argc, char **argv) {
     size_t len = 0;
     uint8_t *wasm = slurp(file, &len);
     if (!wasm) { fprintf(stderr, "clever-wasm: failed to read '%s': %s\n", file, strerror(errno)); return 1; }
+
+    if (cw_component_detect(wasm, len)) {
+        const CwComponentConfig ccfg = {
+            .wasi = {
+                .argc = invoke ? 1 : guest_argc, .argv = guest_argv,
+                .envc = nenv, .envp = envs,
+                .npreopens = ndirs, .preopen_host = dir_host, .preopen_guest = dir_guest,
+                .stdin_fd = 0, .stdout_fd = 1, .stderr_fd = 2,
+            },
+            .use_jit = use_jit, .stats = stats, .mem_bytes = mem_mib << 20,
+            .invoke = invoke, .ninvoke_args = guest_argc - 1, .invoke_args = guest_argv + 1,
+        };
+        int cstatus = cw_component_run(&ccfg, wasm, len);
+        for (int i = 0; i < ndirs; i++) free(dir_buf[i]);
+        free(dir_buf);
+        free(dir_host);
+        free(dir_guest);
+        free(envs);
+        free(guest_argv);
+        free(wasm);
+        return cstatus;
+    }
 
     int status = 1;
     char err[512] = {0};
