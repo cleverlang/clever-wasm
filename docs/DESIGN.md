@@ -78,14 +78,22 @@ On `call` / `call_indirect`, the callee's frame pointer is set directly to `sp -
 | `9` | `TRAP_INDIRECT_CALL_NULL` | `call_indirect` target slot uninitialized (`ref.null`) |
 | `10` | `TRAP_INDIRECT_CALL_TYPE` | `call_indirect` runtime signature mismatch |
 | `11` | `TRAP_TABLE_OOB` | Active element segment out of table bounds |
+| `12` | `TRAP_UNCAUGHT_EXN` | Wasm 3.0 `throw` / `throw_ref` escaped the outermost frame |
+| `13` | `TRAP_NULL_EXNREF` | `throw_ref` of a null `exnref` |
+| `14` | `TRAP_UNALIGNED_ATOMIC` | `0xFE` atomic access at a non-naturally-aligned effective address |
+| `15` | `TRAP_EXN_STORE_FULL` | More than 256 simultaneously live exceptions (fixed-capacity exception store) |
+| `16` | `TRAP_WAIT_UNSHARED` | `memory.atomic.wait32/64` on a non-shared memory |
+| `17` | `TRAP_WAIT_DEADLOCK` | Infinite `memory.atomic.wait` on an equal value (no other agent can notify) |
 | `20..26` | `ERR_*` | Loader/API errors (export not found, arg count, workspace/buffer too small, unsupported runtime op) |
-| `100..147` | `ERR_*` | Strict Wasm 2.0 binary/type/stack validation errors |
+| `100..150` | `ERR_*` | Strict Wasm 3.0 binary/type/stack validation errors (`148` tag index, `149` bad tag, `150` bad catch clause) |
+
+Wasm 3.0 exception handling and `threads` atomics are specified in [`WASM3_EH_THREADS.md`](WASM3_EH_THREADS.md).
 
 ---
 
 ## 5. Formal Verification & Testing Layers
 
-1. **Formal Proofs (`src/laws.clvr`)**: Over 120 laws checked by Clever's bit-vector SAT/LRAT kernel (`proof by bv`) and Lean 4.34 (`proof by lean:`), covering LEB128 roundtrips & overlong rejection, `U128`-exact linear memory bounds, all `i32`/`i64` arithmetic/shift/rotate/div/rem invariants, stack/fuel bounds, bytecode packing, and validator soundness (valtypes, `2^align <= width`, section ordering, limits, UTF-8). Audited for zero vacuity via `clever laws --vacuity`.
+1. **Formal Proofs (`src/laws.clvr`)**: Over 120 laws checked by Clever's bit-vector SAT/LRAT kernel (`proof by bv`) and Lean 4.34 (`proof by lean:`), covering LEB128 roundtrips & overlong rejection, `U128`-exact linear memory bounds, all `i32`/`i64` arithmetic/shift/rotate/div/rem invariants, stack/fuel bounds, bytecode packing, and validator soundness (valtypes, `2^align <= width`, section ordering, limits, UTF-8). Audited for zero vacuity via `clever laws --vacuity`. Wasm 3.0 exceptions and `threads` atomics add 36 `proof by bv` laws in `src/wasm3_eh_threads_laws.clvr` (atomic alignment, sub-word RMW wrapping, `cmpxchg` exactness, `wait` results, `exnref` encoding, `try_table` region nesting and handler stack bounds).
 2. **Mechanical Artifact Gate (`clever-gate --check-obj`)**: Asserts 0 trap tokens, 0 heap tokens, 0 `.o` trap instructions (`brk`/`udf`/`ud2`), 0 Wasm imports, 0 reachable Wasm traps, and clean repository hygiene.
 3. **Differential Conformance (`tests/conformance/run_conformance.py`)**: 360+ spec-derived and adversarial `.wasm` modules validated against both `wabt` (`wasm-validate`) and Node V8 (`WebAssembly.validate`), plus execution differential testing against Node V8, Rust `wasmi`, and our AOT-C backend.
 4. **Wasm-in-Wasm Self-Hosting (`tests/wasm/test.mjs`)**: Runs `dist/clever_wasm.wasm` with `{}` (0 imports) inside Node.js, validating its own 209 KB binary and executing guest Wasm modules (including trap and fuel-exhaustion tests) inside Wasm.

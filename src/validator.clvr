@@ -26,6 +26,7 @@ const CTRL_BLOCK: U8 = 1u8
 const CTRL_LOOP: U8  = 2u8
 const CTRL_IF: U8    = 3u8
 const CTRL_ELSE: U8  = 4u8
+const CTRL_TRY: U8   = 5u8   // try_table (compiler only; the validator types it as a block)
 
 // Block type representation kinds
 const BTYPE_EMPTY: U8  = 0u8
@@ -92,7 +93,11 @@ data ValState(
   val ctrlBlockKind: Array<U8, 1024>,
   val ctrlSingleType: Array<U8, 1024>,
   val ctrlTypeIdx: Array<U16, 1024>,
-  val ctrlSp: U32
+  val ctrlSp: U32,
+
+  // Wasm 3.0 exception tags (imported + defined): function type index of each tag
+  val tagTypeIdx: Array<U16, 1024>,
+  val numTags: U32
 )
 
 @noabort(strict)
@@ -108,7 +113,8 @@ fun initValState(): ValState = ValState(
   false, 0u32, false, false,
   [0u8; 4096], 0u32,
   [0u8; 8192], 0u32,
-  [0u8; 1024], [0u16; 1024], [0u8; 1024], [0u8; 1024], [0u8; 1024], [0u16; 1024], 0u32
+  [0u8; 1024], [0u16; 1024], [0u8; 1024], [0u8; 1024], [0u8; 1024], [0u16; 1024], 0u32,
+  [0u16; 1024], 0u32
 )
 
 // ---- Operand Stack & Control Stack Primitives (Wasm 2.0 Appendix A) ----
@@ -418,7 +424,7 @@ fun readLimits(buf: &Slice<U8>, pos: U64, end: U64): (Bool, U32, U32, U64, U32) 
   if (!ok1) { return (false, 0u32, 0u32, pos, ERR_BAD_LEB128) }
   var maxV = 0u32
   var p2 = p1
-  val hasMax = flags == 0x01u8
+  val hasMax = (flags & 0x01u8) != 0u8
   if (hasMax) {
     val (mv, pm, ok2) = decodeU32(buf, p1, end)
     if (!ok2) { return (false, 0u32, 0u32, pos, ERR_BAD_LEB128) }
@@ -639,6 +645,11 @@ fun validateImportSection(st: &mut ValState, buf: &Slice<U8>, pos: U64, end: U64
       st.numGlobals = st.numGlobals +% 1u32
       st.numImportedGlobals = st.numImportedGlobals +% 1u32
       p = p +% 2u64
+    } else if (kind == 0x04u8) {
+      // tag import (Wasm 3.0 exceptions)
+      val (p3, eTag) = vReadTagType(st, buf, p, end)
+      if (eTag != WASM_OK) { return eTag }
+      p = p3
     } else {
       return ERR_BAD_IMPORT_KIND
     }
@@ -707,6 +718,42 @@ fun validateMemorySection(st: &mut ValState, buf: &Slice<U8>, pos: U64, end: U64
     if (eLim != WASM_OK) { return eLim }
     val eAdd = vAddMem(st, is64)
     if (eAdd != WASM_OK) { return eAdd }
+    p = p1
+    i = i +% 1u32
+  }
+  if (p != end) { return ERR_TRAILING_BYTES }
+  WASM_OK
+}
+
+// Read a tag type `(attribute: 0x00, typeidx)`; the type must have no results.
+// Records the tag. Returns (nextPos, err).
+@noabort(strict)
+fun vReadTagType(st: &mut ValState, buf: &Slice<U8>, pos: U64, end: U64): (U64, U32) {
+  if (pos >= end || pos >= buf.len) { return (pos, ERR_TRUNCATED) }
+  if (buf[pos] != 0x00u8) { return (pos, ERR_BAD_TAG) }
+  val (tIdx, p1, ok) = decodeU32(buf, pos +% 1u64, end)
+  if (!ok) { return (pos, ERR_BAD_LEB128) }
+  if (tIdx >= st.numTypes) { return (pos, ERR_TYPE_INDEX_OOB) }
+  val ti = tIdx.toU64()
+  if (ti >= 512u64 || st.typeResLen[ti & 511u64] != 0u16) { return (pos, ERR_BAD_TAG) }
+  if (st.numTags >= MAX_TAGS) { return (pos, ERR_CAPACITY_EXCEEDED) }
+  val gi = st.numTags.toU64()
+  st.tagTypeIdx[gi & 1023u64] = (tIdx & 0xFFFFu32).truncU16()
+  st.numTags = st.numTags +% 1u32
+  (p1, WASM_OK)
+}
+
+// Validate Tag Section (id = 13, Wasm 3.0 exception handling)
+@noabort(strict)
+fun validateTagSection(st: &mut ValState, buf: &Slice<U8>, pos: U64, end: U64): U32 {
+  val (cnt, p0, ok) = decodeU32(buf, pos, end)
+  if (!ok) { return ERR_BAD_LEB128 }
+  if (cnt > MAX_TAGS || st.numTags > MAX_TAGS -% cnt) { return ERR_CAPACITY_EXCEEDED }
+  var p = p0
+  var i = 0u32
+  while (i < cnt) decreases (cnt - i) {
+    val (p1, err) = vReadTagType(st, buf, p, end)
+    if (err != WASM_OK) { return err }
     p = p1
     i = i +% 1u32
   }
@@ -788,6 +835,8 @@ fun validateExportSection(st: &mut ValState, buf: &Slice<U8>, pos: U64, end: U64
       if (idx >= st.numMems) { return ERR_MEM_INDEX_OOB }
     } else if (kind == 0x03u8) {
       if (idx >= st.numGlobals) { return ERR_GLOBAL_INDEX_OOB }
+    } else if (kind == 0x04u8) {
+      if (idx >= st.numTags) { return ERR_TAG_INDEX_OOB }
     } else {
       return ERR_BAD_EXPORT_KIND
     }
@@ -1065,6 +1114,73 @@ fun validateCallResults(st: &mut ValState, ctIdx: U32, tail: Bool): U32 {
   vSetUnreachable(st)
 }
 
+// Check that the label of control frame `cIdx` takes exactly the values a try_table catch clause
+// delivers: tag params (catch / catch_ref), then an exnref (catch_ref / catch_all_ref).
+@noabort(strict)
+fun vCheckCatchLabel(st: &ValState, cIdx: U32, kind: U32, tagIdx: U32): U32 {
+  var nPay = 0u32
+  var pOff = 0u32
+  if (kind == CATCH_TAG || kind == CATCH_TAG_REF) {
+    val gi = tagIdx.toU64()
+    if (gi >= 1024u64) { return ERR_TAG_INDEX_OOB }
+    val ti = st.tagTypeIdx[gi & 1023u64].toU64() & 511u64
+    nPay = st.typeParamLen[ti].toU32()
+    pOff = st.typeParamOff[ti].toU32()
+  }
+  val isRef = kind == CATCH_TAG_REF || kind == CATCH_ALL_REF
+  val want = if (isRef) { nPay +% 1u32 } else { nPay }
+  if (frameLabelCount(st, cIdx) != want) { return ERR_TYPE_MISMATCH }
+  var k = 0u32
+  while (k < nPay) decreases (nPay - k) {
+    val po = (pOff +% k).toU64()
+    if (po >= 8192u64) { return ERR_CAPACITY_EXCEEDED }
+    if (frameLabelAt(st, cIdx, k) != st.sigPool[po & 8191u64]) { return ERR_TYPE_MISMATCH }
+    k = k +% 1u32
+  }
+  if (isRef && frameLabelAt(st, cIdx, nPay) != VAL_EXNREF) { return ERR_TYPE_MISMATCH }
+  WASM_OK
+}
+
+// Validate one 0xFE (threads) instruction after its sub-opcode. Returns (nextPos, err).
+@noabort(strict)
+fun vAtomicOp(st: &mut ValState, buf: &Slice<U8>, pos: U64, end: U64, sub: U32): (U64, U32) {
+  if (!atomicSubValid(sub)) { return (pos, ERR_BAD_OPCODE) }
+  if (sub == ATOMIC_FENCE) {
+    // atomic.fence 0x00
+    if (pos >= end || pos >= buf.len) { return (pos, ERR_TRUNCATED) }
+    if (buf[pos] != 0x00u8) { return (pos, ERR_BAD_RESERVED_BYTE) }
+    return (pos +% 1u64, WASM_OK)
+  }
+  if (st.numMems == 0u32) { return (pos, ERR_MEM_INDEX_OOB) }
+  val (p2, eM, addrT) = readMemArg(st, buf, pos, end, 1u32 << (atomicWidthLog2(sub) & 3u32))
+  if (eM != WASM_OK) { return (pos, eM) }
+  // Atomics accept exactly the natural alignment.
+  val (_, align, _, _, _) = decodeMemArg(buf, pos, end)
+  if (!checkAtomicAlign(align, sub)) { return (pos, ERR_BAD_ALIGNMENT) }
+  if (sub == ATOMIC_NOTIFY) {
+    val (_, e1) = vPopValExpect(st, VAL_I32); if (e1 != WASM_OK) { return (pos, e1) }
+    val (_, e2) = vPopValExpect(st, addrT); if (e2 != WASM_OK) { return (pos, e2) }
+    return (p2, vPushVal(st, VAL_I32))
+  }
+  if (sub == ATOMIC_WAIT32 || sub == ATOMIC_WAIT64) {
+    val (_, e1) = vPopValExpect(st, VAL_I64); if (e1 != WASM_OK) { return (pos, e1) }
+    val (_, e2) = vPopValExpect(st, if (sub == ATOMIC_WAIT64) { VAL_I64 } else { VAL_I32 })
+    if (e2 != WASM_OK) { return (pos, e2) }
+    val (_, e3) = vPopValExpect(st, addrT); if (e3 != WASM_OK) { return (pos, e3) }
+    return (p2, vPushVal(st, VAL_I32))
+  }
+  val t = if (atomicIs64(sub)) { VAL_I64 } else { VAL_I32 }
+  val g = atomicGroup(sub)
+  if (g == AG_LOAD) { return (p2, vUnOp(st, addrT, t)) }
+  if (g == AG_CMPXCHG) {
+    val (_, e1) = vPopValExpect(st, t); if (e1 != WASM_OK) { return (pos, e1) }
+  }
+  val (_, e2) = vPopValExpect(st, t); if (e2 != WASM_OK) { return (pos, e2) }
+  val (_, e3) = vPopValExpect(st, addrT); if (e3 != WASM_OK) { return (pos, e3) }
+  if (g == AG_STORE) { return (p2, WASM_OK) }
+  (p2, vPushVal(st, t))
+}
+
 // Validate a single function body `buf[bodyStart .. bodyEnd)`.
 @noabort(strict)
 fun validateFunctionBody(st: &mut ValState, buf: &Slice<U8>, bodyStart: U64, bodyEnd: U64, funcIdx: U32): U32 {
@@ -1271,6 +1387,67 @@ fun validateFunctionBody(st: &mut ValState, buf: &Slice<U8>, bodyStart: U64, bod
       if (eRet != WASM_OK) { return eRet }
       val eU = vSetUnreachable(st)
       if (eU != WASM_OK) { return eU }
+    } else if (op == 0x08u8) {
+      // throw tagidx (Wasm 3.0): pops the tag's params, then stack-polymorphic
+      val (tagIdx, p1, okT) = decodeU32(buf, p, bodyEnd)
+      if (!okT) { return ERR_BAD_LEB128 }
+      p = p1
+      if (tagIdx >= st.numTags) { return ERR_TAG_INDEX_OOB }
+      val gi = tagIdx.toU64()
+      if (gi >= 1024u64) { return ERR_TAG_INDEX_OOB }
+      val ePop = vPopTypeParams(st, st.tagTypeIdx[gi & 1023u64].toU32())
+      if (ePop != WASM_OK) { return ePop }
+      val eU = vSetUnreachable(st)
+      if (eU != WASM_OK) { return eU }
+    } else if (op == 0x0Au8) {
+      // throw_ref: [exnref] -> stack-polymorphic
+      val (_, eR) = vPopValExpect(st, VAL_EXNREF)
+      if (eR != WASM_OK) { return eR }
+      val eU = vSetUnreachable(st)
+      if (eU != WASM_OK) { return eU }
+    } else if (op == 0x1Fu8) {
+      // try_table blocktype vec(catch) instr* end. Catch labels are resolved in the context
+      // OUTSIDE the try_table (its own label is pushed only for the body).
+      val (bk, singleT, btIdx, p1, errBt) = readBlockType(st, buf, p, bodyEnd)
+      if (errBt != WASM_OK) { return errBt }
+      val (nCatch, p2, okN) = decodeU32(buf, p1, bodyEnd)
+      if (!okN) { return ERR_BAD_LEB128 }
+      p = p2
+      var c = 0u32
+      while (c < nCatch) decreases (nCatch - c) {
+        if (p >= bodyEnd || p >= buf.len) { return ERR_TRUNCATED }
+        val kind = buf[p].toU32()
+        p = p +% 1u64
+        if (kind > CATCH_ALL_REF) { return ERR_BAD_CATCH }
+        var tagIdx = 0u32
+        if (kind == CATCH_TAG || kind == CATCH_TAG_REF) {
+          val (x, pt, okX) = decodeU32(buf, p, bodyEnd)
+          if (!okX) { return ERR_BAD_LEB128 }
+          if (x >= st.numTags) { return ERR_TAG_INDEX_OOB }
+          tagIdx = x
+          p = pt
+        }
+        val (lbl, pl, okL) = decodeU32(buf, p, bodyEnd)
+        if (!okL) { return ERR_BAD_LEB128 }
+        p = pl
+        if (lbl >= st.ctrlSp) { return ERR_LABEL_INDEX_OOB }
+        val eC = vCheckCatchLabel(st, st.ctrlSp -% 1u32 -% lbl, kind, tagIdx)
+        if (eC != WASM_OK) { return eC }
+        c = c +% 1u32
+      }
+      if (bk == BTYPE_INDEX) {
+        val ePop = vPopTypeParams(st, btIdx)
+        if (ePop != WASM_OK) { return ePop }
+      }
+      val eC = vPushCtrl(st, CTRL_BLOCK, bk, singleT, btIdx)
+      if (eC != WASM_OK) { return eC }
+    } else if (op == 0xFEu8) {
+      // 0xFE prefix: threads atomics
+      val (sub, p1, okSub) = decodeU32(buf, p, bodyEnd)
+      if (!okSub) { return ERR_BAD_LEB128 }
+      val (p2, eA) = vAtomicOp(st, buf, p1, bodyEnd, sub)
+      if (eA != WASM_OK) { return eA }
+      p = p2
     } else if (op == 0x10u8 || op == 0x12u8) {
       // call funcidx
       val (callee, p1, okC) = decodeU32(buf, p, bodyEnd)
@@ -1795,6 +1972,8 @@ fun validateModule(buf: &Slice<U8>): U32 {
       err = validateCodeSection(st, buf, secStart, secEnd)
     } else if (secId == SEC_DATA) {
       err = validateDataSection(st, buf, secStart, secEnd)
+    } else if (secId == SEC_TAG) {
+      err = validateTagSection(st, buf, secStart, secEnd)
     } else {
       err = ERR_BAD_SECTION_ID
     }
