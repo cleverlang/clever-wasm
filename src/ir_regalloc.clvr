@@ -476,6 +476,150 @@ private fun irRecolor(w: &mut Slice<U32>, v: U64, r: U64, fp: Bool, saved: U64):
   true
 }
 
+// The last ordinal in block b at which u is read, or blockEnd(b) + 1 when
+// u is read by a terminator, a phi on an edge out of b, or an operand
+// whose read point is not its own ordinal. 0 when b does not read u.
+private fun irLastReadIn(w: &Slice<U32>, b: U64, u: U64): U64 {
+  val end = irBlockEnd(w, b)
+  var last = 0u64
+  if (irCondVal(w, b) == u) { return end +% 1u64 }
+  if (irTermKind(w, b) == TERM_RET) {
+    for (k in 0u64 until JIT_MAX_ARGS) {
+      if (k >= irSucc1(w, b)) { break }
+      if ((irArg(w, irSucc0(w, b) +% k) & IR_NONE) == u) { return end +% 1u64 }
+    }
+  }
+  var i = irFirst(w, b)
+  for (n in 0u64 until IR_MAX_INSTS) {
+    if (i == IR_NONE) { break }
+    val op = irOp(w, i)
+    var reads = (irHasA(op) && irA(w, i) == u) || (irHasB(op) && irB(w, i) == u) || (irHasC(op) && irC(w, i) == u)
+    if (!reads && op != IR_PHI && irHasArgs(op)) {
+      for (k in 0u64 until JIT_MAX_PARAMS) {
+        if (k >= irC(w, i)) { break }
+        if ((irArg(w, irImmLo(w, i) +% k) & IR_NONE) == u) { reads = true }
+      }
+    }
+    if (reads) {
+      if ((irAFlags(w, i) & (IRA_FUSED | IRA_CARRY_CSET | IRA_CARRY_ADC)) != 0u64) { return end +% 1u64 }
+      if (irOrd(w, i) > last) { last = irOrd(w, i) }
+    }
+    i = irNext(w, i)
+  }
+  // Phi reads on the edges out of b happen at its end.
+  for (k in 0u64 until 2049u64) {
+    if (k >= irSuccCount(w, b)) { break }
+    var p = irFirst(w, irSucc(w, b, k))
+    for (j in 0u64 until IR_MAX_VARS) {
+      if (p == IR_NONE || irOp(w, p) != IR_PHI) { break }
+      for (a in 0u64 until IR_MAX_BLOCKS) {
+        if (a >= irC(w, p)) { break }
+        val arg = irArg(w, irImmLo(w, p) +% a)
+        if ((arg & IR_NONE) == u && (arg >> (16u64 & 63u64)) == b) { return end +% 1u64 }
+      }
+      p = irNext(w, p)
+    }
+  }
+  last
+}
+
+// Whether u may be read after block b: a walk over successors that stops
+// at u's own block (SSA redefines u there) and treats any read, any phi
+// use or an exhausted budget as live. Allocation is over, so the phi-hint
+// scratch [IRS_HINT, IRS_WORDS) holds the visit marks and the queue.
+private fun irLiveOut(w: &mut Slice<U32>, ir: &IrState, b: U64, u: U64): Bool {
+  val visit = IRS_HINT
+  val queue = IRS_HINT +% IR_MAX_BLOCKS
+  val stamp = 1u64
+  for (k in 0u64 until IR_MAX_BLOCKS) {
+    if (k >= ir.nBlocks) { break }
+    irSetScratch(w, visit +% k, 0u64)
+  }
+  var head = 0u64
+  var tail = 0u64
+  for (k in 0u64 until 2049u64) {
+    if (k >= irSuccCount(w, b)) { break }
+    val s = irSucc(w, b, k)
+    if (s < ir.nBlocks && irScratch(w, visit +% s) != stamp) {
+      irSetScratch(w, visit +% s, stamp)
+      irSetScratch(w, queue +% tail, s)
+      tail = tail +% 1u64
+    }
+  }
+  for (step in 0u64 until 256u64) {
+    if (head >= tail) { return false }
+    val x = irScratch(w, queue +% head)
+    head = head +% 1u64
+    // Any phi use in x counts, whatever the edge.
+    var p = irFirst(w, x)
+    for (j in 0u64 until IR_MAX_VARS) {
+      if (p == IR_NONE || irOp(w, p) != IR_PHI) { break }
+      for (a in 0u64 until IR_MAX_BLOCKS) {
+        if (a >= irC(w, p)) { break }
+        if ((irArg(w, irImmLo(w, p) +% a) & IR_NONE) == u) { return true }
+      }
+      p = irNext(w, p)
+    }
+    if (x != irBlock(w, u)) {
+      if (irLastReadIn(w, x, u) != 0u64) { return true }
+      for (k in 0u64 until 2049u64) {
+        if (k >= irSuccCount(w, x)) { break }
+        val s = irSucc(w, x, k)
+        if (s < ir.nBlocks && irScratch(w, visit +% s) != stamp) {
+          if (tail >= IR_MAX_BLOCKS) { return true }
+          irSetScratch(w, visit +% s, stamp)
+          irSetScratch(w, queue +% tail, s)
+          tail = tail +% 1u64
+        }
+      }
+    }
+  }
+  true
+}
+
+// v may take the register of its operand u: both backends read every
+// operand of these ALU operations before writing the destination (x86
+// two-address forms route d == B through a scratch or the commuted form).
+private fun irReadThenWrite(w: &Slice<U32>, v: U64, u: U64): Bool {
+  val c = irC(w, v)
+  irOp(w, v) == IR_BINOP && (irA(w, v) == u || irB(w, v) == u) &&
+    (irAFlags(w, v) & (IRA_FUSED | IRA_CARRY_CSET | IRA_CARRY_ADC | IRA_SET_FLAGS)) == 0u64 &&
+    ((c >= 0x6Au64 && c <= 0x6Cu64) || (c >= 0x71u64 && c <= 0x73u64) ||
+     (c >= 0x7Cu64 && c <= 0x7Eu64) || (c >= 0x83u64 && c <= 0x85u64))
+}
+
+// Recolor a block-local v into r by actual liveness instead of linear
+// intervals: no other value in r may be defined inside v's range, read
+// after v's definition in v's block, or live out of the block.
+private fun irRecolorLocal(w: &mut Slice<U32>, ir: &IrState, v: U64, r: U64, fp: Bool, saved: U64): Bool {
+  if (v >= IR_MAX_INSTS || irReg(w, v) >= 32u64 || irReg(w, v) == r || irFp(w, v) != fp) { return false }
+  val af = irAFlags(w, v)
+  val b = irBlock(w, v)
+  if ((af & (IRA_DEAD | IRA_FUSED | IRA_CALL_SAVE)) != 0u64 || irScratch(w, IRS_SORT +% v) != 0u64 ||
+      (irBFlags(w, b) & IRB_COLD_TRAP) != 0u64 || irOp(w, v) == IR_PHI) { return false }
+  val bit = 1u64 << (r & 63u64)
+  if ((af & IRA_CROSS_CALL) != 0u64 && (saved & bit) == 0u64) { return false }
+  val start = irStartOrd(w, v)
+  val end = irEndOrd(w, v)
+  if (start < irBlockStart(w, b) || end > irBlockEnd(w, b)) { return false }
+  for (u in 0u64 until IR_MAX_INSTS) {
+    if (u >= ir.nInsts) { break }
+    if (u != v && irReg(w, u) == r && irFp(w, u) == fp && (irAFlags(w, u) & (IRA_DEAD | IRA_FUSED)) == 0u64 &&
+        irStartOrd(w, u) <= end && irEndOrd(w, u) >= start) {
+      if (irStartOrd(w, u) >= start) { return false }
+      val last = irLastReadIn(w, b, u)
+      if (last > start || (last == start && !irReadThenWrite(w, v, u))) { return false }
+      if (irLiveOut(w, ir, b, u)) { return false }
+    }
+  }
+  irSetReg(w, v, r)
+  for (k in 0u64 until 4097u64) {
+    if (start +% k > end) { break }
+    irSetScratch(w, start +% k, irScratch(w, start +% k) | bit)
+  }
+  true
+}
+
 // Linear scan assigns a phi before or after its inputs, so a free hint is
 // often unavailable at that moment. Afterwards, give each input the phi's
 // register, or the phi an input's register, whenever the target is free
@@ -523,7 +667,8 @@ fun irCoalescePhis(w: &mut Slice<U32>, ir: &IrState, gSaved: U64, fSaved: U64) {
             if (k >= irC(w, p)) { break }
             val v = irArg(w, irImmLo(w, p) +% k) & IR_NONE
             if (v < IR_MAX_INSTS && irReg(w, v) < 32u64 && irReg(w, v) != irReg(w, p)) {
-              if (irRecolor(w, v, irReg(w, p), fp, saved) || irRecolor(w, p, irReg(w, v), fp, saved)) { changed = true }
+              if (irRecolor(w, v, irReg(w, p), fp, saved) || irRecolor(w, p, irReg(w, v), fp, saved) ||
+                  irRecolorLocal(w, ir, v, irReg(w, p), fp, saved)) { changed = true }
             }
           }
         }
