@@ -2,6 +2,7 @@
 //
 //   CleverBox.app/Contents/MacOS/CleverBox                normal launch
 //   ... --smoke-test [--screenshot DIR]                   run everything once, print a report, exit
+//   ... --smoke-test omarchy|omarchy-resume [...]         the same for the Omarchy desktop
 import AppKit
 import SwiftUI
 
@@ -45,9 +46,10 @@ final class Model: ObservableObject {
         viewport.source = .demo
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [linux] _ in linux.sampleMemory() }
     }
-    func boot() {
+    func boot() { start(linux.preset) }
+    func start(_ p: Preset, fresh: Bool = false) {
         terminal.screen = TerminalScreen(rows: terminal.screen.rows, cols: terminal.screen.cols)
-        linux.boot()
+        if p == linux.preset, !fresh, linux.phase == .ready || linux.phase == .compiling { linux.boot() } else { linux.start(p, fresh: fresh) }
         terminal.window?.makeFirstResponder(terminal)
     }
 }
@@ -76,26 +78,46 @@ final class MetalView: NSView {
     }
     override func setFrameSize(_ s: NSSize) { super.setFrameSize(s); update() }
     override func viewDidChangeBackingProperties() { super.viewDidChangeBackingProperties(); update() }
-    override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); update() }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        update()
+        guard let w = window else { return }
+        NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: w, queue: .main) { [weak self] _ in self?.releaseModifiers() }
+    }
 
-    // Keyboard and pointer go to the guest's evdev devices while a program shows /dev/fb0.
+    // Keyboard and pointer go to the guest's evdev devices while it shows a picture. Command is the
+    // guest's Super key then; Command-Q and Command-H stay with the app.
     private static let keys: [UInt16: Int] = [
         0: 30, 1: 31, 2: 32, 3: 33, 4: 35, 5: 34, 6: 44, 7: 45, 8: 46, 9: 47, 11: 48, 12: 16, 13: 17, 14: 18, 15: 19, 16: 21, 17: 20, 18: 2, 19: 3, 20: 4,
         21: 5, 22: 7, 23: 6, 24: 13, 25: 10, 26: 8, 27: 12, 28: 9, 29: 11, 30: 27, 31: 24, 32: 22, 33: 26, 34: 23, 35: 25, 36: 28, 37: 38, 38: 36, 39: 40,
         40: 37, 41: 39, 42: 43, 43: 51, 44: 53, 45: 49, 46: 50, 47: 52, 48: 15, 49: 57, 50: 41, 51: 14, 53: 1, 123: 105, 124: 106, 125: 108, 126: 103,
-        56: 42, 60: 54, 59: 29, 62: 97, 58: 56, 61: 100, 57: 58]
+        56: 42, 60: 54, 59: 29, 62: 97, 58: 56, 61: 100, 57: 58, 55: 125, 54: 126,
+        122: 59, 120: 60, 99: 61, 118: 62, 96: 63, 97: 64, 98: 65, 100: 66, 101: 67, 109: 68, 103: 87, 111: 88,
+        115: 102, 119: 107, 116: 104, 121: 109, 117: 111]
+    private static let modifiers: [UInt16: NSEvent.ModifierFlags] = [
+        56: .shift, 60: .shift, 59: .control, 62: .control, 58: .option, 61: .option, 55: .command, 54: .command]
+    private var grabs: Bool { viewport.source == .framebuffer && linux.inputMask & 1 != 0 }
     private func key(_ code: UInt16, _ down: Int) {
         guard let k = Self.keys[code] else { return }
         linux.event(0, 1, k, down); linux.event(0, 0, 0, 0)
     }
     override func keyDown(with e: NSEvent) {
-        if viewport.source == .framebuffer, !e.modifierFlags.contains(.command) { if !e.isARepeat { key(e.keyCode, 1) } } else { super.keyDown(with: e) }
+        if grabs { if !e.isARepeat { key(e.keyCode, 1) } } else { super.keyDown(with: e) }
     }
     override func keyUp(with e: NSEvent) { key(e.keyCode, 0) }
-    override func flagsChanged(with e: NSEvent) {
-        let bit: NSEvent.ModifierFlags = [56, 60].contains(e.keyCode) ? .shift : [59, 62].contains(e.keyCode) ? .control : .option
-        if Self.keys[e.keyCode] != nil, e.keyCode != 57 { key(e.keyCode, e.modifierFlags.contains(bit) ? 1 : 0) }
+    override func performKeyEquivalent(with e: NSEvent) -> Bool {
+        guard grabs, window?.firstResponder === self, !["q", "h"].contains(e.charactersIgnoringModifiers ?? "") else { return super.performKeyEquivalent(with: e) }
+        if !e.isARepeat { key(e.keyCode, 1) }
+        // macOS reports no release of a key while Command is down
+        if e.modifierFlags.contains(.command) { key(e.keyCode, 0) }
+        return true
     }
+    override func flagsChanged(with e: NSEvent) {
+        if let bit = Self.modifiers[e.keyCode] { key(e.keyCode, e.modifierFlags.contains(bit) ? 1 : 0) }
+    }
+    /// The release of a held modifier goes to whatever has the focus next: let go of them here.
+    private func releaseModifiers() { for k in Self.modifiers.keys { key(k, 0) } }
+    override func resignFirstResponder() -> Bool { releaseModifiers(); return super.resignFirstResponder() }
     private func point(_ e: NSEvent) {
         guard viewport.source == .framebuffer, linux.mode.h > 0 else { return }
         let p = convert(e.locationInWindow, from: nil), w = CGFloat(linux.mode.w), h = CGFloat(linux.mode.h), k = min(bounds.width / w, bounds.height / h)
@@ -113,6 +135,17 @@ final class MetalView: NSView {
     override func mouseUp(with e: NSEvent) { button(0x110, 0) }
     override func rightMouseDown(with e: NSEvent) { point(e); button(0x111, 1) }
     override func rightMouseUp(with e: NSEvent) { button(0x111, 0) }
+    override func rightMouseDragged(with e: NSEvent) { point(e) }
+    override func otherMouseDown(with e: NSEvent) { point(e); button(0x112, 1) }
+    override func otherMouseUp(with e: NSEvent) { button(0x112, 0) }
+    private var wheel = 0.0
+    override func scrollWheel(with e: NSEvent) {
+        wheel += e.hasPreciseScrollingDeltas ? e.scrollingDeltaY / 20 : e.scrollingDeltaY
+        let clicks = Int(wheel)
+        guard clicks != 0 else { return }
+        wheel -= Double(clicks)
+        linux.event(2, 2, 8, clicks); linux.event(2, 0, 0, 0)
+    }
 }
 
 struct Hosted<V: NSView>: NSViewRepresentable {
@@ -141,6 +174,12 @@ struct HUD: View {
     private func ms(_ v: Double?) -> String { v.map { String(format: $0 < 10 ? "%.2f ms" : "%.1f ms", $0) } ?? "–" }
     var body: some View {
         HStack(spacing: 26) {
+            if let d = linux.desktopMs {
+                Gauge(name: "Desktop", value: String(format: "%.1f s", d / 1000), help: "From the start of the kernel to a finished desktop. The next launch restores it instead.")
+            }
+            if linux.resumed, let r = linux.restoreMs {
+                Gauge(name: "Desktop restored", value: ms(r), help: "The saved desktop, mapped copy-on-write and running again")
+            }
             Gauge(name: "Linux boot", value: ms(linux.bootMs), help: "Kernel entry to shell prompt. Compiling the kernel to machine code happens once per launch and took \(ms(linux.compileMs)).")
             Gauge(name: "Linux RSS", value: linux.rssMiB > 0 ? String(format: "%.0f MiB", linux.rssMiB) : "–", help: "Resident memory of the Linux sandbox process")
             Gauge(name: "Metal", value: viewport.source == .off ? "off" : String(format: "%.0f FPS", viewport.fps),
@@ -188,11 +227,21 @@ struct Sidebar: View {
     var body: some View {
         List {
             Section("Sandboxes") {
-                row("Linux 7.3.8", status, linux.phase == .running ? .green : .secondary)
+                row(linux.preset.name, status, linux.phase == .running ? .green : .secondary)
                 row("WebGPU demo", viewport.source == .demo ? "rendering" : "paused", viewport.source == .demo ? .green : .secondary)
             }
-            Section("Linux") {
-                action("Boot Linux 7.3.8", "power", linux.bootMs.map { String(format: "%.0f ms", $0) } ?? "", canBoot) { model.boot() }
+            Section("Machines") {
+                ForEach(Preset.all) { p in
+                    action(p.name, p.disk == nil ? "power" : "desktopcomputer", p.available ? p.detail : "no disk image",
+                           p.available && linux.phase != .missing && (p != linux.preset || canBoot)) { model.start(p) }
+                        .help(p.available ? "Start this machine. It replaces the one that runs." : p.missing)
+                }
+                if linux.preset.saved != nil {
+                    action("Start from scratch", "arrow.clockwise", "", linux.phase == .running) { model.start(linux.preset, fresh: true) }
+                        .help("Boot again instead of going on from the saved desktop, and save the new one")
+                }
+            }
+            Section("Running machine") {
                 action("Snapshot", "camera", time(linux.snapshotMs), linux.phase == .running) { linux.snapshot() }
                 action("Restore", "arrow.counterclockwise", time(linux.restoreMs), linux.phase == .running && linux.hasSnapshot) { linux.restore() }
             }
@@ -200,7 +249,7 @@ struct Sidebar: View {
                 action("WebGPU Metal Demo", viewport.source == .demo ? "pause.fill" : "play.fill", viewport.source == .demo ? String(format: "%.0f Hz", viewport.fps) : "", true) {
                     viewport.source = viewport.source == .demo ? .off : .demo
                 }
-                action("Linux /dev/fb0", "display", linux.mode.w > 0 ? "\(linux.mode.w)×\(linux.mode.h)" : "not open", linux.mode.w > 0) { viewport.source = .framebuffer }
+                action(linux.preset.disk == nil ? "Linux /dev/fb0" : "Linux desktop", "display", linux.mode.w > 0 ? "\(linux.mode.w)×\(linux.mode.h)" : "not open", linux.mode.w > 0) { viewport.source = .framebuffer }
             }
         }
         .listStyle(.sidebar)
@@ -225,8 +274,8 @@ struct Placeholder: View {
                 switch linux.phase {
                 case .compiling: ProgressView().controlSize(.small); Text("Compiling the Linux kernel to ARM64")
                 case .missing: Text("This build has no kernel. Set UNKERNEL_WASM and run tools/build_cleverbox.sh again.").multilineTextAlignment(.center)
-                case .stopped(let why): Text("Linux \(why)"); Button("Boot Linux 7.3.8", action: boot)
-                default: Button("Boot Linux 7.3.8", action: boot).keyboardShortcut(.defaultAction)
+                case .stopped(let why): Text("\(linux.preset.name): \(why)"); Button("Boot \(linux.preset.name)", action: boot)
+                default: Button("Boot \(linux.preset.name)", action: boot).keyboardShortcut(.defaultAction)
                 }
             }
             .padding(20).foregroundStyle(.white.opacity(0.85))
@@ -268,12 +317,14 @@ struct Caption: View {
         switch viewport.source {
         case .off: return "Paused"
         case .demo: return "plasma.wgsl, driven from WebAssembly (\(viewport.guest))"
-        case .framebuffer: return "Linux /dev/fb0. Click to send keyboard and pointer."
+        case .framebuffer: return ""        // the guest's picture stays clean
         }
     }
     var body: some View {
-        Text(text).font(.system(size: 11)).foregroundStyle(.white.opacity(0.85)).padding(.horizontal, 8).padding(.vertical, 4)
-            .background(.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 5)).padding(10)
+        if !text.isEmpty {
+            Text(text).font(.system(size: 11)).foregroundStyle(.white.opacity(0.85)).padding(.horizontal, 8).padding(.vertical, 4)
+                .background(.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 5)).padding(10)
+        }
     }
 }
 
@@ -304,6 +355,44 @@ final class SmokeTest {
     }
     private func visible() async -> Bool { await MainActor.run { NSApp.windows.contains { $0.occlusionState.contains(.visible) && $0.styleMask.contains(.titled) } } }
     private func console() async -> String { await MainActor.run { model.terminal.screen.text() } }
+
+    private func finish() async -> Never {
+        if !failed.isEmpty { log("console:\n" + (await console())) }
+        report["failed"] = failed
+        let d = try! JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
+        print(String(decoding: d, as: UTF8.self))
+        fflush(stdout)
+        await MainActor.run { model.linux.shutdown() }
+        exit(failed.isEmpty ? 0 : 1)
+    }
+
+    /// The Omarchy machine in the real window: started (or resumed), shown, and answering.
+    func runOmarchy(fresh: Bool) async {
+        let m = model.linux, v = model.viewport
+        await MainActor.run { model.start(.omarchy, fresh: fresh) }
+        await wait("running", 120) { m.phase == .running }
+        if !(await MainActor.run { m.resumed }) { await wait("desktop", 300) { m.desktopMs != nil }; await wait("saved", 120) { m.hasSnapshot } }
+        await wait("picture", 30) { v.source == .framebuffer && m.mode.w == 1280 }
+        await type("uname -m; nproc")
+        await wait("console", 20) { self.model.terminal.screen.text().contains("aarch64") }
+        let frame = { m.shared!.load(fromByteOffset: 16, as: UInt64.self) }
+        let before = frame()
+        for x in stride(from: 4000, to: 28000, by: 1000) {
+            await MainActor.run { m.event(2, 3, 0, x); m.event(2, 3, 1, 16000); m.event(2, 0, 0, 0) }
+            try? await Task.sleep(nanoseconds: 30_000_000)
+        }
+        await wait("the pointer moves", 10) { frame() > before + 5 }
+        try? await Task.sleep(nanoseconds: 2_000_000_000)
+        await shot(fresh ? "omarchy" : "omarchy-resumed")
+        let seen = await visible()
+        await MainActor.run {
+            if seen && v.fps < 30 { failed.append("frame rate") }
+            m.sampleMemory()
+            report = ["cpus": m.preset.cpus, "resumed": m.resumed, "console_ms": m.bootMs ?? -1, "desktop_ms": m.desktopMs ?? -1, "restore_ms": m.restoreMs ?? -1,
+                      "viewport_fps": v.fps, "covered": !seen, "linux_rss_mib": m.rssMiB, "display_hz": NSScreen.main?.maximumFramesPerSecond ?? 0]
+        }
+        await finish()
+    }
 
     func run() async {
         let m = model.linux, v = model.viewport
@@ -350,13 +439,7 @@ final class SmokeTest {
                       "linux_rss_mib": m.rssMiB, "demo_fps": fps, "demo_fps_samples": perSecond, "seconds_covered": hidden, "fb0_covered": !fbVisible, "demo_fps_mean_10s": mean, "viewport_px": "\(Int(v.layer.drawableSize.width))x\(Int(v.layer.drawableSize.height))", "demo_frames": frames, "demo_gpu_ms": gpu, "fb0_fps": fbFps, "gpu": v.device, "guest": v.guest,
                       "display_hz": NSScreen.main?.maximumFramesPerSecond ?? 0, "trap_sites": BuildFacts.shared.trap_sites, "unsafe_blocks": BuildFacts.shared.unsafe_blocks]
         }
-        if !failed.isEmpty { log("console:\n" + (await console())) }
-        report["failed"] = failed
-        let d = try! JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
-        print(String(decoding: d, as: UTF8.self))
-        fflush(stdout)
-        await MainActor.run { m.shutdown() }
-        exit(failed.isEmpty ? 0 : 1)
+        await finish()
     }
 }
 
@@ -385,12 +468,14 @@ final class Delegate: NSObject, NSApplicationDelegate {
             window.level = .floating
             let t = SmokeTest(model, args.firstIndex(of: "--screenshot").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil })
             smoke = t
-            Task.detached { await t.run() }
+            let kind = args.firstIndex(of: "--smoke-test").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil }
+            Task.detached { if let kind, kind.hasPrefix("omarchy") { await t.runOmarchy(fresh: kind == "omarchy") } else { await t.run() } }
         }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ a: NSApplication) -> Bool { true }
     func applicationWillTerminate(_ n: Notification) { model.viewport.stop(); model.linux.shutdown() }
-    @objc func boot() { model.boot() }
+    @objc func boot() { model.start(.linux) }
+    @objc func bootOmarchy() { model.start(.omarchy) }
     @objc func snapshot() { model.linux.snapshot() }
     @objc func restore() { model.linux.restore() }
 }
@@ -416,7 +501,7 @@ enum CleverBox {
         add("CleverBox", [("About CleverBox", #selector(NSApplication.orderFrontStandardAboutPanel(_:)), ""), ("-", nil, ""),
                           ("Hide CleverBox", #selector(NSApplication.hide(_:)), "h"), ("Quit CleverBox", #selector(NSApplication.terminate(_:)), "q")])
         add("Edit", [("Copy", #selector(TerminalView.copy(_:)), "c"), ("Paste", #selector(TerminalView.paste(_:)), "v")])
-        add("Sandbox", [("Boot Linux", #selector(Delegate.boot), "b"), ("Snapshot", #selector(Delegate.snapshot), "s"), ("Restore", #selector(Delegate.restore), "r")])
+        add("Sandbox", [("Boot Linux", #selector(Delegate.boot), "b"), ("Boot Omarchy ARM64 (SMP)", #selector(Delegate.bootOmarchy), "o"), ("Snapshot", #selector(Delegate.snapshot), "s"), ("Restore", #selector(Delegate.restore), "r")])
         add("Window", [("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m"), ("Close", #selector(NSWindow.performClose(_:)), "w"),
                        ("Enter Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f")])
         return bar

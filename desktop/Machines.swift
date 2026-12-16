@@ -2,9 +2,31 @@
 import AppKit
 import QuartzCore
 
-let framebufferOffset = 16384, framebufferBytes = 16384 + (4 << 20)
+let framebufferOffset = 16384, framebufferBytes = 16384 + (32 << 20)
 
 func log(_ s: String) { FileHandle.standardError.write(Data((s + "\n").utf8)) }
+
+/// A machine the app can start: what it is made of, and when it has finished starting.
+struct Preset: Identifiable, Equatable {
+    let id: String, name: String, detail: String
+    var cpus = 1, memory = 256, display = "640x480"
+    var disk: URL?                  // the root file system; nil: the kernel's own
+    var ready: String?              // console text that says the desktop is up
+    var saved: URL?                 // the started machine, kept between launches
+    var missing = ""                // what to do when the disk does not exist
+
+    static let cache = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".cache/clever-wasm")
+    static let linux = Preset(id: "linux", name: "Linux 7.3.8", detail: "1 CPU, 256 MiB")
+    static let omarchy: Preset = {
+        let n = min(8, max(2, ProcessInfo.processInfo.activeProcessorCount - 2))
+        let disk = ProcessInfo.processInfo.environment["OMARCHY_IMAGE"].map { URL(fileURLWithPath: $0) } ?? cache.appendingPathComponent("omarchy/omarchy-arm64.erofs")
+        return Preset(id: "omarchy", name: "Omarchy ARM64 (SMP)", detail: "\(n) CPUs, 3 GiB", cpus: n, memory: 3072, display: "1280x800", disk: disk,
+                      ready: "omarchy: desktop ready", saved: disk.deletingPathExtension().appendingPathExtension("\(n)cpu.snapshot"),
+                      missing: "Run tools/build_omarchy_rootfs.sh to make the Omarchy disk image.")
+    }()
+    static let all = [linux, omarchy]
+    var available: Bool { disk.map { FileManager.default.isReadableFile(atPath: $0.path) } ?? true }
+}
 
 /// `cleverbox-linux` on a pseudo terminal, driven over a control socket (protocol: cleverbox_linux.c).
 final class LinuxMachine: ObservableObject {
@@ -19,18 +41,26 @@ final class LinuxMachine: ObservableObject {
     @Published var hasSnapshot = false
     @Published var mode: (w: UInt32, h: UInt32, stride: UInt32) = (0, 0, 0)
     @Published var inputMask: UInt32 = 0
+    @Published var preset = Preset.linux
+    @Published var desktopMs: Double?       // boot to a finished desktop
+    @Published var resumed = false          // started from the saved desktop
     var onOutput: (([UInt8]) -> Void)?
     var onSnapshot: (() -> Void)?, onRestore: (() -> Void)?
     private(set) var shared: UnsafeMutableRawPointer?
     private var pid: pid_t = 0, tty: Int32 = -1, control: Int32 = -1, generation = 0
-    private var rows = 24, cols = 80, checkpoints = 0
+    private var rows = 24, cols = 80, checkpoints = 0, started = 0.0, recent = "", useSaved = true
     private let writes = DispatchQueue(label: "console input")
+    /// A machine goes on at full speed while its window is covered: no App Nap for it.
+    private var activity: NSObjectProtocol? {
+        didSet { if let old = oldValue { ProcessInfo.processInfo.endActivity(old) } }
+    }
 
     /// Start the helper. It compiles the kernel right away and then waits for `boot`.
     func prepare() {
         let res = Bundle.main.resourceURL!, kernel = res.appendingPathComponent("unkernel.wasm").path
         let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/cleverbox-linux").path
         guard FileManager.default.isReadableFile(atPath: kernel) else { phase = .missing; return }
+        guard preset.available else { phase = .stopped(preset.missing); return }
         var master: Int32 = -1, slave: Int32 = -1, pair: [Int32] = [-1, -1], raw = termios()
         cfmakeraw(&raw)
         guard openpty(&master, &slave, nil, &raw, nil) == 0, socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { phase = .stopped("no pseudo terminal"); return }
@@ -47,7 +77,10 @@ final class LinuxMachine: ObservableObject {
         posix_spawnattr_init(&attr)
         posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT))
         for (from, to) in [(slave, 0), (slave, 1), (2, 2), (pair[1], 3), (shm, 4)] as [(Int32, Int32)] { posix_spawn_file_actions_adddup2(&actions, from, to) }
-        let args = [helper, kernel, "--control", "3", "--shm", "4"]
+        var args = [helper, kernel, "--control", "3", "--shm", "4", "--cpus", String(preset.cpus), "--mem", String(preset.memory), "--display", preset.display]
+        if let disk = preset.disk { args += ["--disk", disk.path] }
+        resumed = false
+        if useSaved, let file = preset.saved, FileManager.default.fileExists(atPath: file.path) { args += ["--restore", file.path]; resumed = true }
         var argv = args.map { strdup($0) } + [nil]
         let rc = posix_spawn(&pid, helper, &actions, &attr, &argv, environ)
         argv.forEach { free($0) }
@@ -56,10 +89,12 @@ final class LinuxMachine: ObservableObject {
         for fd in [slave, pair[1], shm] { close(fd) }
         guard rc == 0 else { close(master); close(pair[0]); phase = .stopped(String(cString: strerror(rc))); return }
         (tty, control) = (master, pair[0])
+        activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical], reason: "a virtual machine runs")
         generation += 1
         phase = .compiling
         (bootMs, snapshotMs, restoreMs, hasSnapshot, checkpoints) = (nil, nil, nil, false, 0)
-        read(master, generation) { [weak self] in self?.onOutput?($0) }
+        (desktopMs, recent) = (nil, "")
+        read(master, generation) { [weak self] in self?.onOutput?($0); self?.watch($0) }
         var partial: [UInt8] = []
         read(pair[0], generation) { [weak self] bytes in
             partial += bytes
@@ -84,39 +119,94 @@ final class LinuxMachine: ObservableObject {
         }
     }
 
+    /// Look for the text that says the desktop is up; then keep the machine for the next launch.
+    private func watch(_ bytes: [UInt8]) {
+        guard let text = preset.ready, desktopMs == nil, !resumed else { return }
+        recent += String(decoding: bytes, as: UTF8.self)
+        guard recent.contains(text) else { recent = String(recent.suffix(text.count)); return }
+        desktopMs = (CACurrentMediaTime() - started) * 1000
+        recent = ""
+        settle(generation, frame: 0, quiet: 0, left: 60)
+    }
+    /// A new desktop draws its last pieces one by one. Save it once the picture rests for 4 s.
+    private func settle(_ g: Int, frame: UInt64, quiet: Int, left: Int) {
+        guard g == generation, phase == .running else { return }
+        let now = shared?.load(fromByteOffset: 16, as: UInt64.self) ?? 0, rests = now == frame ? quiet + 1 : 0
+        if rests >= 4 || left == 0 {
+            if let file = preset.saved { send("save " + file.path) } else { snapshot() }
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.settle(g, frame: now, quiet: rests, left: left - 1) }
+    }
+
     private func handle(_ line: String) {
         let w = line.split(separator: " ").map(String.init), n = w.dropFirst().compactMap(Double.init)
         switch w.first {
         case "ready" where n.count >= 4:
             compileMs = n[0] + n[1]
             native = "\(Int(n[2]))/\(Int(n[3]))"
-            phase = .ready
+            if phase == .compiling { phase = .ready }   // not when it is already to boot
         case "prompt" where n.count == 1:
             bootMs = n[0]
             phase = .running
-            snapshot()                          // a boot checkpoint: Restore works from the start
+            if preset.ready == nil { snapshot() }   // a boot checkpoint: Restore works from the start
         case "snap" where n.count >= 1:
             checkpoints += 1
             if checkpoints > 1 { snapshotMs = n[0] / 1000 }
             hasSnapshot = true
             onSnapshot?()
-        case "restore" where n.count == 1: restoreMs = n[0] / 1000; onRestore?()
+        case "restore" where n.count == 1:
+            restoreMs = n[0] / 1000
+            hasSnapshot = true
+            if phase == .booting { phase = .running; onSnapshot?() } else { onRestore?() }
         case "fb" where n.count == 3: mode = (UInt32(n[0]), UInt32(n[1]), UInt32(n[2]))
         case "input" where n.count == 1: inputMask = UInt32(n[0])
         case "exit":
             waitpid(pid, nil, 0)
             close(control)
+            (pid, control, activity) = (0, -1, nil)
             generation += 1
             mode = (0, 0, 0)
             phase = .stopped("powered off")
-        case "error": log("linux: \(line)"); if phase == .compiling { phase = .stopped(line) }
+        case "error":
+            log("linux: \(line)")
+            if resumed, line.hasPrefix("error cannot restore"), let file = preset.saved {
+                // of an older kernel or disk image: start normally, and save again
+                try? FileManager.default.removeItem(at: file)
+                let boot = phase == .booting
+                stop()
+                prepare()
+                if boot { self.boot() }
+            } else if phase == .compiling { phase = .stopped(line) }
         default: break
         }
+    }
+
+    /// End the helper, whatever it does.
+    private func stop() {
+        guard pid > 0 else { return }
+        kill(pid, SIGKILL)
+        waitpid(pid, nil, 0)
+        if control >= 0 { close(control) }
+        (pid, control, activity) = (0, -1, nil)
+        generation += 1
+        mode = (0, 0, 0)
+        inputMask = 0
+        phase = .stopped("off")
+    }
+    /// Switch to another machine, or start this one again. `fresh`: not from its saved desktop.
+    func start(_ p: Preset, fresh: Bool = false) {
+        stop()
+        preset = p
+        useSaved = !fresh
+        prepare()
+        boot()
     }
 
     func boot() {
         if case .stopped = phase { prepare() }
         guard phase == .ready || phase == .compiling else { return }
+        started = CACurrentMediaTime()
         send("boot")                            // queued by the helper while it still compiles
         phase = .booting
     }
