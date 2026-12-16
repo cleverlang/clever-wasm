@@ -92,6 +92,7 @@ typedef struct CwJitImage {
     uint32_t status;      /* WASM_OK or the compile error */
     uint64_t hash;
     size_t wasm_len;
+    uint64_t vm_words;    /* cache key: v128 globals end at the top of the VM buffer */
     uint8_t *wasm_copy;   /* cache key */
     unsigned refs;
 } CwJitImage;

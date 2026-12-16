@@ -1,0 +1,2350 @@
+package clever_wasm
+
+// Native x86_64 AVX2 / AVX-512 lowering of WebAssembly simd128 and relaxed-simd
+// (`@noabort(strict)`, zero trap sites). Compiles every function that contains an OP_SIMD
+// instruction; see src/jit_simd128_core.clvr for the shared stack model.
+//
+// Registers:
+//   rax rcx rdx rsi rdi r8   integer temporaries (arguments and results arrive here)
+//   rbx rbp r12 r13          integer locals; r9 too when the function makes no calls
+//   r10 r11                  scratch, r14 memory base, r15 context
+//   xmm0 xmm1                vector scratch, never live across an instruction
+//   xmm2..xmm7               vector temporaries (xmm6, xmm7 may become locals)
+//   xmm8..xmm15              v128 and scalar float locals; xmm10..15 are preserved by callees
+//
+// Baseline: AVX2, BMI1/2, LZCNT, POPCNT, as for the rest of this backend. AVX-512 VL / BW / DQ
+// forms (VPMULLQ, VPSRAQ, VPABSQ, unsigned conversions, VPTERNLOG, VPROL) are used when the host
+// reports them. No fused multiply-add is ever emitted.
+//
+// NaN: the interpreter produces canonical quiet NaNs, x86 arithmetic does not. A result of float
+// arithmetic is "lazy": lanes of the given width may hold any NaN. Float arithmetic, comparisons
+// and conversions read it as is, everything that can observe bits canonicalises it first.
+
+// ---------------------------------------------------------------------------------------------
+// 1. Instruction table (proved in src/jit_simd128_laws.clvr)
+// ---------------------------------------------------------------------------------------------
+
+// VEX / EVEX instruction descriptor: W << 16 | map << 12 | pp << 8 | opcode.
+inline fun vxd(map: U64, pp: U64, op: U64): U64 = (map << 12u64) | (pp << 8u64) | op
+const VX_W: U64 = 0x1_0000u64
+const VX_SWAP: U64 = 0x10_0000u64
+
+const VX_PAND: U64 = 0x11DBu64
+const VX_PANDN: U64 = 0x11DFu64
+const VX_POR: U64 = 0x11EBu64
+const VX_PXOR: U64 = 0x11EFu64
+const VX_PCMPEQD: U64 = 0x1176u64
+const VX_PSHUFB: U64 = 0x2100u64
+const VX_PALIGNR: U64 = 0x310Fu64
+const VX_PSHUFD: U64 = 0x1170u64
+const VX_PADDW: U64 = 0x11FDu64
+const VX_PADDD: U64 = 0x11FEu64
+const VX_PADDQ: U64 = 0x11D4u64
+const VX_PMULLW: U64 = 0x11D5u64
+const VX_PMADDWD: U64 = 0x11F5u64
+const VX_PMULUDQ: U64 = 0x11F4u64
+const VX_PUNPCKHQDQ: U64 = 0x116Du64
+const VX_PUNPCKLQDQ: U64 = 0x116Cu64
+const VX_MOVUPS_LD: U64 = 0x1010u64
+const VX_MOVUPS_ST: U64 = 0x1011u64
+const VX_MOVSD_LD: U64 = 0x1310u64
+const VX_MOVSD_ST: U64 = 0x1311u64
+const VX_MOVHPS_ST: U64 = 0x1017u64
+const VX_MOVHPS_LD: U64 = 0x1016u64
+const VX_PINSRQ: U64 = 0x1_3122u64
+const VX_PEXTRQ: U64 = 0x1_3116u64
+const VX_PTEST: U64 = 0x2117u64
+
+// Integer comparison k on lanes of w bits built from VPCMPEQ / VPCMPGT / VPMIN / VPMAX:
+// vxCmpEq etc. select the opcode for the lane width.
+inline fun vxCmpEq(w: U64): U64 =
+  if (w == 8u64) { 0x1174u64 } else if (w == 16u64) { 0x1175u64 } else if (w == 32u64) { 0x1176u64 } else { 0x2129u64 }
+inline fun vxCmpGt(w: U64): U64 =
+  if (w == 8u64) { 0x1164u64 } else if (w == 16u64) { 0x1165u64 } else if (w == 32u64) { 0x1166u64 } else { 0x2137u64 }
+
+// min_s, min_u, max_s, max_u on 8, 16 or 32 bits.
+inline fun vxMinMax(k: U64, w: U64): U64 =
+  if (w == 8u64) {
+    if (k == 0u64) { 0x2138u64 } else if (k == 1u64) { 0x11DAu64 } else if (k == 2u64) { 0x213Cu64 } else { 0x11DEu64 }
+  } else if (w == 16u64) {
+    if (k == 0u64) { 0x11EAu64 } else if (k == 1u64) { 0x213Au64 } else if (k == 2u64) { 0x11EEu64 } else { 0x213Eu64 }
+  } else {
+    if (k == 0u64) { 0x2139u64 } else if (k == 1u64) { 0x213Bu64 } else if (k == 2u64) { 0x213Du64 } else { 0x213Fu64 }
+  }
+
+// add, add_sat_s, add_sat_u, sub, sub_sat_s, sub_sat_u
+inline fun vxAddOp(k: U64, w: U64): U64 {
+  val b = w == 8u64
+  if (k == 0u64) { if (b) { 0x11FCu64 } else { 0x11FDu64 } }
+  else if (k == 1u64) { if (b) { 0x11ECu64 } else { 0x11EDu64 } }
+  else if (k == 2u64) { if (b) { 0x11DCu64 } else { 0x11DDu64 } }
+  else if (k == 3u64) { if (b) { 0x11F8u64 } else { 0x11F9u64 } }
+  else if (k == 4u64) { if (b) { 0x11E8u64 } else { 0x11E9u64 } }
+  else { if (b) { 0x11D8u64 } else { 0x11D9u64 } }
+}
+
+// Two-operand instructions that are one VEX instruction; VX_SWAP exchanges the operands. 0: none.
+fun vxBinOp(sub: U64): U64 {
+  if (sub == 35u64) { vxCmpEq(8u64) }
+  else if (sub == 37u64) { vxCmpGt(8u64) | VX_SWAP }
+  else if (sub == 39u64) { vxCmpGt(8u64) }
+  else if (sub == 45u64) { vxCmpEq(16u64) }
+  else if (sub == 47u64) { vxCmpGt(16u64) | VX_SWAP }
+  else if (sub == 49u64) { vxCmpGt(16u64) }
+  else if (sub == 55u64) { vxCmpEq(32u64) }
+  else if (sub == 57u64) { vxCmpGt(32u64) | VX_SWAP }
+  else if (sub == 59u64) { vxCmpGt(32u64) }
+  else if (sub == 214u64) { vxCmpEq(64u64) }
+  else if (sub == 216u64) { vxCmpGt(64u64) | VX_SWAP }
+  else if (sub == 217u64) { vxCmpGt(64u64) }
+  else if (sub == 78u64) { VX_PAND }
+  else if (sub == 79u64) { VX_PANDN | VX_SWAP }  // a & ~b = VPANDN b, a
+  else if (sub == 80u64) { VX_POR }
+  else if (sub == 81u64) { VX_PXOR }
+  else if (sub == 101u64) { 0x1163u64 }                    // VPACKSSWB
+  else if (sub == 102u64) { 0x1167u64 }                    // VPACKUSWB
+  else if (sub == 133u64) { 0x116Bu64 }                    // VPACKSSDW
+  else if (sub == 134u64) { 0x212Bu64 }                    // VPACKUSDW
+  else if (sub >= 110u64 && sub <= 115u64) { vxAddOp(sub -% 110u64, 8u64) }
+  else if (sub >= 142u64 && sub <= 147u64) { vxAddOp(sub -% 142u64, 16u64) }
+  else if (sub >= 118u64 && sub <= 121u64) { vxMinMax(sub -% 118u64, 8u64) }
+  else if (sub >= 150u64 && sub <= 153u64) { vxMinMax(sub -% 150u64, 16u64) }
+  else if (sub >= 182u64 && sub <= 185u64) { vxMinMax(sub -% 182u64, 32u64) }
+  else if (sub == 123u64) { 0x11E0u64 }                    // VPAVGB
+  else if (sub == 155u64) { 0x11E3u64 }                    // VPAVGW
+  else if (sub == 149u64) { VX_PMULLW }
+  else if (sub == 174u64) { VX_PADDD }
+  else if (sub == 177u64) { 0x11FAu64 }                    // VPSUBD
+  else if (sub == 181u64) { 0x2140u64 }                    // VPMULLD
+  else if (sub == 186u64) { VX_PMADDWD }
+  else if (sub == 206u64) { VX_PADDQ }
+  else if (sub == 209u64) { 0x11FBu64 }                    // VPSUBQ
+  else if (sub == 234u64) { 0x105Du64 | VX_SWAP }          // pmin = VMINPS b, a
+  else if (sub == 235u64) { 0x105Fu64 | VX_SWAP }          // pmax = VMAXPS b, a
+  else if (sub == 246u64) { 0x115Du64 | VX_SWAP }
+  else if (sub == 247u64) { 0x115Fu64 | VX_SWAP }
+  else if (sub >= 228u64 && sub <= 231u64) { vxFpArith(sub -% 228u64) | 0x1000u64 }
+  else if (sub >= 240u64 && sub <= 243u64) { vxFpArith(sub -% 240u64) | 0x1100u64 }
+  else { 0u64 }
+}
+
+// add, sub, mul, div
+inline fun vxFpArith(k: U64): U64 =
+  if (k == 0u64) { 0x58u64 } else if (k == 1u64) { 0x5Cu64 } else if (k == 2u64) { 0x59u64 } else { 0x5Eu64 }
+
+// One-operand instructions that are one VEX instruction.
+fun vxUnOp(sub: U64): U64 {
+  if (sub == 94u64) { 0x115Au64 }  // VCVTPD2PS
+  else if (sub == 95u64) { 0x105Au64 }                     // VCVTPS2PD
+  else if (sub == 96u64) { 0x211Cu64 }                     // VPABSB
+  else if (sub == 128u64) { 0x211Du64 }
+  else if (sub == 160u64) { 0x211Eu64 }
+  else if (sub == 135u64) { 0x2120u64 }                    // VPMOVSXBW
+  else if (sub == 137u64) { 0x2130u64 }                    // VPMOVZXBW
+  else if (sub == 167u64) { 0x2123u64 }
+  else if (sub == 169u64) { 0x2133u64 }
+  else if (sub == 199u64) { 0x2125u64 }
+  else if (sub == 201u64) { 0x2135u64 }
+  else if (sub == 227u64) { 0x1051u64 }                    // VSQRTPS
+  else if (sub == 239u64) { 0x1151u64 }
+  else if (sub == 250u64) { 0x105Bu64 }                    // VCVTDQ2PS
+  else if (sub == 254u64) { 0x12E6u64 }                    // VCVTDQ2PD
+  else { 0u64 }
+}
+
+// VROUNDPS / VROUNDPD immediate with the inexact exception suppressed, or 0.
+inline fun vxRound(sub: U64): U64 =
+  if (sub == 103u64 || sub == 116u64) { 10u64 } else if (sub == 104u64 || sub == 117u64) { 9u64 }
+  else if (sub == 105u64 || sub == 122u64) { 11u64 } else if (sub == 106u64 || sub == 148u64) { 8u64 } else { 0u64 }
+
+// VCMPPS predicate of eq, ne, lt, gt, le, ge.
+inline fun vxFcmp(k: U64): U64 =
+  if (k == 0u64) { 0u64 } else if (k == 1u64) { 4u64 } else if (k == 2u64) { 1u64 }
+  else if (k == 3u64) { 14u64 } else if (k == 4u64) { 2u64 } else { 13u64 }
+
+// Float lane width an instruction reads (as numbers, so any NaN will do), and the width it writes.
+fun vxFpIn(sub: U64): U64 {
+  if ((sub >= 65u64 && sub <= 70u64) || sub == 95u64 || (sub >= 103u64 && sub <= 106u64) || (sub >= 227u64 && sub <= 233u64) ||
+      sub == 248u64 || sub == 249u64 || sub == 0x105u64 || sub == 0x106u64) { 32u64 }
+  else if ((sub >= 71u64 && sub <= 76u64) || sub == 94u64 || sub == 116u64 || sub == 117u64 || sub == 122u64 || sub == 148u64 ||
+      (sub >= 239u64 && sub <= 245u64) || sub == 252u64 || sub == 253u64 || sub == 0x107u64 || sub == 0x108u64) { 64u64 }
+  else { 0u64 }
+}
+fun vxFpOut(sub: U64): U64 {
+  if (sub == 94u64) { 32u64 }
+  else if (sub == 95u64) { 64u64 }
+  else if ((sub >= 65u64 && sub <= 76u64) || (sub >= 248u64 && sub <= 253u64)) { 0u64 }
+  else { vxFpIn(sub) }
+}
+// The same for the scalar operations 0x8B..0xA6, demote and promote.
+fun vxScalarOut(op: U64): U64 {
+  if (op >= 0x8Du64 && op <= 0x97u64) { return 32u64 }
+  if (op >= 0x9Bu64 && op <= 0xA5u64) { return 64u64 }
+  if (op == 0xB6u64) { return 32u64 }
+  if (op == 0xBBu64) { return 64u64 }
+  0u64
+}
+
+// VPTERNLOGD truth table of c ? a : b. The inputs are (c, a, b) when the destination is c,
+// (b, c, a) when it is b, else (a, c, b).
+inline fun vxSelectImm(isC: Bool, isB: Bool): U64 =
+  if (isC) { 0xCAu64 } else if (isB) { 0xB8u64 } else { 0xE2u64 }
+
+// VPSHUFB control of a swizzle by a constant: indices above 15 select zero.
+inline fun vxSwizzleCtl(x: U64): U64 {
+  val over = ((x | (x << 1u64) | (x << 2u64) | (x << 3u64)) & 0x8080_8080_8080_8080u64)
+  (x & 0x0F0F_0F0F_0F0F_0F0Fu64) | over
+}
+// Halves of a two-source shuffle: bytes of the other source become zero.
+inline fun vxShuffleA(x: U64): U64 = (x & 0x0F0F_0F0F_0F0F_0F0Fu64) | ((x & 0x1010_1010_1010_1010u64) << 3u64)
+inline fun vxShuffleB(x: U64): U64 = vxShuffleA(x ^ 0x1010_1010_1010_1010u64)
+
+// Byte masks that repair a 16-bit lane shift into an 8-bit one.
+inline fun vxShlMask(n: U64): U64 = vsDup64((0xFFu64 << (n & 7u64)) & 0xFFu64, 8u64)
+inline fun vxShrMask(n: U64): U64 = vsDup64(0xFFu64 >> (n & 7u64), 8u64)
+inline fun vxSraBias(n: U64): U64 = vsDup64(0x80u64 >> (n & 7u64), 8u64)
+
+// Dword shuffles. Bits 0..7 of `m` are a VPSHUFD / VSHUFPS immediate, bits 8 and 9 the source of
+// the lower and of the upper result half. Selector i of that shuffle:
+inline fun vxDwordSel(m: U64, i: U64): U64 =
+  (((m >> ((i >> 1u64) & 6u64)) & 3u64) << 2u64) | (i & 3u64) | (((m >> (8u64 | ((i >> 3u64) & 1u64))) & 1u64) << 4u64)
+
+fun vxIsDwords(lo: U64, hi: U64, m: U64): Bool {
+  var ok = true
+  for (i in 0u64 until 16u64) {
+    if (vsSel(lo, hi, i) != vxDwordSel(m, i)) { ok = false }
+  }
+  ok
+}
+
+// The shuffle word `m` of the selectors, or 4096 when they do not move whole dwords this way.
+fun vxDwords(lo: U64, hi: U64): U64 {
+  var m = ((vsSel(lo, hi, 0u64) >> 4u64) << 8u64) | ((vsSel(lo, hi, 8u64) >> 4u64) << 9u64)
+  for (k in 0u64 until 4u64) { m = m | (((vsSel(lo, hi, k *% 4u64) >> 2u64) & 3u64) << (k *% 2u64)) }
+  if (vxIsDwords(lo, hi, m)) { m } else { 4096u64 }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2. Emission
+// ---------------------------------------------------------------------------------------------
+
+// d = op(a, b)
+private fun vx3(code: &mut Slice<U8>, st: &mut JitState, desc: U64, d: U64, a: U64, b: U64) {
+  val x = if ((desc & VX_SWAP) != 0u64) { b } else { a }
+  val y = if ((desc & VX_SWAP) != 0u64) { a } else { b }
+  xVexRR(code, st, (desc & VX_W) != 0u64, (desc >> 12u64) & 15u64, (desc >> 8u64) & 3u64, desc & 255u64, d, x, y)
+}
+
+private fun vx3i(code: &mut Slice<U8>, st: &mut JitState, desc: U64, d: U64, a: U64, b: U64, imm: U64) {
+  vx3(code, st, desc, d, a, b)
+  xB(code, st, imm)
+}
+
+// Immediate shift: opcode 71 / 72 / 73, extension 2 srl, 4 sra, 6 sll, on lanes of w bits.
+private fun vxShiftImm(code: &mut Slice<U8>, st: &mut JitState, w: U64, ext: U64, d: U64, a: U64, n: U64) {
+  if (w == 64u64 && ext == 4u64) {
+    xEvex128(code, st, true, 0u64, 0u64, a, d, 1u64, 1u64)
+    xB(code, st, 0x72u64)
+  } else {
+    xVex3(code, st, false, 0u64, 0u64, a, d, false, 1u64, 1u64)
+    xB(code, st, if (w == 16u64) { 0x71u64 } else if (w == 32u64) { 0x72u64 } else { 0x73u64 })
+  }
+  xB(code, st, xjitModRM(3u64, ext, a))
+  xB(code, st, n)
+}
+
+// Shift all lanes by the low 64 bits of register c.
+inline fun vxShiftOp(w: U64, ext: U64): U64 {
+  val k = if (w == 16u64) { 1u64 } else if (w == 32u64) { 2u64 } else { 3u64 }
+  0x1100u64 | ((if (ext == 2u64) { 0xD0u64 } else if (ext == 4u64) { 0xE0u64 } else { 0xF0u64 }) +% k)
+}
+
+private fun vxEvex(code: &mut Slice<U8>, st: &mut JitState, desc: U64, d: U64, a: U64, b: U64) {
+  xEvex128(code, st, (desc & VX_W) != 0u64, d, 0u64, b, a, (desc >> 12u64) & 7u64, (desc >> 8u64) & 3u64)
+  xB(code, st, desc)
+  xB(code, st, xjitModRM(3u64, d, b))
+}
+
+private fun vxMovV(code: &mut Slice<U8>, st: &mut JitState, d: U64, s: U64) {
+  if (d != s) { vx3(code, st, 0x1028u64, d, 0u64, s) }
+}
+
+private fun vxZero(code: &mut Slice<U8>, st: &mut JitState, d: U64) { vx3(code, st, VX_PXOR, d, d, d) }
+
+private fun vxSp(code: &mut Slice<U8>, st: &mut JitState, desc: U64, r: U64, off: U64) {
+  xVexMemDisp(code, st, (desc & VX_W) != 0u64, (desc >> 12u64) & 15u64, (desc >> 8u64) & 3u64, desc & 255u64, r, 0u64, XR_RSP, off)
+}
+
+// d = op(a, constant). `tail`: immediate bytes that follow. The constant comes from the literal
+// pool, or from the two spare frame slots when the pool is full.
+private fun vxLit(code: &mut Slice<U8>, st: &mut JitState, vs: &mut VsState, desc: U64, d: U64, a: U64, lo: U64, hi: U64, tail: U64) {
+  val w = (desc & VX_W) != 0u64
+  val map = (desc >> 12u64) & 15u64
+  val pp = (desc >> 8u64) & 3u64
+  if (vs.litUses < VS_LIT_USES && vsLiteral(vs, lo, hi, st.pos +% 5u64)) {
+    xVex3(code, st, w, d, 0u64, 0u64, a, false, map, pp)
+    xB(code, st, desc)
+    xB(code, st, xjitModRM(0u64, d, 5u64))
+    xU32(code, st, tail)
+    return
+  }
+  val at = vs.nSlots *% 8u64
+  xMovImmNoFlags(code, st, XR_S1, lo)
+  xSt64(code, st, XR_RSP, at, XR_S1)
+  xMovImmNoFlags(code, st, XR_S1, hi)
+  xSt64(code, st, XR_RSP, at +% 8u64, XR_S1)
+  xVexMemDisp(code, st, w, map, pp, desc & 255u64, d, a, XR_RSP, at)
+}
+
+private fun vxConstV(code: &mut Slice<U8>, st: &mut JitState, vs: &mut VsState, d: U64, lo: U64, hi: U64) {
+  if (lo == 0u64 && hi == 0u64) { vxZero(code, st, d) }
+  else if ((lo & hi) == 0xFFFF_FFFF_FFFF_FFFFu64) { vx3(code, st, VX_PCMPEQD, d, d, d) }
+  else { vxLit(code, st, vs, VX_MOVUPS_LD, d, 0u64, lo, hi, 0u64) }
+}
+
+private fun vxCanonBits(w: U64): U64 = if (w == 32u64) { 0x7FC0_0000_7FC0_0000u64 } else { 0x7FF8_0000_0000_0000u64 }
+
+// Replace every NaN lane of r by the canonical NaN. Uses xmm1.
+private fun vxCanon(code: &mut Slice<U8>, st: &mut JitState, vs: &mut VsState, r: U64, w: U64) {
+  val c = vxCanonBits(w)
+  vx3i(code, st, if (w == 32u64) { 0x10C2u64 } else { 0x11C2u64 }, 1u64, r, r, 3u64)
+  vxLit(code, st, vs, if (w == 32u64) { 0x314Au64 } else { 0x314Bu64 }, r, r, c, c, 1u64)
+  xB(code, st, 0x10u64)                                        // VBLENDVPS r, r, [c], xmm1
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3. Operands
+// ---------------------------------------------------------------------------------------------
+
+private fun vxSlotOf(vs: &VsState, p: U64): U64 =
+  (vsSlot(vs, vsVal(vs, p)) +% (if (vsKind(vs, p) == VK_LHI) { 1u64 } else { 0u64 })) *% 8u64
+
+// The register behind a vector entry, or VS_NOREG.
+private fun vxRegOf(vs: &VsState, p: U64): U64 {
+  val k = vsKind(vs, p)
+  val v = vsVal(vs, p)
+  if (k == VK_VLO || k == VK_VHI) { v }
+  else if ((k == VK_LOCAL || k == VK_LLO || k == VK_LHI) && vsIsVec(vsHome(vs, v))) { vsHome(vs, v) & 31u64 }
+  else { VS_NOREG }
+}
+
+private fun vxLazyOf(vs: &VsState, p: U64): U64 {
+  val k = vsKind(vs, p)
+  if (k == VK_VLO || k == VK_VHI) { vs.lazyNan[p & 255u64].toU64() }
+  else if (vxRegOf(vs, p) != VS_NOREG) { vs.lazyLocal[vsVal(vs, p) & 1023u64].toU64() }
+  else { 0u64 }
+}
+
+// Canonicalising uses xmm1, and r11 when the literal pool is full: nothing may be live there when an operand is read, stored or evicted,
+// so every destination is allocated before these are written.
+//
+// Canonicalise the NaNs of entry p unless its reader accepts any NaN of width `ok`.
+private fun vxSettle(code: &mut Slice<U8>, st: &mut JitState, vs: &mut VsState, p: U64, ok: U64) {
+  val w = vxLazyOf(vs, p)
+  if (w == 0u64 || w == ok || vs.settled != 0u64) { return }
+  val r = vxRegOf(vs, p)
+  vxCanon(code, st, vs, r, w)
+  for (q in 0u64 until JIT_MAX_DEPTH) {
+    if (q >= vs.depth) { break }
+    if ((vs.kind[q] == VK_VLO || vs.kind[q] == VK_VHI) && vs.value[q] == r) { vs.lazyNan[q] = 0u8 }
+  }
+}
+
+// Store entry p in the frame slot of position q. Keeps the flags; uses r10 and xmm1.
+private fun vxStoreAt(code: &mut Slice<U8>, st: &mut JitState, vs: &mut VsState, p: U64, q: U64) {
+  vxSettle(code, st, vs, p, 0u64)
+  val k = vsKind(vs, p)
+  val v = vsVal(vs, p)
+  val off = q *% 8u64
+  val r = vxRegOf(vs, p)
+  if (r != VS_NOREG) { vxSp(code, st, if (k == VK_VHI || k == VK_LHI) { VX_MOVHPS_ST } else { VX_MOVSD_ST }, r, off) }
+  else if (k == VK_GREG) { xSt64(code, st, XR_RSP, off, v) }
+  else if (k == VK_CONST) {
+    if (xjitDisp32Fits(v)) { xMovMI64(code, st, XR_RSP, off, v) }
+    else { xMovImmNoFlags(code, st, XR_S0, v); xSt64(code, st, XR_RSP, off, XR_S0) }
+  } else if (k == VK_HOME) {
+    if (p != q) { xLd64(code, st, XR_S0, XR_RSP, p *% 8u64); xSt64(code, st, XR_RSP, off, XR_S0) }
+  } else if (vsIsGpr(vsHome(vs, v))) { xSt64(code, st, XR_RSP, off, vsHome(vs, v)) }
+  else { xLd64(code, st, XR_S0, XR_RSP, vxSlotOf(vs, p)); xSt64(code, st, XR_RSP, off, XR_S0) }
+}
+
+private fun vxStoreHome(code: &mut Slice<U8>, st: &mut JitState, vs: &mut VsState, p: U64) {
+  val pi = p & 255u64
+  if (vs.kind[pi] == VK_HOME || vs.sync[pi] != 0u8) { return }
+  vxStoreAt(code, st, vs, p, p)
+  vs.sync[pi] = 1u8
+}
+
+// The vector register that holds entries p and p + 1 as its two halves, or VS_NOREG.
+private fun vxWhole(vs: &VsState, p: U64): U64 {
+  val a = vsKind(vs, p)
+  val b = vsKind(vs, p +% 1u64)
+  if (vsVal(vs, p) != vsVal(vs, p +% 1u64)) { return VS_NOREG }
+  if ((a == VK_VLO && b == VK_VHI) || (a == VK_LLO && b == VK_LHI)) { vxRegOf(vs, p) } else { VS_NOREG }
+}
+
+private fun vxSyncAll(code: &mut Slice<U8>, st: &mut JitState, vs: &mut VsState, n: U64) {
+  var skip = false
+  for (p in 0u64 until JIT_MAX_DEPTH) {
+    if (p >= n) { break }
+    if (skip) { skip = false }
+    else {
+      val r = if (p +% 1u64 < n) { vxWhole(vs, p) } else { VS_NOREG }
+      if (r != VS_NOREG && vs.sync[p] == 0u8) {
+        vxSettle(code, st, vs, p, 0u64)
+        vxSp(code, st, VX_MOVUPS_ST, r, p *% 8u64)
+        vs.sync[p] = 1u8
+        vs.sync[(p +% 1u64) & 255u64] = 1u8
+        skip = true
+      } else { vxStoreHome(code, st, vs, p) }
+    }
+  }
+}
+
+// Entries [0, n), all synced, now live only in their frame slots: a call follows. That includes
+// unread local.gets of vector-register locals, which the callee may change even when the local
+// itself is not accessed again and so is not saved.
+private fun vxForget(vs: &mut VsState, n: U64) {
+  for (p in 0u64 until JIT_MAX_DEPTH) {
+    if (p >= n) { break }
+    val k = vs.kind[p]
+    if (k == VK_GREG || k == VK_VLO || k == VK_VHI ||
+        ((k == VK_LOCAL || k == VK_LLO || k == VK_LHI) && vsIsVec(vsHome(vs, vs.value[p])))) { vs.kind[p] = VK_HOME }
+  }
+}
+
+private fun vxEvict(code: &mut Slice<U8>, st: &mut JitState, vs: &mut VsState, vector: Bool, r: U64, n: U64) {
+  for (q in 0u64 until JIT_MAX_DEPTH) {
+    if (q >= n) { break }
+    val k = vs.kind[q]
+    if (vs.value[q] == r && (if (vector) { k == VK_VLO || k == VK_VHI } else { k == VK_GREG })) {
+      vxStoreHome(code, st, vs, q)
+      vs.kind[q] = VK_HOME
+    }
+  }
+}
+
+private fun vxAlloc(code: &mut Slice<U8>, st: &mut JitState, vs: &mut VsState, vector: Bool): U64 {
+  var r = vsFree(vs, vector)
+  if (r == VS_NOREG) {
+    val p = vsVictim(vs, vector)
+    if (p == JNOLOCAL) { st.fnFailed = 1u64; return 0u64 }
+    r = vsVal(vs, p) & 31u64
+    vxEvict(code, st, vs, vector, r, vs.depth)
+  }
+  vsPin(vs, vector, r)
+  r
+}
+
+private fun vxLoadG(code: &mut Slice<U8>, st: &mut JitState, vs: &mut VsState, p: U64, d: U64) {
+  vxSettle(code, st, vs, p, 0u64)
+  val k = vsKind(vs, p)
+  val v = vsVal(vs, p)
+  val r = vxRegOf(vs, p)
+  if (r != VS_NOREG) {
+    if (k == VK_VHI || k == VK_LHI) { vx3i(code, st, VX_PEXTRQ, r, 0u64, d, 1u64) }
+    else { xVmovGpr(code, st, true, false, r, d) }
+  } else if (k == VK_GREG) { xMov64(code, st, d, v) }
+  else if (k == VK_CONST) { xMovImmNoFlags(code, st, d, v) }
+  else if (k == VK_HOME) { xLd64(code, st, d, XR_RSP, p *% 8u64) }
+  else if (vsIsGpr(vsHome(vs, v))) { xMov64(code, st, d, vsHome(vs, v)) }
+  else { xLd64(code, st, d, XR_RSP, vxSlotOf(vs, p)) }
+}
+
+// rax = entry p, r11 = entry p + 1. Canonicalising may use r11 for its constant, so it comes first.
+private fun vxLoadPair(code: &mut Slice<U8>, st: &mut JitState, vs: &mut VsState, p: U64) {
+  vxSettle(code, st, vs, p, 0u64)
+  vxSettle(code, st, vs, p +% 1u64, 0u64)
+  vs.settled = 1u64
+  vxLoadG(code, st, vs, p +% 1u64, XR_S1)
+  vxLoadG(code, st, vs, p, XR_RAX)
+  vs.settled = 0u64
+}
+
+private fun vxReadG(code: &mut Slice<U8>, st: &mut JitState, vs: &mut VsState, p: U64): U64 {
+  val k = vsKind(vs, p)
+  val v = vsVal(vs, p)
+  if (k == VK_GREG) { vsPin(vs, false, v); return v }
+  if (k == VK_LOCAL && vsIsGpr(vsHome(vs, v))) { return vsHome(vs, v) }
+  val d = vxAlloc(code, st, vs, false)
+  vxLoadG(code, st, vs, p, d)
+  d
+}
+
+// Load entry p into the low 64 bits of d. The NaNs must be settled.
+private fun vxLoadF(code: &mut Slice<U8>, st: &mut JitState, vs: &mut VsState, p: U64, d: U64) {
+  val k = vsKind(vs, p)
+  val v = vsVal(vs, p)
+  val r = vxRegOf(vs, p)
+  if (r != VS_NOREG) {
+    if (k == VK_VHI || k == VK_LHI) { vx3(code, st, VX_PUNPCKHQDQ, d, r, r) } else { vxMovV(code, st, d, r) }
+  } else if (k == VK_GREG) { xVmovGpr(code, st, true, true, d, v) }
+  else if (k == VK_CONST) { if (v == 0u64) { vxZero(code, st, d) } else { vxLit(code, st, vs, VX_MOVSD_LD, d, 0u64, v, 0u64, 0u64) } }
+  else if (k == VK_HOME) { vxSp(code, st, VX_MOVSD_LD, d, p *% 8u64) }
+  else if (vsIsGpr(vsHome(vs, v))) { xVmovGpr(code, st, true, true, d, vsHome(vs, v)) }
+  else { vxSp(code, st, VX_MOVSD_LD, d, vxSlotOf(vs, p)) }
+}
+
+private fun vxReadF(code: &mut Slice<U8>, st: &mut JitState, vs: &mut VsState, p: U64, ok: U64): U64 {
+  vxSettle(code, st, vs, p, ok)
+  val k = vsKind(vs, p)
+  if (k == VK_VLO || ((k == VK_LOCAL || k == VK_LLO) && vxRegOf(vs, p) != VS_NOREG)) {
+    val r = vxRegOf(vs, p)
+    if (k == VK_VLO) { vsPin(vs, true, r) }
+    return r
+  }
+  // The high half of a lazily canonicalised register stays lazy: settle it fully.
+  vxSettle(code, st, vs, p, 0u64)
+  val d = vxAlloc(code, st, vs, true)
+  vxLoadF(code, st, vs, p, d)
+  d
+}
+
+private fun vxLoadV(code: &mut Slice<U8>, st: &mut JitState, vs: &mut VsState, p: U64, d: U64) {
+  val w = vxWhole(vs, p)
+  if (w != VS_NOREG) { vxMovV(code, st, d, w); return }
+  val a = vsKind(vs, p)
+  val b = vsKind(vs, p +% 1u64)
+  val v = vsVal(vs, p)
+  if (a == VK_CONST && b == VK_CONST) { vxConstV(code, st, vs, d, v, vsVal(vs, p +% 1u64)); return }
+  if (a == VK_HOME && b == VK_HOME) { vxSp(code, st, VX_MOVUPS_LD, d, p *% 8u64); return }
+  if (a == VK_LLO && b == VK_LHI && v == vsVal(vs, p +% 1u64)) { vxSp(code, st, VX_MOVUPS_LD, d, vsSlot(vs, v) *% 8u64); return }
+  vxSettle(code, st, vs, p, 0u64)
+  vxLoadG(code, st, vs, p +% 1u64, XR_S0)
+  vxLoadF(code, st, vs, p, d)
+  vx3i(code, st, VX_PINSRQ, d, d, XR_S0, 1u64)
+}
+
+private fun vxReadV(code: &mut Slice<U8>, st: &mut JitState, vs: &mut VsState, p: U64, ok: U64): U64 {
+  val w = vxWhole(vs, p)
+  if (w != VS_NOREG) {
+    vxSettle(code, st, vs, p, ok)
+    if (vsKind(vs, p) == VK_VLO) { vsPin(vs, true, w) }
+    return w
+  }
+  val d = vxAlloc(code, st, vs, true)
+  vxLoadV(code, st, vs, p, d)
+  d
+}
+
+// Snapshot every unread copy of local x (or of its register) before the local changes.
+private fun vxFlush(code: &mut Slice<U8>, st: &mut JitState, vs: &mut VsState, x: U64, n: U64) {
+  for (p in 0u64 until JIT_MAX_DEPTH) {
+    if (p >= n) { break }
+    if (vsAliases(vs, p, x)) {
+      val y = vs.value[p]
+      val k = vs.kind[p]
+      if (k == VK_LOCAL && vs.ty[y & 1023u64] == VT_INT) {
+        val r = vxAlloc(code, st, vs, false)
+        vxLoadG(code, st, vs, p, r)
+        vs.kind[p] = VK_GREG
+        vs.value[p] = r
+      } else if (k == VK_LOCAL) {
+        val lazy = vxLazyOf(vs, p)
+        val r = vxAlloc(code, st, vs, true)
+        vxLoadF(code, st, vs, p, r)
+        vs.kind[p] = VK_VLO
+        vs.value[p] = r
+        vs.lazyNan[p] = (lazy & 255u64).truncU8()
+      } else {
+        val lazy = vxLazyOf(vs, p)
+        val r = vxAlloc(code, st, vs, true)
+        val h = vsHome(vs, y)
+        if (vsIsVec(h)) { vxMovV(code, st, r, h & 31u64) }
+        else { vxSp(code, st, VX_MOVUPS_LD, r, vsSlot(vs, y) *% 8u64) }
+        for (q in p until JIT_MAX_DEPTH) {
+          if (q >= n) { break }
+          if (vs.value[q] == y && (vs.kind[q] == VK_LLO || vs.kind[q] == VK_LHI)) {
+            vs.kind[q] = if (vs.kind[q] == VK_LLO) { VK_VLO } else { VK_VHI }
+            vs.value[q] = r
+            vs.lazyNan[q] = (lazy & 255u64).truncU8()
+          }
+        }
+      }
+    }
+  }
+}
+
+// Destination of a v128 result; see vaDstV in src/jit_simd128_arm64.clvr.
+private fun vxDstV(code: &mut Slice<U8>, work: &Slice<U32>, vm: &Slice<U64>, st: &mut JitState, vs: &mut VsState,
+                   i: U64, keep: U64, hint: U64): U64 {
+  val x = vsNextLocal(work, vm, st, i, true)
+  if (x != JNOLOCAL) {
+    val h = vsHome(vs, x)
+    if (vsIsVec(h) && h != VH_VEC +% keep) {
+      vxFlush(code, st, vs, x, vs.depth)
+      return h & 31u64
+    }
+  }
+  vs.pinV = if (keep < 32u64) { 1u64 << keep } else { 0u64 }
+  if (hint != keep && vsIsFree(vs, hint)) { vsPin(vs, true, hint); return hint }
+  vxAlloc(code, st, vs, true)
+}
+
+private fun vxDstF(code: &mut Slice<U8>, work: &Slice<U32>, vm: &Slice<U64>, st: &mut JitState, vs: &mut VsState, i: U64): U64 {
+  val x = vsNextLocal(work, vm, st, i, false)
+  if (x != JNOLOCAL && vsIsVec(vsHome(vs, x))) {
+    vxFlush(code, st, vs, x, vs.depth)
+    return vsHome(vs, x) & 31u64
+  }
+  vs.pinV = 0u64
+  vxAlloc(code, st, vs, true)
+}
+
+private fun vxDstG(code: &mut Slice<U8>, work: &Slice<U32>, vm: &Slice<U64>, st: &mut JitState, vs: &mut VsState, i: U64, hint: U64): U64 {
+  val x = vsNextLocal(work, vm, st, i, false)
+  if (x != JNOLOCAL && vsIsGpr(vsHome(vs, x))) {
+    vxFlush(code, st, vs, x, vs.depth)
+    return vsHome(vs, x)
+  }
+  vs.pinG = 0u64
+  // Prefer the first operand's register: x86 arithmetic is two-address.
+  if (hint < 16u64 && ((vs.tmpG >> hint) & 1u64) != 0u64) {
+    var free = true
+    for (p in 0u64 until JIT_MAX_DEPTH) {
+      if (p >= vs.depth) { break }
+      if (vs.kind[p] == VK_GREG && vs.value[p] == hint) { free = false }
+    }
+    if (free) { vsPin(vs, false, hint); return hint }
+  }
+  vxAlloc(code, st, vs, false)
+}
+
+private fun vxPushV(st: &mut JitState, vs: &mut VsState, r: U64, lazy: U64) {
+  vsPushV(st, vs, r)
+  vs.lazyNan[(vs.depth -% 1u64) & 255u64] = (lazy & 255u64).truncU8()
+  vs.lazyNan[(vs.depth -% 2u64) & 255u64] = (lazy & 255u64).truncU8()
+}
+
+private fun vxPushF(st: &mut JitState, vs: &mut VsState, r: U64, lazy: U64) {
+  vsPush(st, vs, VK_VLO, r)
+  vs.lazyNan[(vs.depth -% 1u64) & 255u64] = (lazy & 255u64).truncU8()
+}
+
+private fun vxLocalSet(code: &mut Slice<U8>, st: &mut JitState, vs: &mut VsState, x: U64, tee: Bool) {
+  val p = vs.depth -% 1u64
+  val h = vsHome(vs, x)
+  if (vs.depth == 0u64 || h == VH_NONE) { st.fnFailed = 1u64; return }
+  if (!(vsKind(vs, p) == VK_LOCAL && vsVal(vs, p) == x)) {
+    if (!(vsKind(vs, p) == VK_LOCAL && vsHome(vs, vsVal(vs, p)) == h && h < 96u64)) { vxFlush(code, st, vs, x, p) }
+    if (vsIsGpr(h)) { vxLoadG(code, st, vs, p, h) }
+    else if (vsIsVec(h)) {
+      vxSettle(code, st, vs, p, vs.lazyLocal[x & 1023u64].toU64())
+      vxLoadF(code, st, vs, p, h & 31u64)
+    } else {
+      vxSettle(code, st, vs, p, 0u64)
+      val k = vsKind(vs, p)
+      val off = vsSlot(vs, x) *% 8u64
+      if (k == VK_VLO) { vxSp(code, st, VX_MOVSD_ST, vsVal(vs, p), off) }
+      else { vxLoadG(code, st, vs, p, XR_S0); xSt64(code, st, XR_RSP, off, XR_S0) }
+      if (tee && (k == VK_VLO || k == VK_GREG)) { return }
+    }
+  }
+  vsPop(st, vs, 1u64)
+  if (tee) { vsPush(st, vs, VK_LOCAL, x) }
+}
+
+private fun vxLocalSetV(code: &mut Slice<U8>, st: &mut JitState, vs: &mut VsState, x: U64) {
+  if (vs.depth < 2u64) { st.fnFailed = 1u64; return }
+  val p = vs.depth -% 2u64
+  val h = vsHome(vs, x)
+  if (h == VH_NONE) { st.fnFailed = 1u64; return }
+  if (!(vsKind(vs, p) == VK_LLO && vsVal(vs, p) == x && vsKind(vs, p +% 1u64) == VK_LHI && vsVal(vs, p +% 1u64) == x)) {
+    vxFlush(code, st, vs, x, vs.depth)
+    val ok = if (vsIsVec(h)) { vs.lazyLocal[x & 1023u64].toU64() } else { 0u64 }
+    if (vxWhole(vs, p) != VS_NOREG) { vxSettle(code, st, vs, p, ok) }
+    if (vsIsVec(h)) { vxLoadV(code, st, vs, p, h & 31u64) }
+    else {
+      val r = vxReadV(code, st, vs, p, 0u64)
+      vxSp(code, st, VX_MOVUPS_ST, r, vsSlot(vs, x) *% 8u64)
+    }
+  }
+  vsPop(st, vs, 2u64)
+}
+
+// ---------------------------------------------------------------------------------------------
+// 4. Linear memory
+// ---------------------------------------------------------------------------------------------
+
+// Index register (VS_NOREG: none) and displacement of (entry p) + off relative to r14. Accesses
+// are unchecked: at most base + 2^33 + 15, inside the guard reservation.
+private fun vxAddr(code: &mut Slice<U8>, st: &mut JitState, vs: &mut VsState, p: U64, off: U64): (U64, U64) {
+  if (vsKind(vs, p) == VK_CONST) {
+    val ea = (vsVal(vs, p) & 0xFFFF_FFFFu64) +% off
+    if (ea <= 0x7FFF_FFFFu64) { return (VS_NOREG, ea) }
+    xMovImmNoFlags(code, st, XR_S0, ea)
+    return (XR_S0, 0u64)
+  }
+  val r = vxReadG(code, st, vs, p)
+  if (off <= 0x7FFF_FFFFu64) { return (r, off) }
+  xMovImmNoFlags(code, st, XR_S0, off)
+  xLeaSib(code, st, true, XR_S0, XR_S0, r, 0u64, 0u64)
+  (XR_S0, 0u64)
+}
+
+private fun vxMem(code: &mut Slice<U8>, st: &mut JitState, desc: U64, r: U64, a: U64, idx: U64, disp: U64) {
+  val w = (desc & VX_W) != 0u64
+  val map = (desc >> 12u64) & 15u64
+  val pp = (desc >> 8u64) & 3u64
+  if (idx == VS_NOREG) { xVexMemDisp(code, st, w, map, pp, desc & 255u64, r, a, XR_MEMBASE, disp) }
+  else { xVexMemSib(code, st, w, map, pp, desc & 255u64, r, a, XR_MEMBASE, idx, disp) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 5. Conditions and branches
+// ---------------------------------------------------------------------------------------------
+
+const VX_ALWAYS: U64 = 16u64
+
+private fun vxJump(code: &mut Slice<U8>, work: &mut Slice<U32>, st: &mut JitState, cc: U64, kind: U64, target: U64) {
+  if (cc == VX_ALWAYS) { xEmitJmpPatch(code, work, st, kind, target) } else { xEmitJccPatch(code, work, st, cc, kind, target) }
+}
+
+private fun vxMoveResults(code: &mut Slice<U8>, st: &mut JitState, vs: &mut VsState, dst: U64, arity: U64) {
+  val src = vs.depth -% arity
+  for (k in 0u64 until JIT_MAX_DEPTH) {
+    if (k >= arity) { break }
+    vxStoreAt(code, st, vs, src +% k, dst +% k)
+  }
+}
+
+// Branch on condition cc (or VX_ALWAYS), keeping `arity` values at height tgtH.
+private fun vxBranch(code: &mut Slice<U8>, work: &mut Slice<U32>, st: &mut JitState, vs: &mut VsState,
+                     cc: U64, arity: U64, tgtH: U64, target: U64) {
+  val dst = tgtH -% st.nLocals
+  val ti = xTargetIdx(st, target)
+  if (dst > JIT_MAX_DEPTH || arity > vs.depth || dst +% arity > vs.depth) { st.fnFailed = 1u64; return }
+  vxSyncAll(code, st, vs, dst)
+  if (dst +% arity == vs.depth) {
+    vxSyncAll(code, st, vs, vs.depth)
+    vxJump(code, work, st, cc, JP_LABEL, ti)
+  } else if (arity == 0u64) { vxJump(code, work, st, cc, JP_LABEL, ti) }
+  else if (cc == VX_ALWAYS) {
+    vxMoveResults(code, st, vs, dst, arity)
+    vxJump(code, work, st, cc, JP_LABEL, ti)
+  } else {
+    // Settling NaNs changes the compile-time state, so it happens on both paths.
+    for (k in 0u64 until JIT_MAX_DEPTH) {
+      if (k >= arity) { break }
+      vxSettle(code, st, vs, vs.depth -% arity +% k, 0u64)
+    }
+    val site = xJccRel(code, st, xjitInvertCond(cc))
+    vxMoveResults(code, st, vs, dst, arity)
+    vxJump(code, work, st, VX_ALWAYS, JP_LABEL, ti)
+    xPatchRel32(code, st, site, st.pos)
+  }
+}
+
+// Consume a condition in the flags; returns the number of absorbed instructions.
+private fun vxCond(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState, vs: &mut VsState,
+                   i: U64, cond0: U64): U64 {
+  var cond = cond0
+  var j = i
+  for (n in 0u64 until 4u64) {
+    if (vsPeek(work, vm, st, j +% 1u64) != 0x45u64) { break }
+    cond = xjitInvertCond(cond)
+    j = j +% 1u64
+  }
+  val next = vsPeek(work, vm, st, j +% 1u64)
+  val pc = st.codeStart +% j +% 1u64
+  if (next == 0x0Du64) {
+    val w = xInsnW0(vm, pc)
+    vxBranch(code, work, st, vs, cond, (w >> 8u64) & 0xFFFFu64, (w >> 24u64) & 0xFFFFu64, xInsnW1(vm, pc))
+    return j +% 1u64 -% i
+  }
+  if (next == 0xF1u64) {
+    vxBranch(code, work, st, vs, xjitInvertCond(cond), 0u64, st.nLocals +% vs.depth, xInsnW1(vm, pc))
+    return j +% 1u64 -% i
+  }
+  if (next == 0x1Bu64 && vs.depth >= 2u64) {
+    vxSelect(code, work, vm, st, vs, j +% 1u64, cond)
+    return j +% 1u64 -% i
+  }
+  if (next == OP_SIMD.toU64() && vsSub(xInsnW0(vm, pc)) == SIMD_SELECT2 && vs.depth >= 4u64) {
+    vxSelectV(code, work, vm, st, vs, j +% 1u64, cond)
+    return j +% 1u64 -% i
+  }
+  val d = vxDstG(code, work, vm, st, vs, j, 64u64)
+  xSetccZext(code, st, cond, d)
+  vsPush(st, vs, VK_GREG, d)
+  j -% i
+}
+
+private fun vxInFp(vs: &VsState, p: U64): Bool {
+  val k = vsKind(vs, p)
+  (k == VK_VLO || k == VK_LOCAL || k == VK_LLO) && vxRegOf(vs, p) != VS_NOREG
+}
+
+// xmm1 = all ones when the condition holds, else zero. Uses r11.
+private fun vxMask(code: &mut Slice<U8>, st: &mut JitState, cond: U64) {
+  xSetccZext(code, st, cond, XR_S1)
+  xNeg(code, st, true, XR_S1)
+  xVmovGpr(code, st, true, true, 1u64, XR_S1)
+  vx3(code, st, VX_PUNPCKLQDQ, 1u64, 1u64, 1u64)
+}
+
+private fun vxSelect(code: &mut Slice<U8>, work: &Slice<U32>, vm: &Slice<U64>, st: &mut JitState, vs: &mut VsState, i: U64, cond: U64) {
+  val p = vs.depth -% 2u64
+  if (vxInFp(vs, p) || vxInFp(vs, p +% 1u64)) {
+    val a = vxReadF(code, st, vs, p, 0u64)
+    val b = vxReadF(code, st, vs, p +% 1u64, 0u64)
+    vsPop(st, vs, 2u64)
+    val d = vxDstF(code, work, vm, st, vs, i)
+    vxMask(code, st, cond)
+    vx3i(code, st, 0x314Cu64, d, b, a, 0x10u64)                 // VPBLENDVB d, b, a, xmm1
+    vxPushF(st, vs, d, 0u64)
+  } else {
+    val a = vxReadG(code, st, vs, p)
+    vxLoadG(code, st, vs, p +% 1u64, XR_S0)
+    vsPop(st, vs, 2u64)
+    xCmov(code, st, true, cond, XR_S0, a)
+    val d = vxDstG(code, work, vm, st, vs, i, 64u64)
+    xMov64(code, st, d, XR_S0)
+    vsPush(st, vs, VK_GREG, d)
+  }
+}
+
+private fun vxSelectV(code: &mut Slice<U8>, work: &Slice<U32>, vm: &Slice<U64>, st: &mut JitState, vs: &mut VsState, i: U64, cond: U64) {
+  val p = vs.depth -% 4u64
+  val a = vxReadV(code, st, vs, p, 0u64)
+  val b = vxReadV(code, st, vs, p +% 2u64, 0u64)
+  vsPop(st, vs, 4u64)
+  val d = vxDstV(code, work, vm, st, vs, i, VS_NOREG, VS_NOREG)
+  vxMask(code, st, cond)
+  vx3i(code, st, 0x314Cu64, d, b, a, 0x10u64)
+  vxPushV(st, vs, d, 0u64)
+}
+
+// Sign extension of the 32-bit immediate field, for the imm8 / imm32 choice.
+inline fun vxSext(c: U64, wide: Bool): U64 =
+  if (wide) { c } else { ((c & 0xFFFF_FFFFu64) ^ 0x8000_0000u64) -% 0x8000_0000u64 }
+
+private fun vxCmp(code: &mut Slice<U8>, st: &mut JitState, vs: &mut VsState, wide: Bool, p: U64) {
+  val a = vxReadG(code, st, vs, p)
+  if (vsKind(vs, p +% 1u64) == VK_CONST) {
+    val c = vxSext(vsVal(vs, p +% 1u64), wide)
+    if (xjitDisp32Fits(c)) { xAluRI(code, st, wide, 7u64, a, c); return }
+  }
+  val b = vxReadG(code, st, vs, p +% 1u64)
+  xAluRR(code, st, wide, 0x39u64, a, b)
+}
+
+private fun vxBrTable(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState, vs: &mut VsState,
+                      n: U64, tabOff: U64) {
+  val sel = vxReadG(code, st, vs, vs.depth -% 1u64)
+  vsPop(st, vs, 1u64)
+  vxSyncAll(code, st, vs, vs.depth)
+  if (n >= 4096u64) { st.fnFailed = 1u64; return }
+  val base = OFF_BRTAB +% tabOff
+  val def = vmGet(vm, base +% n)
+  if (n <= 4u64) {
+    for (k in 0u64 until 4u64) {
+      if (k >= n) { break }
+      val ent = vmGet(vm, base +% k)
+      xAluRI(code, st, false, 7u64, sel, k)
+      vxBranch(code, work, st, vs, XC_E, (ent >> 32u64) & 0xFFFFu64, ent >> 48u64, ent & 0xFFFF_FFFFu64)
+    }
+    vxBranch(code, work, st, vs, VX_ALWAYS, (def >> 32u64) & 0xFFFFu64, def >> 48u64, def & 0xFFFF_FFFFu64)
+    return
+  }
+  xAluRI(code, st, false, 7u64, sel, n)
+  vxBranch(code, work, st, vs, XC_AE, (def >> 32u64) & 0xFFFFu64, def >> 48u64, def & 0xFFFF_FFFFu64)
+  val lea = xLeaRip(code, st, XR_S1)
+  xMovsxdSib(code, st, XR_S0, XR_S1, sel, 2u64, 0u64)
+  xAluRR(code, st, true, 0x01u64, XR_S1, XR_S0)
+  xJmpReg(code, st, XR_S1)
+  val tab = st.pos
+  xPatchRel32(code, st, lea, tab)
+  for (k in 0u64 until 4096u64) {
+    if (k >= n) { break }
+    val ent = vmGet(vm, base +% k)
+    val ar = (ent >> 32u64) & 0xFFFFu64
+    val site = st.pos
+    xU32(code, st, tab)
+    if (ar == 0u64 || (ent >> 48u64) +% ar == vs.depth +% st.nLocals) {
+      xPatchRecord(work, st, site, JP_TAB32, xTargetIdx(st, ent & 0xFFFF_FFFFu64))
+    }
+  }
+  for (k in 0u64 until 4096u64) {
+    if (k >= n) { break }
+    val ent = vmGet(vm, base +% k)
+    val ar = (ent >> 32u64) & 0xFFFFu64
+    if (ar != 0u64 && (ent >> 48u64) +% ar != vs.depth +% st.nLocals) {
+      xPatchU32(code, st, tab +% k *% 4u64, st.pos -% tab)
+      vxBranch(code, work, st, vs, VX_ALWAYS, ar, ent >> 48u64, ent & 0xFFFF_FFFFu64)
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 6. Calls
+// ---------------------------------------------------------------------------------------------
+
+inline fun vxArgOff(k: U64, results: Bool): U64 =
+  if (results) { JCTX_RESULTS +% k *% 8u64 }
+  else if (k < JIT_MAX_ARGS) { JCTX_ARGS +% k *% 8u64 } else { JCTX_XARGS +% (k -% JIT_MAX_ARGS) *% 8u64 }
+
+inline fun vxBit(sig: U64, k: U64): Bool = k < 8u64 && ((sig >> k) & 1u64) != 0u64
+
+// Load entries [p0, p0 + n) into the locations of signature `sig`: floats compact into xmm0..7,
+// integers into the six operand registers, the rest in the context.
+private fun vxPlace(code: &mut Slice<U8>, st: &mut JitState, vs: &mut VsState, p0: U64, n: U64, sig: U64, results: Bool) {
+  var clash = false
+  var fp = 0u64
+  for (k in 0u64 until JIT_MAX_PARAMS) {
+    if (k >= n) { break }
+    vxSettle(code, st, vs, p0 +% k, 0u64)
+    val isFp = vxBit(sig, k)
+    val loc = if (isFp) { fp } else { xjitOpReg(k -% fp) }
+    for (j in 0u64 until JIT_MAX_PARAMS) {
+      if (j >= n) { break }
+      val q = p0 +% j
+      if (j > k && (if (isFp) { vxRegOf(vs, q) == loc } else { k -% fp < XJIT_NCANON && vsKind(vs, q) == VK_GREG && vsVal(vs, q) == loc })) {
+        clash = true
+      }
+    }
+    if (isFp) { fp = fp +% 1u64 }
+  }
+  if (clash) {
+    vxSyncAll(code, st, vs, p0 +% n)
+    for (k in 0u64 until JIT_MAX_PARAMS) {
+      if (k >= n) { break }
+      vs.kind[(p0 +% k) & 255u64] = VK_HOME
+    }
+  }
+  // Every operand is canonical now. A local stays marked lazy, but must not be canonicalised again
+  // while xmm1 holds an argument.
+  vs.settled = 1u64
+  fp = 0u64
+  for (k in 0u64 until JIT_MAX_PARAMS) {
+    if (k >= n) { break }
+    if (vxBit(sig, k)) {
+      vxLoadF(code, st, vs, p0 +% k, fp)
+      fp = fp +% 1u64
+    } else if (k -% fp < XJIT_NCANON) { vxLoadG(code, st, vs, p0 +% k, xjitOpReg(k -% fp)) }
+    else {
+      vxLoadG(code, st, vs, p0 +% k, XR_S0)
+      xStCtx(code, st, vxArgOff(k, results), XR_S0)
+    }
+  }
+  vs.settled = 0u64
+}
+
+// Push n call results. xmm0 and xmm1 are scratch registers here, so they move to temporaries.
+private fun vxReceive(code: &mut Slice<U8>, st: &mut JitState, vs: &mut VsState, p0: U64, n: U64, sig: U64) {
+  var fp = 0u64
+  vs.depth = p0
+  for (k in 0u64 until JIT_MAX_ARGS) {
+    if (k >= n) { break }
+    if (vxBit(sig, k)) {
+      if (fp >= 2u64) { vxSp(code, st, VX_MOVSD_ST, fp, (p0 +% k) *% 8u64) }
+      vsPush(st, vs, VK_HOME, 0u64)
+      fp = fp +% 1u64
+    } else if (k -% fp < XJIT_NCANON) { vsPush(st, vs, VK_GREG, xjitOpReg(k -% fp)) }
+    else {
+      xLdCtx(code, st, XR_S0, vxArgOff(k, true))
+      xSt64(code, st, XR_RSP, (p0 +% k) *% 8u64, XR_S0)
+      vsPush(st, vs, VK_HOME, 0u64)
+    }
+  }
+  fp = 0u64
+  for (k in 0u64 until JIT_MAX_ARGS) {
+    if (k >= n) { break }
+    if (vxBit(sig, k)) {
+      if (fp < 2u64) {
+        vxMovV(code, st, 2u64 +% fp, fp)
+        vs.kind[(p0 +% k) & 255u64] = VK_VLO
+        vs.value[(p0 +% k) & 255u64] = 2u64 +% fp
+      }
+      fp = fp +% 1u64
+    }
+  }
+}
+
+// Vector homes that a callee may change and that live across instruction i.
+private fun vxSaveLocals(code: &mut Slice<U8>, st: &mut JitState, vs: &VsState, i: U64, restore: Bool) {
+  for (x in 0u64 until JIT_MAX_LOCALS) {
+    if (x >= st.nLocals) { break }
+    val h = vsHome(vs, x)
+    if (vsIsVec(h) && (h & 31u64) < 10u64 && st.localFirst[x].toU64() <= i && i < st.localLast[x].toU64()) {
+      val wide = vs.ty[x] == VT_VLO
+      vxSp(code, st, if (wide) { if (restore) { VX_MOVUPS_LD } else { VX_MOVUPS_ST } }
+                     else { if (restore) { VX_MOVSD_LD } else { VX_MOVSD_ST } }, h & 31u64, vsSlot(vs, x) *% 8u64)
+    }
+  }
+}
+
+private fun vxCall(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState, vs: &mut VsState, i: U64,
+                   callee: U64, cp: U64, cr: U64) {
+  if (vs.depth < cp) { st.fnFailed = 1u64; return }
+  val p0 = vs.depth -% cp
+  val sig = xSignature(work, vm, callee)
+  vxSyncAll(code, st, vs, p0)
+  vxForget(vs, p0)
+  vxSaveLocals(code, st, vs, i, false)
+  vxPlace(code, st, vs, p0, cp, sig & 255u64, false)
+  xAdjustOperands(code, st, p0, true)
+  val site = xCallRel(code, st)
+  xCallPatch(work, st, site, if (sig != 0u64) { callee | 32768u64 } else { callee })
+  vxReceive(code, st, vs, p0, cr, (sig >> 8u64) & 255u64)
+  vxSaveLocals(code, st, vs, i, true)
+  xAdjustOperands(code, st, p0, false)
+}
+
+// call_indirect: index bound, null entry, callee bound, then canonical type, as the interpreter.
+private fun vxCallIndirect(code: &mut Slice<U8>, work: &mut Slice<U32>, st: &mut JitState, vs: &mut VsState, i: U64,
+                           cp: U64, cr: U64, canon: U64) {
+  if (vs.depth < cp +% 1u64) { st.fnFailed = 1u64; return }
+  vxSyncAll(code, st, vs, vs.depth)
+  vxForget(vs, vs.depth)
+  vxLoadG(code, st, vs, vs.depth -% 1u64, XR_S0)
+  vsPop(st, vs, 1u64)
+  if (st.mutableTable != 0u64) {
+    xCmpRM(code, st, true, XR_S0, XR_CTX, xVmOff(HDR_TABLE_LEN))
+    xTrapJcc(code, work, st, XC_AE, 8u64)
+    xAluRI(code, st, true, 7u64, XR_S0, VM_TABLE_CAP.toU64())
+  } else { xAluRI(code, st, true, 7u64, XR_S0, st.tableLim) }
+  xTrapJcc(code, work, st, XC_AE, 8u64)
+  xAluRM(code, st, true, 0x8Bu64, XR_S0, XR_CTX, XR_S0, 3u64, xVmOff(OFF_TABLE))
+  xAluRI(code, st, true, 7u64, XR_S0, 0xFFFF_FFFF_FFFF_FFFFu64)
+  xTrapJcc(code, work, st, XC_E, 9u64)
+  xAluRI(code, st, true, 7u64, XR_S0, st.nFuncs)
+  xTrapJcc(code, work, st, XC_AE, 8u64)
+  xMov64(code, st, XR_R9, XR_S0)
+  xShiftImm(code, st, true, 4u64, XR_S0, 4u64)
+  xAluRM(code, st, true, 0x8Bu64, XR_S0, XR_CTX, XR_S0, 0u64, xVmOff(OFF_FUNCS +% 1u64))
+  xAluRI(code, st, false, 4u64, XR_S0, 0xFFFFu64)
+  xAluRI(code, st, false, 7u64, XR_S0, canon & 0xFFFFu64)
+  xTrapJcc(code, work, st, XC_NE, 10u64)
+  val p0 = vs.depth -% cp
+  vxSaveLocals(code, st, vs, i, false)
+  vxPlace(code, st, vs, p0, cp, 0u64, false)
+  xAdjustOperands(code, st, p0, true)
+  val lea = xLeaRip(code, st, XR_S1)
+  xPatchRel32(code, st, lea, st.functab)
+  xLeaSib(code, st, true, XR_S1, XR_S1, XR_R9, 3u64, 0u64)
+  xCallReg(code, st, XR_S1)
+  vxReceive(code, st, vs, p0, cr, 0u64)
+  vxSaveLocals(code, st, vs, i, true)
+  xAdjustOperands(code, st, p0, false)
+}
+
+// memory.grow (one argument), memory.copy / memory.fill (three) through the C thunks, which may
+// change every vector register an outer caller relies on.
+private fun vxHelper(code: &mut Slice<U8>, work: &mut Slice<U32>, st: &mut JitState, vs: &mut VsState, i: U64, n: U64, slot: U64) {
+  if (vs.depth < n) { st.fnFailed = 1u64; return }
+  val p0 = vs.depth -% n
+  vxSyncAll(code, st, vs, vs.depth)
+  vxForget(vs, vs.depth)
+  vxSaveLocals(code, st, vs, i, false)
+  vxLoadG(code, st, vs, p0, XR_RDI)
+  if (n == 1u64) { xMov64(code, st, XR_RSI, XR_CTX) }
+  else {
+    vxLoadG(code, st, vs, p0 +% 1u64, XR_RSI)
+    vxLoadG(code, st, vs, p0 +% 2u64, XR_RDX)
+    xMov64(code, st, XR_RCX, XR_CTX)
+  }
+  xAluRI(code, st, true, 5u64, XR_RSP, 96u64)
+  xSaveXmm(code, st, false, 0xFC00u64, 0u64)
+  xCallMem(code, st, XR_CTX, slot)
+  xSaveXmm(code, st, true, 0xFC00u64, 0u64)
+  xAluRI(code, st, true, 0u64, XR_RSP, 96u64)
+  vxSaveLocals(code, st, vs, i, true)
+  vs.depth = p0
+  if (n == 1u64) {
+    xMov32(code, st, XR_RAX, XR_RAX)
+    vsPush(st, vs, VK_GREG, XR_RAX)
+  } else {
+    xTestRR(code, st, false, XR_RAX, XR_RAX)
+    xTrapJcc(code, work, st, XC_NE, 4u64)
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 7. Scalar instructions
+// ---------------------------------------------------------------------------------------------
+
+// d = a op b for a two-address ALU opcode (or IMUL: op 0xAF).
+private fun vxAlu(code: &mut Slice<U8>, st: &mut JitState, wide: Bool, op: U64, d: U64, a: U64, b: U64) {
+  val mul = op == 0xAFu64
+  val t = if (d == b && d != a) { if (op == 0x29u64) { XR_S0 } else { d } } else { d }
+  val x = if (t == b && t != a) { b } else { a }
+  val y = if (t == b && t != a) { a } else { b }
+  xMov64(code, st, t, x)
+  if (mul) { xImulRR(code, st, wide, t, y) } else { xAluRR(code, st, wide, op, t, y) }
+  xMov64(code, st, d, t)
+}
+
+private fun vxDivide(code: &mut Slice<U8>, work: &mut Slice<U32>, st: &mut JitState, vs: &mut VsState, k: U64, wide: Bool) {
+  val p = vs.depth -% 2u64
+  val signed = k == 3u64 || k == 5u64
+  vxEvict(code, st, vs, false, XR_RAX, p)
+  vxEvict(code, st, vs, false, XR_RDX, p)
+  vxLoadPair(code, st, vs, p)
+  vsPop(st, vs, 2u64)
+  xTestRR(code, st, wide, XR_S1, XR_S1)
+  xTrapJcc(code, work, st, XC_E, 2u64)
+  var minus = 0u64
+  if (signed) {
+    xAluRI(code, st, wide, 7u64, XR_S1, 0xFFFF_FFFF_FFFF_FFFFu64)
+    if (k == 5u64) {
+      // x rem -1 is 0; IDIV would fault on INT_MIN.
+      xMovImmNoFlags(code, st, XR_RDX, 0u64)
+      minus = xJccRel(code, st, XC_E)
+    } else {
+      val skip = xJccRel(code, st, XC_NE)
+      xMovImmNoFlags(code, st, XR_S0, if (wide) { 0x8000_0000_0000_0000u64 } else { 0x8000_0000u64 })
+      xAluRR(code, st, wide, 0x39u64, XR_RAX, XR_S0)
+      xTrapJcc(code, work, st, XC_E, 3u64)
+      xPatchRel32(code, st, skip, st.pos)
+    }
+    if (wide) { xB(code, st, 0x48u64) }
+    xB(code, st, 0x99u64)
+  } else { xAluRR(code, st, false, 0x31u64, XR_RDX, XR_RDX) }
+  xRex(code, st, wide, 0u64, 0u64, XR_S1, false)
+  xB(code, st, 0xF7u64)
+  xB(code, st, xjitModRM(3u64, if (signed) { 7u64 } else { 6u64 }, XR_S1))
+  if (minus != 0u64) { xPatchRel32(code, st, minus, st.pos) }
+  vsPush(st, vs, VK_GREG, if (k <= 4u64) { XR_RAX } else { XR_RDX })
+}
+
+private fun vxIntBin(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState, vs: &mut VsState,
+                     i: U64, k: U64, wide: Bool) {
+  if (k >= 3u64 && k <= 6u64) { vxDivide(code, work, st, vs, k, wide); return }
+  val p = vs.depth -% 2u64
+  val commute = vsKind(vs, p) == VK_CONST && (k == 0u64 || k == 2u64 || (k >= 7u64 && k <= 9u64))
+  val pa = if (commute) { p +% 1u64 } else { p }
+  val pb = if (commute) { p } else { p +% 1u64 }
+  val a = vxReadG(code, st, vs, pa)
+  if (vsKind(vs, pb) == VK_CONST) {
+    val c = vxSext(vsVal(vs, pb), wide)
+    if (k >= 10u64) {
+      vsPop(st, vs, 2u64)
+      val d = vxDstG(code, work, vm, st, vs, i, a)
+      xMov64(code, st, d, a)
+      xShiftImm(code, st, wide, if (k == 10u64) { 4u64 } else if (k == 11u64) { 7u64 } else if (k == 12u64) { 5u64 }
+                                else if (k == 13u64) { 0u64 } else { 1u64 }, d, c)
+      vsPush(st, vs, VK_GREG, d)
+      return
+    }
+    if (xjitDisp32Fits(c)) {
+      vsPop(st, vs, 2u64)
+      val d = vxDstG(code, work, vm, st, vs, i, a)
+      if (k == 2u64) { xImulRRI(code, st, wide, d, a, c) }
+      else if (k == 0u64 && d != a) { xLeaDisp(code, st, wide, d, a, c) }
+      else {
+        xMov64(code, st, d, a)
+        xAluRI(code, st, wide, if (k == 0u64) { 0u64 } else if (k == 1u64) { 5u64 } else if (k == 7u64) { 4u64 }
+                               else if (k == 8u64) { 1u64 } else { 6u64 }, d, c)
+      }
+      vsPush(st, vs, VK_GREG, d)
+      return
+    }
+  }
+  val b = vxReadG(code, st, vs, pb)
+  vsPop(st, vs, 2u64)
+  val d = vxDstG(code, work, vm, st, vs, i, a)
+  if (k == 0u64) { vxAlu(code, st, wide, 0x01u64, d, a, b) }
+  else if (k == 1u64) { vxAlu(code, st, wide, 0x29u64, d, a, b) }
+  else if (k == 2u64) { vxAlu(code, st, wide, 0xAFu64, d, a, b) }
+  else if (k == 7u64) { vxAlu(code, st, wide, 0x21u64, d, a, b) }
+  else if (k == 8u64) { vxAlu(code, st, wide, 0x09u64, d, a, b) }
+  else if (k == 9u64) { vxAlu(code, st, wide, 0x31u64, d, a, b) }
+  else if (k <= 12u64) { xBmiShift(code, st, wide, if (k == 10u64) { 1u64 } else if (k == 11u64) { 2u64 } else { 3u64 }, d, a, b) }
+  else {
+    // rotl: (a << n) | (a >> -n); hardware masks both counts.
+    xMov64(code, st, XR_S0, b)
+    xNeg(code, st, wide, XR_S0)
+    xBmiShift(code, st, wide, if (k == 13u64) { 3u64 } else { 1u64 }, XR_S1, a, XR_S0)
+    xBmiShift(code, st, wide, if (k == 13u64) { 1u64 } else { 3u64 }, XR_S0, a, b)
+    xAluRR(code, st, wide, 0x09u64, XR_S0, XR_S1)
+    xMov64(code, st, d, XR_S0)
+  }
+  vsPush(st, vs, VK_GREG, d)
+}
+
+private fun vxIntUn(code: &mut Slice<U8>, work: &Slice<U32>, vm: &Slice<U64>, st: &mut JitState, vs: &mut VsState, i: U64, op: U64) {
+  if (op == 0xADu64) { return }  // i64.extend_i32_u: every i32 is held zero-extended
+  val a = vxReadG(code, st, vs, vs.depth -% 1u64)
+  vsPop(st, vs, 1u64)
+  val d = vxDstG(code, work, vm, st, vs, i, 64u64)
+  if (op == 0x67u64 || op == 0x79u64) { xBitCnt(code, st, op == 0x79u64, 0xBDu64, d, a) }
+  else if (op == 0x68u64 || op == 0x7Au64) { xBitCnt(code, st, op == 0x7Au64, 0xBCu64, d, a) }
+  else if (op == 0x69u64 || op == 0x7Bu64) { xBitCnt(code, st, op == 0x7Bu64, 0xB8u64, d, a) }
+  else if (op == 0xA7u64) { xMov32(code, st, d, a) }
+  else if (op == 0xACu64 || op == 0xC4u64) { xMovsxR(code, st, true, 4u64, d, a) }
+  else { xMovsxR(code, st, op >= 0xC2u64, if ((op & 1u64) == 0u64) { 1u64 } else { 2u64 }, d, a) }
+  vsPush(st, vs, VK_GREG, d)
+}
+
+// min and max of packed lanes: t = the hardware result in both operand orders, combined so that
+// a NaN or a negative zero in either operand survives as Wasm requires. Any NaN may result.
+private fun vxFpMinMax(code: &mut Slice<U8>, st: &mut JitState, d: U64, a: U64, b: U64, max: Bool, wide: Bool) {
+  val pp = if (wide) { 0x1100u64 } else { 0x1000u64 }
+  val op = pp | (if (max) { 0x5Fu64 } else { 0x5Du64 })
+  vx3(code, st, op, 0u64, a, b)
+  vx3(code, st, op, 1u64, b, a)
+  if (!max) { vx3(code, st, 0x1056u64, d, 0u64, 1u64) }
+  else {
+    vx3(code, st, 0x1057u64, 1u64, 1u64, 0u64)
+    vx3(code, st, 0x1056u64, 0u64, 0u64, 1u64)
+    vx3(code, st, pp | 0x5Cu64, d, 0u64, 1u64)
+  }
+}
+
+// f32 / f64 operation k: abs neg ceil floor trunc nearest sqrt add sub mul div min max copysign.
+private fun vxFpOpScalar(code: &mut Slice<U8>, work: &Slice<U32>, vm: &Slice<U64>, st: &mut JitState, vs: &mut VsState,
+                         i: U64, k: U64, wide: Bool) {
+  val w = if (wide) { 64u64 } else { 32u64 }
+  val bits = k <= 1u64 || k == 13u64
+  val ok = if (bits) { 0u64 } else { w }
+  val sign = if (wide) { 0x8000_0000_0000_0000u64 } else { 0x8000_0000u64 }
+  val rest = sign -% 1u64
+  val pp = if (wide) { 0x1300u64 } else { 0x1200u64 }
+  if (k <= 6u64) {
+    val a = vxReadF(code, st, vs, vs.depth -% 1u64, ok)
+    vsPop(st, vs, 1u64)
+    val d = vxDstF(code, work, vm, st, vs, i)
+    if (k == 0u64) { vxLit(code, st, vs, VX_PAND, d, a, rest, 0u64, 0u64) }
+    else if (k == 1u64) { vxLit(code, st, vs, VX_PXOR, d, a, sign, 0u64, 0u64) }
+    else if (k == 6u64) { vx3(code, st, pp | 0x51u64, d, a, a) }
+    else {
+      vx3i(code, st, if (wide) { 0x310Bu64 } else { 0x310Au64 }, d, a, a,
+           if (k == 2u64) { 10u64 } else if (k == 3u64) { 9u64 } else if (k == 4u64) { 11u64 } else { 8u64 })
+    }
+    vxPushF(st, vs, d, ok)
+    return
+  }
+  val a = vxReadF(code, st, vs, vs.depth -% 2u64, ok)
+  val b = vxReadF(code, st, vs, vs.depth -% 1u64, ok)
+  vsPop(st, vs, 2u64)
+  val d = vxDstF(code, work, vm, st, vs, i)
+  if (k == 13u64) {
+    vxLit(code, st, vs, VX_PAND, 0u64, a, rest, 0u64, 0u64)
+    vxLit(code, st, vs, VX_PAND, 1u64, b, sign, 0u64, 0u64)
+    vx3(code, st, VX_POR, d, 0u64, 1u64)
+  } else if (k >= 11u64) { vxFpMinMax(code, st, d, a, b, k == 12u64, wide) }
+  else { vx3(code, st, pp | vxFpArith(k -% 7u64), d, a, b) }
+  vxPushF(st, vs, d, ok)
+}
+
+private fun vxUcomi(code: &mut Slice<U8>, st: &mut JitState, vs: &mut VsState, wide: Bool, a: U64, bits: U64) {
+  vxLit(code, st, vs, if (wide) { 0x112Eu64 } else { 0x102Eu64 }, a, 0u64, bits, 0u64, 0u64)
+}
+
+private fun vxTrunc(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState, vs: &mut VsState, i: U64, op: U64) {
+  val sat = op >= 0xF5u64
+  val k = if (sat) { op -% 0xF5u64 } else if (op <= 0xABu64) { op -% 0xA8u64 } else { op -% 0xAEu64 +% 4u64 }
+  val big = k >= 4u64
+  val wide = (k & 2u64) != 0u64
+  val unsigned = (k & 1u64) != 0u64
+  val a = vxReadF(code, st, vs, vs.depth -% 1u64, if (wide) { 64u64 } else { 32u64 })
+  vsPop(st, vs, 1u64)
+  val d = vxDstG(code, work, vm, st, vs, i, 64u64)
+  val (lo, hi, strict) = vsTruncBounds(k & 7u64)
+  val below = if (strict) { XC_BE } else { XC_B }   // unordered sets both CF and ZF
+  var nan = 0u64
+  var low = 0u64
+  var high = 0u64
+  vxUcomi(code, st, vs, wide, a, lo)
+  if (sat) {
+    xMovImmNoFlags(code, st, d, 0u64)
+    nan = xJccRel(code, st, 10u64)
+    if (!unsigned) { xMovImmNoFlags(code, st, d, if (big) { 0x8000_0000_0000_0000u64 } else { 0x8000_0000u64 }) }
+    low = xJccRel(code, st, below)
+  } else { xTrapJcc(code, work, st, below, 3u64) }
+  vxUcomi(code, st, vs, wide, a, hi)
+  if (sat) {
+    val mask = if (big) { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0xFFFF_FFFFu64 }
+    xMovImmNoFlags(code, st, d, if (unsigned) { mask } else { mask >> 1u64 })
+    high = xJccRel(code, st, XC_AE)
+  } else { xTrapJcc(code, work, st, XC_AE, 3u64) }
+  val desc = (if (wide) { 0x132Cu64 } else { 0x122Cu64 }) | (if (big || unsigned) { VX_W } else { 0u64 })
+  if (big && unsigned) {
+    val pow = if (wide) { 0x43E0_0000_0000_0000u64 } else { 0x5F00_0000u64 }
+    vxUcomi(code, st, vs, wide, a, pow)
+    val small = xJccRel(code, st, XC_B)
+    vxLit(code, st, vs, if (wide) { 0x135Cu64 } else { 0x125Cu64 }, 0u64, a, pow, 0u64, 0u64)
+    vx3(code, st, desc, d, 0u64, 0u64)
+    xMovImmNoFlags(code, st, XR_S1, 0x8000_0000_0000_0000u64)
+    xAluRR(code, st, true, 0x09u64, d, XR_S1)
+    val done = xJmpRel(code, st)
+    xPatchRel32(code, st, small, st.pos)
+    vx3(code, st, desc, d, 0u64, a)
+    xPatchRel32(code, st, done, st.pos)
+  } else { vx3(code, st, desc, d, 0u64, a) }
+  if (sat) {
+    xPatchRel32(code, st, nan, st.pos)
+    xPatchRel32(code, st, low, st.pos)
+    xPatchRel32(code, st, high, st.pos)
+  }
+  vsPush(st, vs, VK_GREG, d)
+}
+
+private fun vxConvert(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState, vs: &mut VsState,
+                      i: U64, op: U64) {
+  val p = vs.depth -% 1u64
+  // Reinterpretations only change the type, but integers must not see a lazy NaN.
+  if (op >= 0xBCu64 && op <= 0xBFu64) { vxSettle(code, st, vs, p, 0u64); return }
+  if (op <= 0xB1u64 || op >= 0xF5u64) { vxTrunc(code, work, vm, st, vs, i, op); return }
+  if (op == 0xB6u64 || op == 0xBBu64) {
+    val promote = op == 0xBBu64
+    val a = vxReadF(code, st, vs, p, if (promote) { 32u64 } else { 64u64 })
+    vsPop(st, vs, 1u64)
+    val d = vxDstF(code, work, vm, st, vs, i)
+    vxZero(code, st, 0u64)
+    vx3(code, st, if (promote) { 0x125Au64 } else { 0x135Au64 }, d, 0u64, a)
+    vxPushF(st, vs, d, if (promote) { 64u64 } else { 32u64 })
+    return
+  }
+  val wide = op >= 0xB7u64
+  val k = op -% (if (wide) { 0xB7u64 } else { 0xB2u64 })
+  val r = vxReadG(code, st, vs, p)
+  vsPop(st, vs, 1u64)
+  val d = vxDstF(code, work, vm, st, vs, i)
+  val pp = if (wide) { 0x1300u64 } else { 0x1200u64 }
+  vxZero(code, st, d)
+  if (k == 3u64) {
+    // u64: halve with a sticky low bit when the top bit is set, then double.
+    xTestRR(code, st, true, r, r)
+    val small = xJccRel(code, st, 9u64)
+    xMov64(code, st, XR_S0, r)
+    xMov32(code, st, XR_S1, r)
+    xAluRI(code, st, false, 4u64, XR_S1, 1u64)
+    xShiftImm(code, st, true, 5u64, XR_S0, 1u64)
+    xAluRR(code, st, true, 0x09u64, XR_S0, XR_S1)
+    vx3(code, st, pp | VX_W | 0x2Au64, d, d, XR_S0)
+    vx3(code, st, pp | 0x58u64, d, d, d)
+    val done = xJmpRel(code, st)
+    xPatchRel32(code, st, small, st.pos)
+    vx3(code, st, pp | VX_W | 0x2Au64, d, d, r)
+    xPatchRel32(code, st, done, st.pos)
+  } else { vx3(code, st, pp | (if (k == 0u64) { 0u64 } else { VX_W }) | 0x2Au64, d, d, r) }
+  vxPushF(st, vs, d, 0u64)
+}
+
+private fun vxWide(code: &mut Slice<U8>, st: &mut JitState, vs: &mut VsState, op: U64) {
+  val mul = op >= 0xE5u64
+  val n = if (mul) { 2u64 } else { 4u64 }
+  if (vs.depth < n) { st.fnFailed = 1u64; return }
+  val p = vs.depth -% n
+  if (mul) {
+    vxEvict(code, st, vs, false, XR_RAX, p)
+    vxEvict(code, st, vs, false, XR_RDX, p)
+    vxLoadPair(code, st, vs, p)
+    xMul1(code, st, true, op == 0xE5u64, XR_S1)
+    vsPop(st, vs, n)
+    vsPush(st, vs, VK_GREG, XR_RAX)
+    vsPush(st, vs, VK_GREG, XR_RDX)
+    return
+  }
+  val sub = op == 0xE4u64
+  val c = vxReadG(code, st, vs, p +% 2u64)
+  val d = vxReadG(code, st, vs, p +% 3u64)
+  vxLoadG(code, st, vs, p, XR_S0)
+  vxLoadG(code, st, vs, p +% 1u64, XR_S1)
+  xAluRR(code, st, true, if (sub) { 0x29u64 } else { 0x01u64 }, XR_S0, c)
+  xAluRR(code, st, true, if (sub) { 0x19u64 } else { 0x11u64 }, XR_S1, d)
+  vsPop(st, vs, n)
+  vs.pinG = 0u64
+  val r0 = vxAlloc(code, st, vs, false)
+  val r1 = vxAlloc(code, st, vs, false)
+  xMov64(code, st, r0, XR_S0)
+  xMov64(code, st, r1, XR_S1)
+  vsPush(st, vs, VK_GREG, r0)
+  vsPush(st, vs, VK_GREG, r1)
+}
+
+private fun vxScalarLoad(code: &mut Slice<U8>, work: &Slice<U32>, vm: &Slice<U64>, st: &mut JitState, vs: &mut VsState,
+                         i: U64, op: U64, off: U64) {
+  val (idx, disp) = vxAddr(code, st, vs, vs.depth -% 1u64, off)
+  vsPop(st, vs, 1u64)
+  if (op == 0x2Au64 || op == 0x2Bu64) {
+    val d = vxDstF(code, work, vm, st, vs, i)
+    vxMem(code, st, if (op == 0x2Au64) { 0x1210u64 } else { VX_MOVSD_LD }, d, 0u64, idx, disp)
+    vxPushF(st, vs, d, 0u64)
+    return
+  }
+  val d = vxDstG(code, work, vm, st, vs, i, 64u64)
+  if (idx == VS_NOREG) { xEmitMemLoadDisp(code, st, op, d, XR_MEMBASE, disp) }
+  else { xEmitMemLoadOp(code, st, op, d, XR_MEMBASE, idx, 0u64, disp) }
+  vsPush(st, vs, VK_GREG, d)
+}
+
+private fun vxScalarStore(code: &mut Slice<U8>, st: &mut JitState, vs: &mut VsState, op: U64, off: U64) {
+  val p = vs.depth -% 2u64
+  if (op == 0x38u64 || op == 0x39u64) {
+    val r = vxReadF(code, st, vs, p +% 1u64, 0u64)
+    val (idx, disp) = vxAddr(code, st, vs, p, off)
+    vxMem(code, st, if (op == 0x38u64) { 0x1211u64 } else { VX_MOVSD_ST }, r, 0u64, idx, disp)
+  } else {
+    val r = vxReadG(code, st, vs, p +% 1u64)
+    val (idx, disp) = vxAddr(code, st, vs, p, off)
+    if (idx == VS_NOREG) { xEmitMemStoreDisp(code, st, op, r, XR_MEMBASE, disp) }
+    else { xEmitMemStoreOp(code, st, op, r, XR_MEMBASE, idx, 0u64, disp) }
+  }
+  vsPop(st, vs, 2u64)
+}
+
+// ---------------------------------------------------------------------------------------------
+// 8. SIMD instructions
+// ---------------------------------------------------------------------------------------------
+
+private fun vxNot(code: &mut Slice<U8>, st: &mut JitState, d: U64, a: U64) {
+  vx3(code, st, VX_PCMPEQD, 1u64, 1u64, 1u64)
+  vx3(code, st, VX_PXOR, d, a, 1u64)
+}
+
+// One operand. xmm0 and xmm1 are scratch; d may equal a and is written last, or after a's last use.
+private fun vxUnary(code: &mut Slice<U8>, st: &mut JitState, vs: &mut VsState, sub: U64, d: U64, a: U64) {
+  val one = vxUnOp(sub)
+  val w = if (sub == 97u64) { 8u64 } else if (sub == 129u64) { 16u64 } else if (sub == 161u64) { 32u64 } else { 64u64 }
+  if (one != 0u64) { vx3(code, st, one, d, 0u64, a) }
+  else if (vxRound(sub) != 0u64) {
+    vx3i(code, st, if (vxFpIn(sub) == 32u64) { 0x3108u64 } else { 0x3109u64 }, d, 0u64, a, vxRound(sub))
+  } else if (sub == 77u64) { vxNot(code, st, d, a) }
+  else if (sub == 97u64 || sub == 129u64 || sub == 161u64 || sub == 193u64) {
+    vxZero(code, st, 0u64)
+    vx3(code, st, if (w == 8u64) { 0x11F8u64 } else if (w == 16u64) { 0x11F9u64 } else if (w == 32u64) { 0x11FAu64 } else { 0x11FBu64 }, d, 0u64, a)
+  } else if (sub == 192u64) {
+    if (vs.avx512 != 0u64) { vxEvex(code, st, VX_W | 0x211Fu64, d, 0u64, a) }
+    else {
+      vxZero(code, st, 0u64)
+      vx3(code, st, 0x11FBu64, 0u64, 0u64, a)
+      vx3i(code, st, 0x314Bu64, d, a, 0u64, a << 4u64)          // negative lanes take 0 - a
+    }
+  } else if (sub == 224u64) { vxLit(code, st, vs, VX_PAND, d, a, 0x7FFF_FFFF_7FFF_FFFFu64, 0x7FFF_FFFF_7FFF_FFFFu64, 0u64) }
+  else if (sub == 225u64) { vxLit(code, st, vs, VX_PXOR, d, a, 0x8000_0000_8000_0000u64, 0x8000_0000_8000_0000u64, 0u64) }
+  else if (sub == 236u64) { vxLit(code, st, vs, VX_PAND, d, a, 0x7FFF_FFFF_FFFF_FFFFu64, 0x7FFF_FFFF_FFFF_FFFFu64, 0u64) }
+  else if (sub == 237u64) { vxLit(code, st, vs, VX_PXOR, d, a, 0x8000_0000_0000_0000u64, 0x8000_0000_0000_0000u64, 0u64) }
+  else if (sub == 98u64) {
+    // Population count by nibble lookup.
+    val m = 0x0F0F_0F0F_0F0F_0F0Fu64
+    vxLit(code, st, vs, VX_PAND, 0u64, a, m, m, 0u64)
+    vxShiftImm(code, st, 16u64, 2u64, 1u64, a, 4u64)
+    vxLit(code, st, vs, VX_PAND, 1u64, 1u64, m, m, 0u64)
+    vxConstV(code, st, vs, d, 0x0302_0201_0201_0100u64, 0x0403_0302_0302_0201u64)
+    vx3(code, st, VX_PSHUFB, 0u64, d, 0u64)
+    vx3(code, st, VX_PSHUFB, 1u64, d, 1u64)
+    vx3(code, st, 0x11FCu64, d, 0u64, 1u64)
+  } else if (sub == 124u64) {
+    vxConstV(code, st, vs, 0u64, 0x0101_0101_0101_0101u64, 0x0101_0101_0101_0101u64)
+    vx3(code, st, 0x2104u64, d, 0u64, a)                        // VPMADDUBSW ones, a
+  } else if (sub == 125u64) { vxLit(code, st, vs, 0x2104u64, d, a, 0x0101_0101_0101_0101u64, 0x0101_0101_0101_0101u64, 0u64) }
+  else if (sub == 126u64) { vxLit(code, st, vs, VX_PMADDWD, d, a, 0x0001_0001_0001_0001u64, 0x0001_0001_0001_0001u64, 0u64) }
+  else if (sub == 127u64) {
+    // Bias to signed, add pairs, remove the bias of both halves.
+    vxLit(code, st, vs, VX_PXOR, 0u64, a, 0x8000_8000_8000_8000u64, 0x8000_8000_8000_8000u64, 0u64)
+    vxLit(code, st, vs, VX_PMADDWD, 0u64, 0u64, 0x0001_0001_0001_0001u64, 0x0001_0001_0001_0001u64, 0u64)
+    vxLit(code, st, vs, VX_PADDD, d, 0u64, 0x0001_0000_0001_0000u64, 0x0001_0000_0001_0000u64, 0u64)
+  } else if (sub == 136u64 || sub == 138u64 || sub == 168u64 || sub == 170u64 || sub == 200u64 || sub == 202u64) {
+    vx3(code, st, VX_PUNPCKHQDQ, 0u64, a, a)
+    vx3(code, st, vxUnOp(sub -% 1u64), d, 0u64, 0u64)
+  } else if (sub == 248u64) {
+    // NaN -> 0; overflow gives INT_MIN, flipped to INT_MAX where the input is large.
+    vx3i(code, st, 0x10C2u64, 0u64, a, a, 0u64)
+    vx3(code, st, VX_PAND, 0u64, 0u64, a)
+    vxLit(code, st, vs, 0x10C2u64, 1u64, 0u64, 0x4F00_0000_4F00_0000u64, 0x4F00_0000_4F00_0000u64, 1u64)
+    xB(code, st, 13u64)
+    vx3(code, st, 0x125Bu64, 0u64, 0u64, 0u64)
+    vx3(code, st, VX_PXOR, d, 0u64, 1u64)
+  } else if (sub == 249u64) {
+    vxZero(code, st, 1u64)
+    vx3(code, st, 0x105Fu64, 0u64, a, 1u64)                     // NaN and negative -> 0
+    if (vs.avx512 != 0u64) { vxEvex(code, st, 0x1078u64, d, 0u64, 0u64) }
+    else {
+      vxLit(code, st, vs, 0x10C2u64, d, 0u64, 0x4F80_0000_4F80_0000u64, 0x4F80_0000_4F80_0000u64, 1u64)
+      xB(code, st, 13u64)
+      vxLit(code, st, vs, 0x105Cu64, 1u64, 0u64, 0x4F00_0000_4F00_0000u64, 0x4F00_0000_4F00_0000u64, 0u64)
+      vx3(code, st, 0x125Bu64, 1u64, 0u64, 1u64)
+      vxLit(code, st, vs, 0x213Du64, 1u64, 1u64, 0u64, 0u64, 0u64)
+      vx3(code, st, 0x125Bu64, 0u64, 0u64, 0u64)
+      vx3(code, st, VX_PADDD, 0u64, 0u64, 1u64)
+      vx3(code, st, VX_POR, d, d, 0u64)
+    }
+  } else if (sub == 251u64) {
+    if (vs.avx512 != 0u64) { vxEvex(code, st, 0x137Au64, d, 0u64, a) }
+    else {
+      // Low 16 bits exactly, high 16 bits halved and doubled, one rounding in the last addition.
+      vxZero(code, st, 0u64)
+      vx3i(code, st, 0x310Eu64, 0u64, 0u64, a, 0x55u64)
+      vx3(code, st, 0x11FAu64, 1u64, a, 0u64)
+      vx3(code, st, 0x105Bu64, 0u64, 0u64, 0u64)
+      vxShiftImm(code, st, 32u64, 2u64, 1u64, 1u64, 1u64)
+      vx3(code, st, 0x105Bu64, 1u64, 0u64, 1u64)
+      vx3(code, st, 0x1058u64, 1u64, 1u64, 1u64)
+      vx3(code, st, 0x1058u64, d, 1u64, 0u64)
+    }
+  } else if (sub == 252u64) {
+    vx3i(code, st, 0x11C2u64, 0u64, a, a, 0u64)
+    vxLit(code, st, vs, VX_PAND, 0u64, 0u64, 0x41DF_FFFF_FFC0_0000u64, 0x41DF_FFFF_FFC0_0000u64, 0u64)
+    vx3(code, st, 0x115Du64, 0u64, a, 0u64)                     // NaN -> 0, else min(a, 2^31 - 1)
+    vx3(code, st, 0x11E6u64, d, 0u64, 0u64)
+  } else if (sub == 253u64) {
+    vxZero(code, st, 1u64)
+    vx3(code, st, 0x115Fu64, 0u64, a, 1u64)
+    if (vs.avx512 != 0u64) { vxEvex(code, st, VX_W | 0x1078u64, d, 0u64, 0u64) }
+    else {
+      // min(a, 2^32 - 1), truncate, add 2^52: the integer is the low half of each lane.
+      vxLit(code, st, vs, 0x115Du64, 0u64, 0u64, 0x41EF_FFFF_FFE0_0000u64, 0x41EF_FFFF_FFE0_0000u64, 0u64)
+      vx3i(code, st, 0x3109u64, 0u64, 0u64, 0u64, 11u64)
+      vxLit(code, st, vs, 0x1158u64, 0u64, 0u64, 0x4330_0000_0000_0000u64, 0x4330_0000_0000_0000u64, 0u64)
+      vx3i(code, st, 0x10C6u64, d, 0u64, 1u64, 0x88u64)
+    }
+  } else if (sub == 255u64) {
+    if (vs.avx512 != 0u64) { vxEvex(code, st, 0x127Au64, d, 0u64, a) }
+    else {
+      vxLit(code, st, vs, 0x1162u64, 0u64, a, 0x4330_0000_4330_0000u64, 0x4330_0000_4330_0000u64, 0u64)
+      vxLit(code, st, vs, 0x115Cu64, d, 0u64, 0x4330_0000_0000_0000u64, 0x4330_0000_0000_0000u64, 0u64)
+    }
+  } else { st.fnFailed = 1u64 }
+}
+
+// Two or three operands. d may equal any operand: it is written last.
+private fun vxBinary(code: &mut Slice<U8>, st: &mut JitState, vs: &mut VsState, sub: U64, d: U64, a: U64, b: U64) {
+  val w = if (sub <= 44u64) { 8u64 } else if (sub <= 54u64) { 16u64 } else { 32u64 }  // of the comparisons 35..64
+  val one = vxBinOp(sub)
+  if (one != 0u64) { vx3(code, st, one, d, a, b) }
+  else if (sub == 14u64) {
+    vxLit(code, st, vs, 0x11DCu64, 0u64, b, 0x7070_7070_7070_7070u64, 0x7070_7070_7070_7070u64, 0u64)
+    vx3(code, st, VX_PSHUFB, d, a, 0u64)
+  } else if (sub >= 35u64 && sub <= 64u64) {
+    val k = (sub -% 35u64) % 10u64
+    if (k == 1u64) {                                            // ne
+      vx3(code, st, vxCmpEq(w), 0u64, a, b)
+      vxNot(code, st, d, 0u64)
+    } else {
+      // le: min(a, b) == a, ge: max(a, b) == a; lt_u and gt_u are their negations.
+      val signed = k == 6u64 || k == 8u64
+      val max = k == 3u64 || k == 8u64 || k == 9u64
+      vx3(code, st, vxMinMax((if (max) { 2u64 } else { 0u64 }) +% (if (signed) { 0u64 } else { 1u64 }), w), 0u64, a, b)
+      vx3(code, st, vxCmpEq(w), if (k == 3u64 || k == 5u64) { 0u64 } else { d }, 0u64, a)
+      if (k == 3u64 || k == 5u64) { vxNot(code, st, d, 0u64) }
+    }
+  } else if (sub == 215u64) {
+    vx3(code, st, vxCmpEq(64u64), 0u64, a, b)
+    vxNot(code, st, d, 0u64)
+  } else if (sub == 218u64 || sub == 219u64) {                  // le_s, ge_s
+    vx3(code, st, vxCmpGt(64u64), 0u64, if (sub == 218u64) { a } else { b }, if (sub == 218u64) { b } else { a })
+    vxNot(code, st, d, 0u64)
+  } else if (sub >= 65u64 && sub <= 76u64) {
+    val f64 = sub >= 71u64
+    vx3i(code, st, if (f64) { 0x11C2u64 } else { 0x10C2u64 }, d, a, b, vxFcmp(sub -% (if (f64) { 71u64 } else { 65u64 })))
+  } else if (sub == 130u64) {
+    // VPMULHRSW differs from the saturating product only for -1 * -1, where it gives 0x8000.
+    vx3(code, st, 0x210Bu64, 0u64, a, b)
+    vxLit(code, st, vs, vxCmpEq(16u64), 1u64, 0u64, 0x8000_8000_8000_8000u64, 0x8000_8000_8000_8000u64, 0u64)
+    vx3(code, st, VX_PXOR, d, 0u64, 1u64)
+  } else if (sub >= 156u64 && sub <= 159u64) {
+    val ext = if (sub <= 157u64) { 0x2120u64 } else { 0x2130u64 }
+    if ((sub & 1u64) == 0u64) {
+      vx3(code, st, ext, 0u64, 0u64, a)
+      vx3(code, st, ext, 1u64, 0u64, b)
+    } else {
+      vx3(code, st, VX_PUNPCKHQDQ, 0u64, a, a)
+      vx3(code, st, VX_PUNPCKHQDQ, 1u64, b, b)
+      vx3(code, st, ext, 0u64, 0u64, 0u64)
+      vx3(code, st, ext, 1u64, 0u64, 1u64)
+    }
+    vx3(code, st, VX_PMULLW, d, 0u64, 1u64)
+  } else if (sub >= 188u64 && sub <= 191u64) {
+    vx3(code, st, VX_PMULLW, 0u64, a, b)
+    vx3(code, st, if (sub <= 189u64) { 0x11E5u64 } else { 0x11E4u64 }, 1u64, a, b)
+    vx3(code, st, if ((sub & 1u64) == 0u64) { 0x1161u64 } else { 0x1169u64 }, d, 0u64, 1u64)
+  } else if (sub >= 220u64 && sub <= 223u64) {
+    val imm = if ((sub & 1u64) == 0u64) { 0x50u64 } else { 0xFAu64 }
+    vx3i(code, st, VX_PSHUFD, 0u64, 0u64, a, imm)
+    vx3i(code, st, VX_PSHUFD, 1u64, 0u64, b, imm)
+    vx3(code, st, if (sub <= 221u64) { 0x2128u64 } else { VX_PMULUDQ }, d, 0u64, 1u64)
+  } else if (sub == 213u64) {
+    if (vs.avx512 != 0u64) { vxEvex(code, st, VX_W | 0x2140u64, d, a, b) }
+    else {
+      vxShiftImm(code, st, 64u64, 2u64, 0u64, a, 32u64)
+      vx3(code, st, VX_PMULUDQ, 0u64, 0u64, b)
+      vxShiftImm(code, st, 64u64, 2u64, 1u64, b, 32u64)
+      vx3(code, st, VX_PMULUDQ, 1u64, 1u64, a)
+      vx3(code, st, VX_PADDQ, 0u64, 0u64, 1u64)
+      vxShiftImm(code, st, 64u64, 6u64, 0u64, 0u64, 32u64)
+      vx3(code, st, VX_PMULUDQ, 1u64, a, b)
+      vx3(code, st, VX_PADDQ, d, 0u64, 1u64)
+    }
+  } else if (sub == 232u64 || sub == 233u64 || sub == 244u64 || sub == 245u64) {
+    vxFpMinMax(code, st, d, a, b, (sub & 1u64) == 1u64, sub >= 244u64)
+  } else { st.fnFailed = 1u64 }
+}
+
+private fun vxTernary(code: &mut Slice<U8>, st: &mut JitState, vs: &mut VsState, sub: U64, d: U64, a: U64, b: U64, c: U64) {
+  if (sub == 82u64) {
+    if (vs.avx512 != 0u64 && (d == a || d == b || d == c)) {
+      // VPTERNLOGD: the truth table of c ? a : b with d as its first input.
+      val x = if (d == c) { a } else { c }
+      val y = if (d == b && d != c) { a } else { b }
+      vxEvex(code, st, 0x3125u64, d, x, y)
+      xB(code, st, vxSelectImm(d == c, d == b))
+    } else {
+      vx3(code, st, VX_PAND, 0u64, a, c)
+      vx3(code, st, VX_PANDN, 1u64, c, b)
+      vx3(code, st, VX_POR, d, 0u64, 1u64)
+    }
+  } else if (sub >= 0x105u64 && sub <= 0x108u64) {
+    // madd: (a * b) + c, nmadd: c - (a * b), both rounded twice.
+    val pp = if (sub >= 0x107u64) { 0x1100u64 } else { 0x1000u64 }
+    vx3(code, st, pp | 0x59u64, 0u64, a, b)
+    if ((sub & 1u64) == 1u64) { vx3(code, st, pp | 0x58u64, d, 0u64, c) } else { vx3(code, st, pp | 0x5Cu64, d, c, 0u64) }
+  } else { st.fnFailed = 1u64 }
+}
+
+// Signed byte dot product with a wrapping 16-bit pairwise sum; t is a third scratch register.
+private fun vxDot(code: &mut Slice<U8>, st: &mut JitState, vs: &mut VsState, sub: U64, d: U64, a: U64, b: U64, c: U64, t: U64) {
+  vxShiftImm(code, st, 16u64, 4u64, 0u64, a, 8u64)
+  vxShiftImm(code, st, 16u64, 4u64, 1u64, b, 8u64)
+  vx3(code, st, VX_PMULLW, 0u64, 0u64, 1u64)
+  vxShiftImm(code, st, 16u64, 6u64, 1u64, a, 8u64)
+  vxShiftImm(code, st, 16u64, 4u64, 1u64, 1u64, 8u64)
+  vxShiftImm(code, st, 16u64, 6u64, t, b, 8u64)
+  vxShiftImm(code, st, 16u64, 4u64, t, t, 8u64)
+  vx3(code, st, VX_PMULLW, 1u64, 1u64, t)
+  if (sub == 0x112u64) { vx3(code, st, VX_PADDW, d, 0u64, 1u64) }
+  else {
+    vx3(code, st, VX_PADDW, 0u64, 0u64, 1u64)
+    vxLit(code, st, vs, VX_PMADDWD, 0u64, 0u64, 0x0001_0001_0001_0001u64, 0x0001_0001_0001_0001u64, 0u64)
+    vx3(code, st, VX_PADDD, d, 0u64, c)
+  }
+}
+
+private fun vxShuffle(code: &mut Slice<U8>, work: &Slice<U32>, vm: &Slice<U64>, st: &mut JitState, vs: &mut VsState, i: U64) {
+  val p = vs.depth -% 6u64
+  if (vsKind(vs, p +% 4u64) != VK_CONST || vsKind(vs, p +% 5u64) != VK_CONST) { st.fnFailed = 1u64; return }
+  val lo = vsVal(vs, p +% 4u64) & 0x1F1F_1F1F_1F1F_1F1Fu64
+  val hi = vsVal(vs, p +% 5u64) & 0x1F1F_1F1F_1F1F_1F1Fu64
+  val bits = 0x1010_1010_1010_1010u64
+  val onlyA = ((lo | hi) & bits) == 0u64
+  val onlyB = (lo & hi & bits) == bits
+  var a = vxReadV(code, st, vs, p, 0u64)
+  var b = vxReadV(code, st, vs, p +% 2u64, 0u64)
+  if (onlyA) { b = a }
+  if (onlyB) { a = b }
+  val one = a == b
+  vsPop(st, vs, 6u64)
+  val d = vxDstV(code, work, vm, st, vs, i, VS_NOREG, VS_NOREG)
+  val low = if (one) { 0x0F0F_0F0F_0F0F_0F0Fu64 } else { 0x1F1F_1F1F_1F1F_1F1Fu64 }
+  val dw = vxDwords(lo & low, hi & low)
+  var done = false
+  if (one && dw < 4096u64) { vx3i(code, st, VX_PSHUFD, d, 0u64, a, dw); done = true }
+  else if (one) {
+    vxLit(code, st, vs, VX_PSHUFB, d, a, lo & 0x0F0F_0F0F_0F0F_0F0Fu64, hi & 0x0F0F_0F0F_0F0F_0F0Fu64, 0u64)
+    done = true
+  }
+  for (flip in 0u64 until 2u64) {
+    if (done) { break }
+    val x = if (flip == 0u64) { a } else { b }
+    val y = if (flip == 0u64) { b } else { a }
+    for (s in 0u64 until 16u64) {
+      if (!done && vsMatches(lo, hi, VP_EXT, s, flip != 0u64, false)) {
+        vx3i(code, st, VX_PALIGNR, d, y, x, s)
+        done = true
+      }
+    }
+    for (e in 0u64 until 4u64) {
+      if (!done && vsMatches(lo, hi, VP_ZIP1, e, flip != 0u64, false)) {
+        vx3(code, st, if (e < 3u64) { 0x1160u64 +% e } else { VX_PUNPCKLQDQ }, d, x, y)
+        done = true
+      }
+      if (!done && vsMatches(lo, hi, VP_ZIP2, e, flip != 0u64, false)) {
+        vx3(code, st, if (e < 3u64) { 0x1168u64 +% e } else { VX_PUNPCKHQDQ }, d, x, y)
+        done = true
+      }
+    }
+  }
+  if (!done && dw < 4096u64) {
+    vx3i(code, st, 0x10C6u64, d, if ((dw & 256u64) == 0u64) { a } else { b }, if ((dw & 512u64) == 0u64) { a } else { b }, dw)
+    done = true
+  }
+  if (!done) {
+    vxLit(code, st, vs, VX_PSHUFB, 0u64, a, vxShuffleA(lo), vxShuffleA(hi), 0u64)
+    vxLit(code, st, vs, VX_PSHUFB, 1u64, b, vxShuffleB(lo), vxShuffleB(hi), 0u64)
+    vx3(code, st, VX_POR, d, 0u64, 1u64)
+  }
+  vxPushV(st, vs, d, 0u64)
+}
+
+// x.shl(n) | x.shr_u(w - n) on one v128 local: VPROLD / VPROLQ. Absorbs five instructions.
+private fun vxRotate(code: &mut Slice<U8>, work: &Slice<U32>, vm: &Slice<U64>, st: &mut JitState, vs: &mut VsState, i: U64, w: U64): Bool {
+  val p = vs.depth -% 3u64
+  if (vs.avx512 == 0u64 || w < 32u64 || vsKind(vs, p) != VK_LLO || vsKind(vs, p +% 1u64) != VK_LHI ||
+      vsVal(vs, p) != vsVal(vs, p +% 1u64) || vsKind(vs, p +% 2u64) != VK_CONST) { return false }
+  val x = vsVal(vs, p)
+  val n = vsShiftCount(vsVal(vs, p +% 2u64), w)
+  val pc = st.codeStart +% i
+  val shr = if (w == 32u64) { 173u32 } else { 205u32 }
+  val join = vsSub(xInsnW0(vm, pc +% 5u64))
+  if (vsPeek(work, vm, st, i +% 1u64) != 0x20u64 || xInsnW1(vm, pc +% 1u64) != x || vsPeek(work, vm, st, i +% 2u64) != 0x20u64 ||
+      (xInsnW0(vm, pc +% 1u64) >> 8u64) & 255u64 != 0x7Bu64 || vsPeek(work, vm, st, i +% 3u64) != 0x41u64 ||
+      vsPeek(work, vm, st, i +% 4u64) != OP_SIMD.toU64() || vsSub(xInsnW0(vm, pc +% 4u64)) != shr ||
+      vsPeek(work, vm, st, i +% 5u64) != OP_SIMD.toU64() || (join != 80u32 && join != 81u32) ||
+      n == 0u64 || vsShiftCount(xInsnW1(vm, pc +% 3u64), w) != w -% n) { return false }
+  val a = vxReadV(code, st, vs, p, 0u64)
+  vsPop(st, vs, 3u64)
+  val d = vxDstV(code, work, vm, st, vs, i +% 5u64, VS_NOREG, VS_NOREG)
+  xEvexVrot(code, st, false, w == 64u64, true, d, a, n)
+  vxPushV(st, vs, d, 0u64)
+  true
+}
+
+private fun vxShift(code: &mut Slice<U8>, work: &Slice<U32>, vm: &Slice<U64>, st: &mut JitState, vs: &mut VsState, i: U64, sub: U64): U64 {
+  val w = simdShapeW((sub & 0xFFFFu64).truncU32())
+  val kind = (sub -% 107u64) & 31u64                            // shl, shr_s, shr_u
+  if (kind == 0u64 && vxRotate(code, work, vm, st, vs, i, w)) { return 5u64 }
+  val ext = if (kind == 0u64) { 6u64 } else if (kind == 1u64) { 4u64 } else { 2u64 }
+  val p = vs.depth -% 3u64
+  val a = vxReadV(code, st, vs, p, 0u64)
+  val sra64 = w == 64u64 && kind == 1u64 && vs.avx512 == 0u64
+  if (vsKind(vs, p +% 2u64) == VK_CONST) {
+    val n = vsShiftCount(vsVal(vs, p +% 2u64), w)
+    vsPop(st, vs, 3u64)
+    val d = vxDstV(code, work, vm, st, vs, i, VS_NOREG, VS_NOREG)
+    if (n == 0u64) { vxMovV(code, st, d, a) }
+    else if (w == 8u64) {
+      vxShiftImm(code, st, 16u64, if (kind == 0u64) { 6u64 } else { 2u64 }, 0u64, a, n)
+      val m = if (kind == 0u64) { vxShlMask(n) } else { vxShrMask(n) }
+      vxLit(code, st, vs, VX_PAND, if (kind == 1u64) { 0u64 } else { d }, 0u64, m, m, 0u64)
+      if (kind == 1u64) {
+        val s = vxSraBias(n)
+        vxLit(code, st, vs, VX_PXOR, 0u64, 0u64, s, s, 0u64)
+        vxLit(code, st, vs, 0x11F8u64, d, 0u64, s, s, 0u64)
+      }
+    } else if (sra64) {
+      val s = 0x8000_0000_0000_0000u64 >> (n & 63u64)
+      vxShiftImm(code, st, 64u64, 2u64, 0u64, a, n)
+      vxLit(code, st, vs, VX_PXOR, 0u64, 0u64, s, s, 0u64)
+      vxLit(code, st, vs, 0x11FBu64, d, 0u64, s, s, 0u64)
+    } else { vxShiftImm(code, st, w, ext, d, a, n) }
+    vxPushV(st, vs, d, 0u64)
+    return 0u64
+  }
+  val c = vxReadG(code, st, vs, p +% 2u64)
+  val t = if (w == 8u64 || sra64) { vxAlloc(code, st, vs, true) } else { 0u64 }
+  vsPop(st, vs, 3u64)
+  val d = vxDstV(code, work, vm, st, vs, i, VS_NOREG, VS_NOREG)
+  xMov32(code, st, XR_S0, c)
+  xAluRI(code, st, false, 4u64, XR_S0, w -% 1u64)
+  if (w == 8u64 && kind != 0u64) {
+    // Duplicate each byte into a word, shift by count + 8, narrow.
+    xAluRI(code, st, false, 0u64, XR_S0, 8u64)
+    xVmovGpr(code, st, false, true, 1u64, XR_S0)
+    vx3(code, st, 0x1160u64, 0u64, a, a)
+    vx3(code, st, 0x1168u64, t, a, a)
+    vx3(code, st, vxShiftOp(16u64, ext), 0u64, 0u64, 1u64)
+    vx3(code, st, vxShiftOp(16u64, ext), t, t, 1u64)
+    vx3(code, st, if (kind == 1u64) { 0x1163u64 } else { 0x1167u64 }, d, 0u64, t)
+    vxPushV(st, vs, d, 0u64)
+    return 0u64
+  }
+  xVmovGpr(code, st, false, true, 1u64, XR_S0)
+  if (w == 8u64) {
+    xMovImmNoFlags(code, st, XR_S1, 0xFFu64)
+    xBmiShift(code, st, false, 1u64, XR_S1, XR_S1, XR_S0)
+    vx3(code, st, vxShiftOp(16u64, 6u64), 0u64, a, 1u64)
+    xVmovGpr(code, st, false, true, 1u64, XR_S1)
+    vx3(code, st, 0x2178u64, 1u64, 0u64, 1u64)                  // VPBROADCASTB
+    vx3(code, st, VX_PAND, d, 0u64, 1u64)
+    vxPushV(st, vs, d, 0u64)
+  } else if (sra64) {
+    vxConstV(code, st, vs, t, 0x8000_0000_0000_0000u64, 0x8000_0000_0000_0000u64)
+    vx3(code, st, vxShiftOp(64u64, 2u64), t, t, 1u64)
+    vx3(code, st, vxShiftOp(64u64, 2u64), 0u64, a, 1u64)
+    vx3(code, st, VX_PXOR, 0u64, 0u64, t)
+    vx3(code, st, 0x11FBu64, d, 0u64, t)
+    vxPushV(st, vs, d, 0u64)
+  } else {
+    if (w == 64u64 && kind == 1u64) { vxEvex(code, st, VX_W | 0x11E2u64, d, a, 1u64) }
+    else { vx3(code, st, vxShiftOp(w, ext), d, a, 1u64) }
+    vxPushV(st, vs, d, 0u64)
+  }
+  0u64
+}
+
+private fun vxTest(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState, vs: &mut VsState, i: U64, sub: U64): U64 {
+  val w = simdShapeW((sub & 0xFFFFu64).truncU32())
+  val a = vxReadV(code, st, vs, vs.depth -% 2u64, 0u64)
+  vsPop(st, vs, 2u64)
+  if (sub == 83u64) {
+    vx3(code, st, VX_PTEST, a, 0u64, a)
+    return vxCond(code, work, vm, st, vs, i, XC_NE)
+  }
+  if (sub == 99u64 || sub == 131u64 || sub == 163u64 || sub == 195u64) {
+    vxZero(code, st, 0u64)
+    vx3(code, st, vxCmpEq(w), 0u64, 0u64, a)
+    vx3(code, st, VX_PTEST, 0u64, 0u64, 0u64)
+    return vxCond(code, work, vm, st, vs, i, XC_E)
+  }
+  var s = a
+  if (w == 16u64) {
+    vxZero(code, st, 0u64)
+    vx3(code, st, 0x1163u64, 0u64, a, 0u64)
+    s = 0u64
+  }
+  val d = vxDstG(code, work, vm, st, vs, i, 64u64)
+  vx3(code, st, if (w <= 16u64) { 0x11D7u64 } else if (w == 32u64) { 0x1050u64 } else { 0x1150u64 }, d, 0u64, s)
+  vsPush(st, vs, VK_GREG, d)
+  0u64
+}
+
+// VPINSR / VPEXTR descriptors by lane width; the immediate is the lane.
+inline fun vxPinsr(w: U64): U64 =
+  if (w == 8u64) { 0x3120u64 } else if (w == 16u64) { 0x11C4u64 } else if (w == 32u64) { 0x3122u64 } else { VX_PINSRQ }
+inline fun vxPextr(w: U64): U64 =
+  if (w == 8u64) { 0x3114u64 } else if (w == 16u64) { 0x3115u64 } else if (w == 32u64) { 0x3116u64 } else { VX_PEXTRQ }
+inline fun vxBroadcast(w: U64): U64 =
+  if (w == 8u64) { 0x2178u64 } else if (w == 16u64) { 0x2179u64 } else if (w == 32u64) { 0x2158u64 } else { 0x2159u64 }
+
+private fun vxLanes(code: &mut Slice<U8>, work: &Slice<U32>, vm: &Slice<U64>, st: &mut JitState, vs: &mut VsState, i: U64, sub: U64, lane: U64) {
+  val w = simdShapeW((sub & 0xFFFFu64).truncU32())
+  val fp = sub == 19u64 || sub == 20u64 || (sub >= 31u64 && sub <= 34u64)
+  if (sub <= 20u64) {
+    val p = vs.depth -% 1u64
+    if (vsKind(vs, p) == VK_CONST) {
+      val x = vsDup64(vsVal(vs, p), w)
+      vsPop(st, vs, 1u64)
+      vsPush(st, vs, VK_CONST, x)
+      vsPush(st, vs, VK_CONST, x)
+      return
+    }
+    var s = 0u64
+    if (fp || vxInFp(vs, p)) { s = vxReadF(code, st, vs, p, 0u64) }
+    else {
+      val g = vxReadG(code, st, vs, p)
+      xVmovGpr(code, st, w == 64u64, true, 0u64, g)
+    }
+    vsPop(st, vs, 1u64)
+    val d = vxDstV(code, work, vm, st, vs, i, VS_NOREG, VS_NOREG)
+    vx3(code, st, vxBroadcast(w), d, 0u64, s)
+    vxPushV(st, vs, d, 0u64)
+    return
+  }
+  if (simdKind((sub & 0xFFFFu64).truncU32()) == SK_EXTRACT) {
+    val p = vs.depth -% 2u64
+    if (w == 64u64) {
+      val q = (p +% (lane & 1u64)) & 255u64
+      val k = vs.kind[q]
+      val v = vs.value[q]
+      val lazy = vs.lazyNan[q]
+      if (k == VK_HOME) {
+        val d = vxAlloc(code, st, vs, true)
+        vxLoadF(code, st, vs, q, d)
+        vsPop(st, vs, 2u64)
+        vxPushF(st, vs, d, 0u64)
+      } else {
+        vsPop(st, vs, 2u64)
+        vsPush(st, vs, k, v)
+        vs.lazyNan[p & 255u64] = lazy
+      }
+      return
+    }
+    val a = vxReadV(code, st, vs, p, 0u64)
+    vsPop(st, vs, 2u64)
+    if (fp) {
+      val d = vxDstF(code, work, vm, st, vs, i)
+      vx3i(code, st, 0x3121u64, d, a, a, (lane << 6u64) | 14u64)  // VINSERTPS, upper lanes zero
+      vxPushF(st, vs, d, 0u64)
+    } else {
+      val d = vxDstG(code, work, vm, st, vs, i, 64u64)
+      if (w == 32u64 && lane == 0u64) { xVmovGpr(code, st, false, false, a, d) }
+      else { vx3i(code, st, vxPextr(w), a, 0u64, d, lane) }
+      if (sub == 21u64 || sub == 24u64) { xMovsxR(code, st, false, w >> 3u64, d, d) }
+      vsPush(st, vs, VK_GREG, d)
+    }
+    return
+  }
+  val p = vs.depth -% 3u64
+  val a = vxReadV(code, st, vs, p, 0u64)
+  if (fp || (w >= 32u64 && vxInFp(vs, p +% 2u64))) {
+    val b = vxReadF(code, st, vs, p +% 2u64, 0u64)
+    vsPop(st, vs, 3u64)
+    val d = vxDstV(code, work, vm, st, vs, i, VS_NOREG, VS_NOREG)
+    if (w == 32u64) { vx3i(code, st, 0x3121u64, d, a, b, (lane & 3u64) << 4u64) }
+    else if (lane == 0u64) { vx3(code, st, VX_MOVSD_LD, d, a, b) }
+    else { vx3(code, st, VX_PUNPCKLQDQ, d, a, b) }
+    vxPushV(st, vs, d, 0u64)
+  } else {
+    val b = vxReadG(code, st, vs, p +% 2u64)
+    vsPop(st, vs, 3u64)
+    val d = vxDstV(code, work, vm, st, vs, i, VS_NOREG, VS_NOREG)
+    vx3i(code, st, vxPinsr(w), d, a, b, lane)
+    vxPushV(st, vs, d, 0u64)
+  }
+}
+
+private fun vxVectorMem(code: &mut Slice<U8>, work: &Slice<U32>, vm: &Slice<U64>, st: &mut JitState, vs: &mut VsState,
+                        i: U64, sub: U64, lane: U64, off: U64) {
+  val w = simdShapeW((sub & 0xFFFFu64).truncU32())
+  if (sub == 11u64 || (sub >= 84u64 && sub <= 91u64)) {
+    val p = vs.depth -% 3u64
+    val r = vxReadV(code, st, vs, p +% 1u64, 0u64)
+    val (idx, disp) = vxAddr(code, st, vs, p, off)
+    vsPop(st, vs, 3u64)
+    if (sub == 11u64) { vxMem(code, st, VX_MOVUPS_ST, r, 0u64, idx, disp) }
+    else if (sub >= 88u64) {
+      vxMem(code, st, vxPextr(w), r, 0u64, idx, disp)
+      xB(code, st, lane)
+    } else {
+      val d = vxDstV(code, work, vm, st, vs, i, VS_NOREG, VS_NOREG)
+      vxMem(code, st, vxPinsr(w), d, r, idx, disp)
+      xB(code, st, lane)
+      vxPushV(st, vs, d, 0u64)
+    }
+    return
+  }
+  val (idx, disp) = vxAddr(code, st, vs, vs.depth -% 1u64, off)
+  vsPop(st, vs, 1u64)
+  val d = vxDstV(code, work, vm, st, vs, i, VS_NOREG, VS_NOREG)
+  val desc = if (sub == 0u64) { VX_MOVUPS_LD }
+             else if (sub <= 6u64) { vxUnOp((if (sub <= 2u64) { 135u64 } else if (sub <= 4u64) { 167u64 } else { 199u64 }) +%
+                                            (if ((sub & 1u64) == 1u64) { 0u64 } else { 2u64 })) }
+             else if (sub <= 10u64) { vxBroadcast(w) }
+             else if (sub == 92u64) { 0x1210u64 } else { VX_MOVSD_LD }
+  vxMem(code, st, desc, d, 0u64, idx, disp)
+  vxPushV(st, vs, d, 0u64)
+}
+
+private fun vxSimd(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState, vs: &mut VsState,
+                   i: U64, w0: U64, off: U64): U64 {
+  val sub0 = vsSub(w0)
+  if (sub0 == SIMD_SELECT2) {
+    val c = vxReadG(code, st, vs, vs.depth -% 1u64)
+    vsPop(st, vs, 1u64)
+    xTestRR(code, st, false, c, c)
+    vxSelectV(code, work, vm, st, vs, i, XC_NE)
+    return 0u64
+  }
+  val strict = relaxedIs(sub0) && relaxedKind(sub0) == RLX_STRICT
+  val sub = (if (strict) { relaxedStrict(sub0) } else { sub0 }).toU64()
+  val kind = if (relaxedIs(sub0) && !strict) { 0u32 } else { simdKind((sub & 0xFFFFu64).truncU32()) }
+  if (kind == SK_LOAD || kind == SK_STORE || kind == SK_LOADLANE || kind == SK_STORELANE) {
+    vxVectorMem(code, work, vm, st, vs, i, sub, vsLane(w0), off)
+    return 0u64
+  }
+  if (kind == SK_SHUFFLE) { vxShuffle(code, work, vm, st, vs, i); return 0u64 }
+  if (kind == SK_SPLAT || kind == SK_EXTRACT || kind == SK_REPLACE) {
+    vxLanes(code, work, vm, st, vs, i, sub, vsLane(w0))
+    return 0u64
+  }
+  if (kind == SK_TEST) { return vxTest(code, work, vm, st, vs, i, sub) }
+  if (kind == SK_SHIFT) { return vxShift(code, work, vm, st, vs, i, sub) }
+  val n = if (kind == SK_UN) { 1u64 } else if (kind == SK_BIN) { 2u64 }
+          else if (kind == SK_TERN) { 3u64 } else { relaxedOperands(sub0).toU64() }
+  val ok = vxFpIn(sub)
+  val p = vs.depth -% 2u64 *% n
+  if (sub == 14u64 && vsKind(vs, p +% 2u64) == VK_CONST && vsKind(vs, p +% 3u64) == VK_CONST) {
+    val a = vxReadV(code, st, vs, p, 0u64)
+    val lo = vxSwizzleCtl(vsVal(vs, p +% 2u64))
+    val hi = vxSwizzleCtl(vsVal(vs, p +% 3u64))
+    vsPop(st, vs, 4u64)
+    val d = vxDstV(code, work, vm, st, vs, i, VS_NOREG, VS_NOREG)
+    vxLit(code, st, vs, VX_PSHUFB, d, a, lo, hi, 0u64)
+    vxPushV(st, vs, d, 0u64)
+    return 0u64
+  }
+  val a = vxReadV(code, st, vs, p, ok)
+  val b = if (n > 1u64) { vxReadV(code, st, vs, p +% 2u64, ok) } else { a }
+  val c = if (n > 2u64) { vxReadV(code, st, vs, p +% 4u64, ok) } else { a }
+  val dot = sub == 0x112u64 || sub == 0x113u64
+  val t = if (dot) { vxAlloc(code, st, vs, true) } else { 0u64 }
+  vsPop(st, vs, 2u64 *% n)
+  val d = vxDstV(code, work, vm, st, vs, i, VS_NOREG, if (n == 3u64) { c } else { VS_NOREG })
+  if (dot) { vxDot(code, st, vs, sub, d, a, b, c, t) }
+  else if (n == 1u64) { vxUnary(code, st, vs, sub, d, a) }
+  else if (n == 2u64) { vxBinary(code, st, vs, sub, d, a, b) }
+  else { vxTernary(code, st, vs, sub, d, a, b, c) }
+  vxPushV(st, vs, d, vxFpOut(sub))
+  0u64
+}
+
+// A v128 global: get reads the low word then the high word, set writes them in the other order.
+private fun vxGlobalV(code: &mut Slice<U8>, work: &Slice<U32>, vm: &Slice<U64>, st: &mut JitState, vs: &mut VsState, i: U64): U64 {
+  val pc = st.codeStart +% i
+  val op = xInsnW0(vm, pc) & 255u64
+  val get = op == 0x23u64
+  val lo = xInsnW1(vm, if (get) { pc } else { pc +% 1u64 })
+  val hi = xInsnW1(vm, if (get) { pc +% 1u64 } else { pc })
+  if (vsPeek(work, vm, st, i +% 1u64) != op || lo >= st.nGlobals || hi >= 0x0800_0000u64 || (!get && vs.depth < 2u64)) {
+    st.fnFailed = 1u64
+    return 0u64
+  }
+  val at = xVmOff(OFF_GLOBALS +% (lo & 511u64))
+  val up = xVmOff(OFF_GLOBALS +% hi)
+  if (get) {
+    val d = vxDstV(code, work, vm, st, vs, i +% 1u64, VS_NOREG, VS_NOREG)
+    xVexMemDisp(code, st, false, 1u64, 3u64, 0x10u64, d, 0u64, XR_CTX, at)
+    xVexMemDisp(code, st, false, 1u64, 0u64, 0x16u64, d, d, XR_CTX, up)     // VMOVHPS
+    vxPushV(st, vs, d, 0u64)
+  } else {
+    val r = vxReadV(code, st, vs, vs.depth -% 2u64, 0u64)
+    xVexMemDisp(code, st, false, 1u64, 3u64, 0x11u64, r, 0u64, XR_CTX, at)
+    xVexMemDisp(code, st, false, 1u64, 0u64, 0x17u64, r, 0u64, XR_CTX, up)
+    vsPop(st, vs, 2u64)
+  }
+  1u64
+}
+
+// ---------------------------------------------------------------------------------------------
+// 9. Instruction dispatch
+// ---------------------------------------------------------------------------------------------
+
+private fun vxFcmpScalar(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState, vs: &mut VsState, i: U64, op: U64): U64 {
+  val wide = op >= 0x61u64
+  val k = op -% (if (wide) { 0x61u64 } else { 0x5Bu64 })        // eq ne lt gt le ge
+  val w = if (wide) { 64u64 } else { 32u64 }
+  val a = vxReadF(code, st, vs, vs.depth -% 2u64, w)
+  val b = vxReadF(code, st, vs, vs.depth -% 1u64, w)
+  vsPop(st, vs, 2u64)
+  if (k <= 1u64) {
+    // VUCOMISS reports unordered as equal, so test a comparison mask instead.
+    vx3i(code, st, if (wide) { 0x13C2u64 } else { 0x12C2u64 }, 0u64, a, b, 0u64)
+    vx3(code, st, 0x1050u64, XR_S0, 0u64, 0u64)
+    xTestRI(code, st, false, XR_S0, 1u64)
+    return vxCond(code, work, vm, st, vs, i, if (k == 0u64) { XC_NE } else { XC_E })
+  }
+  val swap = k == 2u64 || k == 4u64
+  vx3(code, st, if (wide) { 0x112Eu64 } else { 0x102Eu64 }, if (swap) { b } else { a }, 0u64, if (swap) { a } else { b })
+  vxCond(code, work, vm, st, vs, i, if (k <= 3u64) { XC_A } else { XC_AE })
+}
+
+private fun vxInsn(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState, vs: &mut VsState, i: U64): U64 {
+  val pc = st.codeStart +% i
+  val w0 = xInsnW0(vm, pc)
+  val w1 = xInsnW1(vm, pc)
+  val op = w0 & 255u64
+  val a1 = (w0 >> 8u64) & 0xFFFFu64
+  val a2 = (w0 >> 24u64) & 0xFFFFu64
+  vs.pinG = 0u64
+  vs.pinV = 0u64
+  if (op == OP_SIMD.toU64()) { return vxSimd(code, work, vm, st, vs, i, w0, w1 & 0xFFFF_FFFFu64) }
+  if (op == 0x20u64) {
+    if (a1 == 0x7Bu64) {
+      vsPush(st, vs, VK_LLO, w1)
+      vsPush(st, vs, VK_LHI, w1)
+      return 1u64
+    }
+    vsPush(st, vs, VK_LOCAL, w1)
+    return 0u64
+  }
+  if (op == 0x21u64 && a1 == 0x7Bu64) { vxLocalSetV(code, st, vs, w1 -% 1u64); return 1u64 }
+  if (op == 0x21u64 || op == 0x22u64) { vxLocalSet(code, st, vs, w1, op == 0x22u64); return 0u64 }
+  if (op >= 0x41u64 && op <= 0x44u64) {
+    vsPush(st, vs, VK_CONST, if (op == 0x41u64 || op == 0x43u64) { w1 & 0xFFFF_FFFFu64 } else { w1 })
+    return 0u64
+  }
+  if (op >= 0x6Au64 && op <= 0x78u64) { vxIntBin(code, work, vm, st, vs, i, op -% 0x6Au64, false); return 0u64 }
+  if (op >= 0x7Cu64 && op <= 0x8Au64) { vxIntBin(code, work, vm, st, vs, i, op -% 0x7Cu64, true); return 0u64 }
+  if ((op >= 0x46u64 && op <= 0x4Fu64) || (op >= 0x51u64 && op <= 0x5Au64)) {
+    vxCmp(code, st, vs, op >= 0x51u64, vs.depth -% 2u64)
+    vsPop(st, vs, 2u64)
+    return vxCond(code, work, vm, st, vs, i, xjitCondFor(op))
+  }
+  if (op == 0x45u64 || op == 0x50u64) {
+    val a = vxReadG(code, st, vs, vs.depth -% 1u64)
+    vsPop(st, vs, 1u64)
+    xTestRR(code, st, op == 0x50u64, a, a)
+    return vxCond(code, work, vm, st, vs, i, XC_E)
+  }
+  if (op >= 0x5Bu64 && op <= 0x66u64) { return vxFcmpScalar(code, work, vm, st, vs, i, op) }
+  if ((op >= 0x67u64 && op <= 0x69u64) || (op >= 0x79u64 && op <= 0x7Bu64) || op == 0xA7u64 ||
+      op == 0xACu64 || op == 0xADu64 || (op >= 0xC0u64 && op <= 0xC4u64)) {
+    vxIntUn(code, work, vm, st, vs, i, op)
+    return 0u64
+  }
+  if (op >= 0x8Bu64 && op <= 0x98u64) { vxFpOpScalar(code, work, vm, st, vs, i, op -% 0x8Bu64, false); return 0u64 }
+  if (op >= 0x99u64 && op <= 0xA6u64) { vxFpOpScalar(code, work, vm, st, vs, i, op -% 0x99u64, true); return 0u64 }
+  if ((op >= 0xA8u64 && op <= 0xBFu64) || (op >= 0xF5u64 && op <= 0xFCu64)) {
+    vxConvert(code, work, vm, st, vs, i, op)
+    return 0u64
+  }
+  if (op >= 0x28u64 && op <= 0x35u64) { vxScalarLoad(code, work, vm, st, vs, i, op, w1 & 0xFFFF_FFFFu64); return 0u64 }
+  if (op >= 0x36u64 && op <= 0x3Eu64) { vxScalarStore(code, st, vs, op, w1 & 0xFFFF_FFFFu64); return 0u64 }
+  if (op == 0x1Au64) { vsPop(st, vs, 1u64); return 0u64 }
+  if (op == 0x1Bu64 || op == 0x0Du64 || op == 0xF1u64) {
+    val c = vxReadG(code, st, vs, vs.depth -% 1u64)
+    vsPop(st, vs, 1u64)
+    if (op == 0x1Bu64) {
+      xTestRR(code, st, false, c, c)
+      vxSelect(code, work, vm, st, vs, i, XC_NE)
+    } else {
+      xTestRR(code, st, false, c, c)
+      if (op == 0x0Du64) { vxBranch(code, work, st, vs, XC_NE, a1, a2, w1) }
+      else { vxBranch(code, work, st, vs, XC_E, 0u64, st.nLocals +% vs.depth, w1) }
+    }
+    return 0u64
+  }
+  if (op == 0xF0u64) {
+    vxBranch(code, work, st, vs, VX_ALWAYS, 0u64, st.nLocals +% vs.depth, w1)
+    vs.live = 0u64
+    return 0u64
+  }
+  if (op == 0x0Cu64) { vxBranch(code, work, st, vs, VX_ALWAYS, a1, a2, w1); vs.live = 0u64; return 0u64 }
+  if (op == 0x0Eu64) { vxBrTable(code, work, vm, st, vs, a2, (w0 >> 40u64) & 0xFF_FFFFu64); vs.live = 0u64; return 0u64 }
+  if (op == 0x0Fu64 || op == 0xF4u64) {
+    if (vs.depth < st.nResults) { st.fnFailed = 1u64; return 0u64 }
+    vxPlace(code, st, vs, vs.depth -% st.nResults, st.nResults, (xSignature(work, vm, st.curFn) >> 8u64) & 255u64, true)
+    if (op == 0x0Fu64) { xEmitJmpPatch(code, work, st, JP_EPI, 0u64) }
+    vs.live = 0u64
+    return 0u64
+  }
+  if (op == 0x00u64) { xTrapJmp(code, work, st, 1u64); vs.live = 0u64; return 0u64 }
+  if (op == 0x10u64) { vxCall(code, work, vm, st, vs, i, w1, a1, a2); return 0u64 }
+  if (op == 0x11u64) { vxCallIndirect(code, work, st, vs, i, a1, a2, w1 & 0xFFFFu64); return 0u64 }
+  if ((op == 0x23u64 && xInsnW1(vm, pc +% 1u64) >= st.nGlobals && vsPeek(work, vm, st, i +% 1u64) == op) ||
+      (op == 0x24u64 && w1 >= st.nGlobals)) { return vxGlobalV(code, work, vm, st, vs, i) }
+  if (op == 0x23u64 && w1 >= st.nGlobals) { st.fnFailed = 1u64; return 0u64 }
+  if (op == 0x23u64 || op == 0x3Fu64) {
+    val d = vxDstG(code, work, vm, st, vs, i, 64u64)
+    xLdCtx(code, st, d, xVmOff(if (op == 0x23u64) { OFF_GLOBALS +% (w1 & 511u64) } else { HDR_MEM_PAGES }))
+    vsPush(st, vs, VK_GREG, d)
+    return 0u64
+  }
+  if (op == 0x24u64) {
+    val r = vxReadG(code, st, vs, vs.depth -% 1u64)
+    xStCtx(code, st, xVmOff(OFF_GLOBALS +% (w1 & 511u64)), r)
+    vsPop(st, vs, 1u64)
+    return 0u64
+  }
+  if (op == 0x40u64) { vxHelper(code, work, st, vs, i, 1u64, JCTX_H_GROW); return 0u64 }
+  if (op == 0xF2u64) { vxHelper(code, work, st, vs, i, 3u64, JCTX_H_COPY); return 0u64 }
+  if (op == 0xF3u64) { vxHelper(code, work, st, vs, i, 3u64, JCTX_H_FILL); return 0u64 }
+  if (op >= 0xE3u64 && op <= 0xE6u64) { vxWide(code, st, vs, op); return 0u64 }
+  st.fnFailed = 1u64
+  0u64
+}
+
+// ---------------------------------------------------------------------------------------------
+// 10. Function
+// ---------------------------------------------------------------------------------------------
+
+// A float local may keep any NaN when all its writes come straight from float arithmetic of one
+// width or from constants that are not NaN: lazyLocal = that width.
+private fun vxLazyLocals(work: &Slice<U32>, vm: &Slice<U64>, st: &JitState, vs: &mut VsState) {
+  var bad: Array<U8, 1024> = [0u8; 1024]
+  for (i in 0u64 until JIT_MAX_FN_INSNS) {
+    if (i >= st.codeLen) { break }
+    val pc = st.codeStart +% i
+    val w0 = xInsnW0(vm, pc)
+    val op = w0 & 255u64
+    val inf = jwRead(work, JW_INFO +% i)
+    if ((op == 0x21u64 || op == 0x22u64) && (inf & JI_REACHED) != 0u64) {
+      val v = ((w0 >> 8u64) & 255u64) == 0x7Bu64
+      val x = (xInsnW1(vm, pc) -% (if (v) { 1u64 } else { 0u64 })) & 1023u64
+      val second = v && vs.ty[xInsnW1(vm, pc) & 1023u64] == VT_VLO
+      if (!second) {
+        var w = 0u64
+        var any = false
+        if (i != 0u64 && (inf & JI_JOIN) == 0u64) {
+          val q0 = xInsnW0(vm, pc -% 1u64)
+          val q = q0 & 255u64
+          if (q == OP_SIMD.toU64()) {
+            val s = vsSub(q0)
+            w = vxFpOut((if (relaxedIs(s) && relaxedKind(s) == RLX_STRICT) { relaxedStrict(s) } else { s }).toU64())
+          } else if (q == 0x42u64 && v && i >= 2u64) {
+            any = xInsnW1(vm, pc -% 1u64) == 0u64 && xInsnW1(vm, pc -% 2u64) == 0u64 && (xInsnW0(vm, pc -% 2u64) & 255u64) == 0x42u64
+          } else if (q == 0x43u64 || q == 0x44u64) { any = xInsnW1(vm, pc -% 1u64) == 0u64 }
+          else { w = vxScalarOut(q) }
+        }
+        val old = vs.lazyLocal[x].toU64()
+        if (!any && (w == 0u64 || (old != 0u64 && old != w))) { bad[x] = 1u8 }
+        if (w != 0u64) { vs.lazyLocal[x] = (w & 255u64).truncU8() }
+      }
+    }
+  }
+  for (x in 0u64 until JIT_MAX_LOCALS) {
+    if (bad[x] != 0u8 || x < st.nParams || !vsIsVec(vsHome(vs, x))) { vs.lazyLocal[x] = 0u8 }
+  }
+}
+
+inline fun vxSaved(r: U64): Bool = r == XR_RBX || r == XR_RBP || r == XR_R12 || r == XR_R13
+
+// Bytes below the pushed registers: slots, the spare constant, saved xmm10..15; keeps rsp aligned.
+private fun vxFrameBytes(vs: &VsState): U64 {
+  var pushes = 0u64
+  for (r in 0u64 until 16u64) { if (vxSaved(r) && ((vs.homeG >> r) & 1u64) != 0u64) { pushes = pushes +% 1u64 } }
+  var xmm = 0u64
+  for (r in 10u64 until 16u64) { xmm = xmm +% ((vs.homeV >> r) & 1u64) }
+  (vs.nSlots +% 2u64) *% 8u64 +% xmm *% 16u64 +% (if ((pushes & 1u64) == 0u64) { 8u64 } else { 0u64 })
+}
+
+private fun vxFrame(code: &mut Slice<U8>, st: &mut JitState, vs: &VsState, pop: Bool) {
+  val bytes = vxFrameBytes(vs)
+  if (!pop) {
+    for (r in 0u64 until 16u64) { if (vxSaved(r) && ((vs.homeG >> r) & 1u64) != 0u64) { xPush(code, st, r) } }
+    xAluRI(code, st, true, 5u64, XR_RSP, bytes)
+  }
+  xSaveXmm(code, st, pop, vs.homeV & 0xFC00u64, (vs.nSlots +% 2u64) *% 8u64)
+  if (pop) {
+    xAluRI(code, st, true, 0u64, XR_RSP, bytes)
+    for (k in 0u64 until 16u64) {
+      val r = 15u64 -% k
+      if (vxSaved(r) && ((vs.homeG >> r) & 1u64) != 0u64) { xPop(code, st, r) }
+    }
+  }
+}
+
+private fun vxDepth(code: &mut Slice<U8>, st: &mut JitState, inc: Bool) {
+  xAluMI(code, st, true, if (inc) { 0u64 } else { 5u64 }, XR_CTX, XCTX_DEPTH, 1u64)
+  xAdjustOperands(code, st, st.nLocals, inc)
+}
+
+// Integer argument of slot k in its register, or loaded into `scratch` from the context.
+private fun vxArg(code: &mut Slice<U8>, st: &mut JitState, sig: U64, k: U64, scratch: U64): U64 {
+  val gp = k -% xFpCount(sig, k)
+  if (gp < XJIT_NCANON) { return xjitOpReg(gp) }
+  xLdCtx(code, st, scratch, vxArgOff(k, false))
+  scratch
+}
+
+private fun vxPrologue(code: &mut Slice<U8>, work: &mut Slice<U32>, st: &mut JitState, vs: &VsState, sig: U64) {
+  xAluMI(code, st, true, 7u64, XR_CTX, XCTX_DEPTH, JIT_CSTACK_CAP)
+  xTrapJcc(code, work, st, XC_A, 6u64)
+  xAluMI(code, st, true, 7u64, XR_CTX, XCTX_VFP, JIT_VSTACK_CAP -% st.maxH)
+  xEmitJccPatch(code, work, st, XC_A, JP_FALLBACK, 0u64)
+  vxFrame(code, st, vs, false)
+  if (vs.calls != 0u64) { vxDepth(code, st, true) }
+  for (x in 0u64 until JIT_MAX_LOCALS) {
+    if (x >= st.nLocals) { break }
+    val h = vsHome(vs, x)
+    val t = vs.ty[x]
+    val off = vsSlot(vs, x) *% 8u64
+    if (t != VT_NONE && t != VT_VHI) {
+      if (x < st.nParams) {
+        if (t == VT_VLO) {
+          val lo = vxArg(code, st, sig, x, XR_S0)
+          val hi = vxArg(code, st, sig, x +% 1u64, XR_S1)
+          if (vsIsVec(h)) {
+            xVmovGpr(code, st, true, true, h & 31u64, lo)
+            vx3i(code, st, VX_PINSRQ, h & 31u64, h & 31u64, hi, 1u64)
+          } else {
+            xSt64(code, st, XR_RSP, off, lo)
+            xSt64(code, st, XR_RSP, off +% 8u64, hi)
+          }
+        } else if (vxBit(sig, x)) {
+          val v = xFpCount(sig, x)
+          if (vsIsVec(h)) { vxMovV(code, st, h & 31u64, v) } else { vxSp(code, st, VX_MOVSD_ST, v, off) }
+        } else {
+          val r = vxArg(code, st, sig, x, XR_S0)
+          if (vsIsVec(h)) { xVmovGpr(code, st, true, true, h & 31u64, r) }
+          else if (vsIsGpr(h)) { xMov64(code, st, h, r) }
+          else { xSt64(code, st, XR_RSP, off, r) }
+        }
+      } else if (st.localMustZero[x] != 0u8 || (t == VT_VLO && st.localMustZero[(x +% 1u64) & 1023u64] != 0u8)) {
+        if (vsIsVec(h)) { vxZero(code, st, h & 31u64) }
+        else if (vsIsGpr(h)) { xMovImm(code, st, h, 0u64) }
+        else {
+          xMovMI64(code, st, XR_RSP, off, 0u64)
+          if (t == VT_VLO) { xMovMI64(code, st, XR_RSP, off +% 8u64, 0u64) }
+        }
+      }
+    }
+  }
+}
+
+private fun vxTail(code: &mut Slice<U8>, work: &mut Slice<U32>, st: &mut JitState, vs: &VsState, sig: U64) {
+  st.epiOff = st.pos
+  vxFrame(code, st, vs, true)
+  if (vs.calls != 0u64) { vxDepth(code, st, false) }
+  xRet(code, st)
+  st.fbOff = st.pos
+  xTypedFallback(code, st, sig)
+  for (tc in 1u64 until 16u64) {
+    if (((st.trapUsed >> tc) & 1u64) != 0u64) {
+      st.trapOff[tc] = st.pos
+      xMovImm(code, st, XR_RAX, tc)
+      val site = xJmpRel(code, st)
+      xPatchRel32(code, st, site, st.trapExit)
+    }
+  }
+  for (k in 0u64 until JW_PATCH_CAP) {
+    if (k >= st.nPatches) { break }
+    val site = jwRead(work, JW_PATCH +% k *% 2u64)
+    val kt = jwRead(work, JW_PATCH +% k *% 2u64 +% 1u64)
+    val kind = jitPatchKind(kt)
+    val tgt = jitPatchTarget(kt)
+    if (kind == JP_TAB32) { xPatchTableEntry(code, st, site, jwRead(work, JW_LABEL +% tgt)) }
+    else {
+      val target = if (kind == JP_LABEL) { jwRead(work, JW_LABEL +% tgt) }
+                   else if (kind == JP_TRAP) { st.trapOff[tgt & 15u64] }
+                   else if (kind == JP_EPI) { st.epiOff } else { st.fbOff }
+      if (target == 0u64) { st.fnFailed = 1u64; return }
+      xPatchRel32(code, st, site, target)
+    }
+  }
+  if (vs.litN == 0u64) { return }
+  for (k in 0u64 until 16u64) {
+    if ((st.pos & 15u64) == 0u64) { break }
+    xNop(code, st)
+  }
+  val pool = st.pos
+  for (k in 0u64 until VS_LITS) {
+    if (k >= vs.litN) { break }
+    xU64(code, st, vs.litLo[k])
+    xU64(code, st, vs.litHi[k])
+  }
+  for (k in 0u64 until VS_LIT_USES) {
+    if (k >= vs.litUses) { break }
+    val site = vs.litSite[k].toU64()
+    if (site >= code.len) { st.fnFailed = 1u64; return }
+    // The placeholder holds the number of immediate bytes after the displacement.
+    xPatchRel32(code, st, site, pool +% vs.litIdx[k].toU64() *% 16u64 -% code[site].toU64())
+  }
+}
+
+// Compile function st.curFn, which jitAnalyze accepted. On false the caller restores st.pos and
+// st.nCallPatches and emits the interpreter stub.
+fun vxCompileFunction(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState): Bool {
+  var vs = vsInit()
+  st.nPatches = 0u64
+  st.trapUsed = 0u64
+  st.fnFailed = 0u64
+  for (k in 0u64 until 16u64) { st.trapOff[k] = 0u64 }
+  if (!vsScanLocals(work, vm, st, vs)) { return false }
+  vs.avx512 = jwRead(work, JW_WORDS +% 513u64)
+  val sig = xSignature(work, vm, st.curFn)
+  val leaf = vs.calls == 0u64
+  var gpr: Array<U8, 32> = [0u8; 32]
+  gpr[0u64] = 3u8; gpr[1u64] = 5u8; gpr[2u64] = 12u8; gpr[3u64] = 13u8; gpr[4u64] = 9u8
+  if (leaf) { gpr[0u64] = 9u8; gpr[1u64] = 3u8; gpr[2u64] = 5u8; gpr[3u64] = 12u8; gpr[4u64] = 13u8 }
+  // Callee-preserved registers first when there are calls. xmm6 and xmm7 join unless they carry
+  // incoming arguments.
+  var vec: Array<U8, 32> = [0u8; 32]
+  for (k in 0u64 until 8u64) { vec[k] = (if (leaf) { 8u64 +% k } else if (k < 6u64) { 10u64 +% k } else { 2u64 +% k }).truncU8() }
+  vec[8u64] = 7u8
+  vec[9u64] = 6u8
+  val nV = if (xFpCount(sig, st.nParams) <= 6u64) { 10u64 } else { 8u64 }
+  if (!vsAssign(st, vs, gpr, if (leaf) { 5u64 } else { 4u64 }, vec, nV)) { return false }
+  vs.tmpG = 0x01C7u64 | (if (leaf) { 0u64 } else { 0x0200u64 })
+  vs.tmpV = 0xFCu64 & (vs.homeV ^ 0xFFFF_FFFFu64)
+  vxLazyLocals(work, vm, st, vs)
+  xCanonicalEntry(code, st, sig)
+  jwWrite(work, JW_SLOW +% st.curFn, st.pos)
+  vxPrologue(code, work, st, vs, sig)
+  var skip = 0u64
+  for (i in 0u64 until JIT_MAX_FN_INSNS) {
+    if (i >= st.codeLen || st.fnFailed != 0u64 || st.failed != 0u64) { break }
+    val inf = jwRead(work, JW_INFO +% i)
+    if (skip != 0u64) { skip = skip -% 1u64 }
+    else if ((inf & JI_REACHED) != 0u64) {
+      if ((inf & JI_JOIN) != 0u64) {
+        if (vs.live != 0u64) { vxSyncAll(code, st, vs, vs.depth) }
+        val h = (inf & JI_HMASK) -% st.nLocals
+        if (h > JIT_MAX_DEPTH || (vs.live != 0u64 && h != vs.depth)) { st.fnFailed = 1u64; return false }
+        vs.depth = h
+        for (p in 0u64 until JIT_MAX_DEPTH) {
+          if (p >= h) { break }
+          vs.kind[p] = VK_HOME
+        }
+        vs.live = 1u64
+        jwWrite(work, JW_LABEL +% i, st.pos)
+      }
+      if (vs.live != 0u64) { skip = vxInsn(code, work, vm, st, vs, i) }
+    }
+  }
+  if (st.fnFailed != 0u64 || st.failed != 0u64) { return false }
+  vxTail(code, work, st, vs, sig)
+  st.fnFailed == 0u64 && st.failed == 0u64
+}

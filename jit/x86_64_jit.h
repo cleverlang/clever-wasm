@@ -26,7 +26,8 @@ extern "C" {
 #define CW_JIT_META_WORDS (8u + 2u * CW_JIT_MAX_FUNCS)
 #define CW_JIT_TYPE_BASE 1114112u
 #define CW_JIT_AVX512 (CW_JIT_TYPE_BASE + 512u)
-#define CW_JIT_WORK_WORDS (CW_JIT_AVX512 + 1u)
+#define CW_JIT_AVX512VL (CW_JIT_AVX512 + 1u) /* AVX-512 VL, BW and DQ: src/jit_simd128_x86_64.clvr */
+#define CW_JIT_WORK_WORDS (CW_JIT_AVX512VL + 1u)
 #define CW_JIT_DEFAULT_VM_WORDS 1048576u
 #define CW_JIT_DEFAULT_MEM_BYTES (4u * 1024u * 1024u)
 #define CW_JIT_DEFAULT_CODE_BYTES (16u * 1024u * 1024u) /* 16 MiB of x86_64 code */
@@ -96,6 +97,7 @@ typedef struct CwJitImage {
     uint32_t status;      /* WASM_OK or the compile error */
     uint64_t hash;
     size_t wasm_len;
+    uint64_t vm_words;    /* cache key: v128 globals end at the top of the VM buffer */
     uint8_t *wasm_copy;   /* cache key */
     unsigned refs;
 } CwJitImage;

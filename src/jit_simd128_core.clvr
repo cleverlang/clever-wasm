@@ -1,0 +1,429 @@
+package clever_wasm
+
+// SIMD128 JIT: the part shared by the ARM64 NEON (src/jit_simd128_arm64.clvr) and x86_64 AVX2 /
+// AVX-512 (src/jit_simd128_x86_64.clvr) lowerings. `@noabort(strict)`, zero `unsafe`, zero heap.
+//
+// A function that contains an OP_SIMD instruction is compiled by a dedicated one-pass compiler.
+// Every other function of the module stays on the tiered scalar compilers, where the two halves
+// of a v128 local are ordinary 64-bit slots. The calling convention does not change: a v128
+// argument or result is two consecutive integer slots.
+//
+// The virtual operand stack has one entry per interpreter slot. The two halves of a v128 held in
+// a vector register are VK_VLO(r), VK_VHI(r). A scalar float is the low half alone: VK_VLO(r)
+// means "this 64-bit slot equals bits 0..63 of vector register r", so an f32 keeps bits 32..63
+// clear. At a control-flow join every live entry is in its frame slot (VK_HOME).
+
+const VK_HOME: U8 = 0u8    // in its operand frame slot
+const VK_CONST: U8 = 1u8   // the constant val[p]
+const VK_GREG: U8 = 2u8    // integer register val[p]
+const VK_LOCAL: U8 = 3u8   // unmodified scalar local val[p]
+const VK_VLO: U8 = 4u8     // low 64 bits of vector register val[p]
+const VK_VHI: U8 = 5u8     // high 64 bits of vector register val[p]
+const VK_LLO: U8 = 6u8     // low half of the v128 local at slots val[p], val[p] + 1
+const VK_LHI: U8 = 7u8     // high half of the same local
+
+const VT_NONE: U8 = 0u8    // never accessed
+const VT_INT: U8 = 1u8
+const VT_F32: U8 = 2u8
+const VT_F64: U8 = 3u8
+const VT_VLO: U8 = 4u8     // first slot of a v128 local
+const VT_VHI: U8 = 5u8
+
+// Local homes: 0..31 integer register, 64..95 vector register, else memory / none.
+const VH_VEC: U64 = 64u64
+const VH_MEM: U64 = 0xFEu64
+const VH_NONE: U64 = 0xFFu64
+const VS_NOREG: U64 = 64u64
+const VS_MAX_SLOTS: U64 = 480u64
+const VS_LITS: U64 = 128u64
+const VS_LIT_USES: U64 = 1024u64
+
+inline fun vsIsVec(h: U64): Bool = h >= 64u64 && h < 96u64
+inline fun vsIsGpr(h: U64): Bool = h < 32u64
+
+data VsState(
+  val depth: U64,
+  val live: U64,
+  val pinG: U64,           // integer registers the current instruction holds
+  val pinV: U64,
+  val tmpG: U64,           // allocatable temporaries (disjoint from local homes)
+  val tmpV: U64,
+  val homeG: U64,          // registers owned by locals
+  val homeV: U64,
+  val calls: U64,          // Wasm calls and runtime helpers
+  val nSlots: U64,
+  val avx512: U64,         // x86_64: AVX-512 VL / BW / DQ forms are available
+  val kind: Array<U8, 256>,
+  val value: Array<U64, 256>,
+  val sync: Array<U8, 256>, // the frame slot already holds this entry
+  val settled: U64,        // x86_64: nonzero while no NaN may be canonicalized, see vxPlace
+  val lazyNan: Array<U8, 256>, // x86_64: lane width of NaNs still to be canonicalized, 0 = none
+  val ty: Array<U8, 1024>,
+  val home: Array<U8, 1024>,
+  val slot: Array<U16, 1024>,
+  val lazyLocal: Array<U8, 1024>,
+  val baseLocal: Array<U64, 2>, // ARM64: x14 / x15 = memory base + this local
+  val baseNext: U64,
+  val litN: U64,
+  val litUses: U64,
+  val litLo: Array<U64, 128>,
+  val litHi: Array<U64, 128>,
+  val litSite: Array<U32, 1024>,
+  val litIdx: Array<U8, 1024>
+)
+
+fun vsInit(): VsState = VsState(
+  0u64, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+  [0u8; 256], [0u64; 256], [0u8; 256], 0u64, [0u8; 256],
+  [0u8; 1024], [0xFFu8; 1024], [0u16; 1024], [0u8; 1024],
+  [JNOLOCAL; 2], 0u64,
+  0u64, 0u64, [0u64; 128], [0u64; 128], [0u32; 1024], [0u8; 1024]
+)
+
+// ---- bytecode facts ----
+
+inline fun vsSub(w0: U64): U32 = ((w0 >> 8u64) & 0xFFFFu64).truncU32()
+inline fun vsLane(w0: U64): U64 = (w0 >> 24u64) & 0xFFFFu64
+
+// (popped, pushed) operand slots of an OP_SIMD word, (0, 0) when it has no native lowering.
+fun vsArity(w0: U64): (U64, U64) {
+  val sub = vsSub(w0)
+  if (sub == SIMD_SELECT2) { return (5u64, 2u64) }
+  if (relaxedIs(sub)) { return (2u64 *% relaxedOperands(sub).toU64(), 2u64) }
+  val k = simdKind(sub)
+  if (k == 0u32 || k == SK_CONST || sub > 255u32) { return (0u64, 0u64) }
+  val (pops, pushes) = simdArity(k)
+  (pops.toU64(), pushes.toU64())
+}
+
+// Can x be the index of the high half of a v128 global? Those words lie behind the bytecode.
+inline fun vsGlobalHi(vm: &Slice<U64>, x: U64): Bool = x >= OFF_CODE && x < vm.len -% OFF_GLOBALS
+
+// Does the analysed function contain a reachable SIMD instruction or v128 global?
+fun vsWants(work: &Slice<U32>, vm: &Slice<U64>, st: &JitState): Bool {
+  for (i in 0u64 until JIT_MAX_FN_INSNS) {
+    if (i >= st.codeLen) { break }
+    val op = jInsnW0(vm, st.codeStart +% i) & 255u64
+    if ((op == OP_SIMD.toU64() || ((op == 0x23u64 || op == 0x24u64) && jInsnW1(vm, st.codeStart +% i) >= st.nGlobals)) &&
+        (jwRead(work, JW_INFO +% i) & JI_REACHED) != 0u64) { return true }
+  }
+  false
+}
+
+// The opcode at instruction i, or 0xFF when it is a label or outside the function.
+fun vsPeek(work: &Slice<U32>, vm: &Slice<U64>, st: &JitState, i: U64): U64 =
+  if (i >= st.codeLen || (jwRead(work, JW_INFO +% i) & JI_JOIN) != 0u64) { 0xFFu64 }
+  else { jInsnW0(vm, st.codeStart +% i) & 255u64 }
+
+private fun vsSetType(vs: &mut VsState, x: U64, t: U8): Bool {
+  val old = vs.ty[x & 1023u64]
+  vs.ty[x & 1023u64] = t
+  old == VT_NONE || old == t
+}
+
+// Type every accessed local from the type byte of its accesses. The halves of a v128 local are
+// read low then high and written high then low, always as one uninterrupted pair.
+fun vsScanLocals(work: &Slice<U32>, vm: &Slice<U64>, st: &JitState, vs: &mut VsState): Bool {
+  var second = false
+  for (i in 0u64 until JIT_MAX_FN_INSNS) {
+    if (i >= st.codeLen) { break }
+    val pc = st.codeStart +% i
+    val w = jInsnW0(vm, pc)
+    val op = w & 255u64
+    if ((jwRead(work, JW_INFO +% i) & JI_REACHED) != 0u64) {
+      if (op == 0x10u64 || op == 0x11u64 || op == 0x40u64 || op == 0xF2u64 || op == 0xF3u64) { vs.calls = 1u64 }
+      if (op >= 0x20u64 && op <= 0x22u64) {
+        val x = jInsnW1(vm, pc)
+        val t = (w >> 8u64) & 255u64
+        if (x >= st.nLocals) { return false }
+        if (second) {
+          second = false
+        } else if (t == 0x7Bu64) {
+          if (op == 0x22u64 || vsPeek(work, vm, st, i +% 1u64) != op) { return false }
+          val y = jInsnW1(vm, pc +% 1u64)
+          val lo = if (op == 0x20u64) { x } else { y }
+          if (lo +% 1u64 >= st.nLocals || y != (if (op == 0x20u64) { x +% 1u64 } else { x -% 1u64 }) ||
+              ((jInsnW0(vm, pc +% 1u64) >> 8u64) & 255u64) != 0x7Bu64) { return false }
+          if (!vsSetType(vs, lo, VT_VLO) || !vsSetType(vs, lo +% 1u64, VT_VHI)) { return false }
+          second = true
+        } else {
+          val ty = if (t == 0x7Du64) { VT_F32 } else if (t == 0x7Cu64) { VT_F64 } else { VT_INT }
+          if (!vsSetType(vs, x, ty)) { return false }
+        }
+      } else { second = false }
+    }
+  }
+  true
+}
+
+// ---- register homes ----
+
+private fun vsConflict(st: &JitState, vs: &VsState, x: U64, h: U64): Bool {
+  val xi = x & 1023u64
+  for (y in 0u64 until JIT_MAX_LOCALS) {
+    if (y >= st.nLocals) { break }
+    if (vs.home[y & 1023u64].toU64() == h && st.localFirst[y & 1023u64] <= st.localLast[xi] &&
+        st.localFirst[xi] <= st.localLast[y & 1023u64]) { return true }
+  }
+  false
+}
+
+// Give the heaviest locals registers, first from the front of the list; locals whose live ranges
+// are disjoint may share one. A v128 scans the vector list forwards, a scalar float backwards.
+fun vsAssign(st: &JitState, vs: &mut VsState, gpr: &Array<U8, 32>, nG: U64, vec: &Array<U8, 32>, nV: U64): Bool {
+  for (round in 0u64 until JIT_MAX_LOCALS) {
+    if (round >= st.nLocals) { break }
+    var best = JNOLOCAL
+    var bestW = 0u64
+    for (x in 0u64 until JIT_MAX_LOCALS) {
+      if (x >= st.nLocals) { break }
+      val t = vs.ty[x & 1023u64]
+      val w = st.localW[x & 1023u64].toU64() +% 1u64
+      if (t != VT_NONE && t != VT_VHI && vs.home[x & 1023u64] == 0xFFu8 && w > bestW) { best = x; bestW = w }
+    }
+    if (best == JNOLOCAL) { break }
+    val bi = best & 1023u64
+    val t = vs.ty[bi]
+    var home = VH_MEM
+    val n = if (t == VT_INT) { nG } else { nV }
+    for (k in 0u64 until 32u64) {
+      if (k >= n) { break }
+      val h = if (t == VT_INT) { gpr[k].toU64() }
+              else { VH_VEC +% vec[(if (t == VT_VLO) { k } else { n -% 1u64 -% k }) & 31u64].toU64() }
+      if (!vsConflict(st, vs, best, h)) { home = h; break }
+    }
+    vs.home[bi] = home.truncU8()
+    if (vsIsGpr(home)) { vs.homeG = vs.homeG | (1u64 << (home & 63u64)) }
+    if (vsIsVec(home)) { vs.homeV = vs.homeV | (1u64 << (home & 31u64)) }
+  }
+  // Frame slots: operands first, then locals that live in memory or cross a call in a vector register.
+  var top = (st.maxDepth +% 1u64) & 0xFFFF_FFFF_FFFF_FFFEu64
+  for (x in 0u64 until JIT_MAX_LOCALS) {
+    if (x >= st.nLocals) { break }
+    val xi = x & 1023u64
+    val h = vs.home[xi].toU64()
+    if (h == VH_MEM || (vsIsVec(h) && vs.calls != 0u64)) {
+      if (vs.ty[xi] == VT_VLO) {
+        top = (top +% 1u64) & 0xFFFF_FFFF_FFFF_FFFEu64
+        vs.slot[xi] = (top & 0xFFFFu64).truncU16()
+        top = top +% 2u64
+      } else {
+        vs.slot[xi] = (top & 0xFFFFu64).truncU16()
+        top = top +% 1u64
+      }
+    }
+  }
+  vs.nSlots = (top +% 1u64) & 0xFFFF_FFFF_FFFF_FFFEu64
+  vs.nSlots <= VS_MAX_SLOTS
+}
+
+inline fun vsHome(vs: &VsState, x: U64): U64 = vs.home[x & 1023u64].toU64()
+inline fun vsSlot(vs: &VsState, x: U64): U64 = vs.slot[x & 1023u64].toU64()
+
+// ---- virtual operand stack ----
+
+fun vsPush(st: &mut JitState, vs: &mut VsState, kind: U8, v: U64) {
+  val p = vs.depth
+  if (p >= JIT_MAX_DEPTH) { st.fnFailed = 1u64; return }
+  vs.kind[p & 255u64] = kind
+  vs.value[p & 255u64] = v
+  vs.sync[p & 255u64] = 0u8
+  vs.lazyNan[p & 255u64] = 0u8
+  vs.depth = p +% 1u64
+}
+
+fun vsPushV(st: &mut JitState, vs: &mut VsState, r: U64) {
+  vsPush(st, vs, VK_VLO, r)
+  vsPush(st, vs, VK_VHI, r)
+}
+
+fun vsPop(st: &mut JitState, vs: &mut VsState, n: U64) {
+  if (vs.depth < n) { st.fnFailed = 1u64; vs.depth = 0u64 } else { vs.depth = vs.depth -% n }
+}
+
+inline fun vsKind(vs: &VsState, p: U64): U8 = vs.kind[p & 255u64]
+inline fun vsVal(vs: &VsState, p: U64): U64 = vs.value[p & 255u64]
+
+// A free temporary that no stack entry and no pin holds, or VS_NOREG.
+fun vsFree(vs: &VsState, vector: Bool): U64 {
+  var free = if (vector) { vs.tmpV & (vs.pinV ^ 0xFFFF_FFFF_FFFF_FFFFu64) }
+             else { vs.tmpG & (vs.pinG ^ 0xFFFF_FFFF_FFFF_FFFFu64) }
+  for (p in 0u64 until JIT_MAX_DEPTH) {
+    if (p >= vs.depth) { break }
+    val k = vs.kind[p]
+    if (if (vector) { k == VK_VLO || k == VK_VHI } else { k == VK_GREG }) {
+      free = free & ((1u64 << (vs.value[p] & 63u64)) ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+    }
+  }
+  for (r in 0u64 until 32u64) {
+    if (((free >> r) & 1u64) != 0u64) { return r }
+  }
+  VS_NOREG
+}
+
+// Is vector register r an allocatable temporary that no entry and no pin holds?
+fun vsIsFree(vs: &VsState, r: U64): Bool {
+  if (r >= 32u64 || ((vs.tmpV >> r) & 1u64) == 0u64 || ((vs.pinV >> r) & 1u64) != 0u64) { return false }
+  for (p in 0u64 until JIT_MAX_DEPTH) {
+    if (p >= vs.depth) { break }
+    if ((vs.kind[p] == VK_VLO || vs.kind[p] == VK_VHI) && vs.value[p] == r) { return false }
+  }
+  true
+}
+
+// The deepest entry holding an unpinned temporary, to be moved to its frame slot.
+fun vsVictim(vs: &VsState, vector: Bool): U64 {
+  for (p in 0u64 until JIT_MAX_DEPTH) {
+    if (p >= vs.depth) { break }
+    val k = vs.kind[p]
+    if (if (vector) { k == VK_VLO || k == VK_VHI } else { k == VK_GREG }) {
+      val bit = 1u64 << (vs.value[p] & 63u64)
+      val pins = if (vector) { vs.pinV } else { vs.pinG }
+      val pool = if (vector) { vs.tmpV } else { vs.tmpG }
+      if ((pins & bit) == 0u64 && (pool & bit) != 0u64) { return p }
+    }
+  }
+  JNOLOCAL
+}
+
+inline fun vsPin(vs: &mut VsState, vector: Bool, r: U64) {
+  if (vector) { vs.pinV = vs.pinV | (1u64 << (r & 63u64)) } else { vs.pinG = vs.pinG | (1u64 << (r & 63u64)) }
+}
+
+// Is entry p an unread copy of local x, or of another local in the same register?
+fun vsAliases(vs: &VsState, p: U64, x: U64): Bool {
+  val k = vsKind(vs, p)
+  if (k != VK_LOCAL && k != VK_LLO && k != VK_LHI) { return false }
+  val y = vsVal(vs, p)
+  val h = vsHome(vs, x)
+  y == x || (h < 96u64 && vsHome(vs, y) == h)
+}
+
+// The local written right after instruction i, when the value just computed is its operand:
+// local.set / local.tee of a scalar, or the local.set pair of a v128.
+fun vsNextLocal(work: &Slice<U32>, vm: &Slice<U64>, st: &JitState, i: U64, wide: Bool): U64 {
+  val op = vsPeek(work, vm, st, i +% 1u64)
+  if (op != 0x21u64 && (wide || op != 0x22u64)) { return JNOLOCAL }
+  val pc = st.codeStart +% i +% 1u64
+  val x = jInsnW1(vm, pc)
+  val v = ((jInsnW0(vm, pc) >> 8u64) & 255u64) == 0x7Bu64
+  if (v != wide || x >= st.nLocals || (wide && x == 0u64)) { return JNOLOCAL }
+  if (wide) { x -% 1u64 } else { x }
+}
+
+// Index of a 128-bit literal in the function's constant pool, or VS_LITS when it is full.
+fun vsLiteral(vs: &mut VsState, lo: U64, hi: U64, site: U64): Bool {
+  if (vs.litUses >= VS_LIT_USES) { return false }
+  var idx = VS_LITS
+  for (k in 0u64 until VS_LITS) {
+    if (k >= vs.litN) { break }
+    if (vs.litLo[k] == lo && vs.litHi[k] == hi) { idx = k; break }
+  }
+  if (idx == VS_LITS) {
+    if (vs.litN >= VS_LITS) { return false }
+    idx = vs.litN
+    vs.litLo[idx & 127u64] = lo
+    vs.litHi[idx & 127u64] = hi
+    vs.litN = idx +% 1u64
+  }
+  vs.litSite[vs.litUses & 1023u64] = (site & 0xFFFF_FFFFu64).truncU32()
+  vs.litIdx[vs.litUses & 1023u64] = (idx & 127u64).truncU8()
+  vs.litUses = vs.litUses +% 1u64
+  true
+}
+
+// ---- constants ----
+
+// Inclusive-exclusive bounds of the trapping truncations: (low, high, low bound itself traps).
+fun vsTruncBounds(idx: U64): (U64, U64, Bool) {
+  if (idx == 0u64) { return (0xCF00_0000u64, 0x4F00_0000u64, false) }
+  if (idx == 1u64) { return (0xBF80_0000u64, 0x4F80_0000u64, true) }
+  if (idx == 2u64) { return (0xC1E0_0000_0020_0000u64, 0x41E0_0000_0000_0000u64, true) }
+  if (idx == 3u64) { return (0xBFF0_0000_0000_0000u64, 0x41F0_0000_0000_0000u64, true) }
+  if (idx == 4u64) { return (0xDF00_0000u64, 0x5F00_0000u64, false) }
+  if (idx == 5u64) { return (0xBF80_0000u64, 0x5F80_0000u64, true) }
+  if (idx == 6u64) { return (0xC3E0_0000_0000_0000u64, 0x43E0_0000_0000_0000u64, false) }
+  (0xBFF0_0000_0000_0000u64, 0x43F0_0000_0000_0000u64, true)
+}
+
+// Replicate the low `w`-bit lane of x over 64 bits (w = 8, 16, 32 or 64).
+inline fun vsDup64(x: U64, w: U64): U64 =
+  if (w == 8u64) { (x & 0xFFu64) *% 0x0101_0101_0101_0101u64 }
+  else if (w == 16u64) { (x & 0xFFFFu64) *% 0x0001_0001_0001_0001u64 }
+  else if (w == 32u64) { (x & 0xFFFF_FFFFu64) *% 0x0000_0001_0000_0001u64 }
+  else { x }
+
+// Wasm masks a lane shift count by the lane width.
+inline fun vsShiftCount(c: U64, w: U64): U64 = c & (w -% 1u64)
+
+// ---- shuffles ----
+
+// Selector byte i of a 16-lane shuffle immediate.
+inline fun vsSel(lo: U64, hi: U64, i: U64): U64 =
+  ((if (i < 8u64) { lo } else { hi }) >> ((i & 7u64) *% 8u64)) & 31u64
+
+// Shuffle patterns with a one-instruction lowering. Selector byte i of pattern `kind`, element
+// size 2^e bytes. VP_EXT takes the byte offset in `e`.
+const VP_ZIP1: U64 = 1u64
+const VP_ZIP2: U64 = 2u64
+const VP_UZP1: U64 = 3u64
+const VP_UZP2: U64 = 4u64
+const VP_TRN1: U64 = 5u64
+const VP_TRN2: U64 = 6u64
+const VP_EXT: U64 = 7u64
+const VP_REV16: U64 = 8u64
+const VP_REV32: U64 = 9u64
+const VP_REV64: U64 = 10u64
+
+inline fun vsPattern(kind: U64, e: U64, i: U64): U64 {
+  val b = i & ((1u64 << (e & 3u64)) -% 1u64)      // byte within the element
+  val n = i >> (e & 3u64)                          // element index
+  val half = 8u64 >> (e & 3u64)                    // elements per half vector
+  if (kind == VP_ZIP1) { (((n >> 1u64) +% (n & 1u64) *% (2u64 *% half)) << (e & 3u64)) +% b }
+  else if (kind == VP_ZIP2) { (((n >> 1u64) +% half +% (n & 1u64) *% (2u64 *% half)) << (e & 3u64)) +% b }
+  else if (kind == VP_UZP1) { ((n *% 2u64) << (e & 3u64)) +% b }
+  else if (kind == VP_UZP2) { ((n *% 2u64 +% 1u64) << (e & 3u64)) +% b }
+  else if (kind == VP_TRN1) { (((n & 0xFFFF_FFFF_FFFF_FFFEu64) +% (n & 1u64) *% (2u64 *% half)) << (e & 3u64)) +% b }
+  else if (kind == VP_TRN2) { (((n | 1u64) +% (n & 1u64) *% (2u64 *% half)) << (e & 3u64)) +% b }
+  else if (kind == VP_EXT) { i +% e }
+  else if (kind == VP_REV16) { i ^ 1u64 }
+  else if (kind == VP_REV32) { i ^ (4u64 -% (1u64 << (e & 3u64))) }
+  else { i ^ (8u64 -% (1u64 << (e & 3u64))) }
+}
+
+// Selector bytes base .. base + 7 of a pattern.
+fun vsPatternWord(kind: U64, e: U64, base: U64): U64 {
+  var w = 0u64
+  for (i in 0u64 until 8u64) { w = w | ((vsPattern(kind, e, base +% i) & 31u64) << (i *% 8u64)) }
+  w
+}
+
+// Are eight selectors the pattern's? `flip` exchanges the two sources; `one` says both sources are
+// the same register, so only the low four selector bits count.
+inline fun vsMatchWord(pattern: U64, sel: U64, flip: Bool, one: Bool): Bool =
+  ((pattern ^ sel ^ (if (flip) { 0x1010_1010_1010_1010u64 } else { 0u64 })) &
+    (if (one) { 0x0F0F_0F0F_0F0F_0F0Fu64 } else { 0x1F1F_1F1F_1F1F_1F1Fu64 })) == 0u64
+
+fun vsMatches(lo: U64, hi: U64, kind: U64, e: U64, flip: Bool, one: Bool): Bool =
+  vsMatchWord(vsPatternWord(kind, e, 0u64), lo, flip, one) && vsMatchWord(vsPatternWord(kind, e, 8u64), hi, flip, one)
+
+// Do all selectors copy the aligned element of 2^e bytes that selector 0 starts?
+fun vsIsBroadcast(lo: U64, hi: U64, e: U64, mask: U64): Bool {
+  val low = (1u64 << (e & 3u64)) -% 1u64
+  val first = vsSel(lo, hi, 0u64) & mask
+  var ok = (first & low) == 0u64
+  for (i in 0u64 until 16u64) {
+    if ((vsSel(lo, hi, i) & mask) != first +% (i & low)) { ok = false }
+  }
+  ok
+}
+
+// Element size (as log2 bytes) and source element of a broadcast shuffle, or (4, 0).
+fun vsBroadcast(lo: U64, hi: U64, one: Bool): (U64, U64) {
+  val mask = if (one) { 15u64 } else { 31u64 }
+  for (k in 0u64 until 4u64) {
+    val e = 3u64 -% k
+    if (vsIsBroadcast(lo, hi, e, mask)) { return (e, (vsSel(lo, hi, 0u64) & mask) >> e) }
+  }
+  (4u64, 0u64)
+}

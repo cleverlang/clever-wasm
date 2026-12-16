@@ -23,7 +23,11 @@
  * Build: see run_wasm3_spec.py (links out/jit/cw_interp.o cw_jit.o jit_host.o jit_cache.o).
  */
 #define _DARWIN_C_SOURCE
+#if defined(__x86_64__)
+#include "x86_64_jit.h"
+#else
 #include "arm64_jit.h"
+#endif
 #include "cw_interp.h"
 
 #include <stdint.h>

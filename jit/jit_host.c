@@ -277,10 +277,14 @@ static void fp_types(const uint8_t *wasm, size_t len, uint32_t *types) {
             for (unsigned part = 0; part < 2; ++part) {
                 uint32_t n;
                 if (!read_uleb(&p, end, &n) || n > (size_t)(end - p)) return;
-                if (n > (part ? 8u : 32u)) small = 0;
-                for (unsigned k = 0; small && k < n; ++k) {
-                    if (p[k] == 0x7d || p[k] == 0x7c) fp[part] |= 1u << k;
-                    if (p[k] == 0x7c) wide[part] |= 1u << k;
+                /* Masks count 64-bit slots: a v128 (0x7b) is two integer slots. */
+                unsigned slot = 0, limit = part ? 8u : 32u;
+                for (uint32_t k = 0; small && k < n; ++k) {
+                    unsigned slots = p[k] == 0x7b ? 2u : 1u;
+                    if (slot + slots > limit) { small = 0; break; }
+                    if (p[k] == 0x7d || p[k] == 0x7c) fp[part] |= 1u << slot;
+                    if (p[k] == 0x7c) wide[part] |= 1u << slot;
+                    slot += slots;
                 }
                 p += n;
             }
