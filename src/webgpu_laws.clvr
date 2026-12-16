@@ -9,6 +9,8 @@ package clever_wasm
 //
 //   1. buffer bounds     2. alignment and zero-copy     3. slot disjointness
 //   4. handles and generations     5. vertex fetch and texture copy     6. WGSL layout rounding
+//   7. textures     8. scissor and viewport     9. index buffers     10. blend state
+//   11. samplers and textures are never confused     12. Linux bridge frames and rings
 
 // ==== 1. Buffer bounds ===========================================================================
 
@@ -77,7 +79,7 @@ law gpu_slots_disjoint(i: U64, f: U64, j: U64, g: U64):
 
 // Two different fields of one slot are different words.
 law gpu_fields_disjoint(i: U64, f: U64, g: U64):
-  !(f < 64u64 && g < 64u64 && f != g) || gpuWord(i, f) != gpuWord(i, g)
+  !(f < 128u64 && g < 128u64 && f != g) || gpuWord(i, f) != gpuWord(i, g)
   proof by bv
 
 // ==== 4. Handles and generations =================================================================
@@ -195,4 +197,176 @@ law wgsl_round_up(x: U64, k: U64):
   !(k <= 4u64 && x <= 0x4000_0000u64) ||
     (wgRoundUp(x, 1u64 << k) >= x && wgRoundUp(x, 1u64 << k) < x +% (1u64 << k) &&
      gpuAligned(wgRoundUp(x, 1u64 << k), 1u64 << k))
+  proof by bv
+
+// ==== 7. Textures ================================================================================
+
+// Row and texture sizes are exact for every size the table accepts: nothing wraps on the way to
+// the memory budget, the staging buffer or `replaceRegion`.
+law gpu_texture_bytes_exact(w: U32, h: U32, bpp: U32):
+  !(w <= 8192u32 && h <= 8192u32 && bpp <= 16u32) ||
+    (gpuRowBytes(w, bpp).toU128() == w.toU128() * bpp.toU128() &&
+     gpuTexBytes(w, h, bpp).toU128() == gpuRowBytes(w, bpp).toU128() * h.toU128() &&
+     gpuTexBytes(w, h, bpp) <= 0x4000_0000u64)
+  proof by bv
+
+// An accepted rectangle has texels, and each of them is a texel of the texture.
+law gpu_rect_texels_inside(x: U32, y: U32, w: U32, h: U32, tw: U32, th: U32, i: U32, j: U32):
+  !(gpuRectOk(x, y, w, h, tw, th) && i < w && j < h) || (x +% i >= x && x +% i < tw && y +% j >= y && y +% j < th)
+  proof by bv
+
+// The check is exact over unbounded integers.
+law gpu_rect_exact(x: U32, y: U32, w: U32, h: U32, tw: U32, th: U32):
+  gpuRectOk(x, y, w, h, tw, th) ==
+    (w != 0u32 && h != 0u32 && x.toU128() + w.toU128() <= tw.toU128() && y.toU128() + h.toU128() <= th.toU128())
+  proof by bv
+
+// ==== 8. Scissor and viewport ====================================================================
+
+// The scissor rectangle given to Metal lies inside the attachment for every request.
+law gpu_scissor_inside(x: U32, len: U32, max: U32):
+  (gpuClampSpan(x, len, max) >> 32u64) +% (gpuClampSpan(x, len, max) & 0xFFFF_FFFFu64) <= max.toU64() &&
+    gpuClampSpan(x, len, max) & 0xFFFF_FFFFu64 <= len.toU64()
+  proof by bv
+
+// It is exactly the intersection: a texel is inside iff it is inside the request and the attachment.
+law gpu_scissor_is_intersection(x: U32, len: U32, max: U32, i: U32):
+  (i.toU64() >= gpuClampSpan(x, len, max) >> 32u64 &&
+   i.toU64() < (gpuClampSpan(x, len, max) >> 32u64) +% (gpuClampSpan(x, len, max) & 0xFFFF_FFFFu64)) ==
+    (i >= x && i.toU64() < x.toU64() +% len.toU64() && i < max)
+  proof by bv
+
+// An accepted viewport has no infinity or NaN (exponent field 255), no negative size, and its
+// depth range is ordered and at most 1.0.
+law gpu_viewport_finite(x: U32, y: U32, w: U32, h: U32, z0: U32, z1: U32):
+  !gpuViewportOk(x, y, w, h, z0, z1) ||
+    ((x >> 23u32) & 255u32 < 255u32 && (y >> 23u32) & 255u32 < 255u32 && w >> 23u32 < 255u32 && h >> 23u32 < 255u32 &&
+     w != 0u32 && h != 0u32 && z0 <= z1 && z1 <= 0x3F80_0000u32)
+  proof by bv
+
+// ==== 9. Index buffers ===========================================================================
+
+// Every index of an accepted draw is read from inside the bound range of the index buffer.
+law gpu_index_bytes_inside(first: U32, count: U32, k: U32, size: U64, i: U32):
+  !(gpuIndexOk(first, count, k, size) && i < count) ||
+    (((first.toU64() +% i.toU64()) << k.toU64()) +% (1u64 << k.toU64()) <= size &&
+     (first.toU64() +% i.toU64()) << k.toU64() < size)
+  proof by bv
+
+// The index check is exact over unbounded integers.
+law gpu_index_exact(first: U32, count: U32, size: U64):
+  gpuIndexOk(first, count, 1u32, size) == ((first.toU128() + count.toU128()) * 2u128 <= size.toU128()) &&
+    gpuIndexOk(first, count, 2u32, size) == ((first.toU128() + count.toU128()) * 4u128 <= size.toU128())
+  proof by bv
+
+// Whatever an index buffer, base vertex or indirect argument says: the limited index fetches from
+// inside the vertex buffer. (Division by a variable stride, hence Lean.)
+law gpu_last_element_inside(size: U64, stride: U64, last: U64):
+  size < last || gpuVertexEnd(gpuLastElement(size, stride, last), stride, last) <= size
+  proof by lean:
+    intro size stride last
+    by_cases h1 : size < last
+    · simp [h1]
+    · have hle : last.toNat ≤ size.toNat := by
+        have : ¬(size.toNat < last.toNat) := fun h => h1 (UInt64.lt_iff_toNat_lt.mpr h)
+        omega
+      unfold «clever_wasm::gpuVertexEnd» «clever_wasm::gpuLastElement»
+      by_cases h2 : stride = 0
+      · subst h2
+        have : last ≤ size := UInt64.le_iff_toNat_le.mpr hle
+        simp [this]
+      · have hsub : (size - last).toNat = size.toNat - last.toNat := UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr hle)
+        have hdiv : ((size - last) / stride).toNat = (size.toNat - last.toNat) / stride.toNat := by
+          rw [UInt64.toNat_div, hsub]
+        have hm : (size.toNat - last.toNat) / stride.toNat * stride.toNat ≤ size.toNat - last.toNat := Nat.div_mul_le_self _ _
+        have hs : size.toNat < 18446744073709551616 := size.toNat_lt
+        have hv : ((size - last) / stride * stride + last).toNat ≤ size.toNat := by
+          rw [UInt64.toNat_add, UInt64.toNat_mul, hdiv]
+          rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
+          omega
+        have hf : (size - last) / stride * stride + last ≤ size := UInt64.le_iff_toNat_le.mpr hv
+        simp [h1, h2, hf]
+
+// ==== 10. Blend state ============================================================================
+
+// Every valid choice of factors and operations has an accepted word, and unpacking returns it.
+law gpu_blend_round_trip(sc0: U32, dc0: U32, oc0: U32, sa0: U32, da0: U32, oa0: U32):
+  {
+    val sc = if (sc0 > 12u32) { 12u32 } else { sc0 }
+    val dc = if (dc0 > 12u32) { 12u32 } else { dc0 }
+    val oc = if (oc0 > 2u32) { 2u32 } else { oc0 }
+    val sa = if (sa0 > 12u32) { 12u32 } else { sa0 }
+    val da = if (da0 > 12u32) { 12u32 } else { da0 }
+    val oa = if (oa0 > 2u32) { 2u32 } else { oa0 }
+    val w = gpuBlendWord(gpuBlendPart(sc, dc, oc), gpuBlendPart(sa, da, oa))
+    gpuBlendOk(w) && w & 31u32 == sc && (w >> 5u32) & 31u32 == dc && (w >> 10u32) & 7u32 == oc &&
+      (w >> 13u32) & 31u32 == sa && (w >> 18u32) & 31u32 == da && (w >> 23u32) & 7u32 == oa
+  }
+  proof by bv
+
+// The other way: an accepted word is 0 or names factors and operations that exist, has no stray
+// bits, and uses factor `one` with min and max.
+law gpu_blend_accepted_is_valid(w: U32):
+  !gpuBlendOk(w) || w == 0u32 ||
+    (w & 31u32 <= 12u32 && (w >> 5u32) & 31u32 <= 12u32 && (w >> 10u32) & 7u32 <= 4u32 &&
+     (w >> 13u32) & 31u32 <= 12u32 && (w >> 18u32) & 31u32 <= 12u32 && (w >> 23u32) & 7u32 <= 4u32 &&
+     w >> 26u32 == 32u32 && ((w >> 10u32) & 7u32 < 3u32 || w & 0x3FFu32 == 33u32))
+  proof by bv
+
+// ==== 11. Handle isolation =======================================================================
+
+// A sampler handle never resolves as a texture, nor a texture as a buffer, whatever slot and
+// generation they name: kinds cannot be confused.
+law gpu_kinds_isolated(slot: U32, gen: U32, kind: U32, slot2: U32, gen2: U32, kind2: U32):
+  !(slot < 512u32 && kind < 16u32 && gen <= 0xFFFFu32 && kind2 < 16u32 && kind != kind2) ||
+    !gpuHandleLive(gpuHandle(slot, kind, gen), slot2, kind2, gen2)
+  proof by bv
+
+// The texture (3) and sampler (9) handles of one slot and generation both resolve, each only as
+// what it is.
+law gpu_sampler_texture_isolated(slot: U32, gen: U32):
+  !(slot < 512u32 && gen != 0u32 && gen <= 0xFFFFu32) ||
+    (gpuHandleLive(gpuHandle(slot, 3u32, gen), slot, 3u32, gen) && gpuHandleLive(gpuHandle(slot, 9u32, gen), slot, 9u32, gen) &&
+     !gpuHandleLive(gpuHandle(slot, 3u32, gen), slot, 9u32, gen) && !gpuHandleLive(gpuHandle(slot, 9u32, gen), slot, 3u32, gen))
+  proof by bv
+
+// ==== 12. Linux bridge ===========================================================================
+
+// Every frame within the limits is accepted exactly when it fits the buffer. It holds its header,
+// arguments and payload without overlap, is a multiple of 8 bytes with less than 8 of padding, and
+// is never empty, so the reader always advances.
+law gpu_frame_inside(nargs: U32, payload: U32, avail: U32):
+  {
+    val n = if (nargs > 16u32) { 16u32 } else { nargs }
+    val p = if (payload > 0x400_0000u32) { 0x400_0000u32 } else { payload }
+    val size = gpuFrameBytes(n, p)
+    gpuFrameOk(size, n, p, avail) == (size <= avail) && size >= 16u32 && size & 7u32 == 0u32 &&
+      16u128 + n.toU128() * 8u128 + p.toU128() <= size.toU128() &&
+      size.toU128() < 24u128 + n.toU128() * 8u128 + p.toU128()
+  }
+  proof by bv
+
+// The whole check is exact over unbounded integers: one length is right for each pair of argument
+// count and payload, and nothing beyond the limits or the buffer passes.
+law gpu_frame_exact(size: U32, nargs: U32, payload: U32, avail: U32):
+  gpuFrameOk(size, nargs, payload, avail) ==
+    (nargs <= 16u32 && payload <= 0x400_0000u32 && size <= avail &&
+     size.toU128() == ((16u128 + nargs.toU128() * 8u128 + payload.toU128() + 7u128) >> 3u128) << 3u128)
+  proof by bv
+
+// Copying `len` bytes at a ring position in two runs stays inside the ring.
+law gpu_ring_runs_inside(pos: U64, len: U64, k: U64):
+  !(k >= 3u64 && k <= 32u64 && len <= 1u64 << k) ||
+    {
+      val cap = 1u64 << k
+      val n = gpuRingRun(pos, len, cap)
+      n <= len && (pos & (cap -% 1u64)) +% n <= cap && len -% n <= cap && (n == len || (pos +% n) & (cap -% 1u64) == 0u64)
+    }
+  proof by bv
+
+// Taking or adding no more than there is (or fits) keeps the ring valid, also when counters wrap.
+law gpu_ring_step(head: U64, tail: U64, cap: U64, take: U64, put: U64):
+  !(gpuRingOk(head, tail, cap) && cap <= 0x1_0000_0000u64 && take <= gpuRingUsed(head, tail) && put <= cap -% gpuRingUsed(head, tail)) ||
+    (gpuRingOk(head, tail +% take, cap) && gpuRingOk(head +% put, tail, cap) &&
+     gpuRingUsed(head +% put, tail) == gpuRingUsed(head, tail) +% put)
   proof by bv

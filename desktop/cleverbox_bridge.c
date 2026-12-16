@@ -3,6 +3,7 @@
 #include "cw_gpu.h"
 #include "cw_interp.h"
 #include "cw_wgsl.h"
+#include "wgpu_linux_bridge.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,13 +11,18 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { K_DEVICE = 1, K_BUFFER, K_TEXTURE, K_SHADER, K_GROUP, K_COMPUTE, K_RENDER, K_ENCODER };
+enum { K_DEVICE = 1, K_BUFFER, K_TEXTURE, K_SHADER, K_GROUP, K_COMPUTE, K_RENDER, K_ENCODER, K_SAMPLER };
 enum { E_LIMIT = 7, E_WGSL = 100, E_METAL = 200 };
 enum { USAGE_COPY_SRC = 4, USAGE_COPY_DST = 8 };
+enum { TEX_SURFACE = 1 | 4 | 16 };      /* COPY_SRC, TEXTURE_BINDING, RENDER_ATTACHMENT */
 #define WGSL_MAX (256u * 1024u)
 #define MSL_MAX (1024u * 1024u)
 #define REFL_WORDS 1024u
-#define LAYOUT_WORDS 256u
+#define LAYOUT_WORDS 512u
+#define REFL_ENTRY 272u          /* 64 words per entry point, see webgpu_wgsl_msl.clvr */
+#define MAX_ENTRIES 11u
+#define PIPELINE_WORDS 48u
+#define PASS_WORDS 72u
 #define NAME_MAX_LEN 120u
 
 struct CbGpu {
@@ -91,15 +97,15 @@ static uint32_t create_shader(CbGpu *g, uint32_t dev, const uint8_t *mem, uint64
     uint32_t h = cw_gpu_shader(ST, dev);
     if (!h) return 0;
     uint32_t s = slot_of(h), *r = malloc(REFL_WORDS * 4);
-    char(*names)[128] = calloc(8, 128);
+    char(*names)[128] = calloc(MAX_ENTRIES, 128);
     uint32_t rc = r && names ? cw_wgsl_compile(g->wgsl, len, g->msl, MSL_MAX, g->arena, cw_wgsl_arena_words(), r, REFL_WORDS) : 1;
     char err[2048] = "";
     if (rc) {
         g->error_pos = r ? r[5] << 16 | (r[6] & 0xFFFFu) : 0;
         cw_gpu_host_error(ST, E_WGSL + rc);
     } else {
-        for (uint32_t i = 0; i < r[3] && i < 8; i++) {
-            uint32_t off = r[144 + i * 64 + 1], n = r[144 + i * 64 + 2];
+        for (uint32_t i = 0; i < r[3] && i < MAX_ENTRIES; i++) {
+            uint32_t off = r[REFL_ENTRY + i * 64 + 1], n = r[REFL_ENTRY + i * 64 + 2];
             if (off <= len && n <= len - off && n < NAME_MAX_LEN) snprintf(names[i], 128, "ep_%.*s", (int)n, g->wgsl + off);
         }
         if (ms_library(g->shim, s, g->msl, r[1], err, sizeof err)) {
@@ -114,76 +120,65 @@ static uint32_t create_shader(CbGpu *g, uint32_t dev, const uint8_t *mem, uint64
     return h;
 }
 
-/* Reflection index of the entry point named by guest memory; 8 (never valid) if there is none. */
+/* Reflection index of the entry point named by guest memory; MAX_ENTRIES (never valid) if there is none. */
 static uint32_t entry_index(CbGpu *g, uint32_t shader, const uint8_t *mem, uint64_t mem_len, uint32_t ptr, uint32_t len) {
     char name[128];
-    if (len >= NAME_MAX_LEN || !cw_gpu_guest_ok(ST, ptr, len, mem_len, 1)) return 8;
+    if (len >= NAME_MAX_LEN || !cw_gpu_guest_ok(ST, ptr, len, mem_len, 1)) return MAX_ENTRIES;
     uint32_t s = cw_gpu_slot(ST, shader, K_SHADER);
-    if (!s) return 8;
+    if (!s) return MAX_ENTRIES;
     snprintf(name, sizeof name, "ep_%.*s", (int)len, mem + ptr);
-    for (uint32_t i = 0; i < g->refl[s - 1][3] && i < 8; i++)
+    for (uint32_t i = 0; i < g->refl[s - 1][3] && i < MAX_ENTRIES; i++)
         if (!strcmp(name, g->names[s - 1][i])) return i;
-    return 8;
+    return MAX_ENTRIES;
 }
 
 static uint32_t compute_pipeline(CbGpu *g, uint8_t *mem, uint64_t ml, const uint64_t *a) {
     uint32_t e = entry_index(g, (uint32_t)a[0], mem, ml, (uint32_t)a[1], (uint32_t)a[2]), s = cw_gpu_slot(ST, (uint32_t)a[0], K_SHADER);
     if (!s) return 0;
     uint32_t h = cw_gpu_compute_pipeline(ST, (uint32_t)a[0], g->refl[s - 1], REFL_WORDS, e);
-    return settle(g, h, h && ms_compute_pipeline(g->shim, slot_of(h), s - 1, g->names[s - 1][e], g->refl[s - 1] + 144 + e * 64 + 3));
+    return settle(g, h, h && ms_compute_pipeline(g->shim, slot_of(h), s - 1, g->names[s - 1][e], g->refl[s - 1] + REFL_ENTRY + e * 64 + 3));
 }
 
-static uint32_t render_pipeline(CbGpu *g, uint8_t *mem, uint64_t ml, const uint64_t *a) {
-    uint32_t layout[LAYOUT_WORDS] = {0}, words = (uint32_t)a[7];
+/* Copy `n` words of guest memory, where the GPU or another thread may be writing, for validation. */
+static int guest_words(CbGpu *g, const uint8_t *mem, uint64_t ml, uint32_t ptr, uint32_t n, uint32_t *out) {
+    if (!cw_gpu_guest_ok(ST, ptr, (uint64_t)n * 4, ml, 4)) return 0;
+    memcpy(out, mem + ptr, (size_t)n * 4);
+    return 1;
+}
+
+/* `desc`: PIPELINE_WORDS words, already copied. */
+static uint32_t render_pipeline(CbGpu *g, uint8_t *mem, uint64_t ml, const uint64_t *a, const uint32_t *desc) {
+    uint32_t layout[LAYOUT_WORDS] = {0}, words = (uint32_t)a[7], constants[24] = {0};
     if (words > LAYOUT_WORDS) { cw_gpu_host_error(ST, E_LIMIT); return 0; }
-    if (!cw_gpu_guest_ok(ST, (uint32_t)a[6], (uint64_t)words * 4, ml, 4)) return 0;
-    memcpy(layout, mem + (uint32_t)a[6], (size_t)words * 4);
+    if (!guest_words(g, mem, ml, (uint32_t)a[6], words, layout)) return 0;
     uint32_t ve = entry_index(g, (uint32_t)a[0], mem, ml, (uint32_t)a[1], (uint32_t)a[2]);
     uint32_t fe = entry_index(g, (uint32_t)a[3], mem, ml, (uint32_t)a[4], (uint32_t)a[5]);
     uint32_t vs = cw_gpu_slot(ST, (uint32_t)a[0], K_SHADER), fs = cw_gpu_slot(ST, (uint32_t)a[3], K_SHADER);
     if (!vs || !fs) return 0;
     uint32_t h = cw_gpu_render_pipeline(ST, (uint32_t)a[0], g->refl[vs - 1], REFL_WORDS, ve, (uint32_t)a[3], g->refl[fs - 1], REFL_WORDS, fe,
-                                        layout, LAYOUT_WORDS, (uint32_t)a[8]);
+                                        layout, LAYOUT_WORDS, desc, PIPELINE_WORDS);
     if (!h) return 0;
-    /* the counts below were bounded by the validation above */
-    MsVertexBuffer vb[4] = {0};
-    const uint32_t *w = layout + 1;
-    for (uint32_t i = 0; i < layout[0]; i++) {
-        vb[i].stride = w[0]; vb[i].per_instance = w[1]; vb[i].nattr = w[2];
-        w += 3;
-        for (uint32_t k = 0; k < vb[i].nattr; k++, w += 3) {
-            vb[i].attr[k].location = w[0]; vb[i].attr[k].format = w[1]; vb[i].attr[k].offset = w[2];
-        }
-    }
-    return settle(g, h, ms_render_pipeline(g->shim, slot_of(h), vs - 1, g->names[vs - 1][ve], fs - 1, g->names[fs - 1][fe], vb, layout[0], (uint32_t)a[8]));
+    cw_gpu_vertex_constants(ST, h, constants, 24);
+    return settle(g, h, ms_render_pipeline(g->shim, slot_of(h), vs - 1, g->names[vs - 1][ve], fs - 1, g->names[fs - 1][fe], constants, desc));
 }
 
 static uint32_t bind_group(CbGpu *g, const uint8_t *mem, uint64_t ml, const uint64_t *a) {
-    uint32_t e[64] = {0}, n = (uint32_t)a[2];
-    if (n > 16) { cw_gpu_host_error(ST, E_LIMIT); return 0; }
-    if (!cw_gpu_guest_ok(ST, (uint32_t)a[1], (uint64_t)n * 16, ml, 4)) return 0;
-    memcpy(e, mem + (uint32_t)a[1], (size_t)n * 16);
-    return cw_gpu_bind_group(ST, (uint32_t)a[0], e, 64, n);
+    uint32_t e[128] = {0}, n = (uint32_t)a[2];
+    if (n > 32) { cw_gpu_host_error(ST, E_LIMIT); return 0; }
+    if (!guest_words(g, mem, ml, (uint32_t)a[1], n * 4, e)) return 0;
+    return cw_gpu_bind_group(ST, (uint32_t)a[0], e, 128, n);
 }
 
-static uint32_t dispatch(CbGpu *g, const uint64_t *a) {
-    uint64_t r[128];
-    uint32_t n[3] = {(uint32_t)a[1], (uint32_t)a[2], (uint32_t)a[3]}, e = (uint32_t)a[0];
-    uint32_t rc = cw_gpu_dispatch(ST, e, n[0], n[1], n[2], r, 128);
-    return rc ? rc : (uint32_t)ms_dispatch(g->shim, slot_of(e), (uint32_t)r[0] - 1, r + 8, n);
-}
-
-static uint32_t draw(CbGpu *g, const uint64_t *a) {
-    uint64_t r[128];
-    uint32_t e = (uint32_t)a[0], rc = cw_gpu_draw(ST, e, (uint32_t)a[1], (uint32_t)a[2], (uint32_t)a[3], (uint32_t)a[4], r, 128);
-    return rc ? rc : (uint32_t)ms_draw(g->shim, slot_of(e), (uint32_t)r[0] - 1, r + 8, r + 56, r + 104, (uint32_t)a[1], (uint32_t)a[2], (uint32_t)a[3], (uint32_t)a[4]);
+static uint32_t begin_render(CbGpu *g, uint32_t enc, const uint32_t *desc) {
+    uint32_t rc = cw_gpu_begin_render(ST, enc, desc, PASS_WORDS);
+    return rc ? rc : (uint32_t)ms_begin_render(g->shim, slot_of(enc), desc);
 }
 
 static uint32_t surface_acquire(CbGpu *g, uint32_t dev) {
     uint32_t w, h;
     if (g->surface) return g->surface;
     ms_surface_get(g->shim, &w, &h);
-    uint32_t t = cw_gpu_texture(ST, dev, w, h, 2);
+    uint32_t t = cw_gpu_texture(ST, dev, w, h, 2, TEX_SURFACE);
     if (!t) return 0;
     if (ms_surface_acquire(g->shim, slot_of(t))) { cw_gpu_destroy(ST, t); return 0; }   /* no drawable: skip the frame */
     return g->surface = t;
@@ -200,44 +195,42 @@ static uint32_t destroy(CbGpu *g, uint32_t h) {
 
 /* ---- Import table ---- */
 
-#define IMPORTS(X)                                                                                        \
-    X(device, ":i") X(create_buffer, "iIi:i") X(map_guest_buffer, "iiii:i") X(write_buffer, "iIii:i")     \
-    X(read_buffer, "iIii:i") X(create_texture, "iiii:i") X(create_shader, "iii:i")                        \
-    X(create_compute_pipeline, "iii:i") X(create_render_pipeline, "iiiiiiiii:i")                          \
-    X(create_bind_group, "iii:i") X(create_encoder, "i:i") X(begin_compute, "i:i")                        \
-    X(begin_render, "iiiffff:i") X(end_pass, "i:i") X(set_pipeline, "ii:i") X(set_bind_group, "iii:i")    \
-    X(set_vertex_buffer, "iiiI:i") X(dispatch, "iiii:i") X(draw, "iiiii:i")                               \
-    X(copy_texture_to_buffer, "iiiIi:i") X(submit, "i:i") X(wait, ":i") X(surface_acquire, "i:i")         \
-    X(surface_size, ":i") X(present, "i:i") X(destroy, "i:i") X(last_error, ":i") X(shader_error_pos, ":i")
-
 enum {
 #define X(n, s) OP_##n,
-    IMPORTS(X)
+    WGPU_OPS(X)
 #undef X
     OP_COUNT
 };
 static const struct { const char *name, *sig; } imports[OP_COUNT] = {
 #define X(n, s) {#n, s},
-    IMPORTS(X)
+    WGPU_OPS(X)
 #undef X
 };
 
+const char *cb_gpu_op_signature(int op) { return op >= 0 && op < OP_COUNT ? imports[op].sig : NULL; }
+
+/* Handles and guest pointers are i32 in Wasm. */
+static int same_signature(const char *sig, const char *wasm) {
+    for (; *sig && *wasm; sig++, wasm++)
+        if ((*sig == 'h' || *sig == 'p' ? 'i' : *sig) != *wasm) return 0;
+    return *sig == *wasm;
+}
+
 int cb_gpu_import(const char *name, size_t len, const char *sig) {
     for (int i = 0; i < OP_COUNT; i++)
-        if (strlen(imports[i].name) == len && !memcmp(name, imports[i].name, len)) return strcmp(sig, imports[i].sig) ? -1 : i;
+        if (strlen(imports[i].name) == len && !memcmp(name, imports[i].name, len)) return same_signature(imports[i].sig, sig) ? i : -1;
     return -1;
 }
 
-static double f32_arg(uint64_t v) {
+static uint32_t f32_bits(uint64_t v) {
     uint32_t u = (uint32_t)v;
-    float f;
-    memcpy(&f, &u, 4);
-    return f == f ? f : 0;
+    return (u & 0x7FFFFFFFu) > 0x7F800000u ? 0 : u;          /* a NaN clears to 0 */
 }
 
 uint64_t cb_gpu_call(CbGpu *g, int op, uint8_t *mem, uint64_t ml, const uint64_t *a) {
 #define U(i) ((uint32_t)a[i])
     uint32_t h, rc;
+    uint64_t d[MS_DRAW_WORDS];
     switch (op) {
     case OP_device: return g->device;
     case OP_create_buffer:
@@ -257,22 +250,43 @@ uint64_t cb_gpu_call(CbGpu *g, int op, uint8_t *mem, uint64_t ml, const uint64_t
         cw_gpu_host_error(ST, E_METAL);
         return E_METAL;
     case OP_create_texture:
-        h = cw_gpu_texture(ST, U(0), U(1), U(2), U(3));
-        return settle(g, h, h && ms_texture(g->shim, slot_of(h), U(1), U(2), U(3)));
+        h = cw_gpu_texture(ST, U(0), U(1), U(2), U(3), TEX_SURFACE);
+        return settle(g, h, h && ms_texture(g->shim, slot_of(h), U(1), U(2), U(3), TEX_SURFACE));
+    case OP_texture_create:
+        h = cw_gpu_texture(ST, U(0), U(1), U(2), U(3), U(4));
+        return settle(g, h, h && ms_texture(g->shim, slot_of(h), U(1), U(2), U(3), U(4)));
+    case OP_texture_write:      /* tex, x, y, w, h, ptr, len, bytes per row */
+        if (!cw_gpu_guest_ok(ST, U(5), U(6), ml, 1)) return 4;
+        rc = cw_gpu_texture_write(ST, U(0), U(1), U(2), U(3), U(4), U(7), U(6));
+        if (!rc) return 4;
+        return (uint32_t)ms_write_texture(g->shim, slot_of(U(0)), U(1), U(2), U(3), U(4), mem + U(5), U(7), rc);
+    case OP_sampler_create:
+        h = cw_gpu_sampler(ST, U(0), U(1));
+        return settle(g, h, h && ms_sampler(g->shim, slot_of(h), U(1)));
     case OP_create_shader: return create_shader(g, U(0), mem, ml, U(1), U(2));
     case OP_create_compute_pipeline: return compute_pipeline(g, mem, ml, a);
-    case OP_create_render_pipeline: return render_pipeline(g, mem, ml, a);
+    case OP_create_render_pipeline: {
+        uint32_t w[PIPELINE_WORDS] = {1, [16] = U(8), 15};
+        return render_pipeline(g, mem, ml, a, w);
+    }
+    case OP_render_pipeline_create: {
+        uint32_t w[PIPELINE_WORDS];
+        return guest_words(g, mem, ml, U(8), PIPELINE_WORDS, w) ? render_pipeline(g, mem, ml, a, w) : 0;
+    }
     case OP_create_bind_group: return bind_group(g, mem, ml, a);
     case OP_create_encoder:
         h = cw_gpu_encoder(ST, U(0));
         return settle(g, h, h && ms_encoder(g->shim, slot_of(h)));
     case OP_begin_compute:
-        rc = cw_gpu_begin_pass(ST, U(0), 1, 0);
+        rc = cw_gpu_begin_compute(ST, U(0));
         return rc ? rc : (uint32_t)ms_begin_compute(g->shim, slot_of(U(0)));
     case OP_begin_render: {
-        double c[4] = {f32_arg(a[3]), f32_arg(a[4]), f32_arg(a[5]), f32_arg(a[6])};
-        rc = cw_gpu_begin_pass(ST, U(0), 2, U(1));
-        return rc ? rc : (uint32_t)ms_begin_render(g->shim, slot_of(U(0)), slot_of(U(1)), U(2) != 0, c);
+        uint32_t w[PASS_WORDS] = {1, [8] = U(1), U(2) != 0, f32_bits(a[3]), f32_bits(a[4]), f32_bits(a[5]), f32_bits(a[6])};
+        return begin_render(g, U(0), w);
+    }
+    case OP_begin_render_pass: {
+        uint32_t w[PASS_WORDS];
+        return guest_words(g, mem, ml, U(1), PASS_WORDS, w) ? begin_render(g, U(0), w) : 4;
     }
     case OP_end_pass:
         rc = cw_gpu_end_pass(ST, U(0));
@@ -280,8 +294,34 @@ uint64_t cb_gpu_call(CbGpu *g, int op, uint8_t *mem, uint64_t ml, const uint64_t
     case OP_set_pipeline: return cw_gpu_set_pipeline(ST, U(0), U(1));
     case OP_set_bind_group: return cw_gpu_set_bind_group(ST, U(0), U(1), U(2));
     case OP_set_vertex_buffer: return cw_gpu_set_vertex_buffer(ST, U(0), U(1), U(2), a[3]);
-    case OP_dispatch: return dispatch(g, a);
-    case OP_draw: return draw(g, a);
+    case OP_set_index_buffer: return cw_gpu_set_index_buffer(ST, U(0), U(1), U(2), a[3], a[4]);
+    case OP_set_viewport: return cw_gpu_set_viewport(ST, U(0), U(1), U(2), U(3), U(4), U(5), U(6));
+    case OP_set_scissor_rect: return cw_gpu_set_scissor(ST, U(0), U(1), U(2), U(3), U(4));
+    case OP_set_blend_constant: return cw_gpu_set_blend_constant(ST, U(0), U(1), U(2), U(3), U(4));
+    case OP_set_stencil_reference: return cw_gpu_set_stencil_reference(ST, U(0), U(1));
+    case OP_dispatch: {
+        uint32_t n[3] = {U(1), U(2), U(3)};
+        rc = cw_gpu_dispatch(ST, U(0), n[0], n[1], n[2], d, MS_DRAW_WORDS);
+        return rc ? rc : (uint32_t)ms_dispatch(g->shim, slot_of(U(0)), d, n);
+    }
+    case OP_dispatch_indirect:
+        rc = cw_gpu_dispatch_indirect(ST, U(0), U(1), a[2], d, MS_DRAW_WORDS);
+        return rc ? rc : (uint32_t)ms_dispatch_indirect(g->shim, slot_of(U(0)), d, a[2]);
+    case OP_draw:
+        rc = cw_gpu_draw(ST, U(0), U(1), U(2), U(3), U(4), d, MS_DRAW_WORDS);
+        return rc ? rc : (uint32_t)ms_draw(g->shim, slot_of(U(0)), d, U(1), U(2), U(3), U(4));
+    case OP_draw_indexed:       /* enc, indexes, instances, first index, base vertex, first instance */
+        rc = cw_gpu_draw_indexed(ST, U(0), U(1), U(2), U(3), U(5), d, MS_DRAW_WORDS);
+        return rc ? rc : (uint32_t)ms_draw_indexed(g->shim, slot_of(U(0)), d, U(1), U(2), (int32_t)U(4), U(5));
+    case OP_draw_indirect:
+        rc = cw_gpu_draw_indirect(ST, U(0), U(1), a[2], d, MS_DRAW_WORDS);
+        return rc ? rc : (uint32_t)ms_draw_indirect(g->shim, slot_of(U(0)), d, a[2]);
+    case OP_copy_buffer_to_texture:     /* enc, buf, offset, bytes per row, tex, x, y, w, h */
+        rc = cw_gpu_copy_to_texture(ST, U(0), U(1), a[2], U(3), U(4), U(5), U(6), U(7), U(8));
+        return rc ? rc : (uint32_t)ms_copy_to_texture(g->shim, slot_of(U(0)), slot_of(U(1)), a[2], U(3), slot_of(U(4)), U(5), U(6), U(7), U(8));
+    case OP_copy_texture_to_texture:    /* enc, from, x, y, to, x, y, w, h */
+        rc = cw_gpu_copy_texture_texture(ST, U(0), U(1), U(2), U(3), U(4), U(5), U(6), U(7), U(8));
+        return rc ? rc : (uint32_t)ms_copy_texture_texture(g->shim, slot_of(U(0)), slot_of(U(1)), U(2), U(3), slot_of(U(4)), U(5), U(6), U(7), U(8));
     case OP_copy_texture_to_buffer:
         rc = cw_gpu_copy_texture(ST, U(0), U(1), U(2), a[3], U(4));
         return rc ? rc : (uint32_t)ms_copy_texture(g->shim, slot_of(U(0)), slot_of(U(1)), slot_of(U(2)), a[3], U(4));
@@ -480,7 +520,7 @@ CbScreen *cb_screen_create(CbGpu *g, void *pixels, uint64_t bytes) {
 #define AT(f) offsetof(__typeof__(c), f)
     uint64_t pa[9] = {sh, AT(vs), 7, sh, AT(fs), 7, AT(layout), 1, 2}, ga[3] = {g->device, AT(entries), 2};
 #undef AT
-    s->pipeline = render_pipeline(g, (uint8_t *)&c, sizeof c, pa);
+    s->pipeline = (uint32_t)cb_gpu_call(g, OP_create_render_pipeline, (uint8_t *)&c, sizeof c, pa);
     s->group = bind_group(g, (uint8_t *)&c, sizeof c, ga);
     if (sh) destroy(g, sh);            /* the pipeline keeps what it needs */
     if (!s->pipeline || !s->group) { cb_screen_free(s); return NULL; }
