@@ -1446,6 +1446,695 @@ def adv_pinned():
     return wat, calls
 
 
+def adv_cold_holes():
+    # Cold panic blocks read hot loop values. Their homes may be reused
+    # between the entering branch and the block. The panic helpers write
+    # memory before the trap, so every argument is observable.
+    body = []
+    for k in range(10):
+        body.append(f"local.get $t{k} local.get $v i32.const {2*k+3} i32.mul i32.add local.get $t{(k+3)%10} i32.const {k%5+1} i32.rotl i32.xor local.set $t{k}")
+    mix = "\n".join(body)
+    fold = " ".join(f"local.get $t{k} i32.xor" for k in range(10))
+    locs = " ".join(f"(local $t{k} i32)" for k in range(10))
+    wat = f"""(module
+      (memory 1)
+      (data (i32.const 0) "\01\02\03\04\05\06\07\08\09\0a\0b\0c\0d\0e\0f\10")
+      (func $panic (param i32 i32 i32 i32)
+        i32.const 4096 local.get 0 i32.store i32.const 4100 local.get 1 i32.store
+        i32.const 4104 local.get 2 i32.store i32.const 4108 local.get 3 i32.store)
+      (func $note (param i32) i32.const 4112 local.get 0 i32.store)
+      (func $fpanic (param f64 f64) i32.const 4120 local.get 0 f64.store i32.const 4128 local.get 1 f64.store)
+      (func (export "scan") (param $n i32) (param $lim i32) (result i32)
+        (local $i i32) (local $v i32) {locs}
+        i32.const 7 local.set $t0
+        (block $done (loop $top
+          local.get $i local.get $n i32.ge_u br_if $done
+          local.get $i local.get $lim i32.ge_u
+          if local.get $i local.get $lim local.get $t1 local.get $t7 call $panic unreachable end
+          local.get $i i32.const 15 i32.and i32.load8_u local.set $v
+          {mix}
+          local.get $i local.get $t4 i32.const 100 i32.rem_u i32.ge_u
+          if local.get $i call $note local.get $t2 local.get $t9 local.get $i local.get $v call $panic unreachable end
+          local.get $i i32.const 1 i32.add local.set $i br $top))
+        i32.const 0 {fold})
+      (func (export "fscan") (param $n i32) (param $lim i32) (result f64)
+        (local $i i32) (local $a f64) (local $b f64) (local $best f64) (local $at i32) (local $s f64)
+        f64.const -1e300 local.set $best i32.const -1 local.set $at
+        (block $done (loop $top
+          local.get $i local.get $n i32.ge_u br_if $done
+          local.get $i i32.const 15 i32.and i32.load8_u f64.convert_i32_u local.set $s
+          local.get $a local.get $s f64.add local.set $a
+          local.get $b local.get $a f64.mul f64.const 0.5 f64.add local.set $b
+          local.get $i local.get $lim i32.ge_u
+          if local.get $a local.get $b call $fpanic unreachable end
+          local.get $s local.get $best f64.gt
+          local.set $v
+          local.get $s local.get $best local.get $v select local.set $best
+          local.get $i local.get $at local.get $v select local.set $at
+          local.get $i i32.const 1 i32.add local.set $i br $top))
+        local.get $best local.get $at f64.convert_i32_s f64.add local.get $b f64.add))"""
+    wat = wat.replace("(local $s f64)", "(local $s f64) (local $v i32)")
+    calls = []
+    for n, lim in ((0, 0), (1, 5), (16, 64), (64, 64), (65, 64), (200, 13), (300, 1000), (5, 2)):
+        calls.append(("scan", [n, lim], None))
+        calls.append(("fscan", [n, lim], 1 if n > lim else 0))
+    return wat, calls
+
+
+def adv_inline_chains():
+    # Hot-loop helper chains the IR inliner may flatten: traps deep inside
+    # inlined helpers after memory writes, helpers that keep call_indirect
+    # out of line, recursion through an inlinable wrapper near the call
+    # depth limit, multi-value helpers and br_table inside a helper.
+    wat = """(module
+      (type $ii (func (param i32) (result i32)))
+      (type $iI (func (param i32) (result i64)))
+      (memory 1)
+      (table 4 funcref) (elem (i32.const 0) $sq $neg $sq)
+      (global $g (mut i32) (i32.const 0))
+      (func $sq (type $ii) local.get 0 local.get 0 i32.mul)
+      (func $neg (type $ii) i32.const 0 local.get 0 i32.sub)
+      (func $leaf (param $x i32) (param $d i32) (result i32)
+        (i32.store (i32.const 512) (local.get $x))
+        (global.set $g (i32.add (global.get $g) (i32.const 1)))
+        (i32.div_s (local.get $x) (local.get $d)))
+      (func $mid (param $x i32) (param $d i32) (result i32)
+        (i32.add (call $leaf (i32.add (local.get $x) (i32.const 3)) (local.get $d)) (i32.const 1)))
+      (func $top (param $x i32) (param $d i32) (result i32)
+        (i32.xor (call $mid (local.get $x) (local.get $d)) (i32.load8_u (i32.and (local.get $x) (i32.const 255)))))
+      (func (export "chain") (param $n i32) (param $bad i32) (result i32) (local $i i32) (local $s i32)
+        (block $d (loop $l
+          (br_if $d (i32.ge_u (local.get $i) (local.get $n)))
+          (local.set $s (i32.add (local.get $s)
+            (call $top (local.get $i) (select (i32.const 0) (i32.const 7) (i32.eq (local.get $i) (local.get $bad))))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $l)))
+        (i32.add (local.get $s) (global.get $g)))
+      (func $disp (param $k i32) (param $x i32) (result i32)
+        (i32.store (i32.const 600) (local.get $k))
+        (call_indirect (type $ii) (local.get $x) (local.get $k)))
+      (func (export "indirect") (param $n i32) (param $k0 i32) (result i32) (local $i i32) (local $s i32)
+        (block $d (loop $l
+          (br_if $d (i32.ge_u (local.get $i) (local.get $n)))
+          (local.set $s (i32.add (local.get $s) (call $disp (i32.add (local.get $k0) (i32.and (local.get $i) (i32.const 1))) (local.get $i))))
+          (local.set $s (i32.add (local.get $s) (call $disp (local.get $k0) (local.get $s))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $l)))
+        (local.get $s))
+      (func $wrap (param $n i32) (result i32) (call $rec (local.get $n)))
+      (func $rec (export "rec") (param $n i32) (result i32)
+        (if (result i32) (i32.eqz (local.get $n)) (then (i32.const 0))
+          (else (i32.add (i32.const 1) (call $wrap (i32.sub (local.get $n) (i32.const 1)))))))
+      (func $pair (param $x i32) (result i32 i64)
+        (i32.add (local.get $x) (i32.const 1))
+        (i64.mul (i64.extend_i32_u (local.get $x)) (i64.const 3)))
+      (func (export "multi") (param $n i32) (result i64) (local $i i32) (local $a i32) (local $b i64)
+        (block $d (loop $l
+          (br_if $d (i32.ge_u (local.get $i) (local.get $n)))
+          (call $pair (local.get $i))
+          (local.set $b (i64.add (local.get $b)))
+          (local.set $a (i32.add (local.get $a)))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $l)))
+        (i64.add (local.get $b) (i64.extend_i32_u (local.get $a))))
+      (func $cls (param $c i32) (result i32)
+        (block $z (block $y (block $x
+          (br_table $x $y $z (i32.and (local.get $c) (i32.const 3))))
+          (return (i32.const 10)))
+          (return (i32.const 20)))
+        (i32.load8_u (i32.add (local.get $c) (i32.const 65530))))
+      (func (export "table") (param $n i32) (result i32) (local $i i32) (local $s i32)
+        (block $d (loop $l
+          (br_if $d (i32.ge_u (local.get $i) (local.get $n)))
+          (local.set $s (i32.add (local.get $s) (call $cls (local.get $i))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $l)))
+        (local.get $s)))"""
+    calls = []
+    for n, bad in ((0, 99), (20, 99), (20, 5), (300, 299), (64, 0)):
+        calls.append(("chain", [n, bad], None))
+    for n, k in ((10, 0), (10, 1), (5, 2), (5, 3), (5, 4), (40, 1)):
+        calls.append(("indirect", [n, k], None))
+    for n in (0, 10, 500, 511, 512, 513, 1000, 5000):
+        calls.append(("rec", [n], None))
+    for n in (0, 1, 100):
+        calls.append(("multi", [n], None))
+    for n in (0, 3, 4, 8, 9):
+        calls.append(("table", [n], None))
+    return wat, calls
+
+
+def adv_bounds_fold():
+    # Signed bounds checks the nonnegative fold must keep, next to the
+    # shapes it removes, and base + k forwarding where the i32 add wraps.
+    wat = """(module
+      (memory 1)
+      (data (i32.const 0) "\01\02\03\04\05\06\07\08\09\0a\0b\0c\0d\0e\0f\10")
+      (func (export "neg_iv") (param $i i32) (param $n i32) (result i32) (local $s i32)
+        (block $d (loop $l
+          (br_if $d (i32.ge_s (local.get $i) (local.get $n)))
+          (if (i32.lt_s (local.get $i) (i32.const 0)) (then unreachable))
+          (local.set $s (i32.add (local.get $s) (i32.load8_u (i32.and (local.get $i) (i32.const 15)))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $l)))
+        (local.get $s))
+      (func (export "wrap_iv") (param $i i32) (param $n i32) (result i32) (local $s i32)
+        ;; Unsigned guard: i + 1 can reach 2^31 and the signed test must trap.
+        (block $d (loop $l
+          (br_if $d (i32.ge_u (local.get $i) (local.get $n)))
+          (if (i32.lt_s (local.get $i) (i32.const 0)) (then unreachable))
+          (local.set $s (i32.add (local.get $s) (local.get $i)))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $l)))
+        (local.get $s))
+      (func (export "pair_iv") (param $n i32) (param $m i32) (result i32) (local $i i32) (local $j i32) (local $s i32)
+        ;; Double step through if-result joins; the inner guard is unsigned
+        ;; against m, so j may be negative when m is huge.
+        (local.set $i (local.get $m))
+        (local.set $i (i32.const 0))
+        (block $d (loop $l
+          (br_if $d (i32.ge_s (local.get $i) (local.get $n)))
+          (if (i32.lt_s (local.get $i) (i32.const 0)) (then unreachable))
+          (if (if (result i32) (i32.eq (i32.load8_u (i32.and (local.get $i) (i32.const 15))) (i32.const 3))
+                (then (if (result i32) (i32.lt_s (local.tee $j (i32.add (local.get $i) (i32.const 1))) (local.get $n))
+                  (then (if (i32.lt_s (local.get $j) (i32.const 0)) (then unreachable)) (i32.const 1))
+                  (else (i32.const 0))))
+                (else (i32.const 0)))
+            (then (local.set $i (i32.add (local.get $i) (i32.const 1)))))
+          (if (i32.lt_u (local.get $i) (local.get $m)) (then
+            (local.set $j (i32.add (local.get $i) (i32.const 1)))
+            (if (i32.lt_s (local.get $j) (i32.const 0)) (then unreachable))))
+          (local.set $s (i32.add (local.get $s) (local.get $i)))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $l)))
+        (local.get $s))
+      (func (export "back1") (param $n i32) (param $guard i32) (result i32) (local $i i32) (local $s i32)
+        ;; i - 1 is negative at i = 0 unless the guard skips it.
+        (block $d (loop $l
+          (br_if $d (i32.ge_s (local.get $i) (local.get $n)))
+          (if (i32.or (local.get $i) (i32.eqz (local.get $guard))) (then
+            (if (i32.gt_s (i32.sub (local.get $i) (i32.const 1)) (i32.sub (local.get $n) (i32.const 1))) (then unreachable))
+            (if (i32.lt_s (i32.sub (local.get $i) (i32.const 1)) (i32.const 0)) (then unreachable))
+            (local.set $s (i32.add (local.get $s) (local.get $i)))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $l)))
+        (local.get $s))
+      (func (export "le_rel") (param $n i32) (result i32) (local $i i32) (local $s i32)
+        ;; A non-strict guard admits i = n, where (i-1) >=s (n-1) holds.
+        (block $d (loop $l
+          (br_if $d (i32.gt_s (local.get $i) (local.get $n)))
+          (if (i32.ge_s (i32.sub (local.get $i) (i32.const 1)) (i32.sub (local.get $n) (i32.const 1))) (then
+            (local.set $s (i32.add (local.get $s) (i32.const 1000)))))
+          (local.set $s (i32.add (local.get $s) (local.get $i)))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $l)))
+        (local.get $s))
+      (func (export "fwd_wrap") (param $p i32) (param $v i32) (result i32)
+        ;; p + 16 wraps for p near 2^32: the store lands low, the load at
+        ;; p offset 16 must trap rather than see the stored value.
+        (i32.store (i32.add (local.get $p) (i32.const 16)) (local.get $v))
+        (i32.load offset=16 (local.get $p)))
+      (func (export "fwd_norm") (param $p i32) (param $v i64) (result i64)
+        (i32.store offset=88 (local.get $p) (i32.const 0))
+        (i64.store offset=8 (i32.add (local.get $p) (i32.const 32)) (local.get $v))
+        (i32.store8 offset=41 (local.get $p) (i32.const 171))
+        (i64.add (i64.load offset=40 (local.get $p))
+                 (i64.load offset=8 (i32.add (local.get $p) (i32.const 32)))))
+      (func (export "fwd_arm") (param $p i32) (param $c i32) (result i32) (local $x i32)
+        (local.set $x (i32.load (local.get $p)))
+        (if (local.get $c) (then
+          (i32.store (local.get $p) (i32.add (local.get $x) (i32.const 5)))
+          (return (i32.load (local.get $p)))))
+        (i32.add (local.get $x) (i32.load (local.get $p)))))"""
+    calls = []
+    for a, n in ((-3, 5), (0, 5), (0, 0), (2147483646, 2147483647), (-2147483648, -2147483647)):
+        calls.append(("neg_iv", [a & 0xFFFFFFFF, n & 0xFFFFFFFF], None))
+    for a, n in ((0, 9), (0x7FFFFFFD, 0x80000004), (0x7FFFFFFF, 0x80000001), (5, 3)):
+        calls.append(("wrap_iv", [a, n], None))
+    for n, m in ((40, 0), (40, 40), (40, 0xFFFFFFFF), (0, 7), (17, 3)):
+        calls.append(("pair_iv", [n, m], None))
+    for n, g in ((5, 1), (5, 0), (1, 0), (0, 0), (9, 1)):
+        calls.append(("back1", [n, g], None))
+    for n in (0, 3, 10, 0x7FFFFFFE):
+        if n < 100:
+            calls.append(("le_rel", [n], None))
+    for p in (100, 0xFFFFFFF8, 0xFFFFFFF0, 65520, 65536 - 20):
+        calls.append(("fwd_wrap", [p, 0x1234], None))
+    for p in (200, 65536 - 96, 65536 - 40, 0xFFFFFFE8):
+        calls.append(("fwd_norm", [p, 0x0102030405060708], None))
+    for c in (0, 1):
+        calls.append(("fwd_arm", [64, c], None))
+    return wat, calls
+
+
+def adv_byte_swap():
+    # Byte reversals written as shift/mask/rotate trees become rev/bswap.
+    # Near misses (overlapping bytes, partial masks, odd shifts, two roots,
+    # a missing byte) must stay ordinary arithmetic.
+    wat = """(module
+      (func (export "s32") (param $x i32) (result i32)
+        (i32.or (i32.or (i32.shl (local.get $x) (i32.const 24)) (i32.shl (i32.and (local.get $x) (i32.const 0xff00)) (i32.const 8)))
+                (i32.or (i32.and (i32.shr_u (local.get $x) (i32.const 8)) (i32.const 0xff00)) (i32.shr_u (local.get $x) (i32.const 24)))))
+      (func (export "r32") (param $x i32) (result i32)
+        (i32.or (i32.and (i32.rotr (local.get $x) (i32.const 8)) (i32.const 0xff00ff00))
+                (i32.and (i32.rotl (local.get $x) (i32.const 8)) (i32.const 0x00ff00ff))))
+      (func (export "o32") (param $x i32) (result i32)
+        ;; overlapping: byte 1 twice
+        (i32.or (i32.or (i32.shl (local.get $x) (i32.const 24)) (i32.shl (i32.and (local.get $x) (i32.const 0xffff)) (i32.const 8)))
+                (i32.or (i32.and (i32.shr_u (local.get $x) (i32.const 8)) (i32.const 0xff00)) (i32.shr_u (local.get $x) (i32.const 24)))))
+      (func (export "p32") (param $x i32) (result i32)
+        ;; partial mask 0xf00
+        (i32.or (i32.or (i32.shl (local.get $x) (i32.const 24)) (i32.shl (i32.and (local.get $x) (i32.const 0xf00)) (i32.const 8)))
+                (i32.or (i32.and (i32.shr_u (local.get $x) (i32.const 8)) (i32.const 0xff00)) (i32.shr_u (local.get $x) (i32.const 24)))))
+      (func (export "h32") (param $x i32) (result i32)
+        ;; shift by 25: not byte granular
+        (i32.or (i32.or (i32.shl (local.get $x) (i32.const 25)) (i32.shl (i32.and (local.get $x) (i32.const 0xff00)) (i32.const 8)))
+                (i32.or (i32.and (i32.shr_u (local.get $x) (i32.const 8)) (i32.const 0xff00)) (i32.shr_u (local.get $x) (i32.const 24)))))
+      (func (export "t32") (param $x i32) (param $y i32) (result i32)
+        ;; two roots
+        (i32.or (i32.or (i32.shl (local.get $x) (i32.const 24)) (i32.shl (i32.and (local.get $y) (i32.const 0xff00)) (i32.const 8)))
+                (i32.or (i32.and (i32.shr_u (local.get $x) (i32.const 8)) (i32.const 0xff00)) (i32.shr_u (local.get $x) (i32.const 24)))))
+      (func (export "m32") (param $x i32) (result i32)
+        ;; byte 2 missing
+        (i32.or (i32.shl (local.get $x) (i32.const 24))
+                (i32.or (i32.and (i32.shr_u (local.get $x) (i32.const 8)) (i32.const 0xff00)) (i32.shr_u (local.get $x) (i32.const 24)))))
+      (func (export "s64") (param $x i64) (result i64) (local $t i64)
+        (local.set $t (i64.or (i64.and (i64.shr_u (local.get $x) (i64.const 8)) (i64.const 0x00ff00ff00ff00ff))
+                              (i64.and (i64.shl (local.get $x) (i64.const 8)) (i64.const 0xff00ff00ff00ff00))))
+        (local.set $t (i64.or (i64.and (i64.shr_u (local.get $t) (i64.const 16)) (i64.const 0x0000ffff0000ffff))
+                              (i64.and (i64.shl (local.get $t) (i64.const 16)) (i64.const 0xffff0000ffff0000))))
+        (i64.rotl (local.get $t) (i64.const 32)))
+      (func (export "w64") (param $x i64) (result i64)
+        (i64.or (i64.or (i64.or (i64.shl (local.get $x) (i64.const 56)) (i64.shl (i64.and (local.get $x) (i64.const 0xff00)) (i64.const 40)))
+                        (i64.or (i64.shl (i64.and (local.get $x) (i64.const 0xff0000)) (i64.const 24)) (i64.shl (i64.and (local.get $x) (i64.const 0xff000000)) (i64.const 8))))
+                (i64.or (i64.or (i64.and (i64.shr_u (local.get $x) (i64.const 8)) (i64.const 0xff000000)) (i64.and (i64.shr_u (local.get $x) (i64.const 24)) (i64.const 0xff0000)))
+                        (i64.or (i64.and (i64.shr_u (local.get $x) (i64.const 40)) (i64.const 0xff00)) (i64.shr_u (local.get $x) (i64.const 56))))))
+      (func (export "loop32") (param $n i32) (result i32) (local $i i32) (local $s i32) (local $v i32)
+        (block $d (loop $l
+          (br_if $d (i32.ge_u (local.get $i) (local.get $n)))
+          (local.set $v (i32.add (local.get $i) (i32.const 0x12345678)))
+          (local.set $s (i32.xor (i32.rotl (local.get $s) (i32.const 5))
+            (i32.or (i32.or (i32.shl (local.get $v) (i32.const 24)) (i32.shl (i32.and (local.get $v) (i32.const 0xff00)) (i32.const 8)))
+                    (i32.or (i32.and (i32.shr_u (local.get $v) (i32.const 8)) (i32.const 0xff00)) (i32.shr_u (local.get $v) (i32.const 24))))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $l)))
+        (local.get $s)))"""
+    calls = []
+    xs = (0, 1, 0x12345678, 0x80000001, 0xFFFFFFFF, 0xDEADBEEF, 0x00FF00FF)
+    for name in ("s32", "r32", "o32", "p32", "h32", "m32"):
+        for x in xs:
+            calls.append((name, [x], None))
+    for x in xs:
+        calls.append(("t32", [x, 0xCAFEBABE], None))
+    for x in (0, 1, 0x0123456789ABCDEF, 0xFFFFFFFFFFFFFFFF, 0x8000000000000001):
+        calls.append(("s64", [x], None))
+        calls.append(("w64", [x], None))
+    for n in (0, 1, 17, 300):
+        calls.append(("loop32", [n], None))
+    return wat, calls
+
+
+def adv_block_merge():
+    # Constant-folded branches leave jump chains: the merged block must keep
+    # phi predecessors, loop latches, br_table targets and traps right.
+    wat = """(module (memory 1)
+      (func (export "chain") (param $x i32) (param $n i32) (result i32) (local $i i32) (local $s i32)
+        (block $d (loop $l
+          (br_if $d (i32.ge_u (local.get $i) (local.get $n)))
+          (if (i32.const 1) (then (local.set $s (i32.xor (local.get $s) (i32.shr_u (local.get $x) (i32.const 3))))))
+          (local.set $s (i32.add (local.get $s) (i32.rotr (local.get $x) (i32.const 7))))
+          (if (i32.eqz (i32.const 0)) (then (local.set $x (i32.add (local.get $x) (local.get $i)))))
+          (local.set $s (if (result i32) (i32.and (local.get $i) (i32.const 1))
+                          (then (i32.add (local.get $s) (i32.const 3))) (else (i32.sub (local.get $s) (local.get $x)))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $l)))
+        (local.get $s))
+      (func (export "tab") (param $x i32) (param $n i32) (result i32) (local $i i32) (local $s i32)
+        (block $d (loop $l
+          (br_if $d (i32.ge_u (local.get $i) (local.get $n)))
+          (if (i32.const 1) (then (nop)))
+          (block $c (block $b (block $a
+            (br_table $a $b $c (i32.and (i32.add (local.get $x) (local.get $i)) (i32.const 3))))
+            (local.set $s (i32.add (local.get $s) (i32.const 11))) (br $c))
+            (local.set $s (i32.mul (local.get $s) (i32.const 3))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $l)))
+        (local.get $s))
+      (func (export "trap") (param $p i32) (param $n i32) (result i32) (local $i i32) (local $s i32)
+        (block $d (loop $l
+          (br_if $d (i32.ge_u (local.get $i) (local.get $n)))
+          (if (i32.const 1) (then (local.set $s (i32.add (local.get $s) (i32.load (local.get $p))))))
+          (if (i32.const 1) (then (local.set $s (i32.div_u (local.get $s) (i32.sub (local.get $n) (local.get $i))))))
+          (local.set $p (i32.add (local.get $p) (i32.const 4096)))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $l)))
+        (local.get $s)))"""
+    calls = []
+    for x, n in ((0, 0), (1, 1), (0x12345678, 7), (0xFFFFFFFF, 33), (5, 100)):
+        calls.append(("chain", [x, n], None))
+        calls.append(("tab", [x, n], None))
+    for p, n in ((0, 3), (65536 - 4, 1), (65536 - 4, 2), (60000, 5), (0xFFFFFFF0, 1)):
+        calls.append(("trap", [p, n], None))
+    return wat, calls
+
+
+def adv_call_save_recolor():
+    # A call result coalesced into its join phi's register must not share it
+    # with a caller-saved value whose interval spans the call only because a
+    # later arm reads it: that value's reload after the call would clobber it.
+    funcs = ['(type $t (func (param i32) (result i32)))', '(table 2 funcref)', '(elem (i32.const 0) $g $g)',
+             '(func $g (param $x i32) (result i32) (i32.add (i32.mul (local.get $x) (i32.const 5)) (i32.const 1)))']
+    calls = []
+    for press in (8, 10, 12, 14):
+        for nu, fill in ((4, 0), (4, 6), (6, 0), (6, 6)):
+            name = f"cs{press}_{nu}_{fill}"
+            locs = " ".join(f"(local $p{k} i32)" for k in range(press))
+            body = "".join(f"(local.set $p{k} (i32.add (local.get $a) (i32.const {k * 17 + 3})))" for k in range(press))
+            body += "(local.set $u (i32.xor (i32.load (i32.and (local.get $a) (i32.const 60))) (local.get $a)))"
+            other = "(local.get $u)"
+            for k in range(1, nu):
+                other = f"(i32.add (i32.rotl {other} (i32.const {k})) (local.get $u))"
+                if k == 1:
+                    for f in range(fill):
+                        other = f"(i32.xor (i32.mul {other} (local.get $p{f % press})) (local.get $p{(f + 3) % press}))"
+            body += f"""(local.set $x (if (result i32) (i32.and (local.get $c) (i32.const 1))
+                (then (call_indirect (type $t) (local.get $a) (i32.shr_u (local.get $c) (i32.const 31))))
+                (else {other})))"""
+            res = "(local.get $x)"
+            for rep in range(3):
+                for k in range(press):
+                    res = f"(i32.xor (i32.rotl {res} (i32.const {rep + 1})) (local.get $p{k}))"
+            funcs.append(f"""(func (export "{name}") (param $a i32) (param $c i32) (result i32) (local $u i32) (local $x i32) {locs}
+              {body} {res})""")
+            for a, c in ((0, 1), (1, 0), (0x1234567, 1), (0x7FFFFFFF, 2), (77, 3)):
+                calls.append((name, [a, c], None))
+    return ('(module (memory 1) (data (i32.const 0) "\\13\\57\\9b\\df\\02\\46\\8a\\ce\\11\\22\\33\\44") ' +
+            " ".join(funcs) + ")", calls)
+
+def adv_bool_thread():
+    # Short-circuit && / || and boolean flags: joins that only branch on a
+    # phi of truth values are threaded. Non-0/1 truth values, i64-free
+    # conditions, values also used after the join and loop latches must
+    # keep exact semantics.
+    wat = """(module (memory 1)
+      (func (export "andor") (param $a i32) (param $b i32) (param $n i32) (result i32) (local $i i32) (local $s i32)
+        (block $d (loop $l
+          (br_if $d (i32.ge_u (local.get $i) (local.get $n)))
+          (if (if (result i32) (i32.eq (i32.and (local.get $a) (i32.const 7)) (i32.const 3))
+                (then (i32.ne (local.get $b) (local.get $i))) (else (i32.const 0)))
+            (then (local.set $s (i32.add (local.get $s) (i32.const 5))))
+            (else (local.set $s (i32.xor (local.get $s) (local.get $i)))))
+          (if (if (result i32) (i32.lt_u (local.get $i) (i32.const 4))
+                (then (i32.const 1)) (else (i32.gt_s (local.get $a) (local.get $i))))
+            (then (local.set $a (i32.add (local.get $a) (i32.const 1)))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $l)))
+        (i32.add (local.get $s) (local.get $a)))
+      (func (export "truthy") (param $a i32) (param $b i32) (result i32) (local $t i32)
+        ;; non-boolean truth values flow through the phi
+        (local.set $t (if (result i32) (local.get $a) (then (i32.and (local.get $b) (i32.const 0xF0))) (else (i32.const 2))))
+        (if (result i32) (local.get $t) (then (i32.const 11)) (else (i32.const 22))))
+      (func (export "used") (param $a i32) (param $b i32) (result i32) (local $t i32)
+        ;; the phi is also used after the branch, so it must stay
+        (local.set $t (if (result i32) (local.get $a) (then (i32.eq (local.get $b) (i32.const 9))) (else (i32.const 1))))
+        (if (result i32) (local.get $t) (then (i32.add (local.get $t) (i32.const 40))) (else (i32.const 7))))
+      (func (export "latch") (param $n i32) (result i32) (local $i i32) (local $s i32)
+        (loop $l
+          (local.set $s (i32.add (local.get $s) (local.get $i)))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $l (if (result i32) (i32.lt_u (local.get $i) (local.get $n))
+                      (then (i32.ne (i32.and (local.get $s) (i32.const 1023)) (i32.const 1000))) (else (i32.const 0)))))
+        (local.get $s))
+      (func (export "trapjoin") (param $p i32) (param $a i32) (result i32)
+        (if (result i32) (if (result i32) (local.get $a) (then (i32.load8_u (local.get $p))) (else (i32.const 0)))
+          (then (i32.load (local.get $p))) (else (i32.const 3)))))"""
+    calls = []
+    for a, b, n in ((0, 0, 0), (3, 1, 10), (11, 5, 33), (0xFFFFFFFF, 7, 64), (19, 19, 100)):
+        calls.append(("andor", [a, b, n], None))
+    for a, b in ((0, 0), (1, 0), (1, 0x10), (0x80000000, 0xFF), (5, 9), (0, 9)):
+        calls.append(("truthy", [a, b], None))
+        calls.append(("used", [a, b], None))
+    for n in (0, 1, 2, 45, 46, 500):
+        calls.append(("latch", [n], None))
+    for p, a in ((0, 0), (0, 1), (65535, 1), (65535, 0), (65536, 1), (65533, 1), (8, 1)):
+        calls.append(("trapjoin", [p, a], None))
+    return wat, calls
+
+
+def adv_bool_fold():
+    # x & 1, x != 0 and x == 1 fold to x only when x is provably 0/1
+    # (compares, eqz, 0/1 phis, and/or/xor of them, shr_u 31). Near misses
+    # (a 2 in a phi, shr_u 30, a loaded byte) must keep the operation.
+    wat = """(module (memory 1)
+      (data (i32.const 0) "\\01\\02\\00\\ff")
+      (func (export "state") (param $p i32) (param $n i32) (result i32) (local $i i32) (local $f i32) (local $s i32)
+        (block $d (loop $l
+          (br_if $d (i32.ge_u (local.get $i) (local.get $n)))
+          (if (i32.and (local.get $f) (i32.const 1))
+            (then (local.set $f (i32.ne (i32.load8_u (i32.and (local.get $i) (i32.const 3))) (i32.const 2))))
+            (else (local.set $f (i32.eqz (i32.and (local.get $i) (i32.const 1))))
+                  (local.set $s (i32.add (local.get $s) (i32.const 1)))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $l)))
+        (i32.add (i32.mul (local.get $s) (i32.const 10)) (local.get $f)))
+      (func (export "near") (param $a i32) (param $b i32) (result i32) (local $t i32)
+        (local.set $t (if (result i32) (local.get $a) (then (i32.const 2)) (else (i32.lt_s (local.get $b) (i32.const 0)))))
+        (i32.add (i32.and (local.get $t) (i32.const 1))
+          (i32.add (i32.ne (i32.shr_u (local.get $b) (i32.const 30)) (i32.const 0))
+            (i32.add (i32.eq (i32.shr_u (local.get $b) (i32.const 31)) (i32.const 1))
+                     (i32.ne (i32.load8_u (i32.and (local.get $a) (i32.const 3))) (i32.const 0))))))
+      (func (export "mix") (param $a i32) (param $b i32) (result i32)
+        (i32.add (i32.and (i32.xor (i32.eqz (local.get $a)) (i32.gt_u (local.get $b) (i32.const 5))) (i32.const 1))
+                 (i32.mul (i32.const 4) (i32.ne (i32.or (i32.lt_s (local.get $a) (local.get $b)) (i32.eqz (local.get $b))) (i32.const 0))))))"""
+    calls = []
+    for n in (0, 1, 2, 3, 17, 100):
+        calls.append(("state", [0, n], None))
+    for a, b in ((0, 0), (1, 0), (0, 0xFFFFFFFF), (3, 0x40000000), (2, 0x80000000), (0, 6), (7, 3)):
+        calls.append(("near", [a, b], None))
+        calls.append(("mix", [a, b], None))
+    return wat, calls
+
+
+def adv_eqz_cmp():
+    # eqz of an integer comparison folds to the negated comparison, for every
+    # i32/i64 predicate, as a value, a branch, a select, a double eqz and the
+    # exit test of a counted loop. FP comparisons must not fold (NaN makes
+    # eqz(lt) differ from ge), and neither must eqz of a non-comparison.
+    funcs = []
+    calls = []
+    i32v = [0, 1, 2, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF]
+    i64v = [0, 1, 0xFFFFFFFF, 0x100000000, (1 << 63) - 1, 1 << 63, M64]
+    for ty, vals in (("i32", i32v), ("i64", i64v)):
+        for op in ("eq", "ne", "lt_s", "lt_u", "gt_s", "gt_u", "le_s", "le_u", "ge_s", "ge_u"):
+            n = f"{ty}_{op}"
+            c = f"({ty}.{op} (local.get $a) (local.get $b))"
+            funcs.append(f"""(func (export "{n}") (param $a {ty}) (param $b {ty}) (result i32)
+        (local $r i32)
+        (if (i32.eqz {c}) (then (local.set $r (i32.const 100))) (else (local.set $r (i32.const 7))))
+        (i32.add (local.get $r)
+          (i32.add (i32.mul (i32.eqz {c}) (i32.const 1000))
+            (i32.add (select (i32.const 20) (i32.const 30) (i32.eqz {c}))
+                     (i32.mul (i32.eqz (i32.eqz {c})) (i32.const 3))))))""")
+            for a in vals:
+                for b in vals[::2] + [a]:
+                    calls.append((n, [a, b], None))
+    for ty in ("f32", "f64"):
+        for op in ("eq", "ne", "lt", "gt", "le", "ge"):
+            n = f"{ty}_{op}"
+            c = f"({ty}.{op} (local.get $a) (local.get $b))"
+            funcs.append(f"""(func (export "{n}") (param $a {ty}) (param $b {ty}) (result i32)
+        (if (result i32) (i32.eqz {c}) (then (i32.add (i32.const 50) (i32.eqz {c}))) (else (i32.eqz {c}))))""")
+    fp = {"f32": [0, 0x3F800000, 0x7FC00000, 0xFF800000, 0x80000000],
+          "f64": [0, 0x3FF0000000000000, 0x7FF8000000000000, 0xFFF0000000000000, 1 << 63]}
+    for ty, vals in fp.items():
+        for op in ("eq", "ne", "lt", "gt", "le", "ge"):
+            for a in vals:
+                for b in vals:
+                    calls.append((f"{ty}_{op}", [a, b], None))
+    # Byte copy whose exit test is eqz(eq), with either step direction.
+    funcs.append("""(func (export "move") (param $d i32) (param $s i32) (param $n i32) (result i32)
+        (local $i i32) (local $step i32) (local $end i32) (local $h i32)
+        (if (i32.gt_u (local.get $d) (local.get $s))
+          (then (local.set $i (i32.sub (local.get $n) (i32.const 1)))
+                (local.set $step (i32.const -1)) (local.set $end (i32.const -1)))
+          (else (local.set $step (i32.const 1)) (local.set $end (local.get $n))))
+        (loop $l
+          (if (i32.eqz (i32.eq (local.get $i) (local.get $end)))
+            (then (i32.store8 (i32.add (local.get $d) (local.get $i))
+                    (i32.load8_u (i32.add (local.get $s) (local.get $i))))
+                  (local.set $i (i32.add (local.get $i) (local.get $step)))
+                  (br $l))))
+        (local.set $i (i32.const 0))
+        (block $x (loop $m
+          (br_if $x (i32.eqz (i32.lt_u (local.get $i) (i32.const 64))))
+          (local.set $h (i32.add (i32.mul (local.get $h) (i32.const 31)) (i32.load8_u (local.get $i))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $m)))
+        (local.get $h))
+      (func (export "notcmp") (param $a i32) (result i32)
+        (i32.add (i32.eqz (i32.and (local.get $a) (i32.const 6))) (i32.eqz (i32.sub (local.get $a) (i32.const 1)))))""")
+    data = "".join("\\%02x" % ((k * 37 + 11) & 255) for k in range(64))
+    wat = f"""(module (memory 1) (data (i32.const 0) "{data}")
+      {chr(10).join(funcs)})"""
+    for d, s, n in ((0, 8, 20), (8, 0, 20), (3, 3, 5), (10, 0, 0), (0, 1, 63), (1, 0, 63), (40, 2, 24), (2, 40, 24)):
+        calls.append(("move", [d, s, n], None))
+    for a in (0, 1, 2, 6, 7, 8, 0xFFFFFFFF):
+        calls.append(("notcmp", [a], None))
+    return wat, calls
+
+
+def adv_arm64_fusion():
+    # Shifted compare operands, constant select arms and paired stores.
+    # Every body sits in a loop so Tier-2 compiles it.
+    funcs = []
+    calls = []
+    shifts = (("shl", (0, 1, 31, 32, 33)), ("shr_u", (0, 1, 31, 32, 33)), ("shr_s", (0, 1, 31, 32, 33)))
+    conds = ("lt_s", "lt_u", "gt_s", "gt_u", "le_s", "ge_u", "eq", "ne")
+    n = 0
+    for ty, mul in (("i32", 1), ("i64", 2)):
+        for sh, amts in shifts:
+            for amt in amts:
+                a = amt * mul if amt < 32 else amt + (32 if ty == "i64" else 0)
+                for side in (0, 1):
+                    cond = conds[n % len(conds)]
+                    shv = f"({ty}.{sh} (local.get $y) ({ty}.const {a}))"
+                    lhs, rhs = ("(local.get $x)", shv) if side == 0 else (shv, "(local.get $x)")
+                    load = "i64.load" if ty == "i64" else "i32.load"
+                    wrap = "i32.wrap_i64" if ty == "i64" else ""
+                    cmpv = f"({ty}.{cond} {lhs} {rhs})"
+                    ctx = n % 4
+                    if ctx == 0:
+                        use = f"(if {cmpv} (then (local.set $s (i32.add (local.get $s) (i32.const 3)))))"
+                    elif ctx == 1:
+                        use = f"(local.set $s (i32.add (local.get $s) (select (i32.const 5) (i32.const 9) {cmpv})))"
+                    elif ctx == 2:
+                        use = f"(local.set $s (i32.xor (local.get $s) (i32.shl {cmpv} (i32.const 4))))"
+                    else:
+                        use = f"(if (i32.and {cmpv} ({ty}.ne (local.get $x) (local.get $y))) (then (local.set $s (i32.add (local.get $s) (i32.const 100)))))"
+                    funcs.append(f"""(func (export "c{n}") (param $k i32) (result i32) (local $i i32) (local $s i32) (local $x {ty}) (local $y {ty})
+        (loop $l
+          (local.set $x ({load} (i32.shl (i32.and (local.get $i) (i32.const 7)) (i32.const 3))))
+          (local.set $y ({load} (i32.shl (i32.and (i32.add (local.get $i) (local.get $k)) (i32.const 7)) (i32.const 3))))
+          {use}
+          (local.set $s (i32.add (local.get $s) (local.get $i)))
+          (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 24))))
+        (local.get $s))""")
+                    for k in (0, 3, 5):
+                        calls.append((f"c{n}", [k], None))
+                    n += 1
+    m = 0
+    for ty in ("i32", "i64"):
+        arms = ("0", "1", "-1", "x")
+        for ca in arms:
+            for cb in arms:
+                av = f"({ty}.const {ca})" if ca != "x" else "(local.get $x)"
+                bv = f"({ty}.const {cb})" if cb != "x" else "(local.get $y)"
+                load = "i64.load" if ty == "i64" else "i32.load"
+                fold = "(i32.wrap_i64 (local.get $r))" if ty == "i64" else "(local.get $r)"
+                funcs.append(f"""(func (export "s{m}") (param $k i32) (result i32) (local $i i32) (local $s i32) (local $x {ty}) (local $y {ty}) (local $r {ty})
+        (loop $l
+          (local.set $x ({load} (i32.shl (i32.and (local.get $i) (i32.const 7)) (i32.const 3))))
+          (local.set $y ({load} (i32.shl (i32.and (i32.add (local.get $i) (local.get $k)) (i32.const 7)) (i32.const 3))))
+          (local.set $r (select {av} {bv} ({ty}.lt_s (local.get $x) (local.get $y))))
+          (local.set $s (i32.add (i32.rotl (local.get $s) (i32.const 3)) {fold}))
+          (local.set $r (select {av} {bv} (i32.and (local.get $i) (i32.const 1))))
+          (local.set $s (i32.xor (local.get $s) {fold}))
+          (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 20))))
+        (local.get $s))""")
+                for k in (0, 2):
+                    calls.append((f"s{m}", [k], None))
+                m += 1
+    # x + cond / x - cond (CINC, SBC for a borrow, CSETM + ADD otherwise),
+    # in a loop-carried chain like a bignum carry.
+    for ci, cond in enumerate(("lt_u", "gt_u", "le_u", "ge_u", "lt_s", "gt_s", "eq", "ne", "eqz")):
+        for kind in ("add", "addl", "sub"):
+            for ty in ("i32", "i64"):
+                if cond == "eqz":
+                    cmpv = f"({ty}.eqz (local.get $x))"
+                else:
+                    cmpv = f"({ty}.{cond} (local.get $x) (local.get $y))"
+                if kind == "add":
+                    expr = f"(i32.add (local.get $c) {cmpv})"
+                elif kind == "addl":
+                    expr = f"(i32.add {cmpv} (local.get $c))"
+                else:
+                    expr = f"(i32.sub (local.get $c) {cmpv})"
+                load = "i64.load" if ty == "i64" else "i32.load"
+                name = f"ca_{ci}_{kind}_{ty}"
+                funcs.append(f"""(func (export "{name}") (param $k i32) (result i32) (local $i i32) (local $c i32) (local $x {ty}) (local $y {ty})
+        (local.set $c (local.get $k))
+        (loop $l
+          (local.set $x ({load} (i32.shl (i32.and (local.get $i) (i32.const 7)) (i32.const 3))))
+          (local.set $y ({load} (i32.shl (i32.and (i32.add (local.get $i) (local.get $k)) (i32.const 7)) (i32.const 3))))
+          (local.set $c {expr})
+          (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 24))))
+        (local.get $c))""")
+                for k in (0, 1, 3, -1):
+                    calls.append((name, [k & 0xFFFFFFFF], None))
+    # wrap(x >> k) as one UBFM, and a wrapped i64 read as a W operand.
+    for op in ("shr_u", "shr_s"):
+        for amt in (0, 1, 5, 31, 32, 33, 40, 63, 64, 95):
+            name = f"wr_{op}_{amt}"
+            funcs.append(f"""(func (export "{name}") (param $k i32) (result i32) (local $i i32) (local $s i32) (local $x i64)
+        (loop $l
+          (local.set $x (i64.load (i32.shl (i32.and (i32.add (local.get $i) (local.get $k)) (i32.const 7)) (i32.const 3))))
+          (local.set $s (i32.add (local.get $s) (i32.wrap_i64 (i64.{op} (local.get $x) (i64.const {amt})))))
+          (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 16))))
+        (local.get $s))""")
+            for k in (0, 3):
+                calls.append((name, [k], None))
+    for op in ("add", "sub", "and", "or", "xor"):
+        for side in (0, 1):
+            name = f"ww_{op}_{side}"
+            wv = "(i32.wrap_i64 (i64.mul (local.get $x) (i64.extend_i32_u (local.get $s))))"
+            expr = f"(i32.{op} {wv} (local.get $s))" if side == 0 else f"(i32.{op} (local.get $s) {wv})"
+            funcs.append(f"""(func (export "{name}") (param $k i32) (result i32) (local $i i32) (local $s i32) (local $x i64)
+        (local.set $s (i32.or (local.get $k) (i32.const 1)))
+        (loop $l
+          (local.set $x (i64.load (i32.shl (i32.and (local.get $i) (i32.const 7)) (i32.const 3))))
+          (local.set $s (i32.add {expr} (i32.const 0x9E3779B9)))
+          (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 16))))
+        (local.get $s))""")
+            for k in (0, 7, -2):
+                calls.append((name, [k & 0xFFFFFFFF], None))
+    # A latch that rotates loop-carried values while the exit falls through.
+    funcs.append("""(func (export "latch") (param $n i32) (result i32) (local $a i32) (local $b i32) (local $c i32) (local $d i32) (local $t i32)
+        (local.set $a (i32.const 1)) (local.set $b (i32.const 2)) (local.set $c (i32.const 3)) (local.set $d (local.get $n))
+        (block $out
+          (loop $l
+            (local.set $t (i32.add (i32.rotl (local.get $a) (i32.const 5)) (local.get $d)))
+            (local.set $d (local.get $c)) (local.set $c (local.get $b)) (local.set $b (local.get $a)) (local.set $a (local.get $t))
+            (br_if $out (i32.eqz (local.get $n)))
+            (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+            (br_if $l (i32.ne (local.get $n) (i32.const 0)))))
+        (i32.xor (i32.xor (local.get $a) (local.get $b)) (i32.xor (local.get $c) (local.get $d))))""")
+    for n in (0, 1, 2, 3, 17, 100):
+        calls.append(("latch", [n], None))
+    # Adjacent stores through one base near the end of memory: a pair may
+    # only form when an earlier access already proved both addressable.
+    for name, body in (
+        ("pd", "(i32.store offset=4 (local.get $p) (local.get $i)) (i32.store (local.get $p) (i32.const 77))"),
+        ("pa", "(i32.store (local.get $p) (local.get $i)) (i32.store offset=4 (local.get $p) (i32.const 77))"),
+        ("pq", "(i64.store (local.get $p) (i64.extend_i32_u (local.get $i))) (i64.store offset=8 (local.get $p) (i64.const -1))"),
+        ("pp", "(local.set $s (i32.add (local.get $s) (i32.load offset=12 (local.get $p)))) "
+               "(i32.store (local.get $p) (local.get $i)) (i32.store offset=4 (local.get $p) (i32.const 77)) "
+               "(i32.store offset=8 (local.get $p) (local.get $s))"),
+        ("pr", "(i32.store offset=8 (local.get $p) (local.get $i)) (i32.store offset=4 (local.get $p) (i32.const 5)) "
+               "(i32.store (local.get $p) (i32.const 6))")):
+        funcs.append(f"""(func (export "{name}") (param $p i32) (param $n i32) (result i32) (local $i i32) (local $s i32)
+        (loop $l
+          {body}
+          (local.set $p (i32.add (local.get $p) (i32.const 16)))
+          (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (local.get $n))))
+        (local.get $s))""")
+        for pv, nv in ((256, 3), (65536 - 48, 3), (65536 - 44, 3), (65536 - 40, 3), (65536 - 36, 3), (65536 - 8, 1), (65536 - 4, 1), (0xFFFFFFFC, 1)):
+            calls.append((name, [pv, nv], None))
+    wat = r"""(module (memory 1)
+      (data (i32.const 0) "\ff\ff\ff\7f\00\00\00\80\01\00\00\00\ff\ff\ff\ff\00\00\00\80\ff\ff\ff\7f\05\00\00\00\00\00\00\00\fe\ff\ff\ff\ff\ff\ff\ff\00\00\01\00\00\00\00\40\80\00\00\00\00\00\00\00\33\33\33\33\cc\cc\cc\cc")
+      """ + "\n".join(funcs) + ")"
+    return wat, calls
+
+
 def adv_unique_table():
     wat = """(module
       (type $t (func (param i64) (result i64)))
@@ -2426,6 +3115,142 @@ def adv_ir_memory_edges():
     return '(module (memory 1) (data (i32.const 0) "abcdefghijklmno") ' + " ".join(funcs) + ")", calls
 
 
+def adv_frame_restore():
+    # Callee-saved restores and caller-save reloads use single LDRs, and FP
+    # spill reloads read the full 64-bit slot. Keep many values of both
+    # banks (odd counts, f32 NaN payloads, a >512-byte frame, self tail
+    # calls) live across calls whose callees use preserved registers. The
+    # NaN payloads are only moved, never computed on (x86 keeps native NaNs).
+    def live(prefix, ty, n):
+        return " ".join(f"(local ${prefix}{i} {ty})" for i in range(n))
+    gp = live("g", "i64", 14)
+    fp = live("d", "f64", 9) + " " + live("s", "f32", 9)
+    gp_body = " ".join(f"local.get 0 i64.const {i * 7 + 3} i64.mul i64.const {i} i64.rotl local.set $g{i}"
+                       for i in range(14))
+    gp_sum = "local.get $g0 " + " ".join(f"local.get $g{i} i64.xor" for i in range(1, 14))
+    fp_body = " ".join(f"local.get 1 f64.const {i}.75 f64.mul local.set $d{i}" for i in range(9)) + " " + \
+        " ".join(f"local.get 0 f32.const {i}.5 f32.add local.set $s{i}" for i in range(9))
+    fp_sum = "local.get $d0 " + " ".join(f"local.get $d{i} f64.add" for i in range(1, 9)) + \
+        " local.get $s0 " + " ".join(f"local.get $s{i} f32.mul" for i in range(1, 9)) + " f64.promote_f32 f64.add"
+    funcs = [f"""(func $leafg (param i64) (result i64) {gp} {gp_body} {gp_sum})""",
+             f"""(func $leaff (param f32 f64) (result f64) {fp} {fp_body}
+               local.get 1 i64.reinterpret_f64 call $leafg f64.reinterpret_i64 local.set $d4 {fp_sum})"""]
+    keep_g = " ".join(f"(local $k{i} i64)" for i in range(9))
+    keep_f = " ".join(f"(local $f{i} f32)" for i in range(7)) + " " + " ".join(f"(local $e{i} f64)" for i in range(5))
+    init = " ".join(f"local.get 1 i64.const {i + 1} i64.add local.set $k{i}" for i in range(9)) + " " + \
+        " ".join(f"local.get 2 f32.reinterpret_i32 local.set $f{i}" for i in range(7)) + " " + \
+        " ".join(f"local.get 1 f64.convert_i64_s f64.const {i}.25 f64.add local.set $e{i}" for i in range(5))
+    step = " ".join(f"local.get $k{i} local.get $k{(i + 1) % 9} i64.add local.set $k{i}" for i in range(9))
+    out = " ".join(f"i32.const {8 * i} local.get $k{i} i64.store" for i in range(9)) + " " + \
+        " ".join(f"i32.const {128 + 4 * i} local.get $f{i} f32.store" for i in range(7)) + " " + \
+        " ".join(f"i32.const {160 + 8 * i} local.get $e{i} f64.store" for i in range(5))
+    funcs.append(f"""(func (export "cross") (param $n i32) (param i64 i32) (result i64 f32 i32 f64)
+      (local $acc i64) (local $facc f64) {keep_g} {keep_f}
+      {init}
+      (loop $hot
+        local.get $acc local.get $k3 call $leafg i64.add local.set $acc
+        local.get $facc local.get $k2 f32.convert_i64_s local.get $e1 call $leaff f64.add local.set $facc
+        {step}
+        local.get $n i32.const 1 i32.sub local.tee $n br_if $hot)
+      {out}
+      local.get $acc local.get $k8 i64.add
+      local.get $f6
+      local.get $f3 i32.reinterpret_f32
+      local.get $facc local.get $e4 f64.add)""")
+    # A Tier-1 frame beyond 512 bytes splits its save area from the slots.
+    big = " ".join(f"(local $b{i} i64)" for i in range(80))
+    binit = " ".join(f"local.get 0 i64.extend_i32_u i64.const {i * 13 + 1} i64.mul local.set $b{i}" for i in range(80))
+    bstep = " ".join(f"local.get $b{i} local.get $b{(i + 3) % 80} i64.add local.set $b{i}" for i in range(80))
+    bsum = "local.get $b0 " + " ".join(f"local.get $b{i} i64.xor" for i in range(1, 80))
+    funcs.append(f"""(func (export "bigframe") (param i32) (result i64) (local $j i32) {big}
+      {binit} i32.const 3 local.set $j
+      (loop $l {bstep} local.get $b5 call $leafg local.set $b7
+        local.get $j i32.const 1 i32.sub local.tee $j br_if $l)
+      {bsum})""")
+    # Self tail recursion with FP and GP state crossing a non-tail call.
+    funcs.append("""(func $tc (export "tail") (param i32 i64 f32 f64) (result i64)
+      local.get 0 i32.eqz if local.get 1 local.get 2 i32.reinterpret_f32 i64.extend_i32_u i64.xor
+        local.get 3 i64.reinterpret_f64 i64.add return end
+      local.get 0 i32.const 1 i32.sub
+      local.get 1 local.get 1 call $leafg i64.add
+      local.get 2 local.get 2 f32.mul
+      local.get 3 local.get 2 local.get 3 call $leaff f64.add
+      call $tc)""")
+    calls = []
+    for n in (1, 2, 7, 33):
+        for x in (0, 5, M64):
+            for bits in (0x3FC00000, 0x7FA00001, 0xFFC12345, 0x00000001):
+                calls.append(("cross", [n, x, bits], "ok"))
+    calls.extend(("bigframe", [n], "ok") for n in (0, 1, 9, M32))
+    calls.extend(("tail", [n, x, 0x3F800001, 0x3FF0000000000001], "ok") for n in (0, 1, 5, 40) for x in (0, 3, M64))
+    return "(module (memory 1) " + "\n".join(funcs) + ")", calls
+
+
+def adv_cinc_wrap():
+    # x + cond -> CINC, x - cond -> SBC/CSETM+ADD where x is a fused
+    # i32.wrap_i64 of a 64-bit value with live high bits, as in multiword
+    # carry chains: carry' = wrap(p >> 32) + (carry >u lo_sum).
+    funcs = []
+    calls = []
+    conds = {"gtu": "local.get $c local.get $s i32.gt_u", "ltu": "local.get $s local.get $c i32.lt_u",
+             "eqz": "local.get $s i32.eqz", "eqz64": "local.get $p i64.eqz", "lts": "local.get $c local.get $s i32.lt_s"}
+    for name, cond in conds.items():
+        for op in ("add", "sub"):
+            for swap in ((False, True) if op == "add" else (False,)):
+                hi = "local.get $p i64.const 32 i64.shr_u i32.wrap_i64"
+                lo = "local.get $p i32.wrap_i64"
+                expr = f"{cond} {hi} i32.{op}" if swap else f"{hi} {cond} i32.{op}"
+                fname = f"{name}_{op}{'_sw' if swap else ''}"
+                funcs.append(f"""(func (export "{fname}") (param $n i32) (param $x i64) (param $c i32) (result i32)
+                  (local $p i64) (local $s i32)
+                  (loop $l
+                    local.get $x local.get $n i64.extend_i32_u i64.mul local.get $x i64.add local.set $p
+                    local.get $c {lo} i32.add local.set $s
+                    i32.const 64 local.get $s i32.store
+                    {expr} local.set $c
+                    local.get $c local.get $s i32.xor local.set $c
+                    local.get $x i64.const 1 i64.rotl local.set $x
+                    local.get $n i32.const 1 i32.sub local.tee $n br_if $l)
+                  local.get $c)""")
+                for n in (1, 3, 17):
+                    for x in (0, 1, 0xFFFFFFFF, 0xFFFFFFFF00000001, M64, 0x8000000080000000, 0x123456789ABCDEF0):
+                        for c in (0, 1, M32):
+                            calls.append((fname, [n, x, c], "ok"))
+    return "(module (memory 1) " + "\n".join(funcs) + ")", calls
+
+
+def adv_const_uses():
+    # Wide integer constants used only as ALU immediates stay rematerialised
+    # (never kept in a register); a constant with any register use is kept.
+    # Kept logical masks materialise with one ORR; 0 - x lowers to NEG.
+    funcs = []
+    calls = []
+    consts = {"i64": [0x0101010101010101, 0x8080808080808080, 0x5C5C5C5C5C5C5C5C, 0x7FFFFFF8, 0xFFFFFFFF00000000,
+                      0x123456789, 0xFFFFFFFFFFFFF001],
+              "i32": [0x7FFFFFF8, 0x00FF00FF, 0x12345, 0xFFFFF001, 0x80000000]}
+    n = 0
+    for ty, vals in consts.items():
+        for c in vals:
+            for mix in ("imm", "reg", "both"):
+                body = {"imm": f"local.get $x {ty}.const {c} {ty}.and local.get $x {ty}.const {c} {ty}.xor {ty}.add",
+                        "reg": f"local.get $x {ty}.const {c} {ty}.mul local.get $x {ty}.const {c} {ty}.sub {ty}.add",
+                        "both": f"local.get $x {ty}.const {c} {ty}.or local.get $x {ty}.const {c} {ty}.lt_u "
+                                f"{ty}.extend_i32_u {ty}.add" if ty == "i64" else
+                                f"local.get $x {ty}.const {c} {ty}.or local.get $x {ty}.const {c} {ty}.lt_u {ty}.add"}[mix]
+                name = f"c{n}"
+                n += 1
+                funcs.append(f"""(func (export "{name}") (param $n i32) (param $x {ty}) (result {ty}) (local $acc {ty})
+                  (loop $l
+                    local.get $acc {body} {ty}.add local.set $acc
+                    {ty}.const 0 local.get $acc {ty}.sub local.get $x {ty}.xor local.set $x
+                    local.get $n i32.const 1 i32.sub local.tee $n br_if $l)
+                  local.get $acc {ty}.const 0 local.get $x {ty}.sub {ty}.xor)""")
+                for it in (1, 5):
+                    for x in ((0, 1, M64, 0x8000000000000000, 0x0F0F0F0F0F0F0F0F) if ty == "i64" else (0, 1, M32, 0x80000000, 0x0F0F0F0F)):
+                        calls.append((name, [it, x], "ok"))
+    return "(module " + "\n".join(funcs) + ")", calls
+
+
 def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
     for name, fn, native in (("memory", adv_memory, True), ("bigmem", adv_bigmem, True), ("div", adv_div, True),
                              ("control", adv_control, True), ("calls", adv_calls, False),
@@ -2434,7 +3259,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("fastpaths", adv_fastpaths, True), ("arm64_abi", adv_arm64_abi, True),
                              ("ir", adv_ir, True), ("ir_edges", adv_ir_edges, True),
                              ("ir_frames", adv_ir_frames, True), ("ir_pressure", adv_ir_pressure, True),
-                             ("call_pressure", adv_call_pressure, True), ("pinned", adv_pinned, True),
+                             ("call_pressure", adv_call_pressure, True), ("pinned", adv_pinned, True), ("cold_holes", adv_cold_holes, True), ("bounds_fold", adv_bounds_fold, True), ("byte_swap", adv_byte_swap, True), ("inline_chains", adv_inline_chains, True),("arm64_fusion", adv_arm64_fusion, True), ("block_merge", adv_block_merge, True), ("bool_thread", adv_bool_thread, True), ("bool_fold", adv_bool_fold, True), ("call_save_recolor", adv_call_save_recolor, True),("eqz_cmp", adv_eqz_cmp, True),
                              ("unique_table", adv_unique_table, True), ("changed_table", adv_changed_table, True),
                              ("ranges", adv_ranges, True), ("vectors", adv_vectors, True), ("flag_shift", adv_flag_shift, True),
                              ("dsp_tail", adv_dsp_tail, True),
@@ -2444,7 +3269,9 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("ir_vectors", adv_ir_vectors, True), ("ir_regions", adv_ir_regions, True),
                              ("ir_groups", adv_ir_groups, True), ("ir_nan_bits", adv_ir_nan_bits, True),
                              ("ir_tail", adv_ir_tail, True), ("ir_memory_edges", adv_ir_memory_edges, True),
-                             ("ir_loops", adv_ir_loops, True), ("ir_arena", adv_ir_arena, True)):
+                             ("ir_loops", adv_ir_loops, True), ("ir_arena", adv_ir_arena, True),
+                             ("frame_restore", adv_frame_restore, True), ("cinc_wrap", adv_cinc_wrap, True),
+                             ("const_uses", adv_const_uses, True)):
         wat, calls = fn()
         p = wat2wasm(wat, td, f"adv_{name}")
         tally.add("adversarial", run_batch(jit_test, p, calls, require_native=native,
