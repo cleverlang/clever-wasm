@@ -1202,12 +1202,13 @@ private fun irMarkConstUses(w: &mut Slice<U32>, ir: &IrState) {
   }
 }
 
-private inline fun irSpanCost(span: U64, calls: Bool): U64 =
-  if (!calls) { span +% 1u64 } else if (span >= 32u64) { 40u64 } else { span +% 8u64 }
+private inline fun irSpanCost(span: U64, calls: Bool, stackAlu: Bool): U64 =
+  if (calls) { if (span >= 32u64) { 40u64 } else { span +% 8u64 } }
+  else if (stackAlu && span != 0u64) { span } else { span +% 1u64 }
 
 // Do not load the weight, depth and interval columns of every live
 // value when a register is still free. Only price an actual conflict.
-private fun irSpillCandidate(w: &Slice<U32>, active: &Array<U16, 32>, n: U64, pool: U64, i: U64, calls: Bool): U64 {
+fun irSpillCandidate(w: &Slice<U32>, active: &Array<U16, 32>, n: U64, pool: U64, i: U64, calls: Bool, stackAlu: Bool): U64 {
   var victim = IR_NONE
   val start = irStartOrd(w, i)
   val useW = jwRead(w, IRW_GVN +% i)
@@ -1216,7 +1217,8 @@ private fun irSpillCandidate(w: &Slice<U32>, active: &Array<U16, 32>, n: U64, po
   // measures unrelated control flow, especially for a switch dispatch.
   var minDepth = if (calls) { 0u64 } else { irUseDepth(w, i) }
   var bestW = useW +% (if (irOp(w, i) == IR_PHI) { irMemWeight(irUseDepth(w, i)) } else { 0u64 })
-  var bestL = irSpanCost(irEndOrd(w, i) -% start, calls)
+  var far = irEndOrd(w, i)
+  var bestL = irSpanCost(far -% start, calls, stackAlu)
   for (j in 0u64 until 32u64) {
     if (j >= n) { break }
     val v = active[j & 31u64].toU64()
@@ -1224,9 +1226,13 @@ private fun irSpillCandidate(w: &Slice<U32>, active: &Array<U16, 32>, n: U64, po
     val end = irEndOrd(w, v)
     val depth = irUseDepth(w, v)
     val vw = jwRead(w, IRW_GVN +% v) +% (if (irOp(w, v) == IR_PHI) { irMemWeight(depth) } else { 0u64 })
-    val vl = irSpanCost(end -% irStartOrd(w, v), calls)
+    val vl = irSpanCost(end -% irStartOrd(w, v), calls, stackAlu)
     val rank = if (calls) { 0u64 } else { depth }
-    if ((pool & bit) != 0u64 && (rank < minDepth || (rank == minDepth && vw *% bestL < bestW *% vl))) {
+    val lhs = vw *% bestL
+    val rhs = bestW *% vl
+    if ((pool & bit) != 0u64 && (rank < minDepth || (rank == minDepth &&
+        (lhs < rhs || (stackAlu && lhs == rhs && end > far))))) {
+      far = end
       minDepth = rank
       victim = j
       bestW = vw
@@ -1334,7 +1340,7 @@ private fun irScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U32, 5
       active[n & 31u64] = i.truncU16()
       n = n +% 1u64
     } else {
-      val victim = irSpillCandidate(w, active, n, pool, i, calls)
+      val victim = irSpillCandidate(w, active, n, pool, i, calls, false)
       if (victim != IR_NONE) {
         val v = active[victim & 31u64].toU64()
         irSetReg(w, i, irReg(w, v))
@@ -1601,12 +1607,15 @@ private fun irSplitSegment(w: &mut Slice<U32>, ir: &mut IrState, b: U64, first: 
   }
 }
 
-// The current CFG must still have a unique preheader. The preheader
-// terminator and all possible latch edges participate in occupancy.
-private fun irReloadReach(w: &Slice<U32>, ir: &IrState, h: U64): U64 {
-  val pre = irPreheader(w, h)
-  if (pre >= ir.nBlocks || irLoopHeader(w, h) != h || irTermKind(w, pre) != TERM_JMP ||
-      irSucc0(w, pre) != h || irBlockEnd(w, pre) +% 1u64 != irBlockStart(w, h)) { return 0u64 }
+// A spill reload cannot trap. It may also run at the test of a
+// guarded loop when the other edge skips the loop. Reserve the input
+// and output registers of the test and every outgoing edge copy.
+private fun irReloadReach(w: &mut Slice<U32>, ir: &IrState, h: U64): U64 {
+  val pre = irIdom(w, h)
+  if (pre >= ir.nBlocks || irLoopHeader(w, h) != h || irBlockEnd(w, pre) +% 1u64 != irBlockStart(w, h)) { return 0u64 }
+  val term = irTermKind(w, pre)
+  if ((term != TERM_JMP && term != TERM_BR_IF) ||
+      (irSucc0(w, pre) != h && (term != TERM_BR_IF || irSucc1(w, pre) != h))) { return 0u64 }
   var e = irPredHead(w, h)
   var last = 0u64
   var entries = 0u64
@@ -1620,6 +1629,7 @@ private fun irReloadReach(w: &Slice<U32>, ir: &IrState, h: U64): U64 {
   }
   val start = irBlockEnd(w, pre)
   if (entries != 1u64 || last -% start >= 256u64 || irCallCostAt(w, last) != irCallCostAt(w, start)) { return 0u64 }
+  irSetPreheader(w, h, pre)
   last
 }
 
@@ -1904,7 +1914,7 @@ fun irSplitSpills(w: &mut Slice<U32>, ir: &mut IrState, gp: U64, fp: U64, stackA
 // a preserved D register and also saving that register on *every* path.
 // The final ABI argument copy can load straight from the slot. Never do
 // this for a loop, a value live at a terminator or an input to a cold edge.
-private fun irForwardedResult(w: &Slice<U32>, i: U64): Bool {
+fun irForwardedResult(w: &Slice<U32>, i: U64): Bool {
   val op = irOp(w, i)
   if ((op != IR_CALL && op != IR_CALL_IND && op != IR_CALL_RES) || irUses(w, i) != 1u64 ||
       (irAFlags(w, i) & (IRA_CROSS_CALL | IRA_COLD_INPUT)) != IRA_CROSS_CALL) { return false }
@@ -1914,25 +1924,24 @@ private fun irForwardedResult(w: &Slice<U32>, i: U64): Bool {
     irCallCostAt(w, end) > irCallCostAt(w, end -% 1u64)
 }
 
-private fun irForwardSlots(w: &mut Slice<U32>, ir: &mut IrState, fixed: U64) {
-  // Preserve the full pair containing the highest nonlocal value. The
-  // mapping of the remaining suffix is injective and keeps all existing
-  // register conflicts, including simultaneous multi-result definitions.
-  val first = if (fixed < 8u64) { 8u64 } else { (fixed +% 2u64) & 30u64 }
-  if (ir.maxCalleeFpr < first) { return }
-  val count = ir.maxCalleeFpr +% 1u64 -% first
-  val reserve = i64Popcnt(IR_GCALLER | (IR_FCALLER << 32u64))
-  if (ir.nSpills +% count +% reserve > 480u64) { return }
+// The mapping is injective and preserves every existing register
+// conflict, including simultaneous multi-result definitions. On ARM
+// the caller may retire only a suffix of preserved register pairs.
+fun irForwardSlots(w: &mut Slice<U32>, ir: &mut IrState, retire: U64, volatile: U64): Bool {
+  if (retire == 0u64) { return false }
+  val count = i64Popcnt(retire)
+  if (ir.nSpills +% count +% i64Popcnt(volatile) > 480u64) { return false }
   for (i in 0u64 until IR_MAX_INSTS) {
     if (i >= ir.nInsts) { break }
     val r = irReg(w, i)
-    if (r >= first && r <= ir.maxCalleeFpr && irFp(w, i)) {
-      irSetSpill(w, i, ir.nSpills +% r -% first)
+    val bit = 1u64 << (r & 63u64)
+    if (r < 32u64 && (retire & bit) != 0u64 && irFp(w, i)) {
+      irSetSpill(w, i, ir.nSpills +% i64Popcnt(retire & (bit -% 1u64)))
       irSetReg(w, i, IR_REG_NONE)
     }
   }
   ir.nSpills = ir.nSpills +% count
-  ir.maxCalleeFpr = fixed
+  true
 }
 
 @noabort(strict)
@@ -1977,7 +1986,11 @@ fun irRegAlloc(work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &JitState, ir: &mu
       else { ir.usedCallerGpr = ir.usedCallerGpr | bit }
     }
   }
-  irForwardSlots(work, ir, fixed)
+  val first = if (fixed < 8u64) { 8u64 } else { (fixed +% 2u64) & 30u64 }
+  if (ir.maxCalleeFpr >= first) {
+    val retire = (2u64 << (ir.maxCalleeFpr & 31u64)) -% (1u64 << (first & 31u64))
+    if (irForwardSlots(work, ir, retire, IR_GCALLER | (IR_FCALLER << 32u64))) { ir.maxCalleeFpr = fixed }
+  }
   irColdSaves(work, ir, IR_GCALLER, IR_FCALLER)
   irSetScratch(work, 2048u64, saves)
   ir.failed == 0u64

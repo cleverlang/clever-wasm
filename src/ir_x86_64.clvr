@@ -347,6 +347,19 @@ private fun irxFuseLogicBranch(w: &mut Slice<U32>, b: U64, c: U64) {
   irxMarkFused(w, c)
 }
 
+// Branching on (value >> index) & 1 requires neither a second home
+// for the shifted value nor a separate mask. Register BT counts modulo
+// the operand width. Its memory form would instead add a byte offset.
+private fun irxFuseBitTest(w: &mut Slice<U32>, b: U64, c: U64) {
+  if (!irFused(w, c) || irOp(w, c) != IR_BINOP || irC(w, c) != 0x71u64 ||
+      irOp(w, irB(w, c)) != IR_CONST || irImm(w, irB(w, c)) != 1u64) { return }
+  val v = irA(w, c)
+  if (irxSingle(w, b, v) && irOp(w, v) == IR_BINOP &&
+      (irC(w, v) == 0x75u64 || irC(w, v) == 0x76u64) && irOp(w, irB(w, v)) != IR_CONST) {
+    irxMarkFused(w, v)
+  }
+}
+
 private fun irxNumber(w: &mut Slice<U32>, ir: &mut IrState) {
   var ord = 0u64
   var calls = 0u64
@@ -361,6 +374,7 @@ private fun irxNumber(w: &mut Slice<U32>, ir: &mut IrState) {
     if (irTermKind(w, b) == TERM_BR_IF) {
       irxFuseLogicBranch(w, b, irCondVal(w, b))
       irxFuse(w, b, irCondVal(w, b), true)
+      irxFuseBitTest(w, b, irCondVal(w, b))
     }
     // Match consumers first so an absorbed producer cannot claim another input.
     var i = irLast(w, b)
@@ -570,14 +584,8 @@ private fun irxScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U32, 
     var free = pool
     var extra = (if (fp) { IRX_FSAVE_CALLER } else { IRX_GSAVE_CALLER }) & (coldRegs ^ 0xFFFF_FFFFu64)
     var keep = 0u64
-    var victim = IR_NONE
-    var far = irEndOrd(w, i)
-    val useW = jwRead(w, IRW_GVN +% i)
-    var minDepth = irUseDepth(w, i)
     val alias = irxSafeAlias(w, i)
     val start = irStartOrd(w, i)
-    var bestW = useW +% (if (irOp(w, i) == IR_PHI) { irMemWeight(minDepth) } else { 0u64 })
-    var bestLen = if (far > start) { far -% start } else { 1u64 }
     for (j in 0u64 until 32u64) {
       if (j >= n) { break }
       val v = active[j & 31u64].toU64()
@@ -587,20 +595,6 @@ private fun irxScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U32, 
         extra = extra & (bit ^ 0xFFFF_FFFFu64)
         free = free & (bit ^ 0xFFFF_FFFFu64)
         active[keep & 31u64] = v.truncU16()
-        val depth = irUseDepth(w, v)
-        val vStart = irStartOrd(w, v)
-        val vLen = if (end > vStart) { end -% vStart } else { 1u64 }
-        val vW = jwRead(w, IRW_GVN +% v) +% (if (irOp(w, v) == IR_PHI) { irMemWeight(depth) } else { 0u64 })
-        val lhs = vW *% bestLen
-        val rhs = bestW *% vLen
-        if ((pool & bit) != 0u64 && (depth < minDepth ||
-            (depth == minDepth && (lhs < rhs || (lhs == rhs && end > far))))) {
-          victim = keep
-          far = end
-          bestW = vW
-          bestLen = vLen
-          minDepth = depth
-        }
         keep = keep +% 1u64
       }
     }
@@ -610,7 +604,7 @@ private fun irxScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U32, 
         irOp(w, i) != IR_CONST && !irStableGlobal(w, ir, i) && irUses(w, i) >= 2u64) {
       val endOrd = irEndOrd(w, i)
       val cost = if (endOrd > start +% 1u64) { irCallCostAt(w, endOrd -% 1u64) -% irCallCostAt(w, start) } else { 0u64 }
-      if (useW > cost && irxAllocSlot(w, ir, ends, i)) {
+      if (jwRead(w, IRW_GVN +% i) > cost && irxAllocSlot(w, ir, ends, i)) {
         free = extra
         irSetAFlags(w, i, irAFlags(w, i) | IRA_CALL_SAVE)
       }
@@ -621,12 +615,15 @@ private fun irxScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U32, 
       irSetReg(w, i, r)
       active[n & 31u64] = i.truncU16()
       n = n +% 1u64
-    } else if (victim != IR_NONE) {
-      val v = active[victim & 31u64].toU64()
-      irSetReg(w, i, irReg(w, v))
-      irxEvict(w, ir, ends, v)
-      active[victim & 31u64] = i.truncU16()
-    } else { irxEvict(w, ir, ends, i) }
+    } else {
+      val victim = irSpillCandidate(w, active, n, pool, i, false, true)
+      if (victim != IR_NONE) {
+        val v = active[victim & 31u64].toU64()
+        irSetReg(w, i, irReg(w, v))
+        irxEvict(w, ir, ends, v)
+        active[victim & 31u64] = i.truncU16()
+      } else { irxEvict(w, ir, ends, i) }
+    }
   }
 }
 
@@ -825,8 +822,8 @@ fun irxRegAlloc(work: &mut Slice<U32>, vm: &Slice<U64>, sig: U64, ir: &mut IrSta
     }
   }
   irCoalescePhis(work, ir, IRX_GSAVED, IRX_FSAVED)
-  irSplitSpills(work, ir, IRX_GCALLER, IRX_FCALLER, true, 0u64)
-  irColdSaves(work, ir, IRX_GCALLER, IRX_FCALLER)
+  irSplitSpills(work, ir, IRX_GCALLER, IRX_FCALLER, true, IRX_GSAVED)
+  var fixed = 0u64
   for (i in 0u64 until IR_MAX_INSTS) {
     if (i >= ir.nInsts) { break }
     val r = irReg(work, i)
@@ -841,11 +838,17 @@ fun irxRegAlloc(work: &mut Slice<U32>, vm: &Slice<U64>, sig: U64, ir: &mut IrSta
       val bit = 1u64 << (r & 63u64)
       if (irFp(work, i)) {
         if ((bit & IRX_FCALLER) != 0u64) { ir.usedCallerFpr = ir.usedCallerFpr | bit }
-        else { ir.maxCalleeFpr = ir.maxCalleeFpr | bit }
+        else {
+          ir.maxCalleeFpr = ir.maxCalleeFpr | bit
+          if (!irForwardedResult(work, i)) { fixed = fixed | bit }
+        }
       } else if ((bit & IRX_GSAVED) != 0u64) { ir.usedCalleeGpr = ir.usedCalleeGpr | bit }
       else { ir.usedCallerGpr = ir.usedCallerGpr | bit }
     }
   }
+  val retire = ir.maxCalleeFpr & ~fixed
+  if (irForwardSlots(work, ir, retire, IRX_GCALLER | (IRX_FCALLER << 32u64))) { ir.maxCalleeFpr = fixed }
+  irColdSaves(work, ir, IRX_GCALLER, IRX_FCALLER)
   irSetScratch(work, 2048u64, saves)
   ir.failed == 0u64
 }
@@ -2110,6 +2113,15 @@ private fun irxCompare(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, 
     if (k == 1u64) { return (XC_NE, 2u64) }
     return (if (k < 4u64) { XC_A } else { XC_AE }, 0u64)
   }
+  if (op == IR_BINOP && irFused(w, a) && irOp(w, a) == IR_BINOP) {
+    val x = irxReadG(code, w, st, irA(w, a), XR_S0)
+    val n = irxReadG(code, w, st, irB(w, a), XR_S1)
+    xRex(code, st, false, n, 0u64, x, false)
+    xB(code, st, 0x0Fu64)
+    xB(code, st, 0xA3u64)
+    xB(code, st, xjitModRM(3u64, n, x))
+    return (XC_B, 0u64)
+  }
   // x ==/!=/</>= 0 right after the ALU op that produced x: ZF and SF are current.
   if (op == IR_CMP && !irFused(w, a) && !irFused(w, b)) {
     val zl = irOp(w, a) == IR_CONST && irImm(w, a) == 0u64
@@ -3017,48 +3029,13 @@ private fun irxRefineGlobalWritten(w: &Slice<U32>, ir: &mut IrState, leaf: &Arra
 
 @noabort(strict)
 fun irCompileFnX64(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState,
-                   leaf: &mut Array<U64, 2048>, f: U64, sig: U64, t1Spills: U64, hasSimd: Bool): Bool {
+                   leaf: &mut Array<U64, 2048>, f: U64, sig: U64, hasSimd: Bool): Bool {
   var ir = irInitState()
   if (f != st.curFn || !irBuildFunc(vmBuf, work, st, ir, hasSimd)) { return false }
   irxRefineGlobalWritten(work, ir, leaf)
   irOptimizeFunc(work, st, ir)
   irxNumericInputs(work, ir)
   if (ir.failed != 0u64 || !irxRegAlloc(work, vmBuf, sig, ir)) { return false }
-  var realSpillSlots = 0u64
-  var seenSlot: Array<U8, 512> = [0u8; 512]
-  // Spill traffic and total work, both weighted by loop depth. A use's
-  // weight was summed into IRW_GVN by the interval pass.
-  var spillCost = 0u64
-  var workCost = 0u64
-  var callCost = 0u64
-  for (i in 0u64 until IR_MAX_INSTS) {
-    if (i >= ir.nInsts) { break }
-    if ((irAFlags(work, i) & (IRA_DEAD | IRA_FUSED)) == 0u64) {
-      val weight = irMemWeight(irLoopDepth(work, irBlock(work, i)))
-      val op = irOp(work, i)
-      if (op != IR_PHI && op != IR_NOP) { workCost = workCost +% weight }
-      if (irIsCall(op)) { callCost = callCost +% weight }
-      if (irTy(work, i) != IR_TY_VOID && irReg(work, i) == IR_REG_NONE) {
-        spillCost = spillCost +% jwRead(work, IRW_GVN +% i) +% weight
-        val s = irSpill(work, i)
-        if (s < 512u64 && seenSlot[s & 511u64] == 0u8) {
-          seenSlot[s & 511u64] = 1u8
-          realSpillSlots = realSpillSlots +% 1u64
-        }
-      }
-    }
-  }
-  // A memory-homed local can split into several disjoint SSA ranges.
-  // Allow limited growth only when Tier 1 already spills in a loop function.
-  val margin = if (ir.hasLoops != 0u64 && t1Spills >= 8u64) { 4u64 } else { 0u64 }
-  // Beyond Tier 1's frame, admit Tier 2 while weighted spill loads and
-  // stores stay below a share of the weighted instruction count: three
-  // tenths when a loop repeats them, three quarters in a loop-free body.
-  val limit = if (ir.hasLoops != 0u64) { workCost *% 3u64 } else { (workCost *% 15u64) >> 1u64 }
-  if (realSpillSlots > st.nSlots +% margin && spillCost *% 10u64 > limit) { return false }
-  // A spilling loop-free body that is mostly calls gains little over Tier 1
-  // and pays for its spills and register saves on every call.
-  if (ir.hasLoops == 0u64 && realSpillSlots != 0u64 && callCost *% 4u64 > workCost) { return false }
   irxEmit(code, work, vmBuf, st, ir, leaf, sig)
 }
 
@@ -3132,11 +3109,6 @@ fun irxTryCompileTier2(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slic
                        startPos: U64, startCalls: U64): Bool {
   if (!irxShouldUseTier2(code, work, vmBuf, st, hasTail)) { return false }
   val hasSimd = irxHasAvx2Loop(code, work, vmBuf, st)
-  var t1Spills = 0u64
-  for (x in 0u64 until JIT_MAX_LOCALS) {
-    if (x >= st.nLocals) { break }
-    if (st.localHome[x & 1023u64] == LH_MEM) { t1Spills = t1Spills +% 1u64 }
-  }
   st.fnFailed = 0u64
   // Nothing falls into a function, so INT3 padding puts every Tier-2
   // entry on a 16-byte boundary. Branch and loop placement inside the
@@ -3148,7 +3120,7 @@ fun irxTryCompileTier2(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slic
   val entry = st.pos
   xCanonicalEntry(code, st, sig)
   jwWrite(work, JW_SLOW +% f, st.pos)
-  if (irCompileFnX64(code, work, vmBuf, st, leaf, f, sig, t1Spills, hasSimd)) {
+  if (irCompileFnX64(code, work, vmBuf, st, leaf, f, sig, hasSimd)) {
     st.funcEntry[f & 32767u64] = entry
     st.funcNative[f & 32767u64] = 1u8
     return true

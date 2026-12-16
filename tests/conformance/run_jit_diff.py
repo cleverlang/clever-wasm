@@ -1559,6 +1559,84 @@ def adv_pinned():
     return wat, calls
 
 
+def adv_guarded_reloads():
+    # Pin enough independent addresses across the call to force spills.
+    # The two entries meet before an optional loop and take different
+    # directions. Every original address is still live at the exit.
+    count = 30
+    decls = " ".join(f"(local $v{k} i32)" for k in range(count))
+    init = " ".join(f"local.get $base i32.const {32*k} i32.add local.set $v{k}" for k in range(count))
+    check = " ".join(f"i32.const {4*k} local.get $v{k} i32.store" for k in range(count))
+    wat = f"""(module (memory 1)
+      (type $effect (func (param i32)))
+      (table 1 funcref) (elem (i32.const 0) $seed)
+      (func $seed (type $effect) local.get 0 i64.const 0x98fedcfe76543210 i64.store)
+      (func (export "guarded") (param $base i32) (param $n i32) (param $back i32) (result i32 i32)
+        (local $idx i32) (local $delta i32) (local $stop i32) {decls}
+        {init}
+        local.get $v1 i32.const 0 call_indirect (type $effect)
+        local.get $back if
+          local.get $n local.set $idx i32.const -1 local.set $delta
+        else
+          local.get $n local.set $stop i32.const 1 local.set $delta
+        end
+        block $skip
+          local.get $idx local.get $stop i32.eq br_if $skip
+          loop $again
+            local.get $v17 local.get $idx i32.add
+            local.get $v1 local.get $idx i32.add i32.load8_u i32.store8
+            local.get $idx local.get $delta i32.add local.tee $idx
+            local.get $stop i32.ne br_if $again
+          end
+        end
+        {check}
+        local.get $idx local.get $v17))"""
+    return wat, [("guarded", [base, n, back], "ok" if base < 65000 or n == 0 else "trap")
+                 for base in (512, 2049, 65024) for n in (0, 1, 4, 7, 19) for back in (0, 1)]
+
+
+def adv_register_bits():
+    # Include both fills of shr_s, negative counts, and an observable
+    # effect on each taken edge so this really reaches branch selection.
+    funcs, calls = [], []
+    for kind in ("s", "u"):
+        name = "bit_" + kind
+        funcs.append(f"""(func (export "{name}") (param i32 i32) (result i32)
+              local.get 0 local.get 1 i32.shr_{kind} i32.const 1 i32.and
+              if i32.const 12 local.get 0 i32.store
+              else i32.const 12 local.get 1 i32.store end
+              i32.const 12 i32.load)""")
+        for x in (0, 1, 0x80000000, 0x55555555, M32):
+            for n in (0, 1, 7, 8, 15, 16, 30, 31, 32, 65, M32):
+                calls.append((name, [x, n], "ok"))
+    return "(module (memory 1)" + "\n".join(funcs) + ")", calls
+
+
+def adv_sign_extract():
+    funcs, calls = [], []
+    for bits in (32, 64):
+        ty = f"i{bits}"
+        for width in (8, 16, 32):
+            if width >= bits:
+                continue
+            shift = bits - width
+            name = f"extract_{bits}_{width}"
+            funcs.append(f"""(func (export "{name}") (param {ty}) (result {ty} {ty})
+              local.get 0 {ty}.const {shift + bits} {ty}.shl {ty}.const {shift} {ty}.shr_s
+              local.get 0 {ty}.const {shift} {ty}.shl {ty}.const {shift - 1} {ty}.shr_s)""")
+            for val in (0, 1, (1 << (width - 1)) - 1, 1 << (width - 1), 1 << width, (1 << bits) - 1):
+                calls.append((name, [val], "ok"))
+    for width in (8, 16):
+        name = f"negative_{width}"
+        funcs.append(f"""(func (export "{name}") (param i32) (result i32 i32)
+          i32.const 8 local.get 0 i32.store
+          i32.const 8 i32.load{width}_u i32.extend{width}_s i32.const 0 i32.lt_s
+          local.get 0 i32.extend{width}_s i32.const 0 i32.ge_s)""")
+        for val in (0, 127, 128, 255, 256, 32767, 32768, 65535, 65536, M32):
+            calls.append((name, [val], "ok"))
+    return "(module (memory 1)" + "\n".join(funcs) + ")", calls
+
+
 def adv_forwarded_results():
     # Each active arm accumulates arguments from non-inlined calls.
     # Alternate arms and trap at the final indirect call after stores.
@@ -3702,6 +3780,8 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("call_pressure", adv_call_pressure, True), ("pinned", adv_pinned, True), ("cold_holes", adv_cold_holes, True),
                              ("cold_calls", adv_cold_calls, True), ("live_segments", adv_live_segments, True),
                              ("forwarded_results", adv_forwarded_results, True),
+                             ("guarded_reloads", adv_guarded_reloads, True),
+                             ("sign_extract", adv_sign_extract, True), ("register_bits", adv_register_bits, True),
                              ("bounds_fold", adv_bounds_fold, True), ("byte_swap", adv_byte_swap, True), ("mul_halves", adv_mul_halves, True), ("inline_chains", adv_inline_chains, True),("arm64_fusion", adv_arm64_fusion, True), ("block_merge", adv_block_merge, True), ("bool_thread", adv_bool_thread, True), ("bool_fold", adv_bool_fold, True), ("call_save_recolor", adv_call_save_recolor, True),("eqz_cmp", adv_eqz_cmp, True),
                              ("unique_table", adv_unique_table, True), ("changed_table", adv_changed_table, True),
                              ("ranges", adv_ranges, True), ("vectors", adv_vectors, True), ("flag_shift", adv_flag_shift, True),

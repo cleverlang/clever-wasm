@@ -514,7 +514,7 @@ private fun irMulLoRoot(w: &Slice<U32>, a: U64, b: U64): U64 {
   IR_NONE
 }
 
-private fun irSimplify(w: &mut Slice<U32>, ir: &mut IrState, i: U64) {
+private fun irSimplify(w: &mut Slice<U32>, ir: &mut IrState, i: U64, narrow: Bool) {
   val op = irOp(w, i)
   if (op == IR_PHI) {
     irTrivialPhi(w, i)
@@ -578,6 +578,24 @@ private fun irSimplify(w: &mut Slice<U32>, ir: &mut IrState, i: U64) {
     }
     return
   }
+  // Testing the sign after extending a zero-extended narrow word only
+  // needs the original value. Do not allocate a second, signed copy.
+  if (narrow && (c == 0x48u64 || c == 0x4Eu64) && irOp(w, a) == IR_UNOP &&
+      (irC(w, a) == 0xC0u64 || irC(w, a) == 0xC1u64) && irOp(w, b) == IR_CONST &&
+      irImmLo(w, b) == 0u64 && ir.nInsts < IR_MAX_INSTS) {
+    val src = irResolve(w, irA(w, a))
+    val bit = if (irC(w, a) == 0xC0u64) { 128u64 } else { 32768u64 }
+    if (irMaxU32(w, src) < bit *% 2u64) {
+      val block = irBlock(w, i)
+      val bound = irEmit(w, ir, block, IR_CONST, IR_TY_I32, IR_PURE, IR_NONE, IR_NONE, IR_NONE, bit)
+      irUnlinkInst(w, bound)
+      irInsertBefore(w, block, i, bound)
+      irSetA(w, i, src)
+      irSetB(w, i, bound)
+      irSetC(w, i, if (c == 0x48u64) { 0x4Fu64 } else { 0x49u64 })
+      return
+    }
+  }
   if ((c == 0x7Cu64 || c == 0x84u64) && irOp(w, a) != IR_CONST && irOp(w, b) != IR_CONST) {
     // A 64x64-bit product assembled from 32-bit halves: its low word is
     // the i64 mul, its high word a mulhu.
@@ -622,6 +640,22 @@ private fun irSimplify(w: &mut Slice<U32>, ir: &mut IrState, i: U64) {
   if (code == 0x72u64 || code == 0x73u64) { irRotatePair(w, i, a, b, wide, code == 0x73u64) }
   if (!known) { return }
   val x = irImm(w, b)
+  // Sign-extension idioms emitted for targets predating the Wasm
+  // sign-extension operators. Both shift counts are reduced modulo W.
+  if (narrow && code == 0x75u64 && irOp(w, a) == IR_BINOP && irC(w, a) == c -% 1u64) {
+    val amount = irResolve(w, irB(w, a))
+    val bits = if (wide) { 64u64 } else { 32u64 }
+    val width = bits -% (x & (bits -% 1u64))
+    if ((width == 8u64 || width == 16u64 || (wide && width == 32u64)) &&
+        irOp(w, amount) == IR_CONST && ((irImm(w, amount) ^ x) & (bits -% 1u64)) == 0u64) {
+      val base = if (wide) { 0xC2u64 } else { 0xC0u64 }
+      irSetOp(w, i, IR_UNOP)
+      irSetA(w, i, irResolve(w, irA(w, a)))
+      irSetB(w, i, IR_NONE)
+      irSetC(w, i, base +% (if (width == 8u64) { 0u64 } else if (width == 16u64) { 1u64 } else { 2u64 }))
+      return
+    }
+  }
   if (x == 0u64) {
     if (code == 0x6Cu64 || code == 0x71u64) { irMakeConst(w, i, 0u64) } else { irReplace(w, i, a) }
   } else if ((code == 0x71u64 && x == full) || (code == 0x6Cu64 && x == 1u64)) {
@@ -1660,7 +1694,7 @@ private fun irMergeChains(w: &mut Slice<U32>, ir: &mut IrState): Bool {
   changed
 }
 
-fun irFoldAndSimplify(w: &mut Slice<U32>, ir: &mut IrState) {
+fun irFoldAndSimplify(w: &mut Slice<U32>, ir: &mut IrState, narrow: Bool) {
   for (round in 0u64 until 4u64) {
     var changed = false
     var edges = false
@@ -1671,7 +1705,7 @@ fun irFoldAndSimplify(w: &mut Slice<U32>, ir: &mut IrState) {
         if (i == IR_NONE) { break }
         val next = irNext(w, i)
         val old = irOp(w, i)
-        irSimplify(w, ir, i)
+        irSimplify(w, ir, i, narrow)
         if (irAlias(w, i) != i || irOp(w, i) != old) { changed = true }
         i = next
       }
@@ -3137,7 +3171,10 @@ fun irBoolFold(w: &mut Slice<U32>, ir: &mut IrState): Bool {
 
 fun irOptimizeFunc(work: &mut Slice<U32>, st: &JitState, ir: &mut IrState) {
   if (ir.failed != 0u64 || ir.nBlocks == 0u64) { return }
-  irFoldAndSimplify(work, ir)
+  // MOVSX makes a narrow extraction cheap on x86. ARM can fold
+  // shifts into the consuming arithmetic operation or branch instead.
+  val narrow = st.nCanon != JIT_NCANON
+  irFoldAndSimplify(work, ir, narrow)
   if (ir.failed != 0u64) { return }
   irDominatorGVN(work, st, ir)
   // Forwarded reads expose repeated address math and bounds tests.
@@ -3145,14 +3182,14 @@ fun irOptimizeFunc(work: &mut Slice<U32>, st: &JitState, ir: &mut IrState) {
     if (ir.failed != 0u64 || !irStoreLoadForward(work, ir)) { break }
     irDominatorGVN(work, st, ir)
   }
-  irFoldAndSimplify(work, ir)
+  irFoldAndSimplify(work, ir, narrow)
   if (ir.failed != 0u64) { return }
   if (irNonNegFold(work, ir)) {
-    irFoldAndSimplify(work, ir)
+    irFoldAndSimplify(work, ir, narrow)
     if (ir.failed != 0u64) { return }
   }
   if (irBoolFold(work, ir)) {
-    irFoldAndSimplify(work, ir)
+    irFoldAndSimplify(work, ir, narrow)
     if (ir.failed != 0u64) { return }
   }
   irDetectLoopsAndLICM(work, st, ir)
@@ -3170,7 +3207,7 @@ fun irOptimizeFunc(work: &mut Slice<U32>, st: &JitState, ir: &mut IrState) {
     irDominatorGVN(work, st, ir)
     if (ir.failed != 0u64) { return }
   }
-  if (irIfConvert(work, ir) && ir.failed == 0u64) { irFoldAndSimplify(work, ir) }
+  if (irIfConvert(work, ir) && ir.failed == 0u64) { irFoldAndSimplify(work, ir, narrow) }
   irDCE(work, ir)
   // Threading newly empty arms can remove the last use of a condition.
   if (ir.nInsts <= IR_EXPAND_LIMIT && irJumpThread(work, ir, true) && ir.failed == 0u64) { irDCE(work, ir) }
