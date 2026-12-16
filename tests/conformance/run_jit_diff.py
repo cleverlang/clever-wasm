@@ -1719,6 +1719,93 @@ def adv_vectors():
     return "(module (memory 1) " + " ".join(data + funcs) + ")", calls
 
 
+def adv_dsp_tail():
+    """Vector loops whose temporaries are dead or live after the loop, and exact FP constants.
+
+    A temporary written in a vectorized loop needs a final scalar iteration only if its value
+    can be read after the loop. Overwritten-before-read (also behind a forward branch) is dead;
+    a direct read or a conditional overwrite keeps it live. NaN payloads in the data check that
+    the full-vector path (no scalar tail) still canonicalizes every arithmetic NaN. The constant
+    table mixes +-0, FMOV-immediate values, NaN payloads and more than 64 distinct literals.
+    """
+    import struct
+    funcs, calls, data = [], [], []
+    counts = (0, 1, 2, 3, 4, 5, 7, 8, 9, 16, 17)
+    for bits, fmt, nan in ((32, "f", 0x7fa12345), (64, "d", 0xfff0123412341234)):
+        t, w = f"f{bits}", bits // 8
+        start = 4096 + bits * 128
+        raw = b"".join(nan.to_bytes(w, "little") if x is None else struct.pack("<" + fmt, x)
+                       for x in [1.5, -2., 1e30, None, -0., 3.25, 0.1, -7., None, 2.**-140, 6., -1e-30] * 8)
+        data.append(f'(data (i32.const {start}) "{"".join(f"\\{b:02x}" for b in raw)}")')
+        body = f"""loop
+            local.get $a {t}.load local.set $ar
+            local.get $a {t}.load offset={w} local.set $ai
+            local.get $b {t}.load {t}.const 0.7071 {t}.mul
+            local.get $b {t}.load offset={w} {t}.const -0.25 {t}.mul {t}.sub local.set $u
+            local.get $b {t}.load offset={w} {t}.const 0.7071 {t}.mul
+            local.get $b {t}.load {t}.const -0.25 {t}.mul {t}.add local.set $v
+            local.get $a local.get $ar local.get $u {t}.add {t}.store
+            local.get $a local.get $ai local.get $v {t}.add {t}.store offset={w}
+            local.get $b local.get $ar local.get $u {t}.sub {t}.store
+            local.get $b local.get $ai local.get $v {t}.sub {t}.neg {t}.store offset={w}
+            local.get $a i32.const {2*w} i32.add local.set $a
+            local.get $b i32.const {2*w} i32.add local.set $b
+            local.get $n i32.const 1 i32.sub local.tee $n br_if 0 end"""
+        save = f"""i32.const 0 local.get $u {t}.store i32.const {w} local.get $v {t}.store
+            i32.const {2*w} local.get $ar {t}.store i32.const {3*w} local.get $ai {t}.store
+            i32.const {4*w} local.get $a i32.store i32.const {4*w+4} local.get $b i32.store"""
+        kill = f"{t}.const 1.5 local.set $u {t}.const -2.5 local.set $v {t}.const 0 local.set $ar {t}.const 9 local.set $ai"
+        epilogues = {
+            "dead": f"{kill} {save}",
+            "jump": f"block br 0 i32.const 1 drop end {kill} {save}",
+            "live": save,
+            "cond": f"local.get $mode if {kill} end {save}",
+        }
+        for kind, epi in epilogues.items():
+            name = f"tail_{kind}{bits}"
+            funcs.append(f"""(func (export "{name}") (param $a i32) (param $b i32) (param $n i32) (param $mode i32)
+              (local $ar {t}) (local $ai {t}) (local $u {t}) (local $v {t})
+              local.get $n i32.eqz if return end
+              {body}
+              {epi})""")
+            for n in counts:
+                for a, b in ((start, start + 48*w), (start, start), (start + 2*w, start),
+                             (start, start + 2*w), (start + 48*w, start + w)):
+                    calls.append((name, [a, b, n, n & 1], 0))
+                if n:
+                    calls.append((name, [start, 65537 - 2*w*n, n, 0], "trap"))
+    # Exact FP constants: every class of FP literal, stored bit-exactly, and enough
+    # distinct values to overflow a 64-entry literal pool.
+    consts32 = [0, 0x80000000, 0x3f800000, 0xbe000000, 0x41f80000, 0x3e000000, 0x7fc00000, 0x7fa12345,
+                0xffc00001, 0x7f800000, 0xff800000, 0x00000001, 0x3f9d70a4, 0x4f000000, 0x3dcccccd]
+    consts64 = [0, 0x8000000000000000, 0x3ff0000000000000, 0xc010000000000000, 0x3fe45f306dc9c883,
+                0x7ff8000000000000, 0x7ff0123412341234, 0xfff8000000000001, 0x7ff0000000000000,
+                0x0000000000000001, 0x4338000000000000, 0xc338000000000000, 0x3fc5555555554e6b]
+    consts64 += [0x3fb0000000000000 + 0x123456789 * k for k in range(70)]
+    def lit(c, wide):
+        n, fmt, man = (8, "<d", 52) if wide else (4, "<f", 23)
+        if (c >> man) & ((1 << (n * 8 - 1 - man)) - 1) == (1 << (n * 8 - 1 - man)) - 1 and c & ((1 << man) - 1):
+            return f"{'-' if c >> (n * 8 - 1) else ''}nan:0x{c & ((1 << man) - 1):x}"
+        return float.hex(struct.unpack(fmt, c.to_bytes(n, "little"))[0])
+    s32 = lambda c: c - (1 << 32) if c >= 1 << 31 else c
+    funcs.append('(func (export "consts32") (param i32) ' + " ".join(
+        f"i32.const {k*4} i32.const {s32(c)} f32.reinterpret_i32 f32.store" for k, c in enumerate(consts32)) + ")")
+    funcs.append('(func (export "lits32") (param i32) ' + " ".join(
+        f"i32.const {k*4} f32.const {lit(c, False)} local.get 0 f32.convert_i32_s f32.add f32.store"
+        for k, c in enumerate(consts32)) + ")")
+    funcs.append('(func (export "lits64") (param i32) ' + " ".join(
+        f"i32.const {k*8} f64.const {lit(c, True)} local.get 0 f64.convert_i32_s f64.mul f64.store"
+        for k, c in enumerate(consts64)) + ")")
+    funcs.append('(func (export "raw64") ' + " ".join(
+        f"i32.const {k*8} f64.const {lit(c, True)} f64.store" for k, c in enumerate(consts64)) + ")")
+    for x in (0, 1, -1, 3, 1 << 20):
+        calls.append(("consts32", [x & 0xffffffff], 0))
+        calls.append(("lits32", [x & 0xffffffff], 0))
+        calls.append(("lits64", [x & 0xffffffff], 0))
+    calls.append(("raw64", [], 0))
+    return "(module (memory 1) " + " ".join(data + funcs) + ")", calls
+
+
 def suite_adversarial(td, jit_test, tally):
     for name, fn, native in (("memory", adv_memory, True), ("bigmem", adv_bigmem, True), ("div", adv_div, True),
                              ("control", adv_control, True), ("calls", adv_calls, False),
@@ -1729,7 +1816,8 @@ def suite_adversarial(td, jit_test, tally):
                              ("ir_frames", adv_ir_frames, True), ("ir_pressure", adv_ir_pressure, True),
                              ("call_pressure", adv_call_pressure, True), ("pinned", adv_pinned, True),
                              ("unique_table", adv_unique_table, True), ("changed_table", adv_changed_table, True),
-                             ("ranges", adv_ranges, True), ("vectors", adv_vectors, True), ("flag_shift", adv_flag_shift, True)):
+                             ("ranges", adv_ranges, True), ("vectors", adv_vectors, True), ("flag_shift", adv_flag_shift, True),
+                             ("dsp_tail", adv_dsp_tail, True)):
         wat, calls = fn()
         p = wat2wasm(wat, td, f"adv_{name}")
         tally.add("adversarial", run_batch(jit_test, p, calls, require_native=native,

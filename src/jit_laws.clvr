@@ -1873,3 +1873,73 @@ law jit_insert_scalar(d: U64, n: U64, lane: U64):
       jitInsertScalar(false, d, n, lane) == (0x6E04_0400u64 | ((lane & 3u64) << 19u64) | f)
   }
   proof by bv
+
+// ==== FP constant materialization and vector-tail liveness (arm64_fp.clvr, arm64_simd.clvr) ====
+
+// VFPExpandImm(imm8) of the Arm ARM: sign, NOT(b):Replicate(b):cd exponent,
+// four fraction bits, for N = 32 (E = 8) and N = 64 (E = 11).
+inline fun lmVfpExpand(wide: Bool, imm8: U64): U64 {
+  val sign = (imm8 >> 7u64) & 1u64
+  val b = (imm8 >> 6u64) & 1u64
+  val cd = (imm8 >> 4u64) & 3u64
+  val frac = imm8 & 15u64
+  if (wide) {
+    val exp = ((b ^ 1u64) << 10u64) | (if (b == 1u64) { 0x3FCu64 } else { 0u64 }) | cd
+    (sign << 63u64) | (exp << 52u64) | (frac << 48u64)
+  } else {
+    val exp = ((b ^ 1u64) << 7u64) | (if (b == 1u64) { 0x7Cu64 } else { 0u64 }) | cd
+    (sign << 31u64) | (exp << 23u64) | (frac << 19u64)
+  }
+}
+
+// Soundness: every nonzero constant the predicate accepts is reproduced
+// bit-exactly by the FMOV (scalar, immediate) word the emitter writes. The
+// domain spans every accepted value (exponent window, 4 fraction bits, any
+// sign) plus arbitrary low fraction bits, which the predicate must reject.
+law jit_fp_fmov_imm_exact(wide: Bool, r: U64, sign: U64, e: U64, frac: U64, low: U64):
+  {
+    val bits = if (wide) {
+      ((sign & 1u64) << 63u64) | ((1020u64 +% (e & 7u64)) << 52u64) | ((frac & 15u64) << 48u64) |
+        (low & 0xFFFF_FFFF_FFFFu64)
+    } else {
+      ((sign & 1u64) << 31u64) | ((124u64 +% (e & 7u64)) << 23u64) | ((frac & 15u64) << 19u64) |
+        (low & 0x7_FFFFu64)
+    }
+    val w = jitEncFmovImm(wide, r, bits)
+    jitFpImmOk(wide, bits) == ((low & (if (wide) { 0xFFFF_FFFF_FFFFu64 } else { 0x7_FFFFu64 })) == 0u64) &&
+      (!jitFpImmOk(wide, bits) ||
+        ((w & 0xFFE0_1FE0u64) == (if (wide) { 0x1E60_1000u64 } else { 0x1E20_1000u64 }) &&
+         w <= 0xFFFF_FFFFu64 && lmRd(w) == (r & 31u64) &&
+         lmVfpExpand(wide, (w >> 13u64) & 255u64) == bits))
+  }
+  proof by bv
+
+// Completeness: every VFPExpandImm value is accepted and re-encodes its imm8.
+law jit_fp_fmov_imm_complete(wide: Bool, r: U64, imm8: U64):
+  {
+    val bits = lmVfpExpand(wide, imm8 & 255u64)
+    jitFpImmOk(wide, bits) && ((jitEncFmovImm(wide, r, bits) >> 13u64) & 255u64) == (imm8 & 255u64)
+  }
+  proof by bv
+
+// LDR (literal, S/D): the unresolved word carries the pool index; a resolved
+// word keeps opcode and Rt and its sign-extended imm19 is the exact displacement.
+law jit_fp_literal_patch(wide: Bool, r: U64, idx: U64, delta: U64):
+  !jitDispFits(delta, 19u64) || {
+    val pre = jitEncFpLiteral(wide, r, idx)
+    val w = jitFpLiteralPatch(pre, delta)
+    val imm = (w >> 5u64) & 0x7_FFFFu64
+    val disp = if ((imm & 0x4_0000u64) != 0u64) { imm | 0xFFFF_FFFF_FFF8_0000u64 } else { imm }
+    ((pre >> 5u64) & 63u64) == (idx & 63u64) && w <= 0xFFFF_FFFFu64 &&
+      (w & 0xFF00_0000u64) == (if (wide) { 0x5C00_0000u64 } else { 0x1C00_0000u64 }) &&
+      lmRd(w) == (r & 31u64) && disp == delta
+  }
+  proof by bv
+
+// The dead-temporary scan only steps over opcodes that fall through: no
+// branch, return, trap, function end or indirect/runtime call is "straight".
+law jit_simd_dead_scan_straight(op: U64):
+  !jSimStraight(op) ||
+    (op >= 0x10u64 && op <= 0xFCu64 && op != 0xE0u64 && op != 0xE1u64 && op != 0xE2u64 &&
+     op != 0xF0u64 && op != 0xF1u64 && op != 0xF4u64)
+  proof by bv
