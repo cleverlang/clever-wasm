@@ -981,7 +981,60 @@ private fun irKeepConst(w: &Slice<U32>, i: U64): Bool {
   if (irFp(w, i)) { return irUses(w, i) >= 2u64 || irLoopDepth(w, irBlock(w, i)) < irUseDepth(w, i) }
   val v = irImm(w, i)
   val wide = irWide(w, i)
-  v >= 65536u64 && !jitImm12Ok(v) && !jitImm12Ok((0u64 -% v) & irIntMask(wide))
+  v >= 65536u64 && !jitImm12Ok(v) && !jitImm12Ok((0u64 -% v) & irIntMask(wide)) &&
+    (irAFlags(w, i) & IRA_REG_USE) != 0u64
+}
+
+// Some use of this integer constant needs it in a register. A plain ALU
+// use that encodes it as an immediate (logical mask, add/sub imm12 or a
+// shift amount) does not, so a constant read only that way is never kept
+// live in a register (its materialisation would be dead).
+const IRA_REG_USE: U64 = 256u64
+
+private fun irImmUse(w: &Slice<U32>, i: U64, c: U64): Bool {
+  if (i >= IR_MAX_INSTS || irOp(w, i) != IR_BINOP || irFp(w, i) || irFused(w, i) || irB(w, i) != c || irA(w, i) == c ||
+      irFused(w, irA(w, i)) || (irAFlags(w, i) & (IRA_SET_FLAGS | IRA_CARRY_ADC | IRA_CARRY_CSET)) != 0u64) { return false }
+  val k = irBinKind(w, i)
+  val x = irImm(w, c)
+  val wide = irWide(w, i)
+  (k <= 1u64 && (jitImm12Ok(x) || jitImm12Ok((0u64 -% x) & irIntMask(wide)))) ||
+    (k >= 7u64 && k <= 9u64 && jLogicalMask(x, irIntSize(wide)) != JIT_NO_MASK) || k >= 10u64
+}
+
+private fun irMarkRegUse(w: &mut Slice<U32>, i: U64, v: U64) {
+  if (v < IR_MAX_INSTS && irOp(w, v) == IR_CONST && !irFp(w, v) && !irImmUse(w, i, v)) {
+    irSetAFlags(w, v, irAFlags(w, v) | IRA_REG_USE)
+  }
+}
+
+private fun irMarkConstUses(w: &mut Slice<U32>, ir: &IrState) {
+  for (b in 0u64 until IR_MAX_BLOCKS) {
+    if (b >= ir.nBlocks) { break }
+    irMarkRegUse(w, IR_NONE, irCondVal(w, b))
+    if (irTermKind(w, b) == TERM_RET) {
+      for (k in 0u64 until JIT_MAX_ARGS) {
+        if (k >= irSucc1(w, b)) { break }
+        irMarkRegUse(w, IR_NONE, irArg(w, irSucc0(w, b) +% k) & IR_NONE)
+      }
+    }
+    var i = irFirst(w, b)
+    for (j in 0u64 until IR_MAX_INSTS) {
+      if (i == IR_NONE) { break }
+      val op = irOp(w, i)
+      if ((irAFlags(w, i) & IRA_DEAD) == 0u64) {
+        if (irHasA(op)) { irMarkRegUse(w, i, irA(w, i)) }
+        if (irHasB(op)) { irMarkRegUse(w, i, irB(w, i)) }
+        if (irHasC(op)) { irMarkRegUse(w, i, irC(w, i)) }
+        if (irHasArgs(op)) {
+          for (k in 0u64 until IR_MAX_BLOCKS) {
+            if (k >= irC(w, i)) { break }
+            irMarkRegUse(w, i, irArg(w, irImmLo(w, i) +% k) & IR_NONE)
+          }
+        }
+      }
+      i = irNext(w, i)
+    }
+  }
 }
 
 private fun irScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U16, 512>, fp: Bool, pinGlobal0: U64, callClobber: U64) {
@@ -1402,6 +1455,7 @@ fun irRegAlloc(work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &JitState, ir: &mu
   // Compact the final save set above the parallel-copy scratch area.
   var saves = 0u64
   var ends: Array<U16, 512> = [0u16; 512]
+  irMarkConstUses(work, ir)
   irScan(work, ir, ends, false, st.pinGlobal0, callClobber)
   irScan(work, ir, ends, true, 0u64, callClobber)
   for (b in 0u64 until IR_MAX_BLOCKS) {

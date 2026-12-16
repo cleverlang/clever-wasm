@@ -3464,6 +3464,38 @@ def adv_cinc_wrap():
     return "(module (memory 1) " + "\n".join(funcs) + ")", calls
 
 
+def adv_const_uses():
+    # Wide integer constants used only as ALU immediates stay rematerialised
+    # (never kept in a register); a constant with any register use is kept.
+    # Kept logical masks materialise with one ORR; 0 - x lowers to NEG.
+    funcs = []
+    calls = []
+    consts = {"i64": [0x0101010101010101, 0x8080808080808080, 0x5C5C5C5C5C5C5C5C, 0x7FFFFFF8, 0xFFFFFFFF00000000,
+                      0x123456789, 0xFFFFFFFFFFFFF001],
+              "i32": [0x7FFFFFF8, 0x00FF00FF, 0x12345, 0xFFFFF001, 0x80000000]}
+    n = 0
+    for ty, vals in consts.items():
+        for c in vals:
+            for mix in ("imm", "reg", "both"):
+                body = {"imm": f"local.get $x {ty}.const {c} {ty}.and local.get $x {ty}.const {c} {ty}.xor {ty}.add",
+                        "reg": f"local.get $x {ty}.const {c} {ty}.mul local.get $x {ty}.const {c} {ty}.sub {ty}.add",
+                        "both": f"local.get $x {ty}.const {c} {ty}.or local.get $x {ty}.const {c} {ty}.lt_u "
+                                f"{ty}.extend_i32_u {ty}.add" if ty == "i64" else
+                                f"local.get $x {ty}.const {c} {ty}.or local.get $x {ty}.const {c} {ty}.lt_u {ty}.add"}[mix]
+                name = f"c{n}"
+                n += 1
+                funcs.append(f"""(func (export "{name}") (param $n i32) (param $x {ty}) (result {ty}) (local $acc {ty})
+                  (loop $l
+                    local.get $acc {body} {ty}.add local.set $acc
+                    {ty}.const 0 local.get $acc {ty}.sub local.get $x {ty}.xor local.set $x
+                    local.get $n i32.const 1 i32.sub local.tee $n br_if $l)
+                  local.get $acc {ty}.const 0 local.get $x {ty}.sub {ty}.xor)""")
+                for it in (1, 5):
+                    for x in ((0, 1, M64, 0x8000000000000000, 0x0F0F0F0F0F0F0F0F) if ty == "i64" else (0, 1, M32, 0x80000000, 0x0F0F0F0F)):
+                        calls.append((name, [it, x], "ok"))
+    return "(module " + "\n".join(funcs) + ")", calls
+
+
 def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
     for name, fn, native in (("memory", adv_memory, True), ("bigmem", adv_bigmem, True), ("div", adv_div, True),
                              ("control", adv_control, True), ("calls", adv_calls, False),
@@ -3484,7 +3516,8 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("ir_tail", adv_ir_tail, True), ("ir_memory_edges", adv_ir_memory_edges, True),
                              ("ir_loops", adv_ir_loops, True), ("ir_arena", adv_ir_arena, True),
                              ("ir_vloop", adv_ir_vloop, True),
-                             ("frame_restore", adv_frame_restore, True), ("cinc_wrap", adv_cinc_wrap, True)):
+                             ("frame_restore", adv_frame_restore, True), ("cinc_wrap", adv_cinc_wrap, True),
+                             ("const_uses", adv_const_uses, True)):
         wat, calls = fn()
         p = wat2wasm(wat, td, f"adv_{name}")
         tally.add("adversarial", run_batch(jit_test, p, calls, require_native=native,
