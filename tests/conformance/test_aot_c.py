@@ -9,6 +9,7 @@ Suites:
            trap, the result, the globals and a hash of linear memory must match the interpreter
   guard    -DCW_AOT_GUARD_MEM only: repeated traps, call stack exhaustion, traps in threads, host
            calls that trap or re-enter, host SIGSEGV handlers still called, cw_free / re-init
+  threads  instances on several threads, with multi-value calls
   imports  function imports (names, duplicates, results), refusal of every other import
   wasm3    tests/conformance/test_wasm3.py (wide arithmetic, 1-byte pages, branch hints, simd128,
            relaxed-simd) re-run with each set of C flags, including the portable SIMD fallback
@@ -461,6 +462,45 @@ int main(void) { pthread_t t; run(0); if (pthread_create(&t, 0, run, 0)) return 
 """
 
 
+THREADS_WAT = """(module (memory 1) (func $p (param i64) (result i64 i64 i64) (local.get 0) (i64.add (local.get 0) (i64.const 1)) (i64.add (local.get 0) (i64.const 2)))
+  (table 1 funcref) (elem (i32.const 0) $p) (type $t (func (param i64) (result i64 i64 i64)))
+  (func (export "f") (param i64) (result i64) (local i64 i64) (call_indirect (type $t) (local.get 0) (i32.const 0)) (local.set 1) (local.set 2) (drop)
+    (i64.sub (i64.add (local.get 1) (local.get 2)) (i64.mul (i64.const 2) (local.get 0)))))"""
+
+THREADS_DRIVER = r"""
+#include MODC
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+static void *run(void *arg) {
+  cw_ctx_t *c = calloc(1, sizeof *c); uint64_t bad = 0, k = (uint64_t)(uintptr_t)arg;
+#ifndef CW_AOT_GUARD_MEM
+  c->mem_len = 65536; c->mem = calloc(65536, 1);
+#endif
+  cw_init(c);
+  for (uint64_t i = 0; i < 2000000; i++) bad += cw_exp_f(c, k * 1000000007u + i) != 3;
+  cw_free(c); free(c);
+  return (void *)(uintptr_t)bad;
+}
+int main(void) {
+  pthread_t t[4]; void *r; uint64_t bad = 0;
+  for (uintptr_t i = 0; i < 4; i++) if (pthread_create(&t[i], 0, run, (void *)(i + 1))) return 1;
+  for (int i = 0; i < 4; i++) { pthread_join(t[i], &r); bad += (uintptr_t)r; }
+  printf("%llu\n", (unsigned long long)bad);
+  return 0;
+}
+"""
+
+
+def suite_threads(rep, tools):
+    """Instances on different threads share nothing; -O0 keeps the multi-value calls from being inlined."""
+    st, c = tools.emit_c("threads", THREADS_WAT)
+    rep.check("threads", st == 0, f"emit status {st}")
+    for mode in ("checked", "guard") if st == 0 else ():
+        r = sh([tools.build(f"threads.{mode}", c, THREADS_DRIVER, [*MODES[mode], "-O0"])], timeout=120)
+        rep.check("threads", r.returncode == 0 and r.stdout == "0\n", f"{mode}: {r.stdout.strip()} wrong results, exit {r.returncode}")
+
+
 def suite_guard(rep, tools):
     st, c = tools.emit_c("frame", big_frame_wat())
     rep.check("guard", st == 0, f"big frame: emit status {st}")
@@ -556,7 +596,7 @@ def suite_wasm3(rep, tools, quick):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--only", default="text,traps,guard,imports,ubsan,wasm3")
+    ap.add_argument("--only", default="text,traps,guard,threads,imports,ubsan,wasm3")
     ap.add_argument("--cc", default="clang")
     ap.add_argument("--opt", default="-O3")
     ap.add_argument("--quick", action="store_true")
@@ -578,6 +618,8 @@ def main():
                 suite_traps(rep, tools, MODES)
             if "guard" in only:
                 suite_guard(rep, tools)
+            if "threads" in only:
+                suite_threads(rep, tools)
             if "imports" in only:
                 suite_imports(rep, tools)
             if "ubsan" in only:
