@@ -2,13 +2,16 @@
 """Helpers for tools/build_jit.sh (the ARM64 JIT verification & benchmark gate).
 
   jit_gate.py safety     checks over the CleverLang sources, the compiler's trap-site / trust
-                         reports and the generated C; writes out/gate/safety.json; exit 1 on any
-                         violation
+                         reports and the generated C of every program in PROGRAMS (ARM64 JIT,
+                         x86_64 JIT, interpreter, Component Model, WebGPU); writes
+                         out/gate/safety.json; exit 1 on any violation. Runs $CLEVER_BIN for the
+                         reports that are missing, or older than the sources or the compiler.
   jit_gate.py receipts   writes out/jit-receipts.md from out/gate/*, out/proofs/* and
                          out/bench/jit_bench.json
 
 Everything is parsed from tool output: no count in this file is a constant.
 """
+import concurrent.futures
 import glob
 import hashlib
 import json
@@ -20,10 +23,39 @@ import time
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 GATE = os.path.join(ROOT, "out", "gate")
-ARM64_SOURCES = sorted(os.path.relpath(f, ROOT) for f in glob.glob(os.path.join(ROOT, "src", "arm64_*.clvr")))
-IR_SOURCES = sorted(os.path.relpath(f, ROOT) for f in glob.glob(os.path.join(ROOT, "src", "ir_*.clvr"))
-                    if not f.endswith("ir_laws.clvr"))
-JIT_SOURCES = ARM64_SOURCES + IR_SOURCES + ["src/jit_cfg.clvr", "src/jit_api.clvr"]
+
+
+def sources(*patterns):
+    """The compiled sources matching `patterns`. Law files are proof-only: no program contains them."""
+    found = {os.path.relpath(f, ROOT) for p in patterns for f in glob.glob(os.path.join(ROOT, "src", p))}
+    return sorted(f for f in found if not f.endswith("laws.clvr"))
+
+
+ARM64_SOURCES = sources("arm64_*.clvr")
+IR_X86_64_SOURCES = sources("ir_x86_64*.clvr")
+IR_ARM64_SOURCES = sources("ir_arm64*.clvr")
+IR_SHARED_SOURCES = [f for f in sources("ir_*.clvr") if f not in IR_X86_64_SOURCES + IR_ARM64_SOURCES]
+JIT_SOURCES = ARM64_SOURCES + IR_ARM64_SOURCES + IR_SHARED_SOURCES + ["src/jit_cfg.clvr", "src/jit_api.clvr"]
+X86_64_SOURCES = (sources("x86_64_*.clvr", "jit_x86_64_*.clvr") + IR_X86_64_SOURCES + IR_SHARED_SOURCES +
+                  ["src/jit_cfg.clvr"])
+OTHER_ENTRIES = ["src/component_model.clvr", "src/webgpu_state.clvr", "src/webgpu_wgsl_msl.clvr"]
+# program: (entry, sources the compiled program must contain, C linked by the build scripts). Each back
+# end is in one JIT program only, so a source is checked against the program that compiles it; a source
+# in no program at all is a violation. A new src/*.clvr lands in the interpreter's list by default.
+PROGRAMS = {
+    "jit": ("src/jit_api.clvr", JIT_SOURCES, "out/jit/cw_jit.c"),
+    "jit_x86_64": ("src/jit_x86_64_api.clvr", X86_64_SOURCES, "out/jit_x86_64/cw_jit_x86_64.c"),
+    "interp": ("src/api.clvr", [f for f in sources("*.clvr") if f not in JIT_SOURCES + X86_64_SOURCES + OTHER_ENTRIES],
+               "out/jit/cw_interp.c"),
+    "component": ("src/component_model.clvr", ["src/component_model.clvr"], "out/jit/cw_component.c"),
+    "webgpu_state": ("src/webgpu_state.clvr", ["src/webgpu_state.clvr"], "out/cleverbox/cw_gpu.c"),
+    "webgpu_wgsl": ("src/webgpu_wgsl_msl.clvr", ["src/webgpu_wgsl_msl.clvr"], "out/cleverbox/cw_wgsl.c"),
+}
+# Calls that must not be in generated C: traps, process exit, the heap, and fused multiply-add (Wasm
+# rounds the product; `#pragma STDC FP_CONTRACT OFF` keeps the C compiler from fusing `a * b + c`).
+TRAP_CALLS = ("__builtin_trap", "abort", "exit")
+HEAP_CALLS = ("malloc", "calloc", "realloc", "free")
+FMA_CALLS = ("fma", "fmaf", "__builtin_fma", "__builtin_fmaf")
 TRAP_NAMES = {0: "ok", 1: "unreachable", 2: "integer divide by zero", 3: "integer overflow (INT_MIN / -1)",
               4: "out-of-bounds memory access", 5: "out of fuel", 6: "call stack exhausted",
               7: "value stack exhausted", 8: "call_indirect: index out of table", 9: "call_indirect: null entry",
@@ -88,47 +120,78 @@ def fun_defs():
     return defs
 
 
-def safety():
-    os.makedirs(GATE, exist_ok=True)
-    problems = []
-    res = {}
-    # 1. `unsafe` tokens and heap-allocating constructs in the CleverLang sources (comments and
-    #    strings stripped). The JIT files must have none; every other file is reported.
-    heap_re = re.compile(r"\b(unsafe|Vec\s*<|Box\s*<|alloc\w*\s*\(|new\s*\()")
-    per_file = {}
-    for f in sorted(glob.glob(os.path.join(ROOT, "src", "*.clvr"))):
-        rel = os.path.relpath(f, ROOT)
-        code = strip_clvr(open(f).read())
-        per_file[rel] = {
-            "unsafe": len(re.findall(r"\bunsafe\b", code)),
-            "heap_constructs": len([m for m in heap_re.finditer(code) if m.group(1) != "unsafe"]),
-            "lines": code.count("\n") + 1,
-        }
-    res["sources"] = per_file
-    for f in JIT_SOURCES:
-        if per_file[f]["unsafe"] or per_file[f]["heap_constructs"]:
-            problems.append(f"{f}: {per_file[f]['unsafe']} unsafe, {per_file[f]['heap_constructs']} heap constructs")
-    # 2. every export of the JIT TU is @noabort(strict)
-    api = open(os.path.join(ROOT, "src/jit_api.clvr")).read()
-    exports = re.findall(r"((?:@[^\n]*\n)*)export\s+fun\s+([A-Za-z_0-9]+)", api)
-    res["exports"] = [{"name": n, "noabort_strict": "@noabort(strict)" in ann} for ann, n in exports]
-    if not exports or not all(e["noabort_strict"] for e in res["exports"]):
-        problems.append("an export of src/jit_api.clvr is not @noabort(strict)")
-    # 3. trap sites: `clever checks` (JSON and text) and the trust report, per source file
-    checks = json.load(open(os.path.join(GATE, "checks.json")))
+def report_path(prog, name):
+    return os.path.join(GATE, prog, name)
+
+
+def make_reports(compiler, stamp):
+    """Compile every program with --require-noabort and write its `checks` and `trust` reports to
+    out/gate/<program>/, unless they are there for the same sources and compiler. Returns the problems."""
+    def one(prog):
+        entry = PROGRAMS[prog][0]
+        stamp_file = report_path(prog, "stamp.json")
+        if os.path.exists(stamp_file) and json.load(open(stamp_file)) == stamp:
+            return []
+        if not compiler:
+            return [f"{entry}: no current reports in out/gate/{prog}, and CLEVER_BIN is not set"]
+        os.makedirs(os.path.join(GATE, prog), exist_ok=True)
+        if os.path.exists(stamp_file):
+            os.remove(stamp_file)
+        bad = []
+        for out, cmd in (("checks.json", ["checks", entry, "--json"]), ("checks.txt", ["checks", entry]),
+                         ("trust.json", ["trust", entry, "--json"]), ("trust.txt", ["trust", entry]),
+                         ("noabort.log", ["c", entry, "--require-noabort", "-o", report_path(prog, "program.c")])):
+            r = run([compiler, *cmd], env=dict(os.environ, CLEVER_TV="strict"))
+            with open(report_path(prog, out), "w") as f:
+                f.write(r.stdout)
+            if r.returncode:
+                bad.append(f"clever {' '.join(cmd[:3])}: exit {r.returncode}: {(r.stderr or r.stdout).strip()[-300:]}")
+        if not bad:
+            with open(stamp_file, "w") as f:
+                json.dump(stamp, f)
+        return bad
+    with concurrent.futures.ThreadPoolExecutor(3) as pool:
+        return [x for bad in pool.map(one, PROGRAMS) for x in bad]
+
+
+def check_c(path, problems):
+    """Trap, exit, allocator and fused multiply-add calls of a generated C file, comments stripped."""
+    code = strip_c(open(os.path.join(ROOT, path)).read())
+    g = {k: len(re.findall(r"\b" + k + r"\s*\(", code)) for k in TRAP_CALLS + HEAP_CALLS + FMA_CALLS}
+    if any(g.values()):
+        problems.append(f"{path}: {({k: v for k, v in g.items() if v})}")
+    g["fp_contract_off"] = bool(re.search(r"^#pragma STDC FP_CONTRACT OFF$", code, re.M))
+    if not g["fp_contract_off"] and re.search(r"\b(float|double)\b", code):
+        problems.append(f"{path}: floating point without #pragma STDC FP_CONTRACT OFF")
+    g["bytes"] = len(code)
+    return g
+
+
+def check_program(prog, defs, problems):
+    """Trap sites, trust report, exports and generated C of one program."""
+    entry, required, linked = PROGRAMS[prog]
+    res = {"entry": entry}
+    # every export is @noabort(strict)
+    api = open(os.path.join(ROOT, entry)).read()
+    res["exports"] = [{"name": n, "noabort_strict": "@noabort(strict)" in ann}
+                      for ann, n in re.findall(r"((?:@[^\n]*\n)*)export\s+fun\s+([A-Za-z_0-9]+)", api)]
+    if not res["exports"] or not all(e["noabort_strict"] for e in res["exports"]):
+        problems.append(f"an export of {entry} is not @noabort(strict)")
+    # trap sites: `clever checks` (JSON and text) and the trust report, per source file
+    checks = json.load(open(report_path(prog, "checks.json")))
     res["checks_sites"] = len(checks)
-    txt = open(os.path.join(GATE, "checks.txt")).read()
-    m = re.search(r"total:\s*(\d+)\s*sites", txt)
+    m = re.search(r"total:\s*(\d+)\s*sites", open(report_path(prog, "checks.txt")).read())
     res["checks_total_line"] = m.group(0) if m else None
     if checks or not m or int(m.group(1)) != 0:
-        problems.append(f"trap sites: {len(checks)} (json), {m.group(0) if m else 'no total line'}")
-    trust = json.load(open(os.path.join(GATE, "trust.json")))
-    defs = fun_defs()
+        problems.append(f"{entry}: trap sites: {len(checks)} (json), {m.group(0) if m else 'no total line'}")
+    trust = json.load(open(report_path(prog, "trust.json")))
     by_file = {}
     for fn in trust["functions"]:
-        short = re.split(r"[$#@.]", fn["name"].split("::")[-1])[0]
-        files = sorted(defs.get(short, {"(unmapped)"}))
-        key = files[0] if len(files) == 1 else "(ambiguous)"
+        key = fn.get("file")
+        if not key:  # compilers before 0.3.1 do not name the file
+            short = re.split(r"[$#@.]", fn["name"].split("::")[-1])[0]
+            files = sorted(defs.get(short, {"(unmapped)"}))
+            key = files[0] if len(files) == 1 else "(ambiguous)"
         e = by_file.setdefault(key, {"functions": 0, "remaining_checks": 0, "removed_checks": 0})
         e["functions"] += 1
         e["remaining_checks"] += sum(v if isinstance(v, int) else len(v) for v in fn.get("remaining", {}).values())
@@ -137,32 +200,75 @@ def safety():
     res["trust_rows"] = {f"{r['section']}/{r['label']}": r["text"] for r in trust["rows"]}
     for k, e in by_file.items():
         if e["remaining_checks"]:
-            problems.append(f"{k}: {e['remaining_checks']} remaining checks")
-    for f in JIT_SOURCES:
+            problems.append(f"{entry}: {k}: {e['remaining_checks']} remaining checks")
+    for f in required:
         if f not in by_file:
-            problems.append(f"{f}: no function in the compiled program (attribution failed)")
+            problems.append(f"{f}: no function in the program of {entry} (attribution failed)")
     ts = res["trust_rows"].get("checked/trap sites", "")
     if ts.strip() != "0":
-        problems.append(f"trust report: trap sites {ts!r}")
-    # 4. the generated C of both TUs: no trap builtin, abort, exit or heap call outside comments
-    gen = {}
-    for c in ("out/jit/cw_jit.c", "out/jit/cw_interp.c"):
-        code = strip_c(open(os.path.join(ROOT, c)).read())
-        gen[c] = {k: len(re.findall(r"\b" + k + r"\s*\(", code))
-                  for k in ("__builtin_trap", "abort", "exit", "malloc", "calloc", "realloc", "free")}
-        gen[c]["bytes"] = len(code)
-        if any(v for k, v in gen[c].items() if k != "bytes"):
-            problems.append(f"{c}: {gen[c]}")
-    res["generated_c"] = gen
+        problems.append(f"{entry}: trust report: trap sites {ts!r}")
+    # the --require-noabort output, and the C the build scripts linked when it exists
+    res["generated_c"] = {c: check_c(c, problems) for c in (f"out/gate/{prog}/program.c", linked)
+                          if os.path.exists(os.path.join(ROOT, c))}
+    return res
+
+
+def safety():
+    os.makedirs(GATE, exist_ok=True)
+    problems = []
+    res = {}
+    # 1. `unsafe` tokens and heap-allocating constructs in every CleverLang source (comments and
+    #    strings stripped)
+    heap_re = re.compile(r"\b(unsafe|Vec\s*<|Box\s*<|alloc\w*\s*\(|new\s*\()")
+    per_file = {}
+    digest = hashlib.sha256()
+    for f in sorted(glob.glob(os.path.join(ROOT, "src", "*.clvr"))):
+        rel = os.path.relpath(f, ROOT)
+        text = open(f).read()
+        if not f.endswith("laws.clvr"):
+            digest.update(f"{rel}\0{text}\0".encode())
+        code = strip_clvr(text)
+        per_file[rel] = {
+            "unsafe": len(re.findall(r"\bunsafe\b", code)),
+            "heap_constructs": len([m for m in heap_re.finditer(code) if m.group(1) != "unsafe"]),
+            "lines": code.count("\n") + 1,
+        }
+    res["sources"] = per_file
+    for f, e in per_file.items():
+        if e["unsafe"] or e["heap_constructs"]:
+            problems.append(f"{f}: {e['unsafe']} unsafe, {e['heap_constructs']} heap constructs")
+    # 2. every program: trap sites, trust report, exports, generated C
+    compiler = os.environ.get("CLEVER_BIN")
+    old = [json.load(open(f)) for f in glob.glob(os.path.join(GATE, "*", "stamp.json"))]
+    stamp = {"sources": digest.hexdigest(),
+             "compiler": sha256_file(compiler) if compiler else old[0]["compiler"] if old else None}
+    res["compiler_sha256"] = stamp["compiler"]
+    failed = make_reports(compiler, stamp)
+    problems += failed
+    res["programs"] = {}
+    if not failed:
+        defs = fun_defs()
+        for prog in PROGRAMS:
+            res["programs"][prog] = check_program(prog, defs, problems)
+        # 3. every compiled source is in some program, so none escapes the trap-site check
+        for f in sources("*.clvr"):
+            if not any(f in p["trust_by_file"] for p in res["programs"].values()):
+                problems.append(f"{f}: in none of the checked programs")
     res["problems"] = problems
     json.dump(res, open(os.path.join(GATE, "safety.json"), "w"), indent=1)
-    for f in JIT_SOURCES:
-        print(f"  {f}: unsafe={per_file[f]['unsafe']} heap={per_file[f]['heap_constructs']} "
-              f"functions={by_file.get(f, {}).get('functions', 0)} trap_sites={by_file.get(f, {}).get('remaining_checks', '?')}")
-    print(f"  clever checks src/jit_api.clvr: {res['checks_total_line']}; trust: trap sites {ts}; "
-          f"exports @noabort(strict): {sum(e['noabort_strict'] for e in res['exports'])}/{len(res['exports'])}")
-    for c, g in gen.items():
-        print(f"  {c}: " + " ".join(f"{k}={v}" for k, v in g.items() if k != "bytes"))
+    for prog, p in res["programs"].items():
+        print(f"  {p['entry']}: clever checks {p['checks_total_line']}; trust: trap sites "
+              f"{p['trust_rows'].get('checked/trap sites')}; exports @noabort(strict): "
+              f"{sum(e['noabort_strict'] for e in p['exports'])}/{len(p['exports'])}")
+        for f in PROGRAMS[prog][1]:
+            e = p["trust_by_file"].get(f, {})
+            print(f"    {f}: unsafe={per_file[f]['unsafe']} heap={per_file[f]['heap_constructs']} "
+                  f"functions={e.get('functions', 0)} trap_sites={e.get('remaining_checks', '?')}")
+        for c, g in p["generated_c"].items():
+            print(f"    {c}: " + " ".join(f"{k}={int(v)}" for k, v in g.items() if k != "bytes"))
+    laws = [f for f in per_file if f.endswith("laws.clvr")]
+    print(f"  {len(per_file)} sources ({len(laws)} proof-only law files): unsafe={sum(e['unsafe'] for e in per_file.values())} "
+          f"heap={sum(e['heap_constructs'] for e in per_file.values())}")
     if problems:
         print("safety: FAILED\n  " + "\n  ".join(problems))
         return 1
@@ -217,6 +323,8 @@ def proof_kinds(log):
 
 def receipts():
     S = json.load(open(os.path.join(GATE, "safety.json")))
+    arm64, x86 = S["programs"]["jit"], S["programs"]["jit_x86_64"]
+    generated = {c: g for prog in ("jit", "interp") for c, g in S["programs"][prog]["generated_c"].items()}
     meta = json.load(open(os.path.join(GATE, "meta.json")))
     diff = json.load(open(os.path.join(GATE, "jit-diff.json")))
     summ = open(os.path.join(ROOT, "out", "proofs", "summary.txt")).read().strip().splitlines()
@@ -229,19 +337,20 @@ def receipts():
     w(f"Generated by `tools/build_jit.sh` on {meta['date']} — commit `{meta['commit']}`{' (+ uncommitted changes)' if meta['dirty'] else ''}, branch `{meta['branch']}`.")
     w("")
     w(f"- Machine: {meta['cpu']} ({meta['cores']}), {meta['os']}")
-    w(f"- CleverLang compiler: `{os.path.basename(meta['clever_bin'])}` sha256 `{meta['clever_sha256'][:16]}…` (`CLEVER_TV=strict`); program hash `{S['trust_rows'].get('build/program', '').split()[0]}`")
+    w(f"- CleverLang compiler: `{os.path.basename(meta['clever_bin'])}` sha256 `{meta['clever_sha256'][:16]}…` (`CLEVER_TV=strict`); program hash `{arm64['trust_rows'].get('build/program', '').split()[0]}`")
     w(f"- C compiler: {meta['cc']}; Lean: {meta['lean']}")
     w(f"- Gate wall time: {meta.get('gate_seconds', '?')} s")
     w("")
     w("| Gate | Result |")
     w("|---|---|")
-    traps = {f: S["trust_by_file"][f]["remaining_checks"] for f in JIT_SOURCES}
+    traps = {f: arm64["trust_by_file"][f]["remaining_checks"] for f in JIT_SOURCES}
     arm64_traps = sum(traps[f] for f in ARM64_SOURCES)
     w(f"| `clever c src/jit_api.clvr --require-noabort` (JIT TU) and `src/api.clvr` (interpreter TU) | **pass** (both built in this run) |")
-    w(f"| Trap sites in `arm64_*` / `jit_cfg` / `jit_api` | **{arm64_traps} / {traps['src/jit_cfg.clvr']} / {traps['src/jit_api.clvr']}** (`clever checks`: {S['checks_total_line']}) |")
+    w(f"| Trap sites in `arm64_*` / `jit_cfg` / `jit_api` | **{arm64_traps} / {traps['src/jit_cfg.clvr']} / {traps['src/jit_api.clvr']}** (`clever checks`: {arm64['checks_total_line']}) |")
+    w(f"| Trap sites in the x86_64 JIT program (`src/jit_x86_64_api.clvr`) | **{x86['checks_sites']}** (`clever checks`: {x86['checks_total_line']}) |")
     w(f"| `unsafe` in the JIT sources | **{sum(S['sources'][f]['unsafe'] for f in JIT_SOURCES)}** (comments stripped; all of `src/`: {sum(v['unsafe'] for v in S['sources'].values())}) |")
-    w(f"| Heap allocation | **0** heap constructs in the JIT sources; generated C: {sum(g['malloc'] + g['calloc'] + g['realloc'] + g['free'] for g in S['generated_c'].values())} allocator calls, {sum(g['__builtin_trap'] + g['abort'] + g['exit'] for g in S['generated_c'].values())} trap/abort/exit calls |")
-    w(f"| `@noabort(strict)` exports | **{sum(e['noabort_strict'] for e in S['exports'])}/{len(S['exports'])}** |")
+    w(f"| Heap allocation | **0** heap constructs in the JIT sources; generated C: {sum(g['malloc'] + g['calloc'] + g['realloc'] + g['free'] for g in generated.values())} allocator calls, {sum(g['__builtin_trap'] + g['abort'] + g['exit'] for g in generated.values())} trap/abort/exit calls |")
+    w(f"| `@noabort(strict)` exports | **{sum(e['noabort_strict'] for e in arm64['exports'])}/{len(arm64['exports'])}** |")
     for line in summ:
         m = re.match(r"^(\S+): (\d+)/(\d+) proven \(bv (\d+), lean (\d+), bv\+lean (\d+)\), (\d+) failed, (\d+) unproven, (\d+) vacuous", line)
         if m:
@@ -265,7 +374,7 @@ def receipts():
     w("")
     w("| Source file | Functions in the compiled JIT TU | Trap sites | Checks discharged at compile time | `unsafe` | Heap constructs |")
     w("|---|---:|---:|---:|---:|---:|")
-    for f, e in sorted(S["trust_by_file"].items(), key=lambda kv: (kv[0] not in JIT_SOURCES, kv[0])):
+    for f, e in sorted(arm64["trust_by_file"].items(), key=lambda kv: (kv[0] not in JIT_SOURCES, kv[0])):
         src = S["sources"].get(f, {})
         w(f"| `{f}` | {e['functions']} | **{e['remaining_checks']}** | {e['removed_checks']} | {src.get('unsafe', '-')} | {src.get('heap_constructs', '-')} |")
     w("")
@@ -273,15 +382,15 @@ def receipts():
     w("")
     w("```")
     for k in ("build/program", "proven/removed checks", "proven/noabort", "checked/trap sites", "checked/optimizer", "assumed/host obligations"):
-        if k in S["trust_rows"]:
-            w(f"{k:24s} {S['trust_rows'][k][:220]}")
+        if k in arm64["trust_rows"]:
+            w(f"{k:24s} {arm64['trust_rows'][k][:220]}")
     w("```")
     w("")
     w("Generated C (comments stripped):")
     w("")
     w("| File | `__builtin_trap` | `abort` | `exit` | `malloc`/`calloc`/`realloc`/`free` |")
     w("|---|---:|---:|---:|---:|")
-    for c, g in S["generated_c"].items():
+    for c, g in generated.items():
         w(f"| `{c}` | {g['__builtin_trap']} | {g['abort']} | {g['exit']} | {g['malloc'] + g['calloc'] + g['realloc'] + g['free']} |")
     w("")
     # 2. proofs

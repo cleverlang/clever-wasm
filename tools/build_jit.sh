@@ -9,8 +9,9 @@
 #   1. both CleverLang translation units compile with --require-noabort, and out/jit_test and
 #      out/jit_bench are linked from exactly that C (byte-compared)
 #   2. 0 trap sites (`clever checks`, and per source file through `clever trust`), 0 `unsafe` and
-#      0 heap constructs in the JIT sources, every export @noabort(strict), no trap / abort / exit /
-#      allocator call in the generated C
+#      0 heap constructs in the sources, every export @noabort(strict), no trap / abort / exit /
+#      allocator / fused multiply-add call in the generated C, for the ARM64 and x86_64 JITs, the
+#      interpreter, the Component Model and the WebGPU core (tools/jit_gate.py safety)
 #   3. 100% of src/jit_laws.clvr, src/laws.clvr and src/wasm3_mem64_laws.clvr proven from an empty certificate cache (every
 #      SAT refutation, LRAT check and Lean proof redone), none failed, none vacuous
 #   4. 0 disagreements between the JIT and the verified interpreter: the 64 conformance cases,
@@ -54,11 +55,6 @@ cmp -s "$G/cw_interp.c" out/jit/cw_interp.c || fail "linked interpreter C differ
 echo "   src/jit_api.clvr and src/api.clvr: --require-noabort ok; out/jit_test, out/jit_bench linked from that C"
 
 echo "== 2/6 trap sites, unsafe, heap, noabort exports"
-"$CLEVER_BIN" checks src/jit_api.clvr --json >"$G/checks.json" 2>"$G/checks.err" || fail "clever checks" "$G/checks.err"
-"$CLEVER_BIN" checks src/jit_api.clvr >"$G/checks.txt" 2>&1 || fail "clever checks" "$G/checks.txt"
-"$CLEVER_BIN" checks src/api.clvr >"$G/checks_interp.txt" 2>&1 || fail "clever checks (interpreter)" "$G/checks_interp.txt"
-"$CLEVER_BIN" trust src/jit_api.clvr --json >"$G/trust.json" 2>"$G/trust.err" || fail "clever trust" "$G/trust.err"
-"$CLEVER_BIN" trust src/jit_api.clvr >"$G/trust.txt" 2>&1 || true
 python3 tools/jit_gate.py safety | tee "$G/safety.log" || fail "safety" "$G/safety.log"
 [[ ${PIPESTATUS[0]} -eq 0 ]] || fail "safety" "$G/safety.log"
 
