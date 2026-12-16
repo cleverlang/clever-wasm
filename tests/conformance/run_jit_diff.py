@@ -2192,20 +2192,162 @@ def adv_ir_loops():
 
 
 def adv_ir_arena():
-    # Cross both old limits, then exercise table patches above block 1023.
-    chain = "i32.const 1 i32.add " * 8500
-    joins = "local.get 0 if local.get 1 i32.const 1 i32.add local.set 1 end " * 520
+    # Cross both old limits, then exercise table patches above block 2047.
+    chain = "i32.const 1 i32.add " * 10000
+    joins = "local.get 0 if local.get 1 i32.const 1 i32.add local.set 1 end " * 1100
     return f"""(module
         (func (export "long") (param i32) (result i32)
           local.get 0 {chain} local.set 0
-          loop local.get 0 i32.const 1 i32.sub local.tee 0 i32.const 8500 i32.gt_u br_if 0 end local.get 0)
+          loop local.get 0 i32.const 1 i32.sub local.tee 0 i32.const 10000 i32.gt_u br_if 0 end local.get 0)
         (func (export "joins") (param i32) (result i32) (local i32)
           {joins}
           block block block local.get 0 br_table 0 1 0 1 0 1 0 1 2 end
             i32.const 11 local.set 1 end
             local.get 1 i32.const 7 i32.add local.set 1 end
-          loop local.get 1 i32.const 1 i32.sub local.tee 1 i32.const 530 i32.gt_u br_if 0 end
+          loop local.get 1 i32.const 1 i32.sub local.tee 1 i32.const 1110 i32.gt_u br_if 0 end
           local.get 1))""", [("long", [3], "ok")] + [("joins", [x], "ok") for x in (0, 1, 5, 8, M32)]
+
+
+def adv_ir_vectors():
+    """Map prefixes, scalar tails, cross-lane aliases and packed integer trees."""
+    funcs, calls = [], []
+    for op in ("add", "sub", "mul", "and", "or", "xor"):
+        for dest in (0, 16, 256):
+            name = f"map_{op}_{dest}"
+            funcs.append(f'''(func (export "{name}") (param i32 i32) (result i32)
+              loop
+                local.get 0 local.get 0 i32.load local.get 0 i32.load offset=128
+                i32.{op} i32.store offset={dest}
+                local.get 0 i32.const 4 i32.add local.tee 0 local.get 1 i32.lt_u br_if 0
+              end local.get 0)''')
+            calls.extend((name, [start, end], None) for start, end in (
+                (0, 0), (1, 17), (1, 18), (1, 33), (1, 34), (3, 67), (3, 68),
+                (0, 156), (7, 301), (65212, 65280), (65212, 65281), (65533, 1), (M32, 4)))
+        for variant in ("straight", "changed", "interrupted"):
+            name = f"pack_{op}_{variant}"
+            lanes = []
+            for lane in range(4):
+                delta = 4 * lane
+                lane_op = "xor" if variant == "changed" and lane == 2 else op
+                if lane == 1 and variant == "interrupted":
+                    lanes.append("local.get 2 i32.const 77 i32.store offset=8")
+                lanes.append(f"""local.get 2 local.get 2 i32.load offset={delta}
+                    local.get 2 i32.load offset={32+delta} i32.{lane_op}
+                    local.get 2 i32.load offset={64+delta} i32.add i32.store offset={96+delta}""")
+            funcs.append(f'''(func (export "{name}") (param i32 i32) (result i32) (local i32)
+              local.get 0 i32.const 255 i32.and local.set 2
+              loop {" ".join(lanes)}
+                local.get 1 i32.const 1 i32.sub local.tee 1 br_if 0
+              end local.get 2 i32.load offset=104)''')
+            calls.extend((name, [x, 3], "ok") for x in (0, 3, 16, 255, M32))
+    data = "".join(f"\\{(i * 71 + 53) % 256:02x}" for i in range(768))
+    return f'(module (memory 1) (data (i32.const 0) "{data}") {" ".join(funcs)})', calls
+
+
+def adv_ir_regions():
+    """Shuffled call arguments, repeated reloads, shared latches and NaN sinks."""
+    n = 30
+    init = " ".join(f"local.get 1 i32.load offset={4*k} local.set {k+2}" for k in range(n))
+    mix = " ".join(f"local.get {k+2} i32.add i32.const 7 i32.rotl local.get {k+2} i32.xor"
+                   for k in reversed(range(n)))
+    wat = f'''(module (memory 1) (data (i32.const 1) "bit-patterns-for-live-through-values")
+      (type $t (func (param i32) (result i32)))
+      (table 2 funcref) (elem (i32.const 0) $a $b)
+      (func $a (type $t) local.get 0 i32.const 5 i32.add)
+      (func $b (type $t) local.get 0 i32.const 31 i32.mul)
+      (func (export "ranges") (param i32 i32) (result i32) (local {"i32 " * n})
+        {init}
+        loop
+          local.get 1 local.get 0 i32.const 1 i32.and call_indirect (type $t)
+          {mix} local.set 1
+          local.get 0 i32.const 1 i32.sub local.tee 0 br_if 0
+        end local.get 1)
+      (func (export "latch") (param i32 i32) (result i32)
+        loop local.get 0 i32.const 1 i32.and
+          if local.get 1 i32.const 7 i32.add local.set 1
+          else local.get 1 i32.const 3 i32.mul local.set 1 end
+          local.get 0 i32.const 1 i32.sub local.tee 0 br_if 0
+        end local.get 1)
+      (func (export "observe") (param i32 i32) (result i32) (local f32)
+        local.get 1 f32.reinterpret_i32 local.set 2
+        loop local.get 2 local.get 2 f32.mul local.set 2
+          local.get 0 i32.const 1 i32.sub local.tee 0 br_if 0 end
+        local.get 2 f32.neg i32.reinterpret_f32))'''
+    return wat, [(name, [n, x], "ok") for name in ("ranges", "latch", "observe")
+                 for n in (1, 2, 9) for x in ((0, 1, 8) if name == "ranges"
+                                             else (0, 0x80000000, 0x7fa12345, M32))]
+
+
+def adv_ir_tail():
+    """Parallel parameters, local resets, stack traps and modular accumulators."""
+    funcs = ['''(func $swap (export "swap") (param i32 i32 i32) (result i32) (local i32)
+        local.get 0 i32.eqz if local.get 1 local.get 3 i32.add return end
+        i32.const 19 local.set 3
+        local.get 0 i32.const 1 i32.sub local.get 2 local.get 1 call $swap)''',
+        '''(func (export "nested") (param i32) (result i32)
+        local.get 0 i32.const 7 i32.const 77 call $swap i32.const 1 i32.add)''',
+        '''(func $side (export "side") (param i32)
+        local.get 0 i32.eqz if return end i32.const 0 local.get 0 i32.store
+        local.get 0 i32.const 1 i32.sub call $side return)''']
+    calls = []
+    for n in (0, 1, 2, 17, 1023, 1024, 1025, M32):
+        calls += [("swap", [n, 3, 22], None), ("nested", [n], None), ("side", [n], None)]
+    for ty in ("i32", "i64"):
+        for op in ("add", "mul", "xor", "or", "and", "sub"):
+            name = ty + op
+            funcs.append(f'''(func ${name} (export "{name}") (param {ty}) (result {ty})
+              local.get 0 {ty}.eqz if {ty}.const -7 return end
+              local.get 0 {ty}.const -3 {ty}.xor
+              local.get 0 {ty}.const 1 {ty}.sub call ${name} {ty}.{op})''')
+            calls.extend((name, [n], None) for n in (0, 1, 2, 3, 18, 1024, 1025))
+    return "(module (memory 1) " + " ".join(funcs) + ")", calls
+
+
+def adv_ir_memory_edges():
+    """No speculation past traps, shifted addresses or partial memory writes."""
+    funcs, calls = [], []
+    for ty, size in (("i32", 4), ("i64", 8)):
+        for op in ("add", "sub", "xor", "and", "or"):
+            for imm in (False, True):
+                name = f"update_{ty}_{op}_{int(imm)}"
+                rhs = f"{ty}.const -23" if imm else "local.get 1"
+                funcs.append(f'''(func (export "{name}") (param i32 {ty} i32)
+                  loop local.get 0 local.get 0 {ty}.load offset=3 {rhs} {ty}.{op} {ty}.store offset=3
+                    local.get 2 i32.const 1 i32.sub local.tee 2 br_if 0 end)''')
+                calls.extend((name, [addr, 45, 5], expected) for addr, expected in (
+                    (0, 0), (65533-size, 0), (65534-size, 4), (M32, 4)))
+        funcs.append(f'''(func (export "pair{size}") (param i32 {ty} {ty})
+          loop i32.const 0 local.get 1 {ty}.store offset={size}
+            i32.const 0 local.get 2 {ty}.store
+            local.get 0 local.get 1 {ty}.store
+            local.get 0 local.get 2 {ty}.store offset={size}
+            local.get 0 i32.eqz if i32.const 64 local.set 0 br 1 end end)''')
+        calls.extend((f"pair{size}", [addr, 5, 19], None) for addr in (0, 256, 65536-size, M32))
+        for off in (65536-size, 65537-size, M32):
+            name = f"guarded_{ty}_{off}"
+            funcs.append(f'''(func (export "{name}") (param i32 i32) (result {ty}) (local {ty})
+              block loop local.get 0 i32.eqz br_if 1
+                local.get 1 i32.const 7 i32.and {ty}.load offset={off}
+                local.get 2 {ty}.add local.set 2
+                local.get 0 i32.const 1 i32.sub local.set 0 br 0 end end local.get 2)''')
+            calls.extend((name, [n, addr], None) for n in (0, 5) for addr in (0, 1, 8, M32))
+    funcs.append('''(func (export "intervening") (param i32 i32 i32)
+      loop local.get 0 local.get 0 i32.load
+        local.get 0 i32.const 999 i32.store
+        i32.const 7 local.get 1 i32.div_u i32.add i32.store
+        local.get 2 i32.const 1 i32.sub local.tee 2 br_if 0 end)''')
+    calls.extend(("intervening", [x, y, 4], None) for x in (0, M32) for y in (0, 3))
+    for n in (4, 31, 32, 33, 63, 64, 65):
+        targets = " ".join(str(int(k % 3 == 0)) for k in range(n))
+        funcs.append(f'''(func (export "table{n}") (param i32 i32) (result i32)
+          loop local.get 1 i32.const 1 i32.sub local.tee 1 br_if 0 end
+          block block local.get 0 br_table {targets} 0 end i32.const 71 return end i32.const 81)''')
+        calls.extend((f"table{n}", [x, 3], 0) for x in (0, 1, n-1, n, 32, 63, 64, 128, M32))
+    funcs.append('''(func (export "exit") (param i32 i32) (result i32)
+        loop local.get 1 i32.const 1 i32.sub local.tee 1 br_if 0 end
+        local.get 0 if local.get 0 i32.const 37 i32.add return end i32.const 42)''')
+    calls.extend(("exit", [x, 3], 0) for x in (0, 1, M32))
+    return '(module (memory 1) (data (i32.const 0) "abcdefghijklmno") ' + " ".join(funcs) + ")", calls
 
 
 def suite_adversarial(td, jit_test, tally):
@@ -2223,6 +2365,8 @@ def suite_adversarial(td, jit_test, tally):
                              ("tail_dup", adv_tail_dup, True), ("switch_bits", adv_switch_bits, True),
                              ("exit_arms", adv_exit_arms, True),
                              ("ir_selection", adv_ir_selection, True), ("ir_scaled", adv_ir_scaled, True),
+                             ("ir_vectors", adv_ir_vectors, True), ("ir_regions", adv_ir_regions, True),
+                             ("ir_tail", adv_ir_tail, True), ("ir_memory_edges", adv_ir_memory_edges, True),
                              ("ir_loops", adv_ir_loops, True), ("ir_arena", adv_ir_arena, True)):
         wat, calls = fn()
         p = wat2wasm(wat, td, f"adv_{name}")

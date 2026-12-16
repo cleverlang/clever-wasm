@@ -45,6 +45,16 @@ typedef struct {
     int require_native;
 } Opts;
 
+/* Opt-in callback for testing global visibility on normal and trapping returns. */
+static uint32_t global_callback(void *ud, uint32_t f, const uint64_t *args, uint32_t np,
+                                uint64_t *results, uint32_t nr) {
+    CwJit *j = ud;
+    (void)results;
+    if (f || np != 1 || nr || !j->vm[HDR_NUM_GLOBALS]) return 24u;
+    j->vm[OFF_GLOBALS] ^= UINT64_C(0xfedcba9876543210);
+    return args[0] ? 1u : 0u;
+}
+
 static int run_call(CwJit *ji, CwJit *jj, const uint8_t *wasm, size_t len, const char *name,
                     const uint64_t *args, uint32_t nargs, const Opts *o) {
     cw_jit_reset(ji);
@@ -141,6 +151,10 @@ int main(int argc, char **argv) {
         cw_jit_init(&jj, CW_JIT_DEFAULT_VM_WORDS, CW_JIT_DEFAULT_MEM_BYTES)) {
         fprintf(stderr, "out of memory\n");
         return 2;
+    }
+    if (getenv("CW_TEST_GLOBAL_CALLBACK")) {
+        cw_jit_set_host_fn(&ji, global_callback, &ji);
+        cw_jit_set_host_fn(&jj, global_callback, &jj);
     }
     int worst = 0;
     if (!batch) {
