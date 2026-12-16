@@ -1840,10 +1840,131 @@ private fun irxFpTrunc(code: &mut Slice<U8>, work: &mut Slice<U32>, st: &mut Jit
   }
 }
 
+// x86 quiets a signalling NaN but retains its payload. The interpreter
+// chooses the canonical arithmetic NaN. Give an argument a separate
+// numeric SSA value. Stores, returns, reinterprets and sign operations
+// continue to read the untouched bits.
+const IRX_NUMERIC: U64 = 0xE3u64
+
+private fun irxNumericCopy(w: &mut Slice<U32>, ir: &mut IrState, v: U64, b: U64, before: U64): U64 {
+  if (ir.nInsts >= IR_MAX_INSTS) { return v }
+  val copy = irEmit(w, ir, b, IR_UNOP, irTy(w, v), IR_PURE, v, IR_NONE, IRX_NUMERIC, 0u64)
+  if (copy == IR_NONE) { return v }
+  if (before != IR_NONE) {
+    irUnlinkInst(w, copy)
+    irInsertBefore(w, b, before, copy)
+  }
+  irSetScratch(w, v, copy)
+  copy
+}
+
+private fun irxNumericArg(w: &mut Slice<U32>, ir: &mut IrState, v: U64, before: U64): U64 {
+  if (irOp(w, v) != IR_PARAM || !irFp(w, v)) { return v }
+  val copy = irScratch(w, v)
+  if (copy != 0u64) { return copy }
+  irxNumericCopy(w, ir, v, 0u64, before)
+}
+
+private inline fun irxArithmetic(w: &Slice<U32>, i: U64): Bool {
+  if (!irFp(w, i) || (irAFlags(w, i) & IRA_DEAD) != 0u64) { return false }
+  val c = irC(w, i)
+  if (irOp(w, i) == IR_BINOP) { return (c >= 0x92u64 && c <= 0x95u64) || (c >= 0xA0u64 && c <= 0xA3u64) }
+  irOp(w, i) == IR_UNOP && ((c >= 0x8Du64 && c <= 0x91u64) ||
+    (c >= 0x9Bu64 && c <= 0x9Fu64) || c == 0xB6u64 || c == 0xBBu64)
+}
+
+private fun irxNumericInputs(w: &mut Slice<U32>, ir: &mut IrState) {
+  var before = irFirst(w, 0u64)
+  var any = false
+  for (j in 0u64 until JIT_MAX_PARAMS) {
+    if (before == IR_NONE || irOp(w, before) != IR_PARAM) { break }
+    if (irFp(w, before)) { any = true }
+    before = irNext(w, before)
+  }
+  if (!any || ir.failed != 0u64) { return }
+  val count = ir.nInsts
+  for (i in 0u64 until IR_MAX_INSTS) {
+    if (i >= count) { break }
+    irSetScratch(w, i, 0u64)
+  }
+  for (i in 0u64 until IR_MAX_INSTS) {
+    if (i >= count) { break }
+    if (irxArithmetic(w, i)) {
+      val a = irA(w, i)
+      if (irOp(w, a) == IR_PHI) { irSetScratch(w, a, irScratch(w, a) +% 1u64) }
+      else {
+        val x = irxNumericArg(w, ir, a, before)
+        irSetA(w, i, x)
+      }
+      if (irOp(w, i) == IR_BINOP) {
+        val b = irB(w, i)
+        if (irOp(w, b) == IR_PHI) { irSetScratch(w, b, irScratch(w, b) +% 1u64) }
+        else {
+          val y = irxNumericArg(w, ir, b, before)
+          irSetB(w, i, y)
+        }
+      }
+    }
+  }
+  // A reduction with exclusively arithmetic uses can normalize its
+  // initial argument before the loop. A zero-trip raw exit instead
+  // requires a separate numeric value after the phi.
+  var mixed = false
+  for (i in 0u64 until IR_MAX_INSTS) {
+    if (i >= count) { break }
+    if (irOp(w, i) == IR_PHI && irScratch(w, i) != 0u64) {
+      val numeric = irUses(w, i) < IR_NONE && irScratch(w, i) == irUses(w, i)
+      irSetScratch(w, i, 0u64)
+      for (k in 0u64 until IR_MAX_BLOCKS) {
+        if (k >= irC(w, i)) { break }
+        val at = irImmLo(w, i) +% k
+        val arg = irArg(w, at)
+        if (irOp(w, arg & IR_NONE) == IR_PARAM) {
+          if (!numeric) {
+            val b = irBlock(w, i)
+            var next = irFirst(w, b)
+            for (j in 0u64 until IR_MAX_VARS) {
+              if (next == IR_NONE || irOp(w, next) != IR_PHI) { break }
+              next = irNext(w, next)
+            }
+            irxNumericCopy(w, ir, i, b, next)
+            mixed = true
+            break
+          }
+          val v = irxNumericArg(w, ir, arg & IR_NONE, before)
+          irSetArg(w, at, (arg & 0xFFFF_0000u64) | v)
+        }
+      }
+    }
+  }
+  if (mixed) {
+    for (i in 0u64 until IR_MAX_INSTS) {
+      if (i >= count) { break }
+      if (irxArithmetic(w, i)) {
+        val a = irA(w, i)
+        if (irOp(w, a) == IR_PHI && irScratch(w, a) != 0u64) { irSetA(w, i, irScratch(w, a)) }
+        if (irOp(w, i) == IR_BINOP) {
+          val b = irB(w, i)
+          if (irOp(w, b) == IR_PHI && irScratch(w, b) != 0u64) { irSetB(w, i, irScratch(w, b)) }
+        }
+      }
+    }
+  }
+  if (ir.nInsts != count) { irCountUses(w, ir) }
+}
+
 private fun irxUnary(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, i: U64, d: U64) {
   val op = irC(w, i)
   val v = irA(w, i)
   val wide = irWide(w, i)
+  if (op == IRX_NUMERIC) {
+    irxMove(code, w, st, 32u64 +% d, irxHome(w, v), wide)
+    irxFpCmpRR(code, st, wide, d, d)
+    val ordered = xJccRel(code, st, 11u64)
+    irxFpConst(code, st, wide, d, if (wide) { F64_CANON_NAN } else { F32_CANON_NAN.toU64() })
+    xPatchRel32(code, st, ordered, st.pos)
+    return
+  }
   if (op >= 0xBCu64 && op <= 0xBFu64) {
     irxMove(code, w, st, if (irFp(w, i)) { 32u64 +% d } else { d }, irxHome(w, v), wide)
     return
@@ -2901,6 +3022,7 @@ fun irCompileFnX64(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U6
   if (f != st.curFn || !irBuildFunc(vmBuf, work, st, ir, hasSimd)) { return false }
   irxRefineGlobalWritten(work, ir, leaf)
   irOptimizeFunc(work, st, ir)
+  irxNumericInputs(work, ir)
   if (ir.failed != 0u64 || !irxRegAlloc(work, vmBuf, sig, ir)) { return false }
   var realSpillSlots = 0u64
   var seenSlot: Array<U8, 512> = [0u8; 512]

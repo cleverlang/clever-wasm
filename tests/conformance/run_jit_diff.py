@@ -232,6 +232,33 @@ def adv_memory():
     return wat, calls
 
 
+def adv_numeric_params():
+    # The same argument feeds arithmetic, raw stores and a bit-preserving
+    # return. An accumulator may also leave a loop before any arithmetic.
+    funcs, calls = [], []
+    for ty, bits, values in (
+        ("f32", "i32", (0, 1, 1 << 31, 0x7F800000, 0x7F800001, 0xFFC00123, 0x3F800001)),
+        ("f64", "i64", (0, 1, 1 << 63, 0x7FF0000000000000, 0x7FF0000000000001,
+                         0xFFF8000000000123, 0x3FF0000000000001)),
+    ):
+        name = f"numeric_{ty}"
+        funcs.append(f"""(func (export "{name}") (param $value {ty}) (param $n i32) (result {bits} {bits})
+          (local $sum {ty}) (local $i i32)
+          local.get $value local.set $sum
+          block $done loop $next
+            local.get $i local.get $n i32.ge_u br_if $done
+            i32.const 0 local.get $value {ty}.store
+            i32.const 8 local.get $value {ty}.const 2 {ty}.mul {ty}.store
+            i32.const 16 local.get $value {ty}.neg {ty}.store
+            local.get $sum {ty}.const 1 {ty}.add local.set $sum
+            local.get $i i32.const 1 i32.add local.set $i br $next
+          end end
+          local.get $value {bits}.reinterpret_{ty}
+          local.get $sum {bits}.reinterpret_{ty})""")
+        calls.extend((name, [x, n], "ok") for x in values for n in (0, 1, 7))
+    return "(module (memory 1) " + "\n".join(funcs) + ")", calls
+
+
 def adv_arm_streams():
     # Dropped computations disappear in SSA. Exercise Tier 2 even when
     # the bytecode matcher cannot see a simple loop at the loop header.
@@ -3637,7 +3664,7 @@ def adv_const_uses():
 
 def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
     for name, fn, native in (("memory", adv_memory, True), ("arm_streams", adv_arm_streams, True),
-                             ("arm_control", adv_arm_control, True),
+                             ("numeric_params", adv_numeric_params, True), ("arm_control", adv_arm_control, True),
                              ("bigmem", adv_bigmem, True), ("div", adv_div, True),
                              ("control", adv_control, True), ("calls", adv_calls, False),
                              ("upper_bits", adv_upper_bits, False), ("leafregs", adv_leafregs, True),
