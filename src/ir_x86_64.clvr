@@ -293,6 +293,23 @@ private fun irxUpperZero(w: &Slice<U32>, v: U64): Bool {
   (k == 12u64 && (imm & 63u64) >= 32u64) || (k == 7u64 && (imm >> 32u64) == 0u64)
 }
 
+private inline fun irxBranchLeaf(w: &Slice<U32>, b: U64, v: U64): Bool =
+  irxSingle(w, b, v) && !irFused(w, v) &&
+    (irOp(w, v) == IR_CMP || (irOp(w, v) == IR_UNOP && (irC(w, v) == 0x45u64 || irC(w, v) == 0x50u64)))
+
+// br_if on i32.and/i32.or of two single-use conditions branches on each
+// compare in turn instead of materializing and combining both truth values.
+private fun irxFuseLogicBranch(w: &mut Slice<U32>, b: U64, c: U64) {
+  if (c >= IR_MAX_INSTS || !irxSingle(w, b, c) || irFused(w, c) || irOp(w, c) != IR_BINOP ||
+      (irC(w, c) != 0x71u64 && irC(w, c) != 0x72u64)) { return }
+  val x = irA(w, c)
+  val y = irB(w, c)
+  if (x == y || !irxBranchLeaf(w, b, x) || !irxBranchLeaf(w, b, y)) { return }
+  irxMarkFused(w, x)
+  irxMarkFused(w, y)
+  irxMarkFused(w, c)
+}
+
 // Preserve the first IR_MAX_BLOCKS layout entries for irxEmit.
 // The ordinal table covers all instruction and terminator ordinals plus zero.
 private inline fun irxCallCostAt(w: &Slice<U32>, ord: U64): U64 =
@@ -327,7 +344,10 @@ private fun irxNumber(w: &mut Slice<U32>, ir: &mut IrState) {
     var coldCall = 0u64
     val first = ord +% 1u64
     irSetBlockStart(w, b, first)
-    if (irTermKind(w, b) == TERM_BR_IF) { irxFuse(w, b, irCondVal(w, b), true) }
+    if (irTermKind(w, b) == TERM_BR_IF) {
+      irxFuseLogicBranch(w, b, irCondVal(w, b))
+      irxFuse(w, b, irCondVal(w, b), true)
+    }
     // Match consumers first so an absorbed producer cannot claim another input.
     var i = irLast(w, b)
     for (j in 0u64 until IR_MAX_INSTS) {
@@ -2535,7 +2555,35 @@ private fun irxTerm(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState,
         }
       }
     }
-    val word = irxFlags(code, w, st, c, false)
+    var word = 0u64
+    if (irFused(w, c) && irOp(w, c) == IR_BINOP && irxFusedCond(w, irA(w, c)) && irxFusedCond(w, irB(w, c))) {
+      // or: the first true leaf decides s1. and: the first false leaf decides s0.
+      val isOr = irC(w, c) == 0x72u64
+      val early = if (isOr) { s1 } else { s0 }
+      val w1 = irxFlags(code, w, st, irA(w, c), true)
+      val c1 = if (isOr) { w1 } else { xjitInvertCond(w1) }
+      if (irxEdge(w, st, b, early) == 0u64) {
+        irxBranch(code, w, st, ir, c1, JP_LABEL, early)
+        word = irxFlags(code, w, st, irB(w, c), true)
+      } else {
+        val pending = xJccRel(code, st, c1)
+        val w2 = irxFlags(code, w, st, irB(w, c), true)
+        val late = if (isOr) { s0 } else { s1 }
+        val c2 = if (isOr) { xjitInvertCond(w2) } else { w2 }
+        if (irxEdge(w, st, b, late) == 0u64) {
+          irxBranch(code, w, st, ir, c2, JP_LABEL, late)
+          xPatchRel32(code, st, pending, st.pos)
+          irxJumpEdge(code, w, st, ir, b, early, fall)
+        } else {
+          val skip = xJccRel(code, st, c2)
+          xPatchRel32(code, st, pending, st.pos)
+          irxJumpEdge(code, w, st, ir, b, early, IR_NO_BLK)
+          xPatchRel32(code, st, skip, st.pos)
+          irxJumpEdge(code, w, st, ir, b, late, fall)
+        }
+        return
+      }
+    } else { word = irxFlags(code, w, st, c, false) }
     if (irLoopDepth(w, b) != 0u64 && irxExitEdge(code, w, st, b, fall, word)) { return }
     if (s1 == fall && irxEdge(w, st, b, s0) == 0u64) {
       irxBranch(code, w, st, ir, xjitInvertCond(word), JP_LABEL, s0)
