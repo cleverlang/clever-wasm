@@ -2,6 +2,57 @@
 
 Results from 2026-12-16 compare the fresh base `29d66cc`, the first unified checkpoint `8a49585` and the corrected compiler `56a7d6d`. Both Zen 5 suites beat the base. M5 Max remained 0.63% slower. All three missed the requested timing targets. The existing Tier 1 optimizations remain in place pending parity.
 
+## Branch `wt-claude3-unified-t2` at `dbc615c`
+
+This branch adds the following to WasmIR on top of `73b86de`:
+
+- **Optimizer passes:** dominator-chain bounds-check elimination and store-to-load forwarding; byte-reversal recognition (`rev`/`bswap`); block merging; threading branches through joins on truth-valued phis; and boolean folding.
+- **Register allocation:** liveness-based phi coalescing, bounded per function.
+- **ARM64 backend:** shifted operands in compares; `csel`/`cinc`/`csetm` forms; `ldp`/`stp` pairing; single-load frame restores (realfft −37% on M5); width-exact spill reloads; and leaner wide constants.
+- **x86_64 backend:** 16-byte entry and loop alignment; spill slots shared through join phis; and stack-operand selects.
+- **Both backends:** `eqz` of a comparison folds into the negated comparison.
+
+The ARM64 `IR_VLOOP` vectorizer (`795c301`) was merged and then reverted (`97b9467`). On the official M5 suite it slowed polybench lu, cholesky and ludcmp by 52–80% and yyjson by 5%. It sped up no target workload, and it raised ARM64 compile time by up to 27%. Tier-1 SIMD stays in place, because no Tier-2 replacement has been proven yet.
+
+| Suite (official wasm.fyi, isolated adapters) | 73b86de | dbc615c | Δ | W/L | V8 TurboFan | Wasmtime |
+|---|---:|---:|---:|---:|---:|---:|
+| Zen 5 public 5x10, CPU 0 | 247.21 | 241.87 | −2.16% | 104/48 | 254.42 (−4.93%, 88/64) | 294.28 (−17.81%, 134/18) |
+| Zen 5 balanced (`ocorp`) 3x5, CPU 0 | 266.77 | 260.20 | −2.46% | 97/55 | – | – |
+
+All runs matched **152/152** checksums. Median RSS rose from 7.10 to 7.21 MiB on public and from 6.01 to 6.11 MiB on balanced.
+
+Compile time is the main cost of the new passes. The geometric mean of per-module compile medians rose from 4057 to 4647 µs on public (+14.5%) and from 5354 to 6126 µs on balanced (+14.4%). On ARM64, compile time rose about 12% when the forwarding and bounds-check commits landed. Liveness-based coalescing then cost a further ~17% on large modules until `dbc615c` bounded it.
+
+The largest Zen 5 public gains were:
+
+- toml −23.5%
+- wasmparser −20.7%
+- zig-uri-parse −16.2%
+- regex-lite −15.2%
+- sqlparser −14.5%
+- as-sha256-merkle −12.4%
+
+The largest losses were:
+
+- moonbit-bytecode-vm +22.8% (reproducible, cause not established)
+- md4c-gfm-tables +7.8%
+- floyd-warshall +7.6%
+
+On balanced, the gains were toml −37.1%, utf-as-encode −26.4% and postcard −20.8%. The losses were tinygo-json-twitter-parse +11.2% and jsmn-twitter-scan +8.4%.
+
+**M5 Max is not settled.** One full public 5x10 run had load near 5. It measured 193.90 µs against 196.08 for `73b86de` (−1.11%, 99/53), with V8 at 201.90 (−3.96%) and JSC at 211.93 (−8.51%). That tree still contained `795c301`, whose polybench losses the revert removed.
+
+Later full runs of `dbc615c` overlapped other sessions' Lean and clang builds, with load averages of 12 to 28. Engines run one after another, so those runs are not comparable: base and final took 28 s and 88 s of wall time in the same run. A five-workload run in between showed `dbc615c` level with or faster than base on xxh3, blake3 and as-base64. tinygo-sha256-hmac was consistently 12–25% slower. The M5 public 5x10 for `dbc615c` must be repeated on a quiet machine.
+
+Verification at `dbc615c`:
+
+- Strict no-abort builds pass for `jit_api`, `jit_x86_64_api` and `api`, with no `unsafe`, heap or FMA in the generated C.
+- The ARM64 differential suite with 1000 fuzz cases agreed on 67,324 calls. It agreed on the same 67,324 calls with every function forced into Tier 2.
+- The Zen 5 differential suites agreed on 75,850 and 85,161 calls.
+- All 285 laws prove with no vacuous guards: 70 shared IR, 36 x86 IR, 122 ARM64 JIT and 57 x86 JIT.
+- unkernel (Linux 7.3.8) booted, ran `uname -a` and powered off with exit code zero on both CPUs.
+  - Before `59aa229`, it hung after `Run /init` on ARM64: a call result coalesced into a call-saved value's register was overwritten by that value's reload.
+
 ## Method
 
 The official wasm.fyi runner used isolated adapters, five launches and ten iterations for public, three launches and five iterations for balanced, with the runner's normal adaptive sampling. Zen 5 ran pinned to CPU 0. The builds, proof checks and differential tests finished before timing. Desktop processes were active on the Mac, so the M5 run cannot be described as dead quiet. Each suite passed **152/152 checksums** and the workload hashes matched across versions.
