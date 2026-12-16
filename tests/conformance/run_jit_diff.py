@@ -2249,6 +2249,30 @@ def adv_ir_vectors():
     return f'(module (memory 1) (data (i32.const 0) "{data}") {" ".join(funcs)})', calls
 
 
+def adv_ir_groups():
+    """Whole unroll groups, nondivisible trips, wrap, and traps on any copy."""
+    funcs, calls = [], []
+    for i, (start, delta, end, cmp) in enumerate([
+        (0, 1, 16, "lt_u"), (1, 1, 17, "ne"), (0, 4, 32, "lt_u"),
+        (64, -4, 16, "gt_u"), (8, -1, 0, ""), (9, -1, 0, ""),
+        (1, 1, 8, "ne"), (1, 2, 16, "lt_u"), (0, 3, 12, "ne"),
+        (-4, 1, 4, "ne"), (-17, 2, -1, "lt_u"), (1, -1, -3, "ne"),
+        (1, 1, 0, "lt_u"), (0, 1, 1, "ne"), (2, 1, 4, "lt_u"),
+    ]):
+        name = f"group_{i}"
+        test = f"i32.const {end} i32.{cmp}" if cmp else ""
+        funcs.append(f"""(func (export "{name}") (param i32) (result i32) (local i32 i32)
+          i32.const {start} local.set 1
+          loop
+            local.get 0 local.get 2 i32.const 33 i32.mul local.get 1 i32.xor local.tee 2 i32.store
+            local.get 0 i32.const 4 i32.add local.set 0
+            local.get 1 i32.const {delta} i32.add local.tee 1 {test} br_if 0
+          end local.get 2 local.get 1 i32.xor)""")
+        for addr in (0, 1, 65520, 65524, 65528, 65532, 65533):
+            calls.append((name, [addr], None))
+    return "(module (memory 1)" + "".join(funcs) + ")", calls
+
+
 def adv_ir_nan_bits():
     """Check canonical magnitude after invalid arithmetic and exact bits through sign operations."""
     funcs, calls = [], []
@@ -2400,7 +2424,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("exit_arms", adv_exit_arms, True),
                              ("ir_selection", adv_ir_selection, True), ("ir_scaled", adv_ir_scaled, True),
                              ("ir_vectors", adv_ir_vectors, True), ("ir_regions", adv_ir_regions, True),
-                             ("ir_nan_bits", adv_ir_nan_bits, True),
+                             ("ir_groups", adv_ir_groups, True), ("ir_nan_bits", adv_ir_nan_bits, True),
                              ("ir_tail", adv_ir_tail, True), ("ir_memory_edges", adv_ir_memory_edges, True),
                              ("ir_loops", adv_ir_loops, True), ("ir_arena", adv_ir_arena, True)):
         wat, calls = fn()

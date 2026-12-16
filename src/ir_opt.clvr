@@ -306,7 +306,7 @@ private fun irSimplify(w: &mut Slice<U32>, ir: &mut IrState, i: U64) {
 // Recompute reachability before rebuilding predecessor lists. Drop both
 // direct untaken inputs and inputs from newly disconnected subgraphs.
 private fun irRepairCFG(w: &mut Slice<U32>, ir: &mut IrState) {
-  irOrderReachable(w, ir, false)
+  val start = irOrderReachable(w, ir, false)
   ir.nEdges = 0u64
   for (b in 0u64 until IR_MAX_BLOCKS) {
     if (b >= ir.nBlocks) { break }
@@ -328,13 +328,19 @@ private fun irRepairCFG(w: &mut Slice<U32>, ir: &mut IrState) {
       irAddPred(w, ir, irSucc(w, b, k), b)
     }
   }
-  var stamp: Array<U16, 4096> = [65535u16; 4096]
+  // The DFS node stack is dead. Keep the first two scratch ranges
+  // intact for the dominator solver.
+  val stamps = IR_MAX_BLOCKS *% 2u64
+  for (k in 0u64 until IR_MAX_BLOCKS) {
+    if (k >= ir.nBlocks) { break }
+    irSetScratch(w, stamps +% k, IR_NONE)
+  }
   for (b in 0u64 until IR_MAX_BLOCKS) {
     if (b >= ir.nBlocks) { break }
     var e = irPredHead(w, b)
     for (k in 0u64 until IR_MAX_BLOCKS) {
       if (e == IR_NONE) { break }
-      stamp[irPredBlk(w, e) & 4095u64] = b.truncU16()
+      irSetScratch(w, stamps +% irPredBlk(w, e), b)
       e = irNextEdge(w, e)
     }
     var i = irFirst(w, b)
@@ -345,13 +351,13 @@ private fun irRepairCFG(w: &mut Slice<U32>, ir: &mut IrState) {
       for (k in 0u64 until IR_MAX_BLOCKS) {
         if (k >= irC(w, i)) { break }
         val x = irArg(w, at +% k)
-        if (stamp[(x >> (16u64 & 63u64)) & 4095u64].toU64() == b) { irSetArg(w, at +% n, x); n = n +% 1u64 }
+        if (irScratch(w, stamps +% (x >> 16u64)) == b) { irSetArg(w, at +% n, x); n = n +% 1u64 }
       }
       irSetC(w, i, n)
       i = irNext(w, i)
     }
   }
-  if (!irDominators(w, ir)) { ir.failed = 1u64 }
+  if (!irDominatorsFromOrder(w, ir, start)) { ir.failed = 1u64 }
 }
 
 // Transform the graph while each edge still communicates through virtual
@@ -390,6 +396,9 @@ private fun irLoopSize(w: &Slice<U32>, b: U64, guard: Bool): (U64, U64) {
 
 // Inputs are block-local and in definition order until renaming.
 private fun irCloneTestedBlock(w: &mut Slice<U32>, ir: &mut IrState, src: U64, dst: U64) {
+  // An exact counted loop can be doubled in place. Snapshot the
+  // original tail so the walk never visits the appended instructions.
+  val last = irLast(w, src)
   var i = irFirst(w, src)
   for (j in 0u64 until IR_MAX_INSTS) {
     if (i == IR_NONE || ir.failed != 0u64) { break }
@@ -402,6 +411,7 @@ private fun irCloneTestedBlock(w: &mut Slice<U32>, ir: &mut IrState, src: U64, d
     if (irHasC(op)) { c = irScratch(w, c) }
     val copy = irEmit(w, ir, dst, op, irTy(w, i), irFlags(w, i), a, b, c, irImm(w, i))
     irSetScratch(w, i, copy)
+    if (i == last) { break }
     i = irNext(w, i)
   }
   val kind = irTermKind(w, src)
@@ -682,10 +692,71 @@ private fun irSLP(w: &mut Slice<U32>, ir: &IrState) {
     if (i >= ir.nInsts) { break }
     if (irOp(w, i) == IR_LOAD && irC(w, i) == 0x28u64 && (irAFlags(w, i) & IRA_DEAD) == 0u64 &&
         (irImmLo(w, i) & 15u64) == 0u64 && irMaxU32(w, irA(w, i)) < ir.minBytes) {
-      if (!counted) { irCountUses(w, ir); counted = true }
-      irPackLanes(w, ir, i)
+      // A pack starts with two adjacent loads from the same base.
+      // Avoid a full use-count pass on functions without such a pair.
+      val next = irNext(w, i)
+      if (next != IR_NONE && irLaneLoad(w, next, irA(w, i))) {
+        if (!counted) { irCountUses(w, ir); counted = true }
+        irPackLanes(w, ir, i)
+      }
     }
   }
+}
+
+// An exact multiple of a power-of-two stride reaches the bound on
+// the final copy of a group. The endpoints are ordered in u32, so
+// neither the counter nor an intermediate update can wrap. Retain the
+// last test and all memory operations in their original order.
+private fun irWholeGroups(w: &Slice<U32>, h: U64, copies: U64): Bool {
+  if (h == 0u64 || irSucc1(w, h) != h) { return false }
+  val test = irCondVal(w, h)
+  var update = test
+  var bound = 0u64
+  var cmp = 0x47u64
+  if (irOp(w, test) == IR_CMP) {
+    cmp = irC(w, test)
+    if ((cmp != 0x47u64 && cmp != 0x49u64 && cmp != 0x4Bu64) || irOp(w, irB(w, test)) != IR_CONST) { return false }
+    update = irA(w, test)
+    bound = irImmLo(w, irB(w, test))
+  }
+  if (irOp(w, update) != IR_BINOP || (irC(w, update) != 0x6Au64 && irC(w, update) != 0x6Bu64) ||
+      irOp(w, irA(w, update)) != IR_VGET || irOp(w, irB(w, update)) != IR_CONST) { return false }
+  val delta = irImmLo(w, irB(w, update))
+  val step = if (irC(w, update) == 0x6Bu64) { (0u64 -% delta) & 0xFFFF_FFFFu64 } else { delta }
+  val down = step >= 0x8000_0000u64
+  val stride = if (down) { 0x1_0000_0000u64 -% step } else { step }
+  if (stride == 0u64 || (stride & (stride -% 1u64)) != 0u64 ||
+      (down && cmp == 0x49u64) || (!down && cmp == 0x4Bu64)) { return false }
+  val e = irPredHead(w, h)
+  if (e == IR_NONE) { return false }
+  val f = irNextEdge(w, e)
+  if (f == IR_NONE || irNextEdge(w, f) != IR_NONE) { return false }
+  val pre = if (irPredBlk(w, e) == h) { irPredBlk(w, f) } else { irPredBlk(w, e) }
+  if (pre == h || irTermKind(w, pre) != TERM_JMP || irSucc0(w, pre) != h) { return false }
+  val local = irC(w, irA(w, update))
+  var i = irFirst(w, h)
+  var assigned = false
+  for (j in 0u64 until IR_MAX_INSTS) {
+    if (i == IR_NONE) { break }
+    if (irOp(w, i) == IR_VSET && irC(w, i) == local) {
+      if (assigned || irA(w, i) != update) { return false }
+      assigned = true
+    }
+    i = irNext(w, i)
+  }
+  if (!assigned) { return false }
+  i = irLast(w, pre)
+  for (j in 0u64 until 128u64) {
+    if (i == IR_NONE) { break }
+    if (irOp(w, i) == IR_VSET && irC(w, i) == local) {
+      if (irOp(w, irA(w, i)) != IR_CONST) { return false }
+      val start = irImmLo(w, irA(w, i))
+      if (if (down) { start <= bound } else { start >= bound }) { return false }
+      return ((start -% bound) & (stride *% copies -% 1u64)) == 0u64
+    }
+    i = irPrev(w, i)
+  }
+  false
 }
 
 private fun irUnrollLoops(w: &mut Slice<U32>, ir: &mut IrState): Bool {
@@ -700,22 +771,27 @@ private fun irUnrollLoops(w: &mut Slice<U32>, ir: &mut IrState): Bool {
       val (cost, total) = irLoopSize(w, h, false)
       val extra = if (cost <= 28u64 && irUnrollFits(ir, edges, total, 3u64)) { 3u64 } else { 1u64 }
       if (cost <= 88u64 && irUnrollFits(ir, edges, total, extra)) {
-        val first = ir.nBlocks
-        for (k in 0u64 until 3u64) {
-          if (k >= extra) { break }
-          val dst = irNewBlock(w, ir)
-          irSetBlockStart(w, dst, irBlockStart(w, h))
-          irSetBlockPos(w, dst, irBlockPos(w, h))
-          irCloneTestedBlock(w, ir, h, dst)
+        if (irWholeGroups(w, h, extra +% 1u64)) {
+          irCloneTestedBlock(w, ir, h, h)
+          if (extra == 3u64) { irCloneTestedBlock(w, ir, h, h) }
+        } else {
+          val first = ir.nBlocks
+          for (k in 0u64 until 3u64) {
+            if (k >= extra) { break }
+            val dst = irNewBlock(w, ir)
+            irSetBlockStart(w, dst, irBlockStart(w, h))
+            irSetBlockPos(w, dst, irBlockPos(w, h))
+            irCloneTestedBlock(w, ir, h, dst)
+          }
+          // Keep every intermediate exit test, including trapping iterations.
+          for (k in 0u64 until 3u64) {
+            if (k >= extra) { break }
+            val from = if (k == 0u64) { h } else { first +% k -% 1u64 }
+            if (zero) { irSetSucc0(w, from, first +% k) } else { irSetSucc1(w, from, first +% k) }
+          }
+          edges = edges +% extra *% 2u64
+          changed = true
         }
-        // Keep every intermediate exit test, including trapping iterations.
-        for (k in 0u64 until 3u64) {
-          if (k >= extra) { break }
-          val from = if (k == 0u64) { h } else { first +% k -% 1u64 }
-          if (zero) { irSetSucc0(w, from, first +% k) } else { irSetSucc1(w, from, first +% k) }
-        }
-        edges = edges +% extra *% 2u64
-        changed = true
       }
     } else if (h != 0u64 && (irTermKind(w, h) == TERM_JMP || irTermKind(w, h) == TERM_BR_IF)) {
       val extraEdges = irSmallLoopCopies(w, ir, h, original, edges)
@@ -1143,12 +1219,13 @@ fun irDominatorGVN(w: &mut Slice<U32>, st: &JitState, ir: &mut IrState) {
   var preds: Array<U32, 64> = [0u32; 64]
   var np = 0u64
   var edges = false
-  var stack: Array<U16, 4096> = [0u16; 4096]
+  val stack = IR_MAX_BLOCKS *% 3u64
+  irSetScratch(w, stack, 0u64)
   var sp = 1u64
   for (step in 0u64 until IR_MAX_BLOCKS) {
     if (sp == 0u64) { break }
     sp = sp -% 1u64
-    val b = stack[sp & 4095u64].toU64()
+    val b = irScratch(w, stack +% sp)
     // Restore the predicate prefix shared with this DFS subtree.
     for (k in 0u64 until 64u64) {
       if (np == 0u64 || irDominates(w, ir, preds[(np -% 1u64) & 63u64].toU64() >> (17u64 & 63u64), b)) { break }
@@ -1169,7 +1246,7 @@ fun irDominatorGVN(w: &mut Slice<U32>, st: &JitState, ir: &mut IrState) {
     var child = irDomChild(w, b)
     for (j in 0u64 until IR_MAX_BLOCKS) {
       if (child == IR_NO_BLK) { break }
-      stack[sp & 4095u64] = child.truncU16()
+      irSetScratch(w, stack +% sp, child)
       sp = sp +% 1u64
       child = irDomSibling(w, child)
     }
@@ -1322,10 +1399,12 @@ private fun irNaturalLoop(w: &mut Slice<U32>, st: &JitState, ir: &mut IrState, h
     candidate = irNextEdge(w, candidate)
   }
   if (candidate == IR_NONE) { return }
-  var members: Array<U16, 4096> = [0u16; 4096]
-  var inside: Array<U8, 4096> = [0u8; 4096]
-  members[0u64 & 4095u64] = h.truncU16()
-  inside[h & 4095u64] = 1u8
+  // Scratch holds dominator order, membership stamps and a member
+  // queue. Stamp with the header ID to avoid clearing two arrays for
+  // every loop in a large function.
+  val queue = IR_MAX_BLOCKS *% 2u64
+  irSetScratch(w, queue, h)
+  irSetScratch(w, IR_MAX_BLOCKS +% h, h)
   var n = 1u64
   var pre = IR_NO_BLK
   var entries = 0u64
@@ -1335,8 +1414,8 @@ private fun irNaturalLoop(w: &mut Slice<U32>, st: &JitState, ir: &mut IrState, h
     val p = irPredBlk(w, e)
     if (irDominates(w, ir, h, p)) {
       if (p != h) {
-        members[n & 4095u64] = p.truncU16()
-        inside[p & 4095u64] = 1u8
+        irSetScratch(w, queue +% n, p)
+        irSetScratch(w, IR_MAX_BLOCKS +% p, h)
         n = n +% 1u64
       }
     } else { entries = entries +% 1u64; pre = p }
@@ -1347,7 +1426,7 @@ private fun irNaturalLoop(w: &mut Slice<U32>, st: &JitState, ir: &mut IrState, h
   var last = h
   for (q in 0u64 until IR_MAX_BLOCKS) {
     if (q >= n) { break }
-    val b = members[q & 4095u64].toU64()
+    val b = irScratch(w, queue +% q)
     if (b > last) { last = b }
     if (irLoopDepth(w, b) == 255u64) { ir.failed = 1u64; return }
     if (irLoopDepth(w, b) == 0u64) { irSetLoopHeader(w, b, h) }
@@ -1364,9 +1443,9 @@ private fun irNaturalLoop(w: &mut Slice<U32>, st: &JitState, ir: &mut IrState, h
       for (k in 0u64 until IR_MAX_BLOCKS) {
         if (e == IR_NONE) { break }
         val p = irPredBlk(w, e)
-        if (inside[p & 4095u64] == 0u8) {
-          inside[p & 4095u64] = 1u8
-          members[n & 4095u64] = p.truncU16()
+        if (irScratch(w, IR_MAX_BLOCKS +% p) != h) {
+          irSetScratch(w, IR_MAX_BLOCKS +% p, h)
+          irSetScratch(w, queue +% n, p)
           n = n +% 1u64
         }
         e = irNextEdge(w, e)
@@ -1376,11 +1455,11 @@ private fun irNaturalLoop(w: &mut Slice<U32>, st: &JitState, ir: &mut IrState, h
   irSetBFlags(w, h, if (effect) { 7u64 } else { 5u64 })
   for (q in 0u64 until IR_MAX_BLOCKS) {
     if (q >= n) { break }
-    val b = members[q & 4095u64].toU64()
+    val b = irScratch(w, queue +% q)
     if (irLoopHeader(w, b) == h) { irSetLoopEndBlk(w, b, last) }
   }
   if (entries != 1u64) { pre = irIdom(w, h) }
-  if (pre == IR_NO_BLK || inside[pre & 4095u64] != 0u8 || irTermKind(w, pre) != TERM_JMP ||
+  if (pre == IR_NO_BLK || irScratch(w, IR_MAX_BLOCKS +% pre) == h || irTermKind(w, pre) != TERM_JMP ||
       irSucc0(w, pre) != h || !irDominates(w, ir, pre, h)) { return }
   irSetPreheader(w, h, pre)
   // Pressure-aware LICM: do not re-hoist inner-loop preheaders out of an
@@ -1390,7 +1469,7 @@ private fun irNaturalLoop(w: &mut Slice<U32>, st: &JitState, ir: &mut IrState, h
   var innerLoops = 0u64
   for (q in 1u64 until IR_MAX_BLOCKS) {
     if (q >= n) { break }
-    if ((irBFlags(w, members[q & 4095u64].toU64()) & 1u64) != 0u64) { innerLoops = innerLoops +% 1u64 }
+    if ((irBFlags(w, irScratch(w, queue +% q)) & 1u64) != 0u64) { innerLoops = innerLoops +% 1u64 }
   }
   if (innerLoops >= 2u64) { return }
   val maxHoist = 16u64
@@ -1399,7 +1478,7 @@ private fun irNaturalLoop(w: &mut Slice<U32>, st: &JitState, ir: &mut IrState, h
     var changed = false
     for (q in 0u64 until IR_MAX_BLOCKS) {
       if (q >= n || hoisted >= maxHoist) { break }
-      val b = members[q & 4095u64].toU64()
+      val b = irScratch(w, queue +% q)
       // The preheader jumps only to h. Move an ordered prefix of
       // invariant reads, stopping at the first possible earlier trap.
       var canRead = b == h && !effect && entries == 1u64
@@ -1434,21 +1513,23 @@ fun irDetectLoopsAndLICM(w: &mut Slice<U32>, st: &JitState, ir: &mut IrState) {
   ir.hasLoops = 0u64
   // Reverse dominator preorder processes inner loops first. Values moved
   // to their preheaders may then move out of surrounding loops too.
-  var stack: Array<U16, 4096> = [0u16; 4096]
+  val stack = IR_MAX_BLOCKS *% 3u64
+  irSetScratch(w, stack, 0u64)
   var sp = 1u64
   var n = 0u64
   for (k in 0u64 until IR_MAX_BLOCKS) {
     if (sp == 0u64) { break }
     sp = sp -% 1u64
-    val b = stack[sp & 4095u64].toU64()
+    val b = irScratch(w, stack +% sp)
     irSetScratch(w, n, b)
+    irSetScratch(w, IR_MAX_BLOCKS +% b, IR_NO_BLK)
     n = n +% 1u64
     jwWrite(w, IRW_BLOOP +% b, 0xFFFF_FF00u64)
     jwWrite(w, IRW_BPRE +% b, irPair(IR_NO_BLK, 4u64))
     var child = irDomChild(w, b)
     for (j in 0u64 until IR_MAX_BLOCKS) {
       if (child == IR_NO_BLK) { break }
-      stack[sp & 4095u64] = child.truncU16()
+      irSetScratch(w, stack +% sp, child)
       sp = sp +% 1u64
       child = irDomSibling(w, child)
     }
