@@ -55,7 +55,7 @@ Full **`wasm.fyi` 152-workload**, **Linux 7.3.8 `unkernel`**, **13-engine**, and
 - **Zero panics or traps** — `0` trap sites across both the ARM64 and x86_64 JITs (`@noabort(strict)`, `--require-noabort`, `CLEVER_TV=strict`).
 - **Zero `unsafe`, zero heap** — `0` `unsafe` blocks and `0` allocator calls (`malloc`/`calloc`/`realloc`/`free`) in generated C.
 - **300 formal proofs** — `128` VM/validator + `110` ARM64 JIT + `43` x86_64/VEX/BMI2/AVX2/AVX-512 EVEX + `19` Wasm 3.0 multi-memory/memory64 BV laws (`0` failed, `0` vacuous).
-- **Spec, Fuzz & Real-World Validation** — `63,583` official `WebAssembly/spec` and stack-switching assertions pass, `0` fail (`1,844` skipped with a reason), `56,784/56,784` differential fuzz calls per arch (`0` disagreements), `1,321` Wago corpus binaries (`0` crashes), `152/152` `wasm.fyi` + `152/152` `ocorp`, and real Linux 7.3.8 (`15,849/15,849` native functions).
+- **Spec, Fuzz & Real-World Validation** — `63,583` official `WebAssembly/spec` and stack-switching assertions pass, `0` fail (`1,844` skipped with a reason), 250,000 `wasm-smith` modules per arch without a disagreement between interpreter, JIT, V8 and (x86_64) Wasmtime, one [open ARM64 JIT bug](VERIFICATION.md#open-bug-arm64-select-on-a-phi) found by the generated-program suite, `1,321` Wago corpus binaries (`0` crashes), `152/152` `wasm.fyi` + `152/152` `ocorp`, and real Linux 7.3.8 (`15,849/15,849` native functions).
 
 Full safety gates, proof breakdown, fuzzing, and mutation testing receipts: **[`VERIFICATION.md`](VERIFICATION.md)**.
 

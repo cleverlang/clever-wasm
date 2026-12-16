@@ -12,13 +12,13 @@ Every release build of `clever-wasm` clears mechanical, formal, and differential
 | **Zero `unsafe`, Zero Heap & Zero FMA** (`tools/jit_gate.py safety`) | All 62 CleverLang sources, the trust reports and the generated C of all 6 programs | **PASS** — `unsafe=0`, `heap=0`, `__builtin_trap/abort/exit/malloc/calloc/realloc/free/fma = 0`, every source attributed to a checked program |
 | **Official Spec Suite** (`tests/conformance/run_wasm3_spec.py`) | WebAssembly/spec `test/core` (Wasm 3.0), legacy exceptions, stack switching | **63,583 pass, 0 fail**, `0` interpreter/JIT disagreements; 1,844 skipped, see [Official spec suite](#official-spec-suite) |
 | **Formal Proofs (Empty Cache)** | `tools/verify_all_proofs.sh`: all 18 `src/*laws.clvr` files | **1,155 / 1,155 PROVEN** (1,143 by `bv`, 12 by Lean; `0` failed, `0` vacuous), see [Proof inventory](#proof-inventory) |
-| **ARM64 Differential Conformance** (`--fuzz 1000`) | Bit-exact status, results, memory, globals vs verified interpreter | **59,181 / 59,181 PASS** (`0` disagreements) |
+| **ARM64 Differential Conformance** (`--fuzz 1000 --seed 21`) | Bit-exact status, results, memory, globals vs verified interpreter | **FAIL** — 67,321 / 67,324; one generated program is miscompiled, see [Open bug](#open-bug-arm64-select-on-a-phi) |
 | **x86_64 Differential Conformance** (`--fuzz 1000`) | Bit-exact status, results, memory, globals vs verified interpreter | **59,181 / 59,181 PASS** (`0` disagreements) |
 | **Freestanding C11 Audit** | `clang -std=c11 -ffreestanding -nostdlib -fno-builtin -O2 -Wall -Wextra -Werror -c dist/clever_wasm.c` | **PASS** — `0` warnings, `0` undefined symbols |
 | **Validation & Execution Conformance** | 389 valid & adversarial `.wasm` modules vs `wabt` & V8 + interpreter + AOT-C | **100% PASS** (`385/385` vs `wabt`, `385/385` vs V8, `94/94` interp, `27/27` AOT-C) |
 | **Wasm-in-Wasm Self-Host** (`tests/wasm/test.mjs`) | `dist/clever_wasm.wasm` (`0` imports) validating itself & running guest Wasm | **PASS** |
 | **ASan + UBSan Fuzzing** (`tests/fuzz/fuzz_wasm.c`) | 300,000 mutated, structured, and random `.wasm` inputs (3,566 valid; 834 interpreter runs, 3,560 AOT-C outputs) | **PASS** — `0` crashes, `0` sanitizer errors, `0` leaks |
-| **`wasm-smith` Differential Fuzzing** (`tools/wasm_smith_fuzz.py`, ARM64) | 250,000 random valid modules: validator, interpreter, JIT, V8, ASan + UBSan | **PASS** — `0` disagreements in 3,293,344 calls, `0` crashes, `0` sanitizer errors |
+| **`wasm-smith` Differential Fuzzing** (`tools/wasm_smith_fuzz.py`, ARM64 and x86_64) | 250,000 random valid modules on each: validator, interpreter, JIT, V8, Wasmtime (x86_64), ASan + UBSan | **PASS** — `0` disagreements in 3,293,828 calls on each, `0` crashes, `0` sanitizer errors; planted bugs 10/10 on each |
 | **Mutation Testing** (`tests/mutants.json`) | 30 planted validator & runtime security bypasses | **30 / 30 KILLED (100%)** |
 
 ---
@@ -112,51 +112,99 @@ Two statements had to change. `ff_ir_saved_masks_aapcs64` was false after x29 be
 `w3_relaxed_dot_lane_spec` is true but its 32-bit form timed out with this compiler; it is now stated in 64 bits for all operand bits,
 with `w3_relaxed_dot_product_is_extend_mul` linking each product to the 32-bit Wasm operations.
 
-## `wasm-smith` differential fuzzing (ARM64)
+## `wasm-smith` differential fuzzing (ARM64 and x86_64)
 
 `tools/wasm_smith_fuzz.py` generates valid Wasm 1.0 / 2.0 / 3.0 modules with `wasm-tools smith`, deterministically from a seed and an
-index, and compares the validator, the verified interpreter, the ARM64 JIT and V8. Receipt (wasm-tools 1.264.0, V8 13.6.233.17-node.44, Apple
-Silicon, 1854 s):
+index, and compares the validator, the verified interpreter, the native JIT, V8 and Wasmtime. Both receipts cover the same 250,000 modules:
 
 ```
-tools/build_jit_bin.sh
-tools/wasm_smith_fuzz.py --count 250000        # seed cleverwasm-1, indices 0..249999; --continuous to keep going
+tools/wasm_smith_fuzz.py --count 250000                                        # ARM64; seed cleverwasm-1, indices 0..249999
+tools/wasm_smith_fuzz.py --count 250000 --arch x86_64 --wasmtime <wasmtime>    # x86_64, C from tools/build_cli.sh --emit-x86
+tools/wasm_smith_fuzz.py --planted --count 10000                               # does it find planted bugs?
 ```
 
-| Check | Amount | Failures |
-|---|---:|---:|
-| Valid modules accepted by the validator | 250,000 | **0** |
-| Interpreter vs ARM64 JIT host: status, results, memory, pages, all globals | 3,293,344 calls | **0** |
-| of which the called function had native code (entered directly with up to 8 parameters and 8 results) | 1,504,648 calls | **0** |
-| Interpreter vs V8: trap class, results, memory 0, pages, exported numeric globals | 2,781,721 calls | **0** |
-| Instantiation vs V8 (start functions, segments, constant expressions) | 234,832 | **0** |
-| Validity of mutated modules vs V8 / `wasm-tools validate` | 249,184 (31,280 still valid) | **0** |
-| ASan + UBSan build of the generated C and the JIT host, same modules and calls | all of the above | **0** reports, **0** crashes |
+| Check | ARM64 (Apple Silicon) | x86_64 (AMD EPYC 9B45) | Failures |
+|---|---:|---:|---:|
+| Valid modules accepted by the validator | 250,000 | 250,000 | **0** |
+| Interpreter vs JIT host: status, results, memory, pages, all globals | 3,293,828 calls | 3,293,828 calls | **0** |
+| of which the called function had native code | 1,504,843 calls | 1,504,923 calls | **0** |
+| Interpreter vs V8: trap class, results, memory 0, pages, exported numeric globals | 2,781,654 calls | 2,781,654 calls | **0** |
+| Instantiation vs V8 (start functions, segments, constant expressions) | 234,829 | 234,829 | **0** |
+| Interpreter vs Wasmtime: exact result bits, trap kind, CRC-32 and size of memory 0, exported numeric globals | not run | 3,173,159 calls | **0** |
+| Instantiation vs Wasmtime | not run | 247,517 | **0** |
+| Validity of mutated modules vs V8 / `wasm-tools validate` | 249,345 (68,294 still valid) | 249,345 (68,294 still valid) | **0** |
+| ASan + UBSan build of the generated C and the JIT host, same modules and calls | all of the above | all of the above | **0** reports, **0** crashes |
+| Time | 1,152 s | 2,177 s | |
 
-Modules per profile: `mvp` 114,869, `wasm2` 34,910, `gc` 30,317, `imports` 29,810, `memory64` 17,335, `preview` 12,751, `threads` 10,008. `mvp` and `imports` (Wasm 1.0 plus multi-value, bulk memory, sign extension and
-saturating truncation) are the main input of the JIT: 589,094 of all 872,617 functions were native. `wasm2` is SIMD, reference types and
-tail calls; `gc` adds GC and exceptions; `memory64` has up to three 32- and 64-bit memories; `preview` is relaxed SIMD, wide arithmetic
-and custom page sizes. Modules that use later features are refused by the JIT (status 24) and the comparison covers its interpreter fallback only.
+wasm-tools 1.264.0; V8 13.6.233.17-node.44 (ARM64) and 14.6.202.34-node.58 (x86_64); wasmtime 48.0.11 (4a166e807 2026-12-04). The sanitizer build leaves out
+use-after-scope detection for the generated JIT C only (the compiler needs more than 13 GB with it).
 
-**Does it find bugs?** Ten single-instruction errors were planted in the generated JIT C, 10,000 modules each. Nine were reported: CLZ/RBIT
-(475 modules), ADD/SUB immediate (4,861), CSEL/CSINC (18), FMIN/FMAX (17), FSUB/FADD (14), SDIV/UDIV (13), RORV/LSRV (10), FRINTN/FRINTZ (3),
-ASRV/LSRV (1). LDRSB/LDRB in the register-offset form was not, so rare instructions are weakly covered here and rest on the opcode matrix
-above. An early version let most random functions trap early and missed both bugs planted then; 70 % of modules are now generated with
-`--disallow-traps`.
+Modules per profile: `mvp` 114,869, `wasm2` 34,910, `gc` 30,317, `imports` 29,810, `memory64` 17,335, `preview` 12,751, `threads` 10,008. `mvp` and `imports` (Wasm 1.0 plus
+multi-value, bulk memory, sign extension and saturating truncation) are the main input of the JITs: 589,197 (ARM64) and 589,256
+(x86_64) of all 872,797 functions were native. `wasm2` is SIMD, reference types and tail calls; `gc` adds GC and exceptions;
+`memory64` has up to three 32- and 64-bit memories; `preview` is relaxed SIMD, wide arithmetic and custom page sizes. Modules that use
+later features are refused by the JITs (status 24), and the comparison covers their interpreter fallback only.
 
-**Differences that are not failures**, with their counts: 946 V8 comparisons differed only in the unspecified NaN payload of
-demote and promote instructions, scalar or vector (each re-run with those results canonicalized, then equal); 50 mutants where V8 and
-`wasm-tools validate` disagree and cleverWASM sides with the latter; 1 mutant that mixes legacy and standard exception handling, which
-cleverWASM refuses by design (status 154) and V8 accepts; 795 mutants over a capacity limit.
-A first run over the same indices reported five differences from V8; all five were errors of the
-harness (vector promote missing from that NaN rule, and V8's combined "null function or function signature mismatch" message), and this receipt is the
-complete re-run after correcting them.
-**Not compared:** 99,647 calls that hit a resource limit of one engine, 6,154 with types JavaScript cannot pass, V8 for v128 signatures and the
-`preview` profile, and 101,357 calls on modules whose instantiation trapped. Wasmtime was not installed. x86_64 was not fuzzed.
+**Does it find bugs?** Ten errors per architecture (`tests/fuzz/smith_mutants.json`) are planted in a copy of the JIT sources, one at a
+time, and 10,000 modules run on each. All are reported; the number is the count of modules that show the error:
 
-No cleverWASM bug was found, so `tests/conformance/fuzz_repros/` does not exist; the tool copies failing modules to `out/fuzz/findings/`.
+| ARM64 | Modules | x86_64 | Modules |
+|---|---:|---|---:|
+| LDRSB as LDRB (`i32.load8_s`) | 17 | MOVSX as MOVZX, 8-bit load (`load8_s`) | 50 |
+| CLZ as RBIT | 537 | LZCNT as TZCNT | 130 |
+| ADD as SUB, immediate | 4,892 | ADD as SUB, 8-bit immediate | 3 |
+| CSEL as CSINC | 21 | CMOV with the condition inverted | 156 |
+| FMAX as FMIN | 17 | `min` returns the larger operand | 12 |
+| FSUB as FADD | 14 | VSUB as VADD | 14 |
+| SDIV as UDIV | 13 | IDIV as DIV | 34 |
+| RORV as LSRV | 12 | ROR as SHR | 4 |
+| FRINTN as FRINTZ | 3 | VROUND nearest as truncate | 3 |
+| ASRV as LSRV | 1 | SARX as SHRX | 1 |
 
----
+LDRSB as LDRB used to go unnoticed, because nearly every load read zero: memories were empty and random addresses missed the data. Now
+110,193 of the modules start with 8 KiB of random bytes and use small, masked addresses. With that step turned off, the same 10,000
+modules report it 0 times. Errors seen in one or three modules show how thin the coverage of rare instructions still is.
+
+**What it missed.** The full ARM64 gate (`tools/build_jit.sh`) found a real miscompile in this tree that none of the 250,000 modules hit, see
+[Open bug](#open-bug-arm64-select-on-a-phi). Zero failures here does not mean that the JIT has no bugs.
+
+**Differences that are not failures**, with their counts:
+
+- NaN payloads of demote and promote, scalar or vector, which the specification leaves open: 970 V8 and 1,095 Wasmtime
+  comparisons. Each module is re-run with those NaNs canonicalized and is then equal.
+- The same for the x86_64 JIT against the interpreter, 551 calls: the JIT returns the NaN of the hardware, the interpreter the
+  canonical one. Both are allowed, but a program can see the difference between the two. The ARM64 JIT has none.
+- `memory.atomic.notify` at an address that is unaligned and beyond 2^32, 10 calls: both traps are due; Wasmtime reports the bounds,
+  cleverWASM the alignment. Each module is re-run with an explicit alignment test before every `notify` and is then equal.
+- 47 mutants where V8 and `wasm-tools validate` disagree and cleverWASM sides with the latter; 2 mutants that mix legacy and standard
+  exception handling, which cleverWASM refuses by design (status 154) and V8 accepts; 633 mutants over a capacity limit.
+
+A first x86_64 run over the same indices reported 10 differences, all of them the `notify` case; this receipt is the complete re-run with
+that recheck added. An interpreter changed to call aligned addresses beyond 2^32 unaligned is still reported. Earlier trial runs
+reported Wasmtime differences that were errors of the harness (signalling NaNs, `exnref` arguments, exceptions thrown by start functions).
+
+**Not compared:** 100,162 (V8) and 119,564 (Wasmtime) calls that hit a resource limit of one engine or cannot be written for it, 6,159 calls
+with types JavaScript cannot pass, V8 for v128 signatures and the `preview` profile, 2,483 modules in Wasmtime that reach a resource limit while
+they are instantiated, and 100,873 calls on modules whose instantiation trapped. Wasmtime was not run on ARM64.
+
+The tool copies failing modules to `out/fuzz/findings/`.
+
+## Open bug: ARM64 select on a phi
+
+`tests/conformance/run_jit_diff.py --fuzz 1000 --seed 21` reports 3 disagreements in 67,324 calls, all in one generated program: the JIT
+stores to the wrong address. `irSelect` in `src/ir_arm64.clvr` reuses the flags of a compare if the last emitted instruction is the CSET of
+the select's condition. If that condition is a phi, the CSET belongs to the block that falls through into the join; the other predecessor sets
+the register with MOV and arrives with other flags, and the select takes the wrong arm. It came with commit `14fa524`.
+
+Reproducer: `tests/conformance/fuzz_repros/arm64_select_phi_flags.wat`. Fix, not applied here because the file was being edited elsewhere:
+
+```
+-  else if (irPrev(w, i) == c && rc < 31u64 && ...
++  else if (irPrev(w, i) == c && irOp(w, c) != IR_PHI && rc < 31u64 && ...
+```
+
+With that line, in a separate copy of this tree, the suite agrees on 67,324 of 67,324 calls and `tools/build_jit.sh --no-bench` passes. The x86_64
+JIT has no such shortcut and agrees on the reproducer.
 
 ## Wasm 3.0 `multi-memory` + `memory64`
 

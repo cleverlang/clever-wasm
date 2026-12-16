@@ -33,6 +33,8 @@ unspecified (the interpreter returns the canonical one), so a difference that th
 under `v8_nan_payload` / `wasmtime_nan_payload`, not reported. The x86_64 JIT also returns the NaN of
 the hardware there, so its differences from the interpreter get the same recheck (`jit_nan_payload`):
 all calls of the module must then agree in all engines. The ARM64 JIT must agree without it.
+The same recheck puts an explicit alignment test before memory.atomic.notify: at an unaligned address
+beyond 2^32 Wasmtime reports the other of the two traps (`wasmtime_unaligned_and_out_of_bounds`).
 
 With --continuous, rounds of --count modules follow each other (the index keeps rising) until ^C or
 the first round with a finding.
