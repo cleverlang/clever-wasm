@@ -68,6 +68,7 @@ void ms_surface_size(MsShim *s, uint32_t w, uint32_t h);
 int ms_surface_acquire(MsShim *s, uint32_t slot);       /* next drawable; nonzero: none right now */
 int ms_surface_present(MsShim *s, uint32_t slot);
 void ms_surface_get(const MsShim *s, uint32_t *w, uint32_t *h);
+int ms_offscreen_read(MsShim *s, void *bgra);  /* without a layer: the last presented frame, rows of 4 * width bytes */
 
 /* A plain window with a CAMetalLayer as the surface, for tools without an app around them. Main
  * thread only. AppKit is loaded at run time; nonzero: no window could be made. */

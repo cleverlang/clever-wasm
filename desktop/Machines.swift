@@ -6,6 +6,10 @@ let framebufferOffset = 16384, framebufferBytes = 16384 + (32 << 20)
 
 func log(_ s: String) { FileHandle.standardError.write(Data((s + "\n").utf8)) }
 
+private extension Array {
+    func appending(_ e: Element?) -> [Element] { e.map { self + [$0] } ?? self }
+}
+
 /// A machine the app can start: what it is made of, and when it has finished starting.
 struct Preset: Identifiable, Equatable {
     let id: String, name: String, detail: String
@@ -14,6 +18,10 @@ struct Preset: Identifiable, Equatable {
     var ready: String?              // console text that says the desktop is up
     var saved: URL?                 // the started machine, kept between launches
     var missing = ""                // what to do when the disk does not exist
+    var android: Android?
+
+    /// A phone of wasmdroid: its own kernel, a 3D renderer, a data disk, and a snapshot to resume.
+    struct Android: Equatable { let kernel: URL, renderer: URL, data: URL, snapshot: URL }
 
     static let cache = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".cache/clever-wasm")
     static let linux = Preset(id: "linux", name: "Linux 7.3.8", detail: "1 CPU, 256 MiB")
@@ -24,8 +32,20 @@ struct Preset: Identifiable, Equatable {
                       ready: "omarchy: desktop ready", saved: disk.deletingPathExtension().appendingPathExtension("\(n)cpu.snapshot"),
                       missing: "Run tools/build_omarchy_rootfs.sh to make the Omarchy disk image.")
     }()
-    static let all = [linux, omarchy]
-    var available: Bool { disk.map { FileManager.default.isReadableFile(atPath: $0.path) } ?? true }
+    static func android(_ n: Int) -> Preset {
+        let env = ProcessInfo.processInfo.environment["WASMDROID_CACHE"]
+        let dir = env.map { URL(fileURLWithPath: $0) } ?? cache.appendingPathComponent("wasmdroid"), page = dir.appendingPathComponent("page")
+        let assets = page.appendingPathComponent("assets")
+        let virgl = (try? FileManager.default.contentsOfDirectory(atPath: assets.path))?.first { $0.hasPrefix("virgl-") && !$0.contains(".") } ?? "virgl"
+        return Preset(id: "android\(n)", name: "Android 17 (wasmdroid SMP)", detail: "\(n) CPUs, 2 GiB", cpus: n, memory: 2048, display: "1080x1920",
+                      disk: dir.appendingPathComponent("android.img"), missing: "Run tools/fetch_wasmdroid.sh to download the phone.",
+                      android: Android(kernel: page.appendingPathComponent("_android/unkernel.wasm"), renderer: assets.appendingPathComponent(virgl + "/virgl.wasm"),
+                                       data: dir.appendingPathComponent("data-1080-\(n).img"), snapshot: dir.appendingPathComponent("phone-1080-\(n).snap")))
+    }
+    static let all = [linux, omarchy, android(4), android(8)]
+    var available: Bool {
+        (android.map { [$0.kernel, $0.renderer, $0.data, $0.snapshot] } ?? []).appending(disk).allSatisfy { FileManager.default.isReadableFile(atPath: $0.path) }
+    }
 }
 
 /// `cleverbox-linux` on a pseudo terminal, driven over a control socket (protocol: cleverbox_linux.c).
@@ -44,11 +64,15 @@ final class LinuxMachine: ObservableObject {
     @Published var preset = Preset.linux
     @Published var desktopMs: Double?       // boot to a finished desktop
     @Published var resumed = false          // started from the saved desktop
+    @Published var pictureMs: Double?       // from the last restore to its first picture (3D machines)
+    @Published var touchMs: Double?         // from a finger going down to the next picture
+    var touch: Bool { preset.android != nil }
     var onOutput: (([UInt8]) -> Void)?
     var onSnapshot: (() -> Void)?, onRestore: (() -> Void)?
     private(set) var shared: UnsafeMutableRawPointer?
     private var pid: pid_t = 0, tty: Int32 = -1, control: Int32 = -1, generation = 0
     private var rows = 24, cols = 80, checkpoints = 0, started = 0.0, recent = "", useSaved = true
+    private var line: [UInt8] = [], commands = 0, busy = false
     private let writes = DispatchQueue(label: "console input")
     /// A machine goes on at full speed while its window is covered: no App Nap for it.
     private var activity: NSObjectProtocol? {
@@ -57,10 +81,10 @@ final class LinuxMachine: ObservableObject {
 
     /// Start the helper. It compiles the kernel right away and then waits for `boot`.
     func prepare() {
-        let res = Bundle.main.resourceURL!, kernel = res.appendingPathComponent("unkernel.wasm").path
+        let res = Bundle.main.resourceURL!, kernel = (preset.android?.kernel ?? res.appendingPathComponent("unkernel.wasm")).path
         let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/cleverbox-linux").path
-        guard FileManager.default.isReadableFile(atPath: kernel) else { phase = .missing; return }
         guard preset.available else { phase = .stopped(preset.missing); return }
+        guard FileManager.default.isReadableFile(atPath: kernel) else { phase = .missing; return }
         var master: Int32 = -1, slave: Int32 = -1, pair: [Int32] = [-1, -1], raw = termios()
         cfmakeraw(&raw)
         guard openpty(&master, &slave, nil, &raw, nil) == 0, socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { phase = .stopped("no pseudo terminal"); return }
@@ -80,7 +104,10 @@ final class LinuxMachine: ObservableObject {
         var args = [helper, kernel, "--control", "3", "--shm", "4", "--cpus", String(preset.cpus), "--mem", String(preset.memory), "--display", preset.display]
         if let disk = preset.disk { args += ["--disk", disk.path] }
         resumed = false
-        if useSaved, let file = preset.saved, FileManager.default.fileExists(atPath: file.path) { args += ["--restore", file.path]; resumed = true }
+        if let a = preset.android {
+            args += ["--disk", a.data.path + ":cow", "--virgl", a.renderer.path, "--restore", a.snapshot.path]
+            resumed = true
+        } else if useSaved, let file = preset.saved, FileManager.default.fileExists(atPath: file.path) { args += ["--restore", file.path]; resumed = true }
         var argv = args.map { strdup($0) } + [nil]
         let rc = posix_spawn(&pid, helper, &actions, &attr, &argv, environ)
         argv.forEach { free($0) }
@@ -93,8 +120,10 @@ final class LinuxMachine: ObservableObject {
         generation += 1
         phase = .compiling
         (bootMs, snapshotMs, restoreMs, hasSnapshot, checkpoints) = (nil, nil, nil, false, 0)
-        (desktopMs, recent) = (nil, "")
-        read(master, generation) { [weak self] in self?.onOutput?($0); self?.watch($0) }
+        (desktopMs, recent, pictureMs, touchMs) = (nil, "", nil, nil)
+        (line, busy) = ([], false)
+        // Android's console is only a log: its terminal runs commands instead (see `input`).
+        read(master, generation) { [weak self] in if self?.touch == false { self?.onOutput?($0); self?.watch($0) } }
         var partial: [UInt8] = []
         read(pair[0], generation) { [weak self] bytes in
             partial += bytes
@@ -145,21 +174,33 @@ final class LinuxMachine: ObservableObject {
         case "ready" where n.count >= 4:
             compileMs = n[0] + n[1]
             native = "\(Int(n[2]))/\(Int(n[3]))"
-            if phase == .compiling { phase = .ready }   // not when it is already to boot
+            if phase == .compiling { phase = .ready }       // or it was already told to boot
         case "prompt" where n.count == 1:
             bootMs = n[0]
             phase = .running
             if preset.ready == nil { snapshot() }   // a boot checkpoint: Restore works from the start
         case "snap" where n.count >= 1:
             checkpoints += 1
-            if checkpoints > 1 { snapshotMs = n[0] / 1000 }
+            if checkpoints > 1 || touch { snapshotMs = n[0] / 1000 }
             hasSnapshot = true
             onSnapshot?()
         case "restore" where n.count == 1:
             restoreMs = n[0] / 1000
             hasSnapshot = true
-            if phase == .booting { phase = .running; onSnapshot?() } else { onRestore?() }
+            let fresh = phase == .booting
+            if fresh { phase = .running; onSnapshot?() } else { onRestore?() }
+            if touch {
+                (self.line, busy, commands) = ([], false, commands + 1)
+                show((fresh ? "Android 17 on \(preset.cpus) CPUs. Lines typed here run as root." : "") + "\n# ")
+            }
         case "fb" where n.count == 3: mode = (UInt32(n[0]), UInt32(n[1]), UInt32(n[2]))
+        case "picture" where n.count == 1: pictureMs = n[0]
+        case "touch" where n.count == 1: touchMs = n[0]
+        case "out" where w.count == 3 && Int(w[1]) == commands: Data(base64Encoded: w[2]).map { show(String(decoding: $0, as: UTF8.self)) }
+        case "done" where w.count >= 3 && Int(w[1]) == commands:
+            if w.count > 3 { show(w[3...].joined(separator: " ") + "\n") }
+            busy = false
+            show("# ")
         case "input" where n.count == 1: inputMask = UInt32(n[0])
         case "exit":
             waitpid(pid, nil, 0)
@@ -177,6 +218,8 @@ final class LinuxMachine: ObservableObject {
                 stop()
                 prepare()
                 if boot { self.boot() }
+            } else if touch, line.hasPrefix("error cannot restore") {
+                phase = .stopped("The phone belongs to another version. Run tools/fetch_wasmdroid.sh.")
             } else if phase == .compiling { phase = .stopped(line) }
         default: break
         }
@@ -216,6 +259,7 @@ final class LinuxMachine: ObservableObject {
 
     func input(_ bytes: [UInt8]) {
         guard phase == .running || phase == .booting else { return }
+        if touch { bytes.forEach(edit); return }
         let fd = tty
         writes.async {
             var at = 0
@@ -226,6 +270,29 @@ final class LinuxMachine: ObservableObject {
             }
         }
     }
+    private func show(_ s: String) { onOutput?(Array(s.replacingOccurrences(of: "\n", with: "\r\n").utf8)) }
+    /// The line editor of the Android shell. Each line is a shell of its own.
+    private func edit(_ b: UInt8) {
+        switch b {
+        case 13, 10:
+            let text = String(decoding: line, as: UTF8.self)
+            line = []
+            show("\n")
+            if busy { return }
+            if text.trimmingCharacters(in: .whitespaces).isEmpty { show("# "); return }
+            commands += 1
+            busy = true
+            send("exec \(commands) \(text)")
+        case 3: line = []; commands += 1; busy = false; show("^C\n# ")     // its output is no longer shown
+        case 8, 127:
+            while let c = line.popLast(), c & 0xc0 == 0x80 {}
+            show("\r\u{1b}[K# " + String(decoding: line, as: UTF8.self))
+        case 32...: line.append(b); onOutput?([b])
+        default: break
+        }
+    }
+    /// A key of the guest's keyboard device, pressed and released.
+    func press(_ code: Int) { for down in [1, 0] { event(0, 1, code, down); event(0, 0, 0, 0) } }
     func resize(_ r: Int, _ c: Int) { (rows, cols) = (r, c); send("size \(r) \(c)") }
 
     private func send(_ s: String) {

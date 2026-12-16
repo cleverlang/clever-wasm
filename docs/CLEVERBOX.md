@@ -10,7 +10,9 @@ tools/build_cleverbox.sh test     # build, prove, run every test and the app's s
 open out/CleverBox.app
 ```
 
-The build needs an Apple Silicon Mac, `CLEVER_BIN` (CleverLang 0.3.1), clang and swiftc; there is no
+It also runs Android 17 with 4 or 8 CPUs: see [WASMDROID.md](WASMDROID.md).
+
+The build needs an Apple Silicon Mac, `CLEVER_BIN` (CleverLang 0.3.2), clang and swiftc; there is no
 Xcode project. `zig` is needed only for the tests and for rebuilding the demo guest. The Linux kernel is not in this
 repository: point `UNKERNEL_WASM` at an `unkernel.wasm` and the script copies it into the bundle
 (GPL-2.0, from [unkernel.dev](https://unkernel.dev)). Without it the app builds and says that it has

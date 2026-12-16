@@ -34,9 +34,11 @@ case $host in
     "$cc" "${flags[@]}" -Wall -Wextra -Werror -c jit/unkernel_smp.c -o "$o/jit/unkernel_smp.o"
     "$cc" "${flags[@]}" -Wall -Wextra -Werror -c jit/unkernel_net.c -o "$o/jit/unkernel_net.o"
     "$cc" "${flags[@]}" -Wall -Wextra -Werror -c jit/unkernel_kwemu_jit.c -o "$o/jit/unkernel_kwemu_jit.o"
+    "$cc" "${flags[@]}" -Wall -Wextra -Werror -c desktop/wasmdroid_virgl.c -o "$o/jit/wasmdroid_virgl.o"
     objects=("$o/jit/unkernel_kwemu_jit.o" "$o/jit/cw_interp.o" "$o/jit/cw_jit.o" "$o/jit/jit_host.o"
-             "$o/jit/jit_cache.o" "$o/jit/fiber_arm64.o" "$o/jit/unkernel_smp.o" "$o/jit/unkernel_net.o" "$o/jit/unkernel_host.o")
-    "$cc" "${flags[@]}" "${objects[@]}" -o "$o/unkernel_host"
+             "$o/jit/jit_cache.o" "$o/jit/fiber_arm64.o" "$o/jit/unkernel_smp.o" "$o/jit/unkernel_net.o" "$o/jit/unkernel_host.o"
+             "$o/jit/wasmdroid_virgl.o")
+    "$cc" "${flags[@]}" "${objects[@]}" -framework IOSurface -framework CoreFoundation -o "$o/unkernel_host"
     ;;
   Linux/aarch64|Linux/arm64)
     JIT_OUT=$o bash tools/build_jit_bin.sh
