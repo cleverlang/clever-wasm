@@ -1,0 +1,362 @@
+package clever_wasm
+
+// Machine-checked laws for the native wide-arithmetic lowering (src/jit_wide_arith.clvr): the
+// register schedules of both Tier-1 compilers, the x86_64 encodings and immediate forms this
+// lowering newly uses, and the carry / borrow models composed with them.
+// Verified by `clever prove src/jit_wide_laws.clvr` (bit-blasted, CaDiCaL refutation re-checked
+// by the Clever kernel) and `clever laws src/jit_wide_laws.clvr --vacuity`.
+//
+// The arithmetic itself (128-bit add / sub exactness, the ADDS/ADC, SUBS/SBC, ADD/ADC and
+// SUB/SBB flag models, the MUL/UMULH/SMULH and F7 /4 /5 encodings, the low / signed-high halves
+// of the wide product) is proved in src/wasm3_laws.clvr; it is not repeated here.
+//
+// Schedules are checked on a register-file model over abstract values. Register r starts out
+// holding the tag r. Each instruction of the emitted sequence is a write `d := v`, where v is the
+// instruction's own tag (a constant, distinct for every instruction) or, for a MOV, the value read
+// from its source. A law states that every instruction reads exactly the value the dataflow of
+// the Wasm instruction prescribes (an operand's original register, or the scratch register it was
+// loaded into), that the two destinations end up with the low and high results, and that every
+// other register except the scratch registers keeps its original value. A schedule that read a
+// register after overwriting it would read a different tag, so the laws exclude every
+// read-after-write hazard for every register assignment, including all aliasings of operands,
+// destinations and scratch registers.
+
+// ============================================================================
+// 0. Register-file model
+// ============================================================================
+
+// Register r after a write `d := v` on top of the value `old` it had before. d = 64 is no write.
+inline fun jwlW(r: U64, d: U64, v: U64, old: U64): U64 = if (r == d) { v } else { old }
+
+// Bit of register r in a register mask; XZR / "no register" (r >= 31 on ARM64, >= 16 on x86_64)
+// has none, as in waArmReads / waX86Reads.
+inline fun jwlArmBit(r: U64): U64 = if (r < 31u64) { 1u64 << r } else { 0u64 }
+inline fun jwlX86Bit(r: U64): U64 = if (r < 16u64) { 1u64 << r } else { 0u64 }
+
+inline fun jwlArmScratch(r: U64): Bool = r == 15u64 || r == 16u64 || r == 17u64
+
+// Instruction tags: distinct from each other and from every register number.
+const JWL_LA: U64 = 0x100u64   // load of operand a (or alo) into a scratch register
+const JWL_LB: U64 = 0x101u64   // load of operand b (or blo)
+const JWL_LC: U64 = 0x102u64   // load of ahi
+const JWL_LE: U64 = 0x103u64   // load of bhi
+const JWL_LO: U64 = 0x200u64   // MUL / ADDS / SUBS / ADD / SUB: the low half
+const JWL_HI: U64 = 0x201u64   // UMULH / SMULH / ADC / SBC / ADC / SBB: the high half
+
+// ============================================================================
+// 1. Pure schedule helpers
+// ============================================================================
+
+// waArmFree returns a scratch register outside the mask, or 31 exactly when x15..x17 all are in it.
+law jw_arm_free_sound(mask: U64):
+  {
+    val r = waArmFree(mask)
+    (jwlArmScratch(r) && !waBit(mask, r)) ||
+      (r == 31u64 && waBit(mask, 15u64) && waBit(mask, 16u64) && waBit(mask, 17u64))
+  }
+  proof by bv
+
+// waLoadPair: x's scratch avoids busy and every register y reads, y's scratch avoids busy, every
+// register x reads and x's scratch; both exist whenever busy holds at most one scratch register
+// and neither operand reads one (the case of every operand the Tier-1 stacks hold).
+law jw_load_pair_sound(busy: U64, xRegs: U64, yRegs: U64):
+  {
+    val s = waLoadPair(busy, xRegs, yRegs)
+    val sx = s & 255u64
+    val sy = s >> 8u64
+    (sx == 31u64 || (jwlArmScratch(sx) && !waBit(busy, sx) && !waBit(yRegs, sx))) &&
+      (sy == 31u64 || (jwlArmScratch(sy) && !waBit(busy, sy) && !waBit(xRegs, sy) && sy != sx)) &&
+      (((xRegs | yRegs) & 0x3_8000u64) != 0u64 ||
+        ((busy & 0x3_8000u64) & ((busy & 0x3_8000u64) -% 1u64)) != 0u64 ||
+        (sx != 31u64 && sy != 31u64))
+  }
+  proof by bv
+
+// waMulPlan picks one of three orders; the temporary of plan 2 always exists and is a scratch
+// register distinct from both operands and both destinations.
+law jw_mul_plan_total(ra: U64, rb: U64, d0: U64, d1: U64):
+  !(d0 < 31u64 && d1 < 31u64 && d0 != d1 && ra <= 31u64 && rb <= 31u64) || {
+    val plan = waMulPlan(ra, rb, d0, d1)
+    val t = plan >> 8u64
+    (plan & 255u64) <= 2u64 &&
+      ((plan & 255u64) != 2u64 || (jwlArmScratch(t) && t != ra && t != rb && t != d0 && t != d1))
+  }
+  proof by bv
+
+// waAddPlan: the register receiving ADDS/SUBS is never one the high operands are read from, and
+// differs from d1 unless it is d0 itself (then MOV d0, l is a no-op).
+law jw_add_plan_sound(d0: U64, d1: U64, hiRegs: U64):
+  !(d0 < 31u64 && d1 < 31u64 && d0 != d1) || {
+    val l = waAddPlan(d0, d1, hiRegs)
+    l == 31u64 || (!waBit(hiRegs, l) && (l == d0 || (jwlArmScratch(l) && l != d1)))
+  }
+  proof by bv
+
+// ============================================================================
+// 2. ARM64 i64.mul_wide_u / i64.mul_wide_s: the emitted sequence of jEmitWide
+// ============================================================================
+//
+// The operands are first brought into registers ra and rb: an operand already in a register
+// stays there (XZR, 31, for the constant 0); the others are computed into the scratch registers
+// (sx, sy) = waLoadPair(0, reads a, reads b), which by jw_load_pair_sound never overwrite a
+// register the other operand is read from. Then, with plan = waMulPlan(ra, rb, d0, d1):
+//   plan 0: UMULH d1, ra, rb ; MUL d0, ra, rb      plan 1: MUL d0 ; UMULH d1
+//   plan 2: MUL t, ra, rb ; UMULH d1, ra, rb ; MOV d0, t
+// For every ra, rb (equal or not, XZR or scratch) and every pair of distinct destinations
+// (operand registers, local homes or x15 / x17, possibly equal to an operand), both instructions
+// read ra and rb before either is overwritten, d0 ends with the low half, d1 with the high half,
+// and no register outside {d0, d1, x15, x16, x17} changes.
+law jw_arm_mul_schedule(ra: U64, rb: U64, d0: U64, d1: U64, r: U64):
+  !(d0 < 31u64 && d1 < 31u64 && d0 != d1 && ra <= 31u64 && rb <= 31u64) || {
+    val pl = waMulPlan(ra, rb, d0, d1)
+    val plan = pl & 255u64
+    val t = pl >> 8u64
+    val w1d = if (plan == 0u64) { d1 } else if (plan == 1u64) { d0 } else { t }
+    val w1v = if (plan == 0u64) { JWL_HI } else { JWL_LO }
+    val w2d = if (plan == 0u64) { d0 } else { d1 }
+    val w2v = if (plan == 0u64) { JWL_LO } else { JWL_HI }
+    val w3d = if (plan == 2u64) { d0 } else { 64u64 }
+    // MOV d0, t reads t after w1, w2
+    val w3v = jwlW(t, w2d, w2v, jwlW(t, w1d, w1v, t))
+    // the second instruction still reads the operands
+    jwlW(ra, w1d, w1v, ra) == ra && jwlW(rb, w1d, w1v, rb) == rb &&
+      jwlW(d0, w3d, w3v, jwlW(d0, w2d, w2v, jwlW(d0, w1d, w1v, d0))) == JWL_LO &&
+      jwlW(d1, w3d, w3v, jwlW(d1, w2d, w2v, jwlW(d1, w1d, w1v, d1))) == JWL_HI &&
+      (r >= 31u64 || r == d0 || r == d1 || jwlArmScratch(r) ||
+        jwlW(r, w3d, w3v, jwlW(r, w2d, w2v, jwlW(r, w1d, w1v, r))) == r)
+  }
+  proof by bv
+
+// ============================================================================
+// 3. ARM64 i64.add128 / i64.sub128: the emitted sequence of jEmitWide
+// ============================================================================
+//
+//   alo, blo -> registers ra, rb through waLoadPair(hiRegs, reads alo, reads blo): by
+//     jw_load_pair_sound neither load touches a register the high operands are read from
+//   l = waAddPlan(d0, d1, hiRegs) ;  ADDS/SUBS l, ra, rb
+//   ahi, bhi -> registers through (hx, hy) = waLoadPair({l}, reads ahi, reads bhi)
+//   ADC/SBC d1, ahi, bhi ;  MOV d0, l (when l != d0)
+// hiRegs = reads ahi | reads bhi; an operand is in its register cS1 / eS1, or computed into the
+// scratch register from the registers cS1, cS2 (eS1, eS2). Under the emitter's guard (every
+// scratch found), every instruction reads its operand's value, d0 / d1 end with the low / high
+// half, and no register outside {d0, d1, x15, x16, x17} changes. The loads between ADDS and ADC
+// (MOV / LDR / MOVZ / MOVK / MADD / EXTR / UBFM / FMOV) never set NZCV.
+// Registers are given as c1 & 31 ...; l, hx, hy are free and pinned to the values the emitter
+// computes (waAddPlan, waLoadPair) by the inner hypothesis, which is always satisfiable.
+law jw_arm_add_schedule(cLoadF: U64, c1: U64, c2: U64, eLoadF: U64, e1: U64, e2: U64,
+                        dd0: U64, dd1: U64, l: U64, hx: U64, hy: U64, rr: U64):
+  !((dd0 & 31u64) != 31u64 && (dd1 & 31u64) != 31u64 && (dd0 & 31u64) != (dd1 & 31u64)) || {
+    val d0 = dd0 & 31u64
+    val d1 = dd1 & 31u64
+    val cS1 = c1 & 31u64
+    val cS2 = c2 & 31u64
+    val eS1 = e1 & 31u64
+    val eS2 = e2 & 31u64
+    val r = rr & 31u64
+    val cRegs = jwlArmBit(cS1) | (if (cLoadF != 0u64) { jwlArmBit(cS2) } else { 0u64 })
+    val eRegs = jwlArmBit(eS1) | (if (eLoadF != 0u64) { jwlArmBit(eS2) } else { 0u64 })
+    // w1: ADDS l ; w2: [ahi -> hx] ; w3: [bhi -> hy] ; w4: ADC d1 ; w5: [MOV d0, l]
+    val w2d = if (cLoadF != 0u64) { hx } else { 64u64 }
+    val w3d = if (eLoadF != 0u64) { hy } else { 64u64 }
+    val rc = if (cLoadF != 0u64) { hx } else { cS1 }
+    val re = if (eLoadF != 0u64) { hy } else { eS1 }
+    val w5d = if (l != d0) { d0 } else { 64u64 }
+    val vl = jwlW(l, d1, JWL_HI, jwlW(l, w3d, JWL_LE, jwlW(l, w2d, JWL_LC, JWL_LO)))
+    !(hx < 256u64 && l == waAddPlan(d0, d1, cRegs | eRegs) &&
+      (hx | (hy << 8u64)) == waLoadPair(jwlArmBit(l), cRegs, eRegs) &&
+      l != 31u64 && hx != 31u64 && hy != 31u64) || (
+      // the load of ahi reads its registers after ADDS; bhi's after ADDS and ahi's load
+      jwlW(cS1, l, JWL_LO, cS1) == cS1 && (cLoadF == 0u64 || jwlW(cS2, l, JWL_LO, cS2) == cS2) &&
+        jwlW(eS1, w2d, JWL_LC, jwlW(eS1, l, JWL_LO, eS1)) == eS1 &&
+        (eLoadF == 0u64 || jwlW(eS2, w2d, JWL_LC, jwlW(eS2, l, JWL_LO, eS2)) == eS2) &&
+        // ADC reads ahi, bhi after w1..w3
+        jwlW(rc, w3d, JWL_LE, jwlW(rc, w2d, JWL_LC, jwlW(rc, l, JWL_LO, rc))) ==
+          (if (cLoadF != 0u64) { JWL_LC } else { cS1 }) &&
+        jwlW(re, w3d, JWL_LE, jwlW(re, w2d, JWL_LC, jwlW(re, l, JWL_LO, re))) ==
+          (if (eLoadF != 0u64) { JWL_LE } else { eS1 }) &&
+        // results, and every other register outside x15..x17
+        jwlW(d0, w5d, vl, jwlW(d0, d1, JWL_HI, jwlW(d0, w3d, JWL_LE, jwlW(d0, w2d, JWL_LC, jwlW(d0, l, JWL_LO, d0))))) == JWL_LO &&
+        jwlW(d1, w5d, vl, JWL_HI) == JWL_HI &&
+        (r == 31u64 || r == d0 || r == d1 || jwlArmScratch(r) ||
+          jwlW(r, w5d, vl, jwlW(r, d1, JWL_HI, jwlW(r, w3d, JWL_LE, jwlW(r, w2d, JWL_LC, jwlW(r, l, JWL_LO, r))))) == r))
+  }
+  proof by bv
+
+// Every scratch register the add / sub schedule asks for exists when no operand is read from a
+// scratch register (d0 / d1 may be x15 / x17, the destinations when no operand register is free):
+// the emitter's fallback guard is unreachable in that case. Likewise for mul_wide's two loads.
+law jw_arm_add_schedule_total(hiA: U64, hiB: U64, loA: U64, loB: U64, d0: U64, d1: U64):
+  !(d0 < 31u64 && d1 < 31u64 && d0 != d1 && ((hiA | hiB | loA | loB) & 0x3_8000u64) == 0u64) || {
+    val hiRegs = hiA | hiB
+    val sl = waLoadPair(hiRegs, loA, loB)
+    val l = waAddPlan(d0, d1, hiRegs)
+    val sh = waLoadPair(jwlArmBit(l), hiA, hiB)
+    (sl & 255u64) != 31u64 && (sl >> 8u64) != 31u64 && l != 31u64 && (sh & 255u64) != 31u64 && (sh >> 8u64) != 31u64
+  }
+  proof by bv
+
+// ============================================================================
+// 4. x86_64: operand registers, MULX operand placement, IMUL result moves
+// ============================================================================
+
+// The six canonical operand registers [rax, rdi, rsi, rdx, rcx, r8] are distinct, never a scratch
+// register or rsp; position 0 is rax and position 3 is rdx (the implicit IMUL / MULX operands).
+law jw_x86_opreg_distinct(p: U64, q: U64):
+  !(p < 6u64 && q < 6u64) || (
+    (p == q || xjitOpReg(p) != xjitOpReg(q)) &&
+      xjitOpReg(p) != XR_S0 && xjitOpReg(p) != XR_S1 && xjitOpReg(p) != XR_RSP &&
+      xjitOpReg(p) < 16u64 &&
+      xjitOpReg(0u64) == XR_RAX && xjitOpReg(3u64) == XR_RDX &&
+      (xjitOpReg(p) != XR_RAX || p == 0u64) && (xjitOpReg(p) != XR_RDX || p == 3u64))
+  proof by bv
+
+// i64.mul_wide_u through MULX: the operand that goes to rdx is one of the two, the one already
+// in rdx (position 3) when either is there; the other operand (MULX's r/m source) is never at
+// position 3, so loading rdx cannot overwrite it.
+law jw_x86_mulx_positions(p: U64):
+  !(p < 255u64) || {
+    val rp = waMulxRdxPos(p)
+    val sp = if (rp == p) { p +% 1u64 } else { p }
+    (rp == p || rp == p +% 1u64) && sp != rp && (sp == p || sp == p +% 1u64) && sp != 3u64 &&
+      ((p != 3u64 && p +% 1u64 != 3u64) || rp == 3u64)
+  }
+  proof by bv
+
+// i64.mul_wide_s: after IMUL (rdx:rax = product) the results move to operand positions p and
+// p+1, the high half first: MOV hi, rdx ; MOV lo, rax. For every shallow p (p+1 < 6) neither move
+// destroys the other's source, whichever of rax / rdx a destination is.
+law jw_x86_imul_result_moves(p: U64, r: U64):
+  !(p < 5u64 && r < 16u64) || {
+    val hi = xjitOpReg(p +% 1u64)
+    val lo = xjitOpReg(p)
+    // w1: hi := rdx's value (HI), w2: lo := rax's value after w1
+    val raxAfter1 = jwlW(XR_RAX, hi, JWL_HI, JWL_LO)
+    val fHi = jwlW(hi, lo, raxAfter1, JWL_HI)
+    val fLo = raxAfter1
+    val fr = jwlW(r, lo, raxAfter1, jwlW(r, hi, JWL_HI, if (r == XR_RAX) { JWL_LO } else if (r == XR_RDX) { JWL_HI } else { r }))
+    hi != lo && fHi == JWL_HI && fLo == JWL_LO &&
+      (r == hi || r == lo || r == XR_RAX || r == XR_RDX || fr == r)
+  }
+  proof by bv
+
+// ============================================================================
+// 5. x86_64 add128 / sub128 fused into the homes of `local.set hi ; local.set lo`
+// ============================================================================
+//
+//   [MOV hl, alo] ; ADD/SUB hl, blo (register, r10 after a load, or imm32) ;
+//   [MOV hh, ahi] ; ADC/SBB hh, bhi (register, r11 after a flag-free load, or imm32)
+// waX86AddFusedOk requires hl to hold none of blo, ahi, bhi and hh not to hold bhi; the homes are
+// distinct general registers other than r10 / r11 / rsp. Operands are in a register (xS < 16) or
+// come from memory / an immediate (xS = 16).
+// Registers are given as x & 15; an operand with its flag bit set comes from memory or an
+// immediate (source 16).
+law jw_x86_add_fused_schedule(aM: U64, aX: U64, bM: U64, bX: U64, cM: U64, cX: U64, eM: U64, eX: U64,
+                              hlX: U64, hhX: U64, rr: U64):
+  !((hlX & 15u64) != (hhX & 15u64) && (hlX & 15u64) != XR_S0 && (hlX & 15u64) != XR_S1 &&
+    (hhX & 15u64) != XR_S0 && (hhX & 15u64) != XR_S1 && (hlX & 15u64) != XR_RSP && (hhX & 15u64) != XR_RSP &&
+    ((aM & 1u64) != 0u64 || ((aX & 15u64) != XR_S0 && (aX & 15u64) != XR_S1)) &&
+    ((bM & 1u64) != 0u64 || ((bX & 15u64) != XR_S0 && (bX & 15u64) != XR_S1 && (bX & 15u64) != (hlX & 15u64))) &&
+    ((cM & 1u64) != 0u64 || ((cX & 15u64) != XR_S0 && (cX & 15u64) != XR_S1 && (cX & 15u64) != (hlX & 15u64))) &&
+    ((eM & 1u64) != 0u64 || ((eX & 15u64) != XR_S0 && (eX & 15u64) != XR_S1 && (eX & 15u64) != (hlX & 15u64) &&
+                             (eX & 15u64) != (hhX & 15u64)))) || {
+    val aS = if ((aM & 1u64) != 0u64) { 16u64 } else { aX & 15u64 }
+    val bS = if ((bM & 1u64) != 0u64) { 16u64 } else { bX & 15u64 }
+    val cS = if ((cM & 1u64) != 0u64) { 16u64 } else { cX & 15u64 }
+    val eS = if ((eM & 1u64) != 0u64) { 16u64 } else { eX & 15u64 }
+    val hl = hlX & 15u64
+    val hh = hhX & 15u64
+    val r = rr & 15u64
+    // An operand in a register (xS < 16) is read from it; otherwise (memory, constant) its value
+    // is the operand's own tag, materialised by the MOV / load (alo -> hl, blo -> r10,
+    // ahi -> hh, bhi -> r11).
+    val expA = if (aS < 16u64) { aS } else { JWL_LA }
+    val expB = if (bS < 16u64) { bS } else { JWL_LB }
+    val expC = if (cS < 16u64) { cS } else { JWL_LC }
+    val expE = if (eS < 16u64) { eS } else { JWL_LE }
+    val w2d = if (bS < 16u64) { 64u64 } else { XR_S0 }
+    val rb = if (bS < 16u64) { bS } else { XR_S0 }
+    val w5d = if (eS < 16u64) { 64u64 } else { XR_S1 }
+    val re = if (eS < 16u64) { eS } else { XR_S1 }
+    // w1: MOV hl, alo (reads aS before any write)
+    // w2: [load r10 := blo]   w3: ADD hl, rb (reads hl, rb)
+    val addHl = jwlW(hl, w2d, JWL_LB, expA)
+    val addB = jwlW(rb, w2d, JWL_LB, jwlW(rb, hl, expA, rb))
+    // w4: MOV hh, ahi (reads cS after w1..w3)
+    val movC = if (cS < 16u64) { jwlW(cS, hl, JWL_LO, jwlW(cS, w2d, JWL_LB, jwlW(cS, hl, expA, cS))) } else { JWL_LC }
+    // w5: [load r11 := bhi]   w6: ADC hh, re (reads hh, re)
+    val adcHh = jwlW(hh, w5d, JWL_LE, movC)
+    val adcE = jwlW(re, w5d, JWL_LE, jwlW(re, hh, movC, jwlW(re, hl, JWL_LO, jwlW(re, w2d, JWL_LB, jwlW(re, hl, expA, re)))))
+    val fHl = jwlW(hl, hh, JWL_HI, jwlW(hl, w5d, JWL_LE, jwlW(hl, hh, movC, JWL_LO)))
+    val fHh = JWL_HI
+    val fr = jwlW(r, hh, JWL_HI, jwlW(r, w5d, JWL_LE, jwlW(r, hh, movC, jwlW(r, hl, JWL_LO,
+               jwlW(r, w2d, JWL_LB, jwlW(r, hl, expA, r))))))
+    addHl == expA && addB == expB && movC == expC && adcHh == expC && adcE == expE &&
+      fHl == JWL_LO && fHh == JWL_HI &&
+      (r == hl || r == hh || r == XR_S0 || r == XR_S1 || fr == r)
+  }
+  proof by bv
+
+// ============================================================================
+// 6. x86_64 encodings and immediates newly used by the wide lowering
+// ============================================================================
+
+// MULX r64a, r64b, r/m64 = VEX.LZ.F2.0F38.W1 F6 /r (Intel SDM): C4, then R̄X̄B̄ and map 00010,
+// then W=1, the inverted vvvv = r64b, L=0, pp=11 (F2), then F6 and ModRM(11, r64a, r/m64).
+// xMulx(hi, lo, src) emits C4, xjitVexB1(hi, 0, src, 2), xjitVexB2(true, lo, false, 3), F6,
+// xjitModRM(3, hi, src): MULX hi, lo, src (hi:lo = rdx * src) for every hi, lo, src < 16.
+law jw_enc_x86_mulx(hi: U64, lo: U64, src: U64):
+  !(hi < 16u64 && lo < 16u64 && src < 16u64) || (
+    xjitVexB1(hi, 0u64, src, 2u64) ==
+      ((((hi >> 3u64) ^ 1u64) << 7u64) | 0x40u64 | (((src >> 3u64) ^ 1u64) << 5u64) | 2u64) &&
+      xjitVexB2(true, lo, false, 3u64) == (0x80u64 | ((15u64 - lo) << 3u64) | 3u64) &&
+      xjitModRM(3u64, hi, src) == (0xC0u64 | ((hi & 7u64) << 3u64) | (src & 7u64)))
+  proof by bv
+
+// Golden vectors from objdump of the emitted code: `c4 c2 fb f6 f8` = mulx rdi, rax, r8 and
+// `c4 62 e3 f6 c9` = mulx r9, rbx, rcx; `4c 11 ee` = adc rsi, r13; `4d 11 c8` = adc r8, r9;
+// `48 81 df imm32` = sbb rdi, imm32; `48 19 d1` = sbb rcx, rdx; `4c 87 d0` = xchg rax, r10.
+law jw_enc_x86_golden(z: U64):
+  z != 0u64 || (
+    xjitVexB1(XR_RDI, 0u64, XR_R8, 2u64) == 0xC2u64 && xjitVexB2(true, XR_RAX, false, 3u64) == 0xFBu64 &&
+      xjitModRM(3u64, XR_RDI, XR_R8) == 0xF8u64 &&
+      xjitVexB1(9u64, 0u64, XR_RCX, 2u64) == 0x62u64 && xjitVexB2(true, 3u64, false, 3u64) == 0xE3u64 &&
+      xjitModRM(3u64, 9u64, XR_RCX) == 0xC9u64 &&
+      xjitRex(true, 13u64, 0u64, XR_RSI) == 0x4Cu64 && xjitModRM(3u64, 13u64, XR_RSI) == 0xEEu64 &&
+      xjitRex(true, 9u64, 0u64, XR_R8) == 0x4Du64 && xjitModRM(3u64, 9u64, XR_R8) == 0xC8u64 &&
+      xjitRex(true, 0u64, 0u64, XR_RDI) == 0x48u64 && xjitModRM(3u64, 3u64, XR_RDI) == 0xDFu64 &&
+      xjitRex(true, XR_RDX, 0u64, XR_RCX) == 0x48u64 && xjitModRM(3u64, XR_RDX, XR_RCX) == 0xD1u64 &&
+      xjitRex(true, XR_S0, 0u64, XR_RAX) == 0x4Cu64 && xjitModRM(3u64, XR_S0, XR_RAX) == 0xD0u64)
+  proof by bv
+
+// ADC / SBB / ADD / SUB r/m64, imm: xAluRI uses 0x83 /ext ib when xjitDisp8Fits and 0x81 /ext id
+// otherwise; the CPU sign-extends the immediate. waX86Imm only passes constants with
+// xjitDisp32Fits, so the encoded immediate is exactly the 64-bit operand.
+law jw_x86_imm_sext_exact(v: U64):
+  {
+    val s8 = ((v & 0xFFu64) ^ 0x80u64) -% 0x80u64
+    val s32 = ((v & 0xFFFF_FFFFu64) ^ 0x8000_0000u64) -% 0x8000_0000u64
+    (xjitDisp8Fits(v) == (s8 == v)) && (xjitDisp32Fits(v) == (s32 == v)) &&
+      (!xjitDisp8Fits(v) || xjitDisp32Fits(v))
+  }
+  proof by bv
+
+// The x86 carry chain with an immediate high operand: `ADD lo, blo ; ADC hi, imm32` computes the
+// high half of add128 when the 64-bit bhi is the sign extension of the encoded imm32 (and SBB
+// likewise for sub128).
+law jw_x86_adc_sbb_imm(alo: U64, ahi: U64, blo: U64, bhi: U64):
+  !xjitDisp32Fits(bhi) || {
+    val imm = ((bhi & 0xFFFF_FFFFu64) ^ 0x8000_0000u64) -% 0x8000_0000u64
+    val cf = if (alo.toU128() +% blo.toU128() > 0xFFFF_FFFF_FFFF_FFFFu128) { 1u64 } else { 0u64 }
+    val bf = ((alo.toU128() -% blo.toU128()) >> 127u128).truncU64()
+    (ahi +% imm +% cf) == i64Add128Hi(alo, ahi, blo, bhi) && (ahi -% (imm +% bf)) == i64Sub128Hi(alo, ahi, blo, bhi)
+  }
+  proof by bv
+
+// The constant 0 as an ARM64 operand is XZR (register 31 in ADDS/SUBS shifted-register, ADC/SBC
+// and MADD/UMULH/SMULH): with Rm = 31 the add / sub carry chain is the 128-bit add / sub of 0.
+law jw_arm_zero_operand(alo: U64, ahi: U64):
+  i64Add128Hi(alo, ahi, 0u64, 0u64) == ahi && i64Sub128Hi(alo, ahi, 0u64, 0u64) == ahi &&
+    i64Add128Hi(alo, ahi, 0u64, 1u64) == ahi +% 1u64 &&
+    jitEncRRR(JO_ADDS_R, true, 0u64, 1u64, JR_ZR, 0u64, 0u64) == 0xAB1F_0020u64 &&
+    jitEncAdc(JO_ADC, true, 2u64, 3u64, JR_ZR) == 0x9A1F_0062u64
+  proof by bv
