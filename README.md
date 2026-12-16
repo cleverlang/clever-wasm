@@ -42,6 +42,8 @@ Full **`wasm.fyi` 152-workload**, **Linux 7.3.8 `unkernel`**, **13-engine**, and
 | **ARM64 JIT** (`src/arm64_{enc,state,alu,mem,fp,simd,inline_call,fn}.clvr`) | Native Apple Silicon WebAssembly JIT with NEON loop vectorization — zero `unsafe`, zero heap, zero trap sites. |
 | **x86_64 JIT** (`src/x86_64_{enc,fp,avx2,emit}.clvr`, `src/jit_x86_64_opt.clvr`) | Native Linux x86_64 / AMD Zen 5 JIT with VEX AVX + strict IEEE-754 256-bit AVX2 — zero `unsafe`, zero heap, zero trap sites. |
 | **VM & Validator** (`src/vm_{layout,compile,exec}.clvr`, `src/validator.clvr`, `src/float_ops.clvr`) | Strict Wasm 2.0 + tail-call/extended-const + Wasm 3.0 `multi-memory`/`memory64` validator & deterministic fuel-metered IEEE-754 VM (`17,929/18,218` official spec, `2,184/2,184` invalid/malformed; official `multi-memory` `626` pass / `0` fail, `memory64` `6,169` pass / `0` fail via `tests/conformance/run_wasm3_spec.py`). |
+| **Component Model** (`src/component_model.clvr`, `src/component_laws.clvr`) | Component binary decoder + validator and Canonical ABI lift/lower engine (UTF-8 / UTF-16 / Latin-1 strings, lists, records, variants, flags, options, results, own/borrow handle tables) — zero `unsafe`, zero heap, zero trap sites, `39` BV laws. |
+| **WASI CLI Runner** (`jit/clever_wasm_cli.c`, `jit/wasi_p1.c`, `jit/component_host.c`, `jit/wasi_p2.c`) | `clever-wasm run foo.wasm` runs core modules (WASI Preview 1) and components (WASI Preview 2: `wasi:cli`, `io`, `clocks`, `random`, `filesystem`) on either JIT, with sandboxed preopens. Host C, not formally verified. |
 | **Linux 7.3.8 Fiber Host** (`jit/unkernel_host.c`, `jit/fiber_arm64.S`, `tools/build_unkernel.sh`) | Native 25-instruction ARM64 fiber context-switching host booting `unkernel.wasm` (Linux 7.3.8 + BusyBox) in `29.3 ms`. |
 | **Freestanding C11** (`dist/clever_wasm.c`, `dist/clever_wasm.h`) | Single-file, `-ffreestanding -nostdlib` Wasm validator, fuel-metered VM, and AOT-to-C11 emitter. |
 | **Self-Hosted Wasm** (`dist/clever_wasm.wasm`) | Zero-import WebAssembly module that validates and runs guest `.wasm` modules inside WebAssembly. |
@@ -69,6 +71,12 @@ python3 bench_latest/run.py --rounds 5 --iters 41 --warmup-ms 100 \
 
 # Linux x86_64 (AMD Zen 5): build & benchmark
 tools/build_jit_x86_64.sh
+
+# WASI runner: modules (Preview 1) and components (Preview 2) are told apart automatically
+tools/build_cli.sh
+out/clever-wasm run --dir ./data::/data app.wasm arg1 arg2
+out/clever-wasm run --invoke 'ns:pkg/api#greet' component.wasm -- '"world"'
+python3 tests/conformance/test_wasi_p2.py
 ```
 
 ### C11 Embedding (`dist/clever_wasm.h`)

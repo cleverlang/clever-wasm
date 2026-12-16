@@ -91,3 +91,27 @@ On `call` / `call_indirect`, the callee's frame pointer is set directly to `sp -
 4. **Wasm-in-Wasm Self-Hosting (`tests/wasm/test.mjs`)**: Runs `dist/clever_wasm.wasm` with `{}` (0 imports) inside Node.js, validating its own 209 KB binary and executing guest Wasm modules (including trap and fuel-exhaustion tests) inside Wasm.
 5. **ASan/UBSan Fuzzing (`tests/fuzz/fuzz_wasm.c`)**: 300,000 mutated, structured, and random `.wasm` inputs exercised through validator, fuel-metered VM, and AOT-C emitter under AddressSanitizer + UndefinedBehaviorSanitizer.
 6. **Mutation Testing (`tests/mutants.json`)**: 30 security-critical planted mutations verified 100% killed (`30/30`) via `clever-mutate`.
+
+---
+
+## 6. Component Model & WASI Preview 2
+
+| Layer | File | Trust |
+|---|---|---|
+| Decoder / validator: component binary -> flat link records | `src/component_model.clvr` | `@noabort(strict)`, 0 heap, 0 `unsafe` |
+| Canonical ABI: layout, flattening, lift, lower, handle tables | `src/component_model.clvr` | same; bounds, alignment, encoding and handle laws in `src/component_laws.clvr` |
+| Linker and call dispatch | `jit/component_host.c` | host C |
+| `wasi:*@0.2.x` interfaces | `jit/wasi_p2.c` | host C |
+
+**Values.** A call between components lifts each value from the caller's memory into a host value stream and lowers it into the callee's memory, through the callee's own `cabi_realloc`. Pointers returned by `cabi_realloc` are checked for range and alignment before anything is stored.
+
+**Linking.** The engine runs self-contained core modules, but components share memories, tables and globals between core instances. Instances that share state are merged into one core module; their segments and start functions become synthesized functions that run in instantiation order. The merged module goes through the strict validator again. Instances with separate memories stay separate modules, so isolation between components rests on the engine's memory bounds.
+
+**Traps.** Canonical ABI violations, unknown or mistyped handles, dropping a lent resource, re-entering a component and leaving it during `cabi_realloc` or `post-return` all trap (exit status 134). Host stack use is bounded for destructors that nest through the host.
+
+**Not supported**, reported as link errors: component values, WASI 0.3 async / streams / futures, `memory64` or shared memories in components. `wasi:sockets` can be linked, but creating a socket fails with `not-supported`. Core module *types* are decoded but not compared when a module is passed as an argument; its imports and exports are checked at instantiation. Component-level type checks happen when a component is instantiated, so a mismatch inside a nested component that is never instantiated goes unreported.
+
+| Code | Meaning |
+|---:|---|
+| `200..223` | Component binary or validation errors |
+| `230..244` | Canonical ABI traps |
