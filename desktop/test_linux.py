@@ -19,7 +19,7 @@ import tty
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.environ.get("CLEVERBOX_OUT", os.path.join(ROOT, "out", "cleverbox"))
 KERNEL = os.environ.get("CLEVERBOX_KERNEL", os.path.join(OUT, "CleverBox.app/Contents/Resources/unkernel.wasm"))
-FB_OFFSET, FB_BYTES = 16384, 16384 + (4 << 20)
+FB_OFFSET, FB_BYTES = 16384, 16384 + (32 << 20)
 checks = failures = 0
 
 
@@ -70,20 +70,21 @@ class Linux:
     def sh(self, cmd, timeout=20):
         """Run a command in the guest's shell; returns its output."""
         self.text = ""
-        os.write(self.tty, f"{cmd}; echo D''ONE\r".encode())
+        # The kernel may print a line of its own before the shell echoes the command.
+        os.write(self.tty, f"echo S''TART; {cmd}; echo D''ONE\r".encode())
         end = time.time() + timeout
         while "DONE" not in self.text:
             assert time.time() < end, f"{cmd}: {self.text[-400:]!r}"
             self.pump(0.05)
         while select.select([self.tty], [], [], 0.03)[0]:
             self.pump(0)
-        return self.text.split("DONE")[0].split("\n", 1)[-1].replace("\r", "").strip()
+        return self.text.split("DONE")[0].split("START", 1)[-1].replace("\r", "").strip()
 
 
 def main():
     m = Linux()
-    load, jit, native, total, code = m.event("ready")
-    check("kernel compiled", native == total, f"load {load} ms, JIT {jit} ms, {native}/{total} functions native, {int(code) / 2**20:.2f} MiB")
+    load, jit, native, total, code, warm = m.event("ready")
+    check("kernel compiled", native == total, f"{'cached' if warm == '1' else 'compiled'}, load {load} ms, JIT {jit} ms, {native}/{total} functions native, {int(code) / 2**20:.2f} MiB")
     m.send("size 30 100")
     m.send("boot")
     boot = float(m.event("prompt")[0])
@@ -120,14 +121,14 @@ def main():
     check("restore without snapshot is refused", refused(m))
     m.sh("echo before > /tmp/state; X=1")
     m.send("snap")
-    us, size = m.event("snap")
+    us, size, asked = m.event("snap")
     first = float(us)
     m.sh("echo after > /tmp/state; X=2; { sleep 60 & }; for i in 1 2 3 4 5 6 7 8; do (echo $i | cat) ; done; dd if=/dev/zero of=/tmp/big bs=1M count=40 2>/dev/null")
     check("state changed", m.sh("cat /tmp/state; echo $X; ls -1 --color=never /tmp") == "after\n2\nbig\nkey\nstate", m.sh("ls -1 --color=never /tmp").replace("\n", " "))
     m.send("restore")
     rest = float(m.event("restore")[0])
-    check("state restored", m.sh("cat /tmp/state; echo $X; ls -1 --color=never /tmp") == "before\n1\nkey\nstate", f"snapshot {first:.0f} us ({int(size) / 2**20:.2f} MiB copied, rest copy-on-write), restore {rest:.0f} us")
-    snaps, rests = [], []
+    check("state restored", m.sh("cat /tmp/state; echo $X; ls -1 --color=never /tmp") == "before\n1\nkey\nstate", f"snapshot {first:.0f} us ({float(asked):.0f} us after the request), {size} bytes of device state, restore {rest:.0f} us")
+    snaps, rests, wrong = [], [], []
     for i in range(40):
         m.sh(f"echo {i} > /tmp/n; Y={i}; echo $Y | cat | cat")
         m.send("snap")
@@ -136,8 +137,8 @@ def main():
         m.send("restore")
         rests.append(float(m.event("restore")[0]))
         if m.sh("cat /tmp/n; echo $Y; ls /tmp/m 2>&1 | grep -c No") != f"{i}\n{i}\n1":
-            check(f"round {i}", False, m.text[-200:])
-    check("40 snapshot/restore rounds", True, f"snapshot median {statistics.median(snaps):.0f} us max {max(snaps):.0f} us; restore median {statistics.median(rests):.0f} us max {max(rests):.0f} us")
+            wrong.append(i)
+    check("40 snapshot/restore rounds", not wrong, f"{f'wrong: {wrong}, ' if wrong else ''}snapshot median {statistics.median(snaps):.0f} us max {max(snaps):.0f} us; restore median {statistics.median(rests):.0f} us max {max(rests):.0f} us")
     up = float(m.sh("cut -d' ' -f1 /proc/uptime"))
     time.sleep(0.5)
     m.send("restore")

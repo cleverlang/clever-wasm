@@ -1,0 +1,76 @@
+#!/bin/bash
+# PID 1 of the Omarchy image, run by the kernel bundle's /init once the root overlay is up. It
+# picks what to boot by omarchy.boot= on the kernel command line, and execs it:
+#
+#   desktop   (default) systemd and the Omarchy session on /dev/dri/card0
+#   console   systemd without the desktop (multi-user.target)
+#   text      no systemd: mounts, devices and a root shell on hvc0 in well under a second
+#
+# omarchy.session=sway starts sway with its pixman renderer instead of Hyprland.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/bin
+[[ $$ == 1 ]] || { echo "kw-init: not PID 1" >&2; exit 1; }
+
+boot=desktop session=hyprland
+read -r cmdline < /proc/cmdline
+for word in $cmdline; do
+    case $word in
+    omarchy.boot=*) boot=${word#*=} ;;
+    omarchy.session=*) session=${word#*=} ;;
+    esac
+done
+mkdir -p /run/omarchy-vm
+echo "$session" > /run/omarchy-vm/session
+
+# One id per machine, not per image.
+if [[ ! -s /etc/machine-id ]]; then
+    read -r id < /proc/sys/kernel/random/uuid
+    echo "${id//-/}" > /etc/machine-id
+fi
+# The kernel's notices stay in dmesg and off the console.
+echo "3 4 1 3" > /proc/sys/kernel/printk
+
+# On a terminal it does not know to be dumb, systemd sends queries and resets, in the middle of
+# what the host reads. It takes that from the kernel command line only, or from this variable.
+export TERM=dumb SYSTEMD_COLORS=0
+export SYSTEMD_PROC_CMDLINE="$cmdline TERM=dumb systemd.tty.term.console=dumb systemd.tty.term.hvc0=dumb"
+case $boot in
+text) ;;
+console) exec /usr/lib/systemd/systemd --unit=multi-user.target ;;
+*)
+    [[ $boot == desktop ]] || echo "omarchy: unknown omarchy.boot=$boot (desktop, console, text)"
+    exec /usr/lib/systemd/systemd --unit=graphical.target
+    ;;
+esac
+
+# The text boot: the kernel bundle's runtime (/usr/lib/kw) does the mounts, device modes and
+# network, and this respawns the console and the host's session server until told to stop.
+/usr/lib/kw/rc
+/usr/lib/kw/net background
+action=
+trap 'action=poweroff' USR1 TERM
+trap 'action=reboot' USR2 INT
+trap 'action=halt' RTMIN+3
+trap 'action=poweroff' RTMIN+4
+trap 'action=reboot' RTMIN+5
+cd /root || cd /
+declare -A role
+console() { setsid /usr/lib/omarchy-vm/console & role[$!]=console; }
+serve() { /usr/bin/kwbox tty serve < /dev/null & role[$!]=serve; }
+console
+[[ -e /dev/vsock ]] && serve
+while [[ -z $action ]]; do
+    pid=
+    wait -n -p pid
+    [[ -n $pid && -n ${role[$pid]-} ]] || continue
+    again=${role[$pid]}
+    unset "role[$pid]"
+    sleep 0.2
+    [[ -n $action ]] || $again
+done
+exec 2> /dev/null
+kill -TERM -1
+sleep 0.2
+kill -KILL -1
+wait
+/usr/lib/kw/shutdown
+exec /run/kw-lower/bin/busybox "$action" -f
