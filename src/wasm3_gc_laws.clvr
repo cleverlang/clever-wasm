@@ -1,0 +1,100 @@
+package clever_wasm
+
+// Machine-checked laws for the Wasm 3.0 `gc` runtime (src/vm_gc.clvr): reference tags, object
+// headers, packed elements and their bounds. Verified by `clever prove src/wasm3_gc_laws.clvr`
+// (bit-blasted, CaDiCaL refutation, LRAT certificate re-checked by the Clever kernel) and
+// `clever laws --vacuity`. Every law is about the definitions the interpreter executes.
+
+// ---- References ----
+
+// A heap reference gives its handle back and is never null, an i31, or an exception reference.
+law w3_gc_ref_round_trip(h: U32):
+  gcRefIs(gcRefMake(h)) && (gcRefMake(h) & 0xFFFF_FFFFu64) == h.toU64() && gcRefMake(h) != VM_NULL_REF &&
+    !i31Is(gcRefMake(h)) && !exnRefIs(gcRefMake(h))
+  proof by bv
+
+// No word belongs to two kinds of tagged reference, and null belongs to none.
+law w3_gc_ref_kinds_disjoint(v: U64):
+  !(gcRefIs(v) && i31Is(v)) && !(gcRefIs(v) && exnRefIs(v)) && !(i31Is(v) && exnRefIs(v)) &&
+    !gcRefIs(VM_NULL_REF) && !i31Is(VM_NULL_REF)
+  proof by bv
+
+// Function references (function indices) and i32 values are never taken for tagged references.
+law w3_gc_ref_not_small(v: U32):
+  !gcRefIs(v.toU64()) && !i31Is(v.toU64())
+  proof by bv
+
+// ref.i31 keeps the low 31 bits; the getters extend them with zeros or with bit 30.
+law w3_i31_round_trip(x: U64):
+  i31Is(i31Make(x)) && i31GetU(i31Make(x)) == (x & 0x7FFF_FFFFu64) &&
+    i31GetS(i31Make(x)) == ((x & 0x7FFF_FFFFu64) | (if ((x & 0x4000_0000u64) != 0u64) { 0x8000_0000u64 } else { 0u64 }))
+  proof by bv
+
+// Two i31 references are the same word exactly when their values agree (ref.eq).
+law w3_i31_identity(x: U64, y: U64):
+  (i31Make(x) == i31Make(y)) == ((x & 0x7FFF_FFFFu64) == (y & 0x7FFF_FFFFu64))
+  proof by bv
+
+// ---- Object headers and handles ----
+
+law w3_gc_head_round_trip(canon: U32, kind: U8, noRef: Bool, h: U32):
+  canon > 0xFFFFu32 || {
+    val w = gcHead0(canon, kind, noRef, h)
+    gcHeadCanon(w) == canon && gcHeadKind(w) == kind && gcHeadHandle(w) == h && ((w & GC_NOREF) != 0u64) == noRef
+  }
+  proof by bv
+
+// The mark, the free flag, a worklist link and the object offset of a handle word do not overlap.
+law w3_gc_handle_fields_disjoint(off: U64, link: U64):
+  off > 0xFFFF_FFFFu64 || link > 0x3FFF_FFFFu64 || {
+    val w = off | (link << 32u64) | GH_MARK
+    (w & 0xFFFF_FFFFu64) == off && ((w >> 32u64) & 0x3FFF_FFFFu64) == link && (w & GH_FREE) == 0u64 && (w & GH_MARK) != 0u64
+  }
+  proof by bv
+
+// ---- Packed elements ----
+
+// Writing a packed element and reading it back gives its low bits.
+law w3_gc_packed_put_get(word: U64, i8: Bool, i: U64, v: U64):
+  {
+    val ec = if (i8) { EC_I8 } else { EC_I16 }
+    packedGet(packedPut(word, ec, i, v), ec, i) == (v & (if (i8) { 0xFFu64 } else { 0xFFFFu64 }))
+  }
+  proof by bv
+
+// It leaves the other elements of the word alone.
+law w3_gc_packed_put_other(word: U64, i8: Bool, i: U64, j: U64, v: U64):
+  {
+    val ec = if (i8) { EC_I8 } else { EC_I16 }
+    val m = if (i8) { 7u64 } else { 3u64 }
+    (i & m) == (j & m) || packedGet(packedPut(word, ec, i, v), ec, j) == packedGet(word, ec, j)
+  }
+  proof by bv
+
+// Every element below the length lies inside the payload the array was allocated with.
+law w3_gc_elem_in_payload(ec: U32, n: U64, i: U64):
+  ec > EC_REF || n > 0xFFFF_FFFFu64 || i >= n ||
+    (if (ec == EC_I8) { i >> 3u64 } else if (ec == EC_I16) { i >> 2u64 } else if (ec == EC_V128) { i +% i +% 1u64 } else { i })
+      < elemWords(ec, n)
+  proof by bv
+
+// The payload has no spare word: one element fewer per word group would not need it.
+law w3_gc_elem_words_tight(ec: U32, n: U64):
+  ec > EC_REF || n > 0xFFFF_FFFFu64 || elemWords(ec, n) *% 8u64 < n *% (if (ec == EC_W32) { 8u64 } else { elemBytes(ec) }) +% 8u64
+  proof by bv
+
+// The signed getters sign-extend the packed value to an i32, the unsigned ones zero-extend it.
+law w3_gc_field_widen(v: U64, i8: Bool):
+  {
+    val ec = if (i8) { EC_I8 } else { EC_I16 }
+    val m = if (i8) { 0xFFu64 } else { 0xFFFFu64 }
+    val sign = if (i8) { 0x80u64 } else { 0x8000u64 }
+    fieldWiden(ec, v) == (v & m) &&
+      fieldWiden(ec | EC_SIGNED, v) == ((v & m) | (if ((v & sign) != 0u64) { 0xFFFF_FFFFu64 & ~m } else { 0u64 }))
+  }
+  proof by bv
+
+// Unpacked fields are read unchanged.
+law w3_gc_field_plain(ec: U32, v: U64):
+  ec == EC_I8 || ec == EC_I16 || ec > EC_REF || fieldWiden(ec, v) == v
+  proof by bv

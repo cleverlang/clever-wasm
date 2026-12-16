@@ -100,9 +100,59 @@ fun readLe64Buf(buf: &Slice<U8>, p: U64): U64 =
 const HDR_TABLE_META: U64 = 24u64
 const HDR_ELEMS: U64 = 25u64
 const HDR_DATA: U64 = 26u64
+// Header slots 27..29 belong to src/vm_mem.clvr and 30 to HDR_MEM_MIN_PAGES; every other Wasm 3.0
+// word lives in an extension header of W3X_WORDS words reserved at load time (w3Get / w3Set).
+const HDR_W3X: U64 = 31u64
+const W3X_WORDS: U64 = 32u64
+// custom-page-sizes: nonzero when the memory uses 1-byte pages (else 64 KiB pages).
+const W3X_SMALL_PAGES: U64 = 0u64
+// simd128: nonzero when the module uses v128 (types, locals or 0xFD instructions).
+const W3X_SIMD: U64 = 1u64
+const OP_SIMD: U8 = 0xE7u8
+// OP_SIMD pseudo sub-opcode: select on v128 operands (two slots each).
+const SIMD_SELECT2: U32 = 0x1FFu32
 const OP_CALL_TABLE: U8 = 0xE0u8
 const OP_BULK: U8 = 0xE1u8
 const OP_REF_LOCALS: U8 = 0xE2u8
+// Wasm 3.0 wide-arithmetic (0xFC 19..22): [i64 x4] -> [i64 i64] and [i64 x2] -> [i64 i64]
+const OP_ADD128: U8 = 0xE3u8
+const OP_SUB128: U8 = 0xE4u8
+const OP_MUL_WIDE_S: U8 = 0xE5u8
+const OP_MUL_WIDE_U: U8 = 0xE6u8
+
+// Wasm 3.0 exceptions & threads. None of these is accepted by the JITs' `jitAnalyze`, so every
+// function using them runs in the verified interpreter (the JITs' exact per-call fallback).
+const OP_ATOMIC: U8    = 0xE9u8   // aux1 = 0xFE sub-opcode, aux2 = memidx, w1 = memarg offset
+const OP_THROW: U8     = 0xEAu8   // aux1 = payload count, w1 = tag index
+const OP_THROW_REF: U8 = 0xEBu8
+const OP_TRY_MARK: U8  = 0xECu8   // no-op at a try_table entry: keeps the function interpreted
+
+// Extension-header slots for exceptions and threads (zero when the module uses none of it).
+const W3X_EH_REGIONS: U64  = 2u64  // word offset of the try_table region table (2 words each)
+const W3X_EH_NREGIONS: U64 = 3u64
+const W3X_EXN_POOL: U64    = 4u64  // word offset of the exception store (EXN_SLOTS slots)
+const W3X_INFO: U64        = 5u64  // slot words (bits 0..15) | W3_HAS_REF_CATCH | W3_MEM_SHARED
+const W3X_EXN_GC_OK: U64   = 6u64  // 1 iff every live frame is an interpreter frame (no JIT)
+// Extension-header slots for typed references, GC and stack switching.
+const W3X_RTT: U64         = 7u64  // word offset of the runtime type descriptors (one word per type)
+const W3X_FUNC_SUB: U64    = 8u64  // 1 iff a function type declares a supertype
+const W3X_NUM_TABLES: U64  = 9u64
+const W3X_NUM_ELEMS: U64   = 10u64
+const W3X_GC_BASE: U64     = 11u64 // GC arena [base, end): objects grow up from base, handles down from end
+const W3X_GC_END: U64      = 12u64
+const W3X_GC_TOP: U64      = 13u64 // first free object word
+const W3X_GC_HANDLES: U64  = 14u64 // handles ever allocated
+const W3X_GC_FREE: U64     = 15u64 // head of the free-handle list (handle + 1, 0 = empty)
+const W3X_GC_WORK: U64     = 16u64 // head of the mark worklist (handle + 1, 0 = empty)
+// Interpreter registers handed back by the stack-switching helpers (src/vm_cont.clvr).
+const W3X_R_PC: U64        = 17u64 // pc | code end << 32
+const W3X_R_FP: U64        = 18u64 // fp | sp << 32
+const W3X_R_CSP: U64       = 19u64 // call depth | result count << 32
+const W3X_R_AUX: U64       = 20u64 // callee of a continuation that enters an imported function
+const W3X_ESCAPED: U64     = 21u64 // exception slot + 1 of the exception the last call let escape
+const W3X_HOST_THROW: U64  = 22u64 // exception slot + 1 a host function throws instead of returning
+const W3_HAS_REF_CATCH: U64 = 0x1_0000_0000u64
+const W3_MEM_SHARED: U64    = 0x2_0000_0000u64
 
 // Pack/unpack instruction word 0: op (8b) | aux1 (16b) | aux2 (16b) | aux3 (24b)
 @noabort(strict)
@@ -128,13 +178,34 @@ fun packBrEntry(targetPc: U32, arity: U32, targetHeight: U32): U64 =
 fun vmGet(vmBuf: &Slice<U64>, idx: U64): U64 =
   if (idx < vmBuf.len) { vmBuf[idx] } else { 0u64 }
 
+// Word `k` of the Wasm 3.0 extension header (0 before vmLoad reserved it).
+@noabort(strict)
+fun w3Get(vmBuf: &Slice<U64>, k: U64): U64 {
+  val b = vmGet(vmBuf, HDR_W3X)
+  if (b == 0u64) { 0u64 } else { vmGet(vmBuf, b +% k) }
+}
+
+// log2 of the linear-memory page size: 0 (1-byte pages) or 16.
+@noabort(strict)
+fun vmPageLog2(vmBuf: &Slice<U64>): U64 =
+  if (w3Get(vmBuf, W3X_SMALL_PAGES) != 0u64) { 0u64 } else { 16u64 }
+
 @noabort(strict)
 fun vmSet(vmBuf: &mut Slice<U64>, idx: U64, v: U64) {
   if (idx < vmBuf.len) { vmBuf[idx] = v }
 }
 
+@noabort(strict)
+fun w3Set(vmBuf: &mut Slice<U64>, k: U64, v: U64) {
+  val b = vmGet(vmBuf, HDR_W3X)
+  if (b != 0u64) { vmSet(vmBuf, b +% k, v) }
+}
+
 // Compile-time state used while lowering a validated module into `vmBuf`.
 data CompileState(
+  // The module's types (src/vm_types.clvr); the fields below are its function types as used by the
+  // lowering, with one byte per value type (tyByte).
+  val tt: TypeTab,
   // Type signatures (same compact pool as validator)
   val typeParamOff: Array<U16, 512>,
   val typeParamLen: Array<U16, 512>,
@@ -142,8 +213,11 @@ data CompileState(
   val typeResLen: Array<U16, 512>,
   val typeCanon: Array<U16, 512>,
   val sigPool: Array<U8, 8192>,
-  val numTypes: U32,
-  val sigUsed: U32,
+
+  // Globals (tyByte) and the header-relative index of the high words of v128 globals.
+  val globTy: Array<U8, 512>,
+  val globHi: U64,
+  val tabIs64: Array<U8, 64>,
 
   // Functions
   val funcTypeIdx: Array<U16, 32768>,
@@ -163,6 +237,7 @@ data CompileState(
   val cStartPc: Array<U32, 1024>,      // loop start pc or if_jz pc
   val cElseJmpPc: Array<U32, 1024>,    // else jump pc
   val cUnreach: Array<U8, 1024>,
+  val cRegions: Array<U16, 1024>,      // exception regions around the code of this label
   val cSp: U32,
   val curStackH: U32,                 // current operand stack height relative to fp
 
@@ -170,47 +245,47 @@ data CompileState(
   val fixSlot: Array<U32, 65536>,
   val fixFrame: Array<U16, 65536>,
   val fixKind: Array<U8, 65536>,       // 0 = insn w1, 1 = brTab low 32b
-  val numFixups: U32
+  val numFixups: U32,
+
+  // simd128: parameter / result counts in operand-stack slots (a v128 takes two), the block type
+  // of each control frame (0x40, a valtype, or 0x1_0000 + type index) and, per stack height, a
+  // bit marking the upper slot of a v128 value.
+  val typeParamSlots: Array<U16, 512>,
+  val typeResSlots: Array<U16, 512>,
+  val cBlockType: Array<U32, 1024>,
+  val vHi: Array<U64, 1024>,
+
+  // Wasm 3.0 exception tags and try_table regions (see src/wasm3_ops.clvr)
+  val tagParams: Array<U16, 1024>,
+  val tagType: Array<U16, 1024>,
+  val tagCanon: Array<U16, 1024>,      // first import of the same external tag, else the tag itself
+  val tagNameAt: Array<U32, 1024>,     // import name bytes [at, at + len) (module and field)
+  val tagNameLen: Array<U32, 1024>,
+  val numTags: U32,
+  val maxTagParams: U32,
+  val hasRefCatch: Bool,
+  val rgStart: Array<U32, 4096>,
+  val rgEnd: Array<U32, 4096>,
+  val rgCatchOff: Array<U32, 4096>,
+  val rgNCatch: Array<U32, 4096>,
+  val numRegions: U32
 )
 
 @noabort(strict)
 fun initCompileState(codeCap: U32): CompileState = CompileState(
+  initTypeTab(),
   [0u16; 512], [0u16; 512], [0u16; 512], [0u16; 512], [0u16; 512],
-  [0u8; 8192], 0u32, 0u32,
+  [0u8; 8192],
+  [0u8; 512], 0u64, [0u8; 64],
   [0u16; 32768], 0u32,
   0u32, codeCap, 0u32,
   [0u8; 1024], [0u16; 1024], [0u16; 1024], [0u16; 1024], [0u16; 1024],
-  [0u32; 1024], [0u32; 1024], [0u8; 1024], 0u32, 0u32,
-  [0u32; 65536], [0u16; 65536], [0u8; 65536], 0u32
+  [0u32; 1024], [0u32; 1024], [0u8; 1024], [0u16; 1024], 0u32, 0u32,
+  [0u32; 65536], [0u16; 65536], [0u8; 65536], 0u32,
+  [0u16; 512], [0u16; 512], [0u32; 1024], [0u64; 1024],
+  [0u16; 1024], [0u16; 1024], [0u16; 1024], [0u32; 1024], [0u32; 1024], 0u32, 0u32, false,
+  [0u32; 4096], [0u32; 4096], [0u32; 4096], [0u32; 4096], 0u32
 )
-
-@noabort(strict)
-fun typesEqual(cs: &CompileState, a: U32, b: U32): Bool {
-  val ia = a.toU64(); val ib = b.toU64()
-  if (ia >= 512u64 || ib >= 512u64) { return false }
-  val pa = cs.typeParamLen[ia & 511u64]; val pb = cs.typeParamLen[ib & 511u64]
-  val ra = cs.typeResLen[ia & 511u64]; val rb = cs.typeResLen[ib & 511u64]
-  if (pa != pb || ra != rb) { return false }
-  val pOffA = cs.typeParamOff[ia & 511u64].toU32(); val pOffB = cs.typeParamOff[ib & 511u64].toU32()
-  var k = 0u32
-  val nP = pa.toU32()
-  while (k < nP) decreases (nP - k) {
-    val xa = (pOffA +% k).toU64(); val xb = (pOffB +% k).toU64()
-    if (xa >= 8192u64 || xb >= 8192u64) { return false }
-    if (cs.sigPool[xa & 8191u64] != cs.sigPool[xb & 8191u64]) { return false }
-    k = k +% 1u32
-  }
-  val rOffA = cs.typeResOff[ia & 511u64].toU32(); val rOffB = cs.typeResOff[ib & 511u64].toU32()
-  var r = 0u32
-  val nR = ra.toU32()
-  while (r < nR) decreases (nR - r) {
-    val xa = (rOffA +% r).toU64(); val xb = (rOffB +% r).toU64()
-    if (xa >= 8192u64 || xb >= 8192u64) { return false }
-    if (cs.sigPool[xa & 8191u64] != cs.sigPool[xb & 8191u64]) { return false }
-    r = r +% 1u32
-  }
-  true
-}
 
 @noabort(strict)
 fun emitInsn(cs: &mut CompileState, vmBuf: &mut Slice<U64>, w0: U64, w1: U64): (U32, U32) {
@@ -266,7 +341,8 @@ fun resolveFixups(cs: &mut CompileState, vmBuf: &mut Slice<U64>, frameIdx: U32, 
   }
 }
 
-// Evaluate a validated constant expression.
+// Evaluate a validated constant expression of scalar constants and arithmetic. Expressions with v128
+// or GC instructions return ERR_UNSUPPORTED_RUNTIME: loadConst runs those in the interpreter.
 @noabort(strict)
 fun evalConstExpr(buf: &Slice<U8>, pos: U64, end: U64, vmBuf: &Slice<U64>): (U64, U64, U32) {
   var values: Array<U64, 1024> = [0u64; 1024]
@@ -306,8 +382,10 @@ fun evalConstExpr(buf: &Slice<U8>, pos: U64, end: U64, vmBuf: &Slice<U64>): (U64
         if (p +% 8u64 > end) { return (0u64, pos, ERR_TRUNCATED) }
         v = readLe64Buf(buf, p); p = p +% 8u64
       } else if (op == 0xD0u8) {
-        if (p >= end) { return (0u64, pos, ERR_TRUNCATED) }
-        v = VM_NULL_REF; p = p +% 1u64
+        // The heap type (one s33) was checked by the validator.
+        val (_, p1, ok) = decodeS33(buf, p, end)
+        if (!ok) { return (0u64, pos, ERR_BAD_LEB128) }
+        v = VM_NULL_REF; p = p1
       } else if (op == 0xD2u8) {
         val (fIdx, p1, ok) = decodeU32(buf, p, end)
         if (!ok) { return (0u64, pos, ERR_BAD_LEB128) }
@@ -316,7 +394,7 @@ fun evalConstExpr(buf: &Slice<U8>, pos: U64, end: U64, vmBuf: &Slice<U64>): (U64
         val (gIdx, p1, ok) = decodeU32(buf, p, end)
         if (!ok) { return (0u64, pos, ERR_BAD_LEB128) }
         v = vmGet(vmBuf, OFF_GLOBALS +% gIdx.toU64()); p = p1
-      } else if (op == 0xFDu8) {
+      } else if (op == 0xFDu8 || op == 0xFBu8) {
         return (0u64, pos, ERR_UNSUPPORTED_RUNTIME)
       } else {
         return (0u64, pos, ERR_BAD_CONST_EXPR)
@@ -338,4 +416,9 @@ fun adjStack(cs: &mut CompileState, pops: U32, pushes: U32) {
   }
   val afterPop = if (cs.curStackH >= pops) { cs.curStackH -% pops } else { 0u32 }
   cs.curStackH = afterPop +% pushes
+  // Pushed slots hold scalars unless the caller marks a v128 (src/simd.clvr).
+  for (k in 0u32 until pushes) {
+    val h = (afterPop +% k).toU64()
+    if (h < 65536u64) { cs.vHi[(h >> 6u64) & 1023u64] = cs.vHi[(h >> 6u64) & 1023u64] & ~(1u64 << (h & 63u64)) }
+  }
 }

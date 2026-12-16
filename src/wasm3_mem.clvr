@@ -12,6 +12,7 @@ package clever_wasm
 //            | n:u32 x:memidx m:u64     => (memidx x, align n - 2^6, offset m)  if 2^6 <= n < 2^7
 //   limits ::= 0x00 n:u64 | 0x01 n:u64 m:u64          (i32 address type)
 //            | 0x04 n:u64 | 0x05 n:u64 m:u64          (i64 address type, `memory64`)
+//   flag bit 3 (`custom-page-sizes`): the log2 of the page size (0 or 16) follows the limits
 // Validation: offset < 2^32 for i32 memories; page limits <= 2^16 (i32) / 2^48 (i64).
 
 // Runtime capacity: memories per instance kept in the fixed `vmBuf` memory table.
@@ -54,11 +55,25 @@ fun memLimitsOk(is64: Bool, hasMax: Bool, minP: U64, maxP: U64): Bool {
   minP <= k && (!hasMax || (maxP <= k && minP <= maxP))
 }
 
-// Limits flag byte: bit 0 = max present, bit 2 = i64 address type; everything else malformed
-// (0x02/0x03 shared memories need `threads`, not supported).
+// Page limit for pages of 2^lg bytes (`custom-page-sizes`: 1-byte pages reach the last address
+// count representable in the address type).
 @noabort(strict)
-fun memLimitsFlagOk(flags: U8): Bool =
-  flags == 0x00u8 || flags == 0x01u8 || flags == 0x04u8 || flags == 0x05u8
+fun memPageLimitAt(is64: Bool, lg: U64): U64 =
+  if (lg != 0u64) { memPageLimit(is64) } else if (is64) { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0xFFFF_FFFFu64 }
+
+@noabort(strict)
+fun memLimitsOkAt(is64: Bool, lg: U64, hasMax: Bool, minP: U64, maxP: U64): Bool {
+  val k = memPageLimitAt(is64, lg)
+  minP <= k && (!hasMax || (maxP <= k && minP <= maxP))
+}
+
+// Limits flag byte: bit 0 = max present, bit 1 = shared (`threads`, needs a max), bit 2 = i64
+// address type, bit 3 = custom page size; everything else malformed.
+@noabort(strict)
+fun memLimitsFlagOk(flags: U8): Bool = (flags & 0xF0u8) == 0u8 && (flags & 0x03u8) != 0x02u8
+
+@noabort(strict)
+fun memLimitsFlagCustomPage(flags: U8): Bool = (flags & 0x08u8) != 0u8
 
 @noabort(strict)
 fun memLimitsFlagIs64(flags: U8): Bool = (flags & 0x04u8) != 0u8
@@ -116,7 +131,7 @@ const MX_BASE: U64        = 0u64     // byte offset of the memory inside the cal
 const MX_PAGES: U64       = 1u64     // current pages (memory 0 lives in HDR_MEM_PAGES)
 const MX_MAX: U64         = 2u64     // effective maximum pages
 const MX_CAP: U64         = 3u64     // slot capacity in pages
-const MX_FLAGS: U64       = 4u64     // bit 0: i64 address type, bit 1: declared max
+const MX_FLAGS: U64       = 4u64     // bit 0: i64 address type, 1: declared max, 2: 1-byte pages, 3: shared
 const MX_MIN: U64         = 5u64     // declared minimum pages
 
 @noabort(strict)
@@ -166,6 +181,32 @@ fun readMemLimits(buf: &Slice<U8>, pos: U64, end: U64): (Bool, Bool, U64, U64, U
     maxV = mv
     p2 = pm
   }
-  if (!memLimitsOk(is64, hasMax, minV, maxV)) { return (false, false, 0u64, 0u64, pos, ERR_BAD_LIMITS) }
+  var lg = 16u64
+  if (memLimitsFlagCustomPage(flags)) {
+    val (lv, pl, ok3) = decodeU32(buf, p2, end)
+    if (!ok3) { return (false, false, 0u64, 0u64, pos, ERR_BAD_LEB128) }
+    // Only 1-byte and 64 KiB pages exist.
+    if (lv != 0u32 && lv != 16u32) { return (false, false, 0u64, 0u64, pos, ERR_BAD_LIMITS) }
+    lg = lv.toU64()
+    p2 = pl
+  }
+  if (!memLimitsOkAt(is64, lg, hasMax, minV, maxV)) { return (false, false, 0u64, 0u64, pos, ERR_BAD_LIMITS) }
   (is64, hasMax, minV, maxV, p2, WASM_OK)
+}
+
+// custom-page-sizes: log2 of the page size declared by the memory limits at `pos` (16 unless
+// flag bit 3 is set and the log2 is 0). Call only on limits `readMemLimits` accepted.
+@noabort(strict)
+fun memLimitsPageLog2(buf: &Slice<U8>, pos: U64, end: U64): U64 {
+  if (pos >= end || pos >= buf.len) { return 16u64 }
+  val flags = buf[pos]
+  if (!memLimitsFlagCustomPage(flags)) { return 16u64 }
+  val (_, p1, _) = decodeU64(buf, pos +% 1u64, end)
+  var p2 = p1
+  if (memLimitsFlagHasMax(flags)) {
+    val (_, pm, _) = decodeU64(buf, p1, end)
+    p2 = pm
+  }
+  val (lg, _, ok) = decodeU32(buf, p2, end)
+  if (ok && lg == 0u32) { 0u64 } else { 16u64 }
 }

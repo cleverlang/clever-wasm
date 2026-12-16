@@ -1,0 +1,120 @@
+package clever_wasm
+
+// ---------------------------------------------------------------------------------------------
+// Wasm 3.0 `relaxed-simd` (0xFD 0x100 .. 0x113), deterministic profile.
+//
+// Every relaxed instruction has exactly one behaviour here, chosen among those the spec allows so
+// that execution stays deterministic across hosts:
+//   * swizzle, trunc, laneselect, min / max and q15mulr_s are their strict SIMD128 counterparts;
+//   * madd / nmadd round twice (a multiply, then an add or subtract): never a fused multiply-add;
+//   * the dot products treat both operands as signed, with a wrapping 16-bit pairwise add.
+// Zero `unsafe`, zero heap allocation, 100% `@noabort(strict)`.
+// ---------------------------------------------------------------------------------------------
+
+const RELAXED_FIRST: U32 = 0x100u32
+const RELAXED_LAST: U32  = 0x113u32
+
+const RLX_STRICT: U32 = 1u32   // an alias of a strict instruction
+const RLX_MADD: U32   = 2u32
+const RLX_NMADD: U32  = 3u32
+const RLX_DOT: U32    = 4u32
+const RLX_DOTADD: U32 = 5u32
+
+@noabort(strict)
+fun relaxedIs(sub: U32): Bool = sub >= RELAXED_FIRST && sub <= RELAXED_LAST
+
+@noabort(strict)
+fun relaxedKind(sub: U32): U32 =
+  if (!relaxedIs(sub)) { 0u32 }
+  else if (sub == 0x105u32 || sub == 0x107u32) { RLX_MADD }
+  else if (sub == 0x106u32 || sub == 0x108u32) { RLX_NMADD }
+  else if (sub == 0x112u32) { RLX_DOT }
+  else if (sub == 0x113u32) { RLX_DOTADD }
+  else { RLX_STRICT }
+
+// The strict SIMD128 sub-opcode an RLX_STRICT instruction stands for.
+@noabort(strict)
+fun relaxedStrict(sub: U32): U32 =
+  if (sub == 0x100u32) { 14u32 }                                      // i8x16.swizzle
+  else if (sub == 0x101u32 || sub == 0x102u32) { sub -% 0x101u32 +% 248u32 } // i32x4.trunc_sat_f32x4_s/u
+  else if (sub == 0x103u32 || sub == 0x104u32) { sub -% 0x103u32 +% 252u32 } // i32x4.trunc_sat_f64x2_s/u_zero
+  else if (sub >= 0x109u32 && sub <= 0x10Cu32) { 82u32 }              // v128.bitselect
+  else if (sub == 0x10Du32 || sub == 0x10Eu32) { sub -% 0x10Du32 +% 232u32 } // f32x4.min/max
+  else if (sub == 0x10Fu32 || sub == 0x110u32) { sub -% 0x10Fu32 +% 244u32 } // f64x2.min/max
+  else { 130u32 }                                                     // i16x8.q15mulr_sat_s
+
+// v128 operands of a relaxed instruction (each result is one v128).
+@noabort(strict)
+fun relaxedOperands(sub: U32): U32 =
+  if (sub >= 0x101u32 && sub <= 0x104u32) { 1u32 }
+  else if ((sub >= 0x105u32 && sub <= 0x10Cu32) || sub == 0x113u32) { 3u32 }
+  else { 2u32 }
+
+// Validate a relaxed instruction (sub-opcode already decoded; it has no immediates).
+@noabort(strict)
+fun validateRelaxed(st: &mut ValState, sub: U32): U32 {
+  for (k in 0u32 until relaxedOperands(sub)) {
+    val (_, e) = vPopValExpect(st, VAL_V128)
+    if (e != WASM_OK) { return e }
+  }
+  vPushVal(st, VAL_V128)
+}
+
+// One 16-bit lane of the dot product: a0*b0 + a1*b1 over sign-extended bytes, wrapping.
+@noabort(strict)
+fun relaxedDotLane(a0: U64, b0: U64, a1: U64, b1: U64): U64 =
+  (vSext(a0, 8u64) *% vSext(b0, 8u64) +% vSext(a1, 8u64) *% vSext(b1, 8u64)) & 0xFFFFu64
+
+@noabort(strict)
+fun relaxedDot(alo: U64, ahi: U64, blo: U64, bhi: U64): (U64, U64) {
+  var rlo = 0u64
+  var rhi = 0u64
+  for (i in 0u64 until 8u64) {
+    val e = i +% i
+    val x = relaxedDotLane(vGet(alo, ahi, 8u64, e), vGet(blo, bhi, 8u64, e),
+                           vGet(alo, ahi, 8u64, e +% 1u64), vGet(blo, bhi, 8u64, e +% 1u64))
+    val (p, q) = vPut(rlo, rhi, 16u64, i, x)
+    rlo = p; rhi = q
+  }
+  (rlo, rhi)
+}
+
+// The relaxed instruction `sub` on v128 operands a, b, c.
+@noabort(strict)
+fun relaxedEval(sub: U32, alo: U64, ahi: U64, blo: U64, bhi: U64, clo: U64, chi: U64): (U64, U64) {
+  val kind = relaxedKind(sub)
+  if (kind == RLX_MADD || kind == RLX_NMADD) {
+    // f32x4 add / sub / mul = 228 / 229 / 230, f64x2 = 240 / 241 / 242
+    val base = if (sub <= 0x106u32) { 228u32 } else { 240u32 }
+    val (mlo, mhi) = simdLaneMap(base +% 2u32, alo, ahi, blo, bhi)
+    if (kind == RLX_MADD) { return simdLaneMap(base, mlo, mhi, clo, chi) }
+    return simdLaneMap(base +% 1u32, clo, chi, mlo, mhi)
+  }
+  if (kind == RLX_DOT) { return relaxedDot(alo, ahi, blo, bhi) }
+  if (kind == RLX_DOTADD) {
+    val (dlo, dhi) = relaxedDot(alo, ahi, blo, bhi)
+    val (plo, phi) = simdExtAddPairwise(dlo, dhi, 16u64, true)
+    return simdLaneMap(174u32, plo, phi, clo, chi)
+  }
+  val s = relaxedStrict(sub)
+  if (s == 82u32) { return ((alo & clo) | (blo & ~clo), (ahi & chi) | (bhi & ~chi)) }
+  if (simdLaneOp(s) != 0u32) { return simdLaneMap(s, alo, ahi, blo, bhi) }
+  simdSpecial(s, alo, ahi, blo, bhi)
+}
+
+// Execute OP_SIMD with a relaxed sub-opcode. Returns (next sp, trap).
+@noabort(strict)
+fun relaxedExec(vmBuf: &mut Slice<U64>, sp: U32, sub: U32): (U32, U32) {
+  val n = relaxedOperands(sub)
+  if (sp < n *% 2u32 || sp > VM_VSTACK_CAP) { return (sp, TRAP_VALUE_STACK_OVERFLOW) }
+  val bot = sp -% n *% 2u32
+  val b = OFF_VSTACK +% bot.toU64()
+  val blo = if (n > 1u32) { vmGet(vmBuf, b +% 2u64) } else { 0u64 }
+  val bhi = if (n > 1u32) { vmGet(vmBuf, b +% 3u64) } else { 0u64 }
+  val clo = if (n > 2u32) { vmGet(vmBuf, b +% 4u64) } else { 0u64 }
+  val chi = if (n > 2u32) { vmGet(vmBuf, b +% 5u64) } else { 0u64 }
+  val (lo, hi) = relaxedEval(sub, vmGet(vmBuf, b), vmGet(vmBuf, b +% 1u64), blo, bhi, clo, chi)
+  vmSet(vmBuf, b, lo)
+  vmSet(vmBuf, b +% 1u64, hi)
+  (bot +% 2u32, WASM_OK)
+}

@@ -1,0 +1,733 @@
+package clever_wasm
+
+// ---------------------------------------------------------------------------------------------
+// Wasm 3.0 `gc` runtime: a fixed arena inside `vmBuf` with a compacting mark-sweep collector, the
+// lowering of the 0xFB instructions and their execution in the verified interpreter.
+// Zero `unsafe`, zero heap allocation, 100% `@noabort(strict)`.
+//
+// A reference to a heap object is GC_REF_TAG | handle; i31 values are I31_TAG | 31 bits; null is
+// VM_NULL_REF; every other word is a host reference (externref payloads seen through
+// any.convert_extern). Objects move, handles do not, so references never need updating.
+//
+// Arena [W3X_GC_BASE, W3X_GC_END): objects grow up from the base, the handle table grows down
+// from the end (handle h is the word end - 1 - h).
+//   object word 0: canonical type (0..15) | kind (16..23) | no-references flag (24) | handle (32..63)
+//   object word 1: length (0..31: array elements, struct slots) | payload words (32..63)
+//   handle word:   object offset (0..31) | worklist link, handle + 1 (32..61) | MARK (62) | FREE (63)
+//
+// Marking is conservative (a number that looks like a reference only keeps an object alive) and
+// starts from the value stack, globals, tables, element segments and live exceptions.
+// ---------------------------------------------------------------------------------------------
+
+const TRAP_NULL_REF: U32      = 18u32  // a null struct, array, i31, function, continuation or exn reference
+const TRAP_CAST: U32          = 19u32  // ref.cast failure
+const TRAP_ARRAY_OOB: U32     = 27u32
+const TRAP_GC_HEAP_FULL: U32  = 28u32  // the fixed arena is full even after a collection
+
+const OP_GC: U8               = 0xEDu8 // aux1 = 0xFB sub-opcode or GI_*
+const OP_CALL_REF: U8         = 0xEEu8 // aux1 / aux2 = parameter / result slots
+const OP_RETURN_CALL_REF: U8  = 0xEFu8
+
+// Internal OP_GC operations besides the 0xFB sub-opcodes.
+const GI_TEST_KEEP: U32    = 0x40u32   // [ref] -> [ref i32]
+const GI_NONNULL_KEEP: U32 = 0x41u32   // [ref] -> [ref i32]
+const GI_AS_NONNULL: U32   = 0x42u32
+const GI_REF_EQ: U32       = 0x43u32
+
+const GC_REF_TAG: U64  = 0x4743_5245_0000_0000u64   // "GCRE" in the top 32 bits
+const I31_TAG: U64     = 0x4933_3130_0000_0000u64   // "I310" in the top 32 bits
+const REF_TAG_MASK: U64 = 0xFFFF_FFFF_0000_0000u64
+
+const GC_HDR_WORDS: U64 = 2u64
+const GC_NOREF: U64     = 0x100_0000u64
+const GH_MARK: U64      = 0x4000_0000_0000_0000u64
+const GH_FREE: U64      = 0x8000_0000_0000_0000u64
+
+// Element codes (aux3 bits 0..7 of array and struct accesses).
+const EC_W64: U32  = 0u32
+const EC_I8: U32   = 1u32
+const EC_I16: U32  = 2u32
+const EC_V128: U32 = 3u32
+const EC_W32: U32  = 4u32
+const EC_REF: U32  = 5u32
+const EC_SIGNED: U32 = 0x100u32
+
+// ---- Word-level semantics (proved in src/wasm3_gc_laws.clvr) ----
+
+@noabort(strict)
+fun gcRefMake(h: U32): U64 = GC_REF_TAG | h.toU64()
+@noabort(strict)
+fun gcRefIs(v: U64): Bool = (v & REF_TAG_MASK) == GC_REF_TAG
+@noabort(strict)
+fun i31Make(x: U64): U64 = I31_TAG | (x & 0x7FFF_FFFFu64)
+@noabort(strict)
+fun i31Is(v: U64): Bool = (v & REF_TAG_MASK) == I31_TAG && (v & 0x8000_0000u64) == 0u64
+@noabort(strict)
+fun i31GetU(v: U64): U64 = v & 0x7FFF_FFFFu64
+@noabort(strict)
+fun i31GetS(v: U64): U64 = ((v & 0x7FFF_FFFFu64) ^ 0x4000_0000u64) -% 0x4000_0000u64 & 0xFFFF_FFFFu64
+
+@noabort(strict)
+fun gcHead0(canon: U32, kind: U8, noRef: Bool, h: U32): U64 =
+  (canon.toU64() & 0xFFFFu64) | (kind.toU64() << 16u64) | (if (noRef) { GC_NOREF } else { 0u64 }) | (h.toU64() << 32u64)
+@noabort(strict)
+fun gcHeadCanon(w: U64): U32 = (w & 0xFFFFu64).truncU32()
+@noabort(strict)
+fun gcHeadKind(w: U64): U8 = ((w >> 16u64) & 0xFFu64).truncU8()
+@noabort(strict)
+fun gcHeadHandle(w: U64): U32 = (w >> 32u64).truncU32()
+
+// Bytes of one element in a data segment.
+@noabort(strict)
+fun elemBytes(ec: U32): U64 =
+  if (ec == EC_I8) { 1u64 } else if (ec == EC_I16) { 2u64 } else if (ec == EC_W32) { 4u64 }
+  else if (ec == EC_V128) { 16u64 } else { 8u64 }
+
+// Payload words of `n` elements.
+@noabort(strict)
+fun elemWords(ec: U32, n: U64): U64 =
+  if (ec == EC_I8) { (n +% 7u64) >> 3u64 } else if (ec == EC_I16) { (n +% 3u64) >> 2u64 }
+  else if (ec == EC_V128) { n +% n } else { n }
+
+// Element i of w-bit lanes in a packed word, and its replacement.
+@noabort(strict)
+fun packedGet(word: U64, ec: U32, i: U64): U64 =
+  if (ec == EC_I8) { (word >> ((i & 7u64) << 3u64)) & 0xFFu64 } else { (word >> ((i & 3u64) << 4u64)) & 0xFFFFu64 }
+@noabort(strict)
+fun packedPut(word: U64, ec: U32, i: U64, v: U64): U64 =
+  if (ec == EC_I8) { (word & ~(0xFFu64 << ((i & 7u64) << 3u64))) | ((v & 0xFFu64) << ((i & 7u64) << 3u64)) }
+  else { (word & ~(0xFFFFu64 << ((i & 3u64) << 4u64))) | ((v & 0xFFFFu64) << ((i & 3u64) << 4u64)) }
+
+// Widen a packed field to i32 (`ec` carries EC_SIGNED for the _s accesses).
+@noabort(strict)
+fun fieldWiden(ec: U32, v: U64): U64 {
+  val k = ec & 0xFFu32
+  if (k == EC_I8) {
+    if ((ec & EC_SIGNED) != 0u32) { ((v & 0xFFu64) ^ 0x80u64) -% 0x80u64 & 0xFFFF_FFFFu64 } else { v & 0xFFu64 }
+  } else if (k == EC_I16) {
+    if ((ec & EC_SIGNED) != 0u32) { ((v & 0xFFFFu64) ^ 0x8000u64) -% 0x8000u64 & 0xFFFF_FFFFu64 } else { v & 0xFFFFu64 }
+  } else { v }
+}
+
+// ---- Arena ----
+
+@noabort(strict)
+private fun gcHandleAt(vmBuf: &Slice<U64>, h: U32): U64 = w3Get(vmBuf, W3X_GC_END) -% 1u64 -% h.toU64()
+
+// Word offset of the object `v` refers to, 0 if `v` is not a live heap reference.
+@noabort(strict)
+fun gcObj(vmBuf: &Slice<U64>, v: U64): U64 {
+  if (!gcRefIs(v)) { return 0u64 }
+  val h = (v & 0xFFFF_FFFFu64).truncU32()
+  if (h.toU64() >= w3Get(vmBuf, W3X_GC_HANDLES)) { return 0u64 }
+  val e = vmGet(vmBuf, gcHandleAt(vmBuf, h))
+  if ((e & GH_FREE) != 0u64) { 0u64 } else { e & 0xFFFF_FFFFu64 }
+}
+
+// Mark what `v` refers to (a heap object or a stored exception). Returns true when an exception
+// slot was newly marked; newly marked objects go to the worklist.
+@noabort(strict)
+private fun gcMarkWord(vmBuf: &mut Slice<U64>, v: U64): Bool {
+  if (exnRefIs(v)) {
+    if (w3Get(vmBuf, W3X_EXN_POOL) == 0u64) { return false }
+    val b = exnSlotBase(vmBuf, exnRefSlot(v))
+    val h = vmGet(vmBuf, b)
+    if ((h & EXN_LIVE) == 0u64 || (h & EXN_MARK) != 0u64) { return false }
+    vmSet(vmBuf, b, h | EXN_MARK)
+    return true
+  }
+  if (gcObj(vmBuf, v) == 0u64) { return false }
+  val h = (v & 0xFFFF_FFFFu64).truncU32()
+  val at = gcHandleAt(vmBuf, h)
+  val e = vmGet(vmBuf, at)
+  if ((e & GH_MARK) != 0u64) { return false }
+  vmSet(vmBuf, at, (e & 0xFFFF_FFFFu64) | (w3Get(vmBuf, W3X_GC_WORK) << 32u64) | GH_MARK)
+  w3Set(vmBuf, W3X_GC_WORK, h.toU64() +% 1u64)
+  false
+}
+
+// Mark every word of [at, at + n). Returns whether an exception slot was newly marked.
+@noabort(strict)
+private fun gcMarkRange(vmBuf: &mut Slice<U64>, at: U64, n: U64): Bool {
+  var any = false
+  for (k in 0u64 until n) {
+    if (gcMarkWord(vmBuf, vmGet(vmBuf, at +% k))) { any = true }
+  }
+  any
+}
+
+// Scan the objects on the worklist until it is empty. Returns whether an exception was marked.
+@noabort(strict)
+private fun gcDrain(vmBuf: &mut Slice<U64>): Bool {
+  var any = false
+  // Each handle is pushed at most once per collection.
+  for (step in 0u64 until w3Get(vmBuf, W3X_GC_HANDLES)) {
+    val w = w3Get(vmBuf, W3X_GC_WORK)
+    if (w == 0u64) { break }
+    val e = vmGet(vmBuf, gcHandleAt(vmBuf, (w -% 1u64).truncU32()))
+    w3Set(vmBuf, W3X_GC_WORK, (e >> 32u64) & 0x3FFF_FFFFu64)
+    val o = e & 0xFFFF_FFFFu64
+    if ((vmGet(vmBuf, o) & GC_NOREF) == 0u64) {
+      if (gcMarkRange(vmBuf, o +% GC_HDR_WORDS, vmGet(vmBuf, o +% 1u64) >> 32u64)) { any = true }
+    }
+  }
+  any
+}
+
+// Slide the marked objects down over the dead ones and free the handles of the dead.
+@noabort(strict)
+private fun gcCompact(vmBuf: &mut Slice<U64>) {
+  val base = w3Get(vmBuf, W3X_GC_BASE)
+  val top = w3Get(vmBuf, W3X_GC_TOP)
+  if (base == 0u64 || top < base) { return }
+  var src = base
+  var dst = base
+  for (step in 0u64 until top -% base) {
+    if (src >= top) { break }
+    val h0 = vmGet(vmBuf, src)
+    val n = (vmGet(vmBuf, src +% 1u64) >> 32u64) +% GC_HDR_WORDS
+    val h = gcHeadHandle(h0)
+    val at = gcHandleAt(vmBuf, h)
+    if ((vmGet(vmBuf, at) & GH_MARK) != 0u64) {
+      if (src != dst) {
+        for (k in 0u64 until n) { vmSet(vmBuf, dst +% k, vmGet(vmBuf, src +% k)) }
+      }
+      vmSet(vmBuf, at, dst)
+      dst = dst +% n
+    } else {
+      vmSet(vmBuf, at, GH_FREE | w3Get(vmBuf, W3X_GC_FREE))
+      w3Set(vmBuf, W3X_GC_FREE, h.toU64() +% 1u64)
+    }
+    src = src +% n
+  }
+  w3Set(vmBuf, W3X_GC_TOP, dst)
+}
+
+// Collect the arena and the exception store. Sound only when every live frame is an interpreter
+// frame, i.e. every reference is in [0, sp) of the value stack or in the other roots below.
+@noabort(strict)
+fun vmCollect(vmBuf: &mut Slice<U64>, sp: U32) {
+  w3Set(vmBuf, W3X_GC_WORK, 0u64)
+  gcMarkRange(vmBuf, OFF_VSTACK, sp.toU64())
+  gcMarkRange(vmBuf, OFF_GLOBALS, vmGet(vmBuf, HDR_NUM_GLOBALS) & 0x3FFu64)
+  for (t in 0u64 until w3Get(vmBuf, W3X_NUM_TABLES)) {
+    gcMarkRange(vmBuf, tableBase(vmBuf, t), tableLength(vmBuf, t))
+  }
+  val elems = vmGet(vmBuf, HDR_ELEMS)
+  for (s in 0u64 until w3Get(vmBuf, W3X_NUM_ELEMS)) {
+    gcMarkRange(vmBuf, vmGet(vmBuf, elems +% s *% 2u64), vmGet(vmBuf, elems +% s *% 2u64 +% 1u64))
+  }
+  gcDrain(vmBuf)
+  if (w3Get(vmBuf, W3X_EXN_POOL) != 0u64) {
+    val sw = exnSlotWords(vmBuf)
+    // Each round marks at least one more exception or is the last.
+    for (round in 0u32 until EXN_SLOTS +% 1u32) {
+      var changed = false
+      for (s in 0u32 until EXN_SLOTS) {
+        val b = exnSlotBase(vmBuf, s)
+        val h = vmGet(vmBuf, b)
+        val n = exnHeaderCount(h).toU64()
+        if ((h & EXN_MARK) != 0u64 && n < sw && gcMarkRange(vmBuf, b +% 1u64, n)) { changed = true }
+      }
+      if (gcDrain(vmBuf)) { changed = true }
+      if (!changed) { break }
+    }
+    for (s in 0u32 until EXN_SLOTS) {
+      val b = exnSlotBase(vmBuf, s)
+      val h = vmGet(vmBuf, b)
+      vmSet(vmBuf, b, if ((h & EXN_MARK) != 0u64) { h & ~EXN_MARK } else { 0u64 })
+    }
+  }
+  gcCompact(vmBuf)
+}
+
+@noabort(strict)
+private fun gcFits(vmBuf: &Slice<U64>, words: U64): Bool {
+  val top = w3Get(vmBuf, W3X_GC_TOP)
+  val lim = w3Get(vmBuf, W3X_GC_END) -% w3Get(vmBuf, W3X_GC_HANDLES) -% 1u64
+  top <= lim && words <= lim -% top
+}
+
+// Allocate an object of `words` payload words (zeroed). Returns (object offset, reference, trap).
+@noabort(strict)
+fun gcAlloc(vmBuf: &mut Slice<U64>, sp: U32, canon: U32, kind: U8, noRef: Bool, length: U32, words: U64): (U64, U64, U32) {
+  val need = words +% GC_HDR_WORDS
+  if (w3Get(vmBuf, W3X_GC_BASE) == 0u64 || words > 0x3FFF_FFFFu64) { return (0u64, VM_NULL_REF, TRAP_GC_HEAP_FULL) }
+  if (!gcFits(vmBuf, need)) {
+    if (w3Get(vmBuf, W3X_EXN_GC_OK) == 0u64) { return (0u64, VM_NULL_REF, TRAP_GC_HEAP_FULL) }
+    vmCollect(vmBuf, sp)
+    if (!gcFits(vmBuf, need)) { return (0u64, VM_NULL_REF, TRAP_GC_HEAP_FULL) }
+  }
+  val o = w3Get(vmBuf, W3X_GC_TOP)
+  val f = w3Get(vmBuf, W3X_GC_FREE)
+  var h = 0u32
+  if (f != 0u64) {
+    h = (f -% 1u64).truncU32()
+    w3Set(vmBuf, W3X_GC_FREE, vmGet(vmBuf, gcHandleAt(vmBuf, h)) & 0xFFFF_FFFFu64)
+  } else {
+    h = w3Get(vmBuf, W3X_GC_HANDLES).truncU32()
+    w3Set(vmBuf, W3X_GC_HANDLES, h.toU64() +% 1u64)
+  }
+  vmSet(vmBuf, gcHandleAt(vmBuf, h), o)
+  vmSet(vmBuf, o, gcHead0(canon, kind, noRef, h))
+  vmSet(vmBuf, o +% 1u64, length.toU64() | (words << 32u64))
+  for (k in 0u64 until words) { vmSet(vmBuf, o +% GC_HDR_WORDS +% k, 0u64) }
+  w3Set(vmBuf, W3X_GC_TOP, o +% need)
+  (o, gcRefMake(h), WASM_OK)
+}
+
+// ---- Runtime type tests ----
+
+// Is the non-null or null value `v` of the static hierarchy of `target` an instance of it?
+// `target` is an encoded reference type whose concrete index is canonical.
+@noabort(strict)
+fun refTest(vmBuf: &Slice<U64>, v: U64, target: U16): Bool {
+  if (v == VM_NULL_REF) { return tyNullable(target) }
+  val h = tyHeap(target)
+  if (h == HT_ANY || h == HT_FUNC || h == HT_EXTERN || h == HT_EXN || h == HT_CONT) { return true }
+  if (h == HT_I31) { return i31Is(v) }
+  val o = gcObj(vmBuf, v)
+  val kind = if (o == 0u64) { 0xFFu8 } else { gcHeadKind(vmGet(vmBuf, o)) }
+  if (h == HT_STRUCT) { return kind == TK_STRUCT }
+  if (h == HT_ARRAY) { return kind == TK_ARRAY }
+  if (h == HT_EQ) { return i31Is(v) || kind == TK_STRUCT || kind == TK_ARRAY }
+  if (!tyIsConcrete(h)) { return false }
+  val want = tyIdx(h)
+  if (rttKind(vmGet(vmBuf, w3Get(vmBuf, W3X_RTT) +% want.toU64())) == TK_FUNC) {
+    if (v >= vmGet(vmBuf, HDR_NUM_FUNCS)) { return false }
+    return rttSub(vmBuf, (vmGet(vmBuf, OFF_FUNCS +% v *% 2u64 +% 1u64) & 0xFFFFu64).truncU32(), want)
+  }
+  o != 0u64 && rttSub(vmBuf, gcHeadCanon(vmGet(vmBuf, o)), want)
+}
+
+// ---- Element access ----
+
+@noabort(strict)
+private fun arrGet(vmBuf: &Slice<U64>, o: U64, ec: U32, i: U64): (U64, U64) {
+  val b = o +% GC_HDR_WORDS
+  val k = ec & 0xFFu32
+  if (k == EC_I8) { return (fieldWiden(ec, packedGet(vmGet(vmBuf, b +% (i >> 3u64)), k, i)), 0u64) }
+  if (k == EC_I16) { return (fieldWiden(ec, packedGet(vmGet(vmBuf, b +% (i >> 2u64)), k, i)), 0u64) }
+  if (k == EC_V128) { return (vmGet(vmBuf, b +% i +% i), vmGet(vmBuf, b +% i +% i +% 1u64)) }
+  (vmGet(vmBuf, b +% i), 0u64)
+}
+
+@noabort(strict)
+private fun arrSet(vmBuf: &mut Slice<U64>, o: U64, ec: U32, i: U64, lo: U64, hi: U64) {
+  val b = o +% GC_HDR_WORDS
+  val k = ec & 0xFFu32
+  if (k == EC_I8 || k == EC_I16) {
+    val at = b +% (if (k == EC_I8) { i >> 3u64 } else { i >> 2u64 })
+    vmSet(vmBuf, at, packedPut(vmGet(vmBuf, at), k, i, lo))
+  } else if (k == EC_V128) {
+    vmSet(vmBuf, b +% i +% i, lo)
+    vmSet(vmBuf, b +% i +% i +% 1u64, hi)
+  } else {
+    vmSet(vmBuf, b +% i, lo)
+  }
+}
+
+// `n` (<= 8) little-endian bytes at byte `at` of a passive data segment stored at word `base`.
+@noabort(strict)
+private fun segBytes(vmBuf: &Slice<U64>, base: U64, at: U64, n: U64): U64 {
+  var v = 0u64
+  for (k in 0u64 until 8u64) {
+    if (k >= n) { break }
+    val p = at +% k
+    v = v | (((vmGet(vmBuf, base +% (p >> 3u64)) >> ((p & 7u64) << 3u64)) & 0xFFu64) << (k << 3u64))
+  }
+  v
+}
+
+// Initialise elements [dst, dst + n) of array object `o` from segment `seg` at `src`.
+@noabort(strict)
+private fun arrInit(vmBuf: &mut Slice<U64>, o: U64, ec: U32, dst: U64, isData: Bool, seg: U64, src: U64, n: U64) {
+  val base = vmGet(vmBuf, vmGet(vmBuf, if (isData) { HDR_DATA } else { HDR_ELEMS }) +% seg *% 2u64)
+  val eb = elemBytes(ec)
+  for (k in 0u64 until n) {
+    if (isData) {
+      val at = src +% k *% eb
+      val lo = segBytes(vmBuf, base, at, eb)
+      val hi = if (eb == 16u64) { segBytes(vmBuf, base, at +% 8u64, 8u64) } else { 0u64 }
+      arrSet(vmBuf, o, ec, dst +% k, lo, hi)
+    } else {
+      arrSet(vmBuf, o, ec, dst +% k, vmGet(vmBuf, base +% src +% k), 0u64)
+    }
+  }
+}
+
+// Does the segment hold `n` elements at `src`?
+@noabort(strict)
+private fun segRangeTrap(vmBuf: &Slice<U64>, ec: U32, isData: Bool, seg: U64, src: U64, n: U64): U32 {
+  val len = vmGet(vmBuf, vmGet(vmBuf, if (isData) { HDR_DATA } else { HDR_ELEMS }) +% seg *% 2u64 +% 1u64)
+  val bytes = if (isData) { n *% elemBytes(ec) } else { n }
+  if (checkRangeBounds(src, bytes, len)) { WASM_OK } else if (isData) { TRAP_MEM_OOB } else { TRAP_TABLE_OOB }
+}
+
+// ---- Execution ----
+
+@noabort(strict)
+private fun gcPut(vmBuf: &mut Slice<U64>, at: U32, v: U64) { vmSet(vmBuf, OFF_VSTACK +% at.toU64(), v) }
+@noabort(strict)
+private fun gcTop(vmBuf: &Slice<U64>, sp: U32, k: U32): U64 = vmGet(vmBuf, OFF_VSTACK +% (sp -% k).toU64())
+@noabort(strict)
+private fun gcTop32(vmBuf: &Slice<U64>, sp: U32, k: U32): U64 = gcTop(vmBuf, sp, k) & 0xFFFF_FFFFu64
+
+// Array constructors. Returns (next sp, trap).
+@noabort(strict)
+private fun gcArrayNew(vmBuf: &mut Slice<U64>, sub: U32, w0: U64, w1: U64, sp: U32): (U32, U32) {
+  val ec = insnAux3(w0)
+  val k = ec & 0xFFu32
+  val vs = if (k == EC_V128) { 2u32 } else { 1u32 }
+  var n = 0u64
+  var pops = 0u32
+  if (sub == GC_ARRAY_NEW_FIXED) { n = w1 & 0xFFFF_FFFFu64; pops = n.truncU32() *% vs }
+  else {
+    n = gcTop32(vmBuf, sp, 1u32)
+    pops = if (sub == GC_ARRAY_NEW) { vs +% 1u32 } else if (sub == GC_ARRAY_NEW_DEF) { 1u32 } else { 2u32 }
+  }
+  if (n > VM_VSTACK_CAP.toU64() && sub == GC_ARRAY_NEW_FIXED) { return (sp, TRAP_VALUE_STACK_OVERFLOW) }
+  if (sp < pops) { return (sp, TRAP_VALUE_STACK_OVERFLOW) }
+  val isData = sub == GC_ARRAY_NEW_DATA
+  if (isData || sub == GC_ARRAY_NEW_ELEM) {
+    val tr = segRangeTrap(vmBuf, ec, isData, w1, gcTop32(vmBuf, sp, 2u32), n)
+    if (tr != WASM_OK) { return (sp, tr) }
+  }
+  val (o, r, tr) = gcAlloc(vmBuf, sp, insnAux2(w0), TK_ARRAY, k != EC_REF, n.truncU32(), elemWords(k, n))
+  if (tr != WASM_OK) { return (sp, tr) }
+  val bot = sp -% pops
+  if (isData || sub == GC_ARRAY_NEW_ELEM) { arrInit(vmBuf, o, ec, 0u64, isData, w1, gcTop32(vmBuf, sp, 2u32), n) }
+  else if (sub == GC_ARRAY_NEW_DEF) {
+    if (k == EC_REF) { for (i in 0u64 until n) { vmSet(vmBuf, o +% GC_HDR_WORDS +% i, VM_NULL_REF) } }
+  } else {
+    val at = OFF_VSTACK +% bot.toU64()
+    for (i in 0u64 until n) {
+      val src = if (sub == GC_ARRAY_NEW) { at } else { at +% i *% vs.toU64() }
+      arrSet(vmBuf, o, ec, i, vmGet(vmBuf, src), if (vs == 2u32) { vmGet(vmBuf, src +% 1u64) } else { 0u64 })
+    }
+  }
+  gcPut(vmBuf, bot, r)
+  (bot +% 1u32, WASM_OK)
+}
+
+// array.fill / copy / init_data / init_elem. Returns (next sp, trap).
+@noabort(strict)
+private fun gcArrayBulk(vmBuf: &mut Slice<U64>, sub: U32, w0: U64, w1: U64, sp: U32): (U32, U32) {
+  val ec = insnAux3(w0)
+  val n = gcTop32(vmBuf, sp, 1u32)
+  val pops = if (sub == GC_ARRAY_COPY) { 5u32 } else if (sub == GC_ARRAY_FILL && (ec & 0xFFu32) == EC_V128) { 5u32 } else { 4u32 }
+  if (sp < pops) { return (sp, TRAP_VALUE_STACK_OVERFLOW) }
+  val o = gcObj(vmBuf, gcTop(vmBuf, sp, pops))
+  if (o == 0u64) { return (sp, TRAP_NULL_REF) }
+  val d = gcTop32(vmBuf, sp, pops -% 1u32)
+  val len = vmGet(vmBuf, o +% 1u64) & 0xFFFF_FFFFu64
+  if (sub == GC_ARRAY_COPY) {
+    val so = gcObj(vmBuf, gcTop(vmBuf, sp, 3u32))
+    if (so == 0u64) { return (sp, TRAP_NULL_REF) }
+    val s = gcTop32(vmBuf, sp, 2u32)
+    if (!checkRangeBounds(d, n, len) || !checkRangeBounds(s, n, vmGet(vmBuf, so +% 1u64) & 0xFFFF_FFFFu64)) {
+      return (sp, TRAP_ARRAY_OOB)
+    }
+    for (k in 0u64 until n) {
+      val j = if (d > s) { n -% 1u64 -% k } else { k }
+      val (lo, hi) = arrGet(vmBuf, so, ec, s +% j)
+      arrSet(vmBuf, o, ec, d +% j, lo, hi)
+    }
+    return (sp -% pops, WASM_OK)
+  }
+  if (!checkRangeBounds(d, n, len)) { return (sp, TRAP_ARRAY_OOB) }
+  if (sub == GC_ARRAY_FILL) {
+    val lo = gcTop(vmBuf, sp, pops -% 2u32)
+    val hi = if (pops == 5u32) { gcTop(vmBuf, sp, 2u32) } else { 0u64 }
+    for (k in 0u64 until n) { arrSet(vmBuf, o, ec, d +% k, lo, hi) }
+    return (sp -% pops, WASM_OK)
+  }
+  val isData = sub == GC_ARRAY_INIT_DATA
+  val s = gcTop32(vmBuf, sp, 2u32)
+  val tr = segRangeTrap(vmBuf, ec, isData, w1, s, n)
+  if (tr != WASM_OK) { return (sp, tr) }
+  arrInit(vmBuf, o, ec, d, isData, w1, s, n)
+  (sp -% pops, WASM_OK)
+}
+
+// Execute one OP_GC instruction. Returns (next sp, trap).
+@noabort(strict)
+fun gcExec(vmBuf: &mut Slice<U64>, w0: U64, w1: U64, sp: U32): (U32, U32) {
+  val sub = insnAux1(w0)
+  val ec = insnAux3(w0)
+  val wide = (ec & 0xFFu32) == EC_V128
+  if (sp > VM_VSTACK_CAP) { return (sp, TRAP_VALUE_STACK_OVERFLOW) }
+  if (sub == GC_STRUCT_NEW) {
+    val n = (w1 & 0xFFFF_FFFFu64).truncU32()
+    if (sp < n || sp -% n >= VM_VSTACK_CAP) { return (sp, TRAP_VALUE_STACK_OVERFLOW) }
+    val (o, r, tr) = gcAlloc(vmBuf, sp, insnAux2(w0), TK_STRUCT, ec != 0u32, n, n.toU64())
+    if (tr != WASM_OK) { return (sp, tr) }
+    val bot = sp -% n
+    for (k in 0u64 until n.toU64()) {
+      vmSet(vmBuf, o +% GC_HDR_WORDS +% k, vmGet(vmBuf, OFF_VSTACK +% bot.toU64() +% k))
+    }
+    gcPut(vmBuf, bot, r)
+    return (bot +% 1u32, WASM_OK)
+  }
+  if (sub >= GC_ARRAY_NEW && sub <= GC_ARRAY_NEW_ELEM) {
+    if (sp == 0u32 && sub != GC_ARRAY_NEW_FIXED) { return (sp, TRAP_VALUE_STACK_OVERFLOW) }
+    if (sp >= VM_VSTACK_CAP && sub == GC_ARRAY_NEW_FIXED && w1 == 0u64) { return (sp, TRAP_VALUE_STACK_OVERFLOW) }
+    return gcArrayNew(vmBuf, sub, w0, w1, sp)
+  }
+  if (sub >= GC_ARRAY_FILL && sub <= GC_ARRAY_INIT_ELEM) {
+    if (sp == 0u32) { return (sp, TRAP_VALUE_STACK_OVERFLOW) }
+    return gcArrayBulk(vmBuf, sub, w0, w1, sp)
+  }
+  if (sp == 0u32) { return (sp, TRAP_VALUE_STACK_OVERFLOW) }
+  val top = gcTop(vmBuf, sp, 1u32)
+  if (sub == GC_STRUCT_GET) {
+    val o = gcObj(vmBuf, top)
+    if (o == 0u64) { return (sp, TRAP_NULL_REF) }
+    val at = o +% GC_HDR_WORDS +% insnAux2(w0).toU64()
+    gcPut(vmBuf, sp -% 1u32, fieldWiden(ec, vmGet(vmBuf, at)))
+    if (!wide) { return (sp, WASM_OK) }
+    if (sp >= VM_VSTACK_CAP) { return (sp, TRAP_VALUE_STACK_OVERFLOW) }
+    gcPut(vmBuf, sp, vmGet(vmBuf, at +% 1u64))
+    return (sp +% 1u32, WASM_OK)
+  }
+  if (sub == GC_STRUCT_SET) {
+    val vs = if (wide) { 2u32 } else { 1u32 }
+    if (sp < vs +% 1u32) { return (sp, TRAP_VALUE_STACK_OVERFLOW) }
+    val o = gcObj(vmBuf, gcTop(vmBuf, sp, vs +% 1u32))
+    if (o == 0u64) { return (sp, TRAP_NULL_REF) }
+    val at = o +% GC_HDR_WORDS +% insnAux2(w0).toU64()
+    vmSet(vmBuf, at, gcTop(vmBuf, sp, vs))
+    if (wide) { vmSet(vmBuf, at +% 1u64, top) }
+    return (sp -% vs -% 1u32, WASM_OK)
+  }
+  if (sub == GC_ARRAY_GET) {
+    if (sp < 2u32) { return (sp, TRAP_VALUE_STACK_OVERFLOW) }
+    val o = gcObj(vmBuf, gcTop(vmBuf, sp, 2u32))
+    if (o == 0u64) { return (sp, TRAP_NULL_REF) }
+    val i = top & 0xFFFF_FFFFu64
+    if (i >= (vmGet(vmBuf, o +% 1u64) & 0xFFFF_FFFFu64)) { return (sp, TRAP_ARRAY_OOB) }
+    val (lo, hi) = arrGet(vmBuf, o, ec, i)
+    gcPut(vmBuf, sp -% 2u32, lo)
+    if (!wide) { return (sp -% 1u32, WASM_OK) }
+    gcPut(vmBuf, sp -% 1u32, hi)
+    return (sp, WASM_OK)
+  }
+  if (sub == GC_ARRAY_SET) {
+    val vs = if (wide) { 2u32 } else { 1u32 }
+    if (sp < vs +% 2u32) { return (sp, TRAP_VALUE_STACK_OVERFLOW) }
+    val o = gcObj(vmBuf, gcTop(vmBuf, sp, vs +% 2u32))
+    if (o == 0u64) { return (sp, TRAP_NULL_REF) }
+    val i = gcTop32(vmBuf, sp, vs +% 1u32)
+    if (i >= (vmGet(vmBuf, o +% 1u64) & 0xFFFF_FFFFu64)) { return (sp, TRAP_ARRAY_OOB) }
+    arrSet(vmBuf, o, ec, i, gcTop(vmBuf, sp, vs), top)
+    return (sp -% vs -% 2u32, WASM_OK)
+  }
+  if (sub == GI_TEST_KEEP || sub == GI_NONNULL_KEEP) {
+    if (sp >= VM_VSTACK_CAP) { return (sp, TRAP_VALUE_STACK_OVERFLOW) }
+    val c = if (sub == GI_TEST_KEEP) { refTest(vmBuf, top, (w1 & 0xFFFFu64).truncU16()) } else { top != VM_NULL_REF }
+    gcPut(vmBuf, sp, if (c) { 1u64 } else { 0u64 })
+    return (sp +% 1u32, WASM_OK)
+  }
+  if (sub == GI_REF_EQ) {
+    if (sp < 2u32) { return (sp, TRAP_VALUE_STACK_OVERFLOW) }
+    gcPut(vmBuf, sp -% 2u32, if (top == gcTop(vmBuf, sp, 2u32)) { 1u64 } else { 0u64 })
+    return (sp -% 1u32, WASM_OK)
+  }
+  // Unary operations in place.
+  var r = top
+  if (sub == GC_ARRAY_LEN) {
+    val o = gcObj(vmBuf, top)
+    if (o == 0u64) { return (sp, TRAP_NULL_REF) }
+    r = vmGet(vmBuf, o +% 1u64) & 0xFFFF_FFFFu64
+  } else if (sub == GC_REF_TEST) {
+    r = if (refTest(vmBuf, top, (w1 & 0xFFFFu64).truncU16())) { 1u64 } else { 0u64 }
+  } else if (sub == GC_REF_CAST) {
+    if (!refTest(vmBuf, top, (w1 & 0xFFFFu64).truncU16())) { return (sp, TRAP_CAST) }
+  } else if (sub == GI_AS_NONNULL) {
+    if (top == VM_NULL_REF) { return (sp, TRAP_NULL_REF) }
+  } else if (sub == GC_REF_I31) {
+    r = i31Make(top)
+  } else if (sub == GC_I31_GET_S || sub == GC_I31_GET_U) {
+    if (!i31Is(top)) { return (sp, TRAP_NULL_REF) }
+    r = if (sub == GC_I31_GET_S) { i31GetS(top) } else { i31GetU(top) }
+  } else { return (sp, ERR_UNSUPPORTED_RUNTIME) }
+  gcPut(vmBuf, sp -% 1u32, r)
+  (sp, WASM_OK)
+}
+
+// ---- Lowering ----
+
+// Element code of storage type `s`.
+@noabort(strict)
+fun elemCode(s: U16): U32 =
+  if (tyIsRef(s)) { EC_REF } else if (s == ST_I8) { EC_I8 } else if (s == ST_I16) { EC_I16 }
+  else if (s == VAL_V128.toU16()) { EC_V128 } else if (s == VAL_I32.toU16() || s == VAL_F32.toU16()) { EC_W32 } else { EC_W64 }
+
+// Reference type `t` with its concrete index replaced by the canonical one.
+@noabort(strict)
+fun ttCanonTy(tt: &TypeTab, t: U16): U16 =
+  if (!tyIsConcrete(t)) { t } else { (t & 0xC000u16) | tt.canon[tyIdx(t).toU64() & 511u64] }
+
+// Slots before field `f` of struct type `x`, and whether fields [0, f) hold no reference.
+@noabort(strict)
+private fun structPrefix(tt: &TypeTab, x: U32, f: U32): (U32, Bool) {
+  val off = tt.off[x.toU64() & 511u64].toU64()
+  var s = 0u32
+  var plain = true
+  for (k in 0u32 until f) {
+    val t = tt.pool[(off +% k.toU64()) & 8191u64]
+    s = s +% (if (t == VAL_V128.toU16()) { 2u32 } else { 1u32 })
+    if (tyIsRef(t)) { plain = false }
+  }
+  (s, plain)
+}
+
+@noabort(strict)
+private fun emitGc(cs: &mut CompileState, vmBuf: &mut Slice<U64>, sub: U32, a2: U32, a3: U32, w1: U64, pops: U32, pushes: U32): U32 {
+  adjStack(cs, pops, pushes)
+  val (_, e) = emitInsn(cs, vmBuf, packInsn0(OP_GC, sub, a2, a3), w1)
+  e
+}
+
+// A branch (0x0C br / 0x0D br_if) to label `lbl`; the caller adjusts the stack height for br_if.
+@noabort(strict)
+fun emitBranch(cs: &mut CompileState, vmBuf: &mut Slice<U64>, op: U8, lbl: U32): U32 {
+  if (lbl >= cs.cSp) { return ERR_LABEL_INDEX_OOB }
+  val target = cs.cSp -% 1u32 -% lbl
+  val tf = target.toU64() & 1023u64
+  val isLoop = cs.cKind[tf] == CTRL_LOOP
+  val (pc, e) = emitInsn(cs, vmBuf, packInsn0(op, cs.cLabelArity[tf].toU32(), cs.cHeight[tf].toU32(), 0u32),
+                         if (isLoop) { cs.cStartPc[tf].toU64() } else { 0u64 })
+  if (e != WASM_OK) { return e }
+  if (isLoop) { WASM_OK } else { addFixup(cs, pc, target, 0u8) }
+}
+
+// Lower one validated 0xFB instruction after its sub-opcode. Returns (next, err).
+@noabort(strict)
+fun compileGc(cs: &mut CompileState, vmBuf: &mut Slice<U64>, buf: &Slice<U8>, pos: U64, end: U64, sub: U32): (U64, U32) {
+  if (sub == GC_ARRAY_LEN || sub == GC_REF_I31 || sub == GC_I31_GET_S || sub == GC_I31_GET_U) {
+    return (pos, emitGc(cs, vmBuf, sub, 0u32, 0u32, 0u64, 1u32, 1u32))
+  }
+  // Internal and external references share one representation.
+  if (sub == GC_ANY_CONVERT || sub == GC_EXTERN_CONVERT) { return (pos, WASM_OK) }
+  if (sub >= GC_REF_TEST && sub <= GC_REF_CAST_NULL) {
+    val (h, p1, e) = readHeapType(cs.tt, buf, pos, end)
+    if (e != WASM_OK) { return (pos, e) }
+    val nullable = sub == GC_REF_TEST_NULL || sub == GC_REF_CAST_NULL
+    val t = ttCanonTy(cs.tt, if (nullable) { h } else { tyNonNull(h) })
+    val op = if (sub <= GC_REF_TEST_NULL) { GC_REF_TEST } else { GC_REF_CAST }
+    return (p1, emitGc(cs, vmBuf, op, 0u32, 0u32, t.toU64(), 1u32, 1u32))
+  }
+  if (sub == GC_BR_ON_CAST || sub == GC_BR_ON_CAST_FAIL) {
+    if (pos >= buf.len) { return (pos, ERR_TRUNCATED) }
+    val (lbl, p1, _) = decodeU32(buf, pos +% 1u64, end)
+    val (_, p2, e1) = readHeapType(cs.tt, buf, p1, end)
+    if (e1 != WASM_OK) { return (pos, e1) }
+    val (h, p3, e2) = readHeapType(cs.tt, buf, p2, end)
+    if (e2 != WASM_OK) { return (pos, e2) }
+    val t = ttCanonTy(cs.tt, if ((buf[pos] & 2u8) != 0u8) { h } else { tyNonNull(h) })
+    val e3 = emitGc(cs, vmBuf, GI_TEST_KEEP, 0u32, 0u32, t.toU64(), 1u32, 2u32)
+    if (e3 != WASM_OK) { return (pos, e3) }
+    if (sub == GC_BR_ON_CAST_FAIL) {
+      val (_, e4) = emitInsn(cs, vmBuf, packInsn0(0x45u8, 0u32, 0u32, 0u32), 0u64)
+      if (e4 != WASM_OK) { return (pos, e4) }
+    }
+    adjStack(cs, 1u32, 0u32)
+    return (p3, emitBranch(cs, vmBuf, 0x0Du8, lbl))
+  }
+  val (x, p1, okX) = decodeU32(buf, pos, end)
+  if (!okX || x >= MAX_TYPES) { return (pos, ERR_BAD_LEB128) }
+  val xi = x.toU64() & 511u64
+  val canon = cs.tt.canon[xi].toU32()
+  val off = cs.tt.off[xi].toU64()
+  if (sub <= GC_STRUCT_NEW_DEF) {
+    val n = cs.tt.cnt[xi].toU32()
+    val (slots, plain) = structPrefix(cs.tt, x, n)
+    if (sub == GC_STRUCT_NEW_DEF) {
+      // Push each field's default value, then allocate as struct.new.
+      for (k in 0u32 until n) {
+        val t = cs.tt.pool[(off +% k.toU64()) & 8191u64]
+        for (j in 0u32 until (if (t == VAL_V128.toU16()) { 2u32 } else { 1u32 })) {
+          adjStack(cs, 0u32, 1u32)
+          val (_, e) = emitInsn(cs, vmBuf, packInsn0(0x42u8, 0u32, 0u32, 0u32), if (tyIsRef(t)) { VM_NULL_REF } else { 0u64 })
+          if (e != WASM_OK) { return (pos, e) }
+        }
+      }
+    }
+    return (p1, emitGc(cs, vmBuf, GC_STRUCT_NEW, canon, if (plain) { 1u32 } else { 0u32 }, slots.toU64(), slots, 1u32))
+  }
+  if (sub <= GC_STRUCT_SET) {
+    val (f, p2, okF) = decodeU32(buf, p1, end)
+    if (!okF) { return (pos, ERR_BAD_LEB128) }
+    val (slot, _) = structPrefix(cs.tt, x, f)
+    val ec = elemCode(cs.tt.pool[(off +% f.toU64()) & 8191u64])
+    val vs = if (ec == EC_V128) { 2u32 } else { 1u32 }
+    if (sub == GC_STRUCT_SET) { return (p2, emitGc(cs, vmBuf, GC_STRUCT_SET, slot, ec, 0u64, vs +% 1u32, 0u32)) }
+    val e = emitGc(cs, vmBuf, GC_STRUCT_GET, slot, ec | (if (sub == GC_STRUCT_GET_S) { EC_SIGNED } else { 0u32 }), 0u64, 1u32, vs)
+    if (vs == 2u32) { csMarkV128(cs) }
+    return (p2, e)
+  }
+  val ec = elemCode(cs.tt.pool[off & 8191u64])
+  val vs = if (ec == EC_V128) { 2u32 } else { 1u32 }
+  if (sub == GC_ARRAY_NEW) { return (p1, emitGc(cs, vmBuf, sub, canon, ec, 0u64, vs +% 1u32, 1u32)) }
+  if (sub == GC_ARRAY_NEW_DEF) { return (p1, emitGc(cs, vmBuf, sub, canon, ec, 0u64, 1u32, 1u32)) }
+  if (sub == GC_ARRAY_GET || sub == GC_ARRAY_GET_S || sub == GC_ARRAY_GET_U) {
+    val e = emitGc(cs, vmBuf, GC_ARRAY_GET, 0u32, ec | (if (sub == GC_ARRAY_GET_S) { EC_SIGNED } else { 0u32 }), 0u64, 2u32, vs)
+    if (vs == 2u32) { csMarkV128(cs) }
+    return (p1, e)
+  }
+  if (sub == GC_ARRAY_SET) { return (p1, emitGc(cs, vmBuf, sub, 0u32, ec, 0u64, vs +% 2u32, 0u32)) }
+  if (sub == GC_ARRAY_FILL) { return (p1, emitGc(cs, vmBuf, sub, 0u32, ec, 0u64, vs +% 3u32, 0u32)) }
+  // Second immediate: operand count, segment or source type index.
+  val (y, p2, okY) = decodeU32(buf, p1, end)
+  if (!okY) { return (pos, ERR_BAD_LEB128) }
+  if (sub == GC_ARRAY_NEW_FIXED) { return (p2, emitGc(cs, vmBuf, sub, canon, ec, y.toU64(), y *% vs, 1u32)) }
+  if (sub == GC_ARRAY_NEW_DATA || sub == GC_ARRAY_NEW_ELEM) {
+    return (p2, emitGc(cs, vmBuf, sub, canon, ec, y.toU64(), 2u32, 1u32))
+  }
+  if (sub == GC_ARRAY_COPY) { return (p2, emitGc(cs, vmBuf, sub, 0u32, ec, 0u64, 5u32, 0u32)) }
+  (p2, emitGc(cs, vmBuf, sub, 0u32, ec, y.toU64(), 4u32, 0u32))
+}
+
+// Lower call_ref 0x14, return_call_ref 0x15, ref.eq 0xD3, ref.as_non_null 0xD4, br_on_null 0xD5
+// and br_on_non_null 0xD6. Returns (next, err).
+@noabort(strict)
+fun compileTypedRef(cs: &mut CompileState, vmBuf: &mut Slice<U64>, buf: &Slice<U8>, pos: U64, end: U64, op: U8): (U64, U32) {
+  if (op == 0xD3u8) { return (pos, emitGc(cs, vmBuf, GI_REF_EQ, 0u32, 0u32, 0u64, 2u32, 1u32)) }
+  if (op == 0xD4u8) { return (pos, emitGc(cs, vmBuf, GI_AS_NONNULL, 0u32, 0u32, 0u64, 1u32, 1u32)) }
+  val (x, p1, ok) = decodeU32(buf, pos, end)
+  if (!ok) { return (pos, ERR_BAD_LEB128) }
+  if (op == 0x14u8 || op == 0x15u8) {
+    if (x >= MAX_TYPES) { return (pos, ERR_TYPE_INDEX_OOB) }
+    val xi = x.toU64() & 511u64
+    val cp = cs.typeParamSlots[xi].toU32()
+    val cr = cs.typeResSlots[xi].toU32()
+    adjStack(cs, cp +% 1u32, cr)
+    if (cr != cs.typeResLen[xi].toU32() && csLive(cs)) { csMarkBlock(cs, 0x1_0000u32 +% x, cs.curStackH -% cr, true) }
+    val (_, e) = emitInsn(cs, vmBuf, packInsn0(if (op == 0x14u8) { OP_CALL_REF } else { OP_RETURN_CALL_REF }, cp, cr, 0u32), 0u64)
+    if (op == 0x15u8) { cs.cUnreach[(cs.cSp -% 1u32).toU64() & 1023u64] = 1u8 }
+    return (p1, e)
+  }
+  val e0 = emitGc(cs, vmBuf, GI_NONNULL_KEEP, 0u32, 0u32, 0u64, 1u32, 2u32)
+  if (e0 != WASM_OK) { return (pos, e0) }
+  adjStack(cs, 1u32, 0u32)
+  if (op == 0xD6u8) {
+    // br_on_non_null: branch with the reference, else drop it.
+    val e1 = emitBranch(cs, vmBuf, 0x0Du8, x)
+    if (e1 != WASM_OK) { return (pos, e1) }
+    adjStack(cs, 1u32, 0u32)
+    val (_, e2) = emitInsn(cs, vmBuf, packInsn0(0x1Au8, 0u32, 0u32, 0u32), 0u64)
+    return (p1, e2)
+  }
+  // br_on_null: if_jz L1; jmp L2; L1: drop; br l; L2:
+  val (jz, e1) = emitInsn(cs, vmBuf, packInsn0(OP_IF_JZ, 0u32, 0u32, 0u32), 0u64)
+  if (e1 != WASM_OK) { return (pos, e1) }
+  val (jmp, e2) = emitInsn(cs, vmBuf, packInsn0(OP_JMP, 0u32, 0u32, 0u32), 0u64)
+  if (e2 != WASM_OK) { return (pos, e2) }
+  patchInsnW1(vmBuf, jz, cs.codeLen.toU64())
+  val (_, e3) = emitInsn(cs, vmBuf, packInsn0(0x1Au8, 0u32, 0u32, 0u32), 0u64)
+  if (e3 != WASM_OK) { return (pos, e3) }
+  val e4 = emitBranch(cs, vmBuf, 0x0Cu8, x)
+  patchInsnW1(vmBuf, jmp, cs.codeLen.toU64())
+  (p1, e4)
+}

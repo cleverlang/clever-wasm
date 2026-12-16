@@ -6,13 +6,19 @@
  *
  *   spec_driver session      line protocol on stdin / stdout:
  *     VALIDATE <path>                          -> "V <rc>"
+ *     LINK <slot> [- | <slot>:<function> | T<slot>:<tag> ...]
+ *                                              -> "K": targets of the next LOAD's function imports, in
+ *                                                 order (- = host stub), and of its tag imports. Calls
+ *                                                 go to the same kind of instance (I or J) of the
+ *                                                 target slot; an exception the callee lets escape is
+ *                                                 rethrown in the caller under its own tag index
  *     LOAD <slot 0..15> <path>                 -> "L <interp rc> <jit-instance rc> <jit compile rc>"
  *     CALL <slot> <export hex | -> <n> [u64 args]
  *                                              -> "C <interp rc> <jit rc> <native> <ni> <res,..|-> <nj> <res,..|->"
+ *     WORD <slot> <vm word index>              -> "W <interp instance word> <jit instance word>"
  *     QUIT
  *
- * Function imports (only `spectest` print functions are ever loaded) resolve to a host stub that
- * returns no results, as the reference `spectest` module's print functions do.
+ * The host stub (the `spectest` print functions) returns no results.
  *
  * Build: see run_wasm3_spec.py (links out/jit/cw_interp.o cw_jit.o jit_host.o jit_cache.o).
  */
@@ -29,10 +35,20 @@
 #define SPEC_FUEL 100000000ull
 #define MAX_SLOTS 16
 #define MAX_ARGS 64
-#define MAX_RES 16
+#define MAX_RES 64
+#define MAX_LINKS 256
+
+typedef struct {
+    int slot;
+    uint32_t func;
+} Link;
 
 typedef struct {
     int inited, loaded;
+    int nlinks;
+    Link links[MAX_LINKS];
+    int ntags;
+    Link tags[MAX_LINKS]; /* func = tag index in the exporting instance */
     CwJit ji, jj;
     uint8_t *wasm;
     size_t wasm_len;
@@ -80,19 +96,90 @@ static void print_res(const uint64_t *r, uint32_t n) {
     for (uint32_t i = 0; i < n && i < MAX_RES; i++) printf("%s%llu", i ? "," : "", (unsigned long long)r[i]);
 }
 
-static uint32_t spectest_host(void *ud, uint32_t func_idx, const uint64_t *args, uint32_t nargs,
-                              uint64_t *results, uint32_t nresults) {
-    (void)ud; (void)func_idx; (void)args; (void)nargs;
+/* ---- exceptions crossing instances ---- */
+
+#define MAX_PAYLOAD 64
+#define FOREIGN_TAG 0x10000u
+typedef struct {
+    Link tag; /* defining instance and tag index */
+    uint32_t n;
+    uint64_t w[MAX_PAYLOAD];
+} Exn;
+static Exn g_exn;          /* the exception escaping right now */
+static Exn g_foreign[256]; /* exceptions passing through instances that do not know their tag */
+static uint32_t g_nforeign;
+
+static Link tag_owner(int slot, uint32_t tag) {
+    for (int hops = 0; hops < MAX_SLOTS && tag < (uint32_t)g_slots[slot].ntags; hops++) {
+        Link l = g_slots[slot].tags[tag];
+        slot = l.slot;
+        tag = l.func;
+    }
+    return (Link){slot, tag};
+}
+
+/* Read the exception instance `j` of slot `slot` let escape; one it merely passed on stays as it is. */
+static void exn_take(int slot, const CwJit *j) {
+    uint64_t h = clever_wasm_exception(j->vm, j->vm_words);
+    if (!h) return;
+    uint32_t tag = (uint32_t)h;
+    if (tag >= FOREIGN_TAG) { g_exn = g_foreign[(tag - FOREIGN_TAG) & 255u]; return; }
+    g_exn.tag = tag_owner(slot, tag);
+    g_exn.n = (uint32_t)((h >> 32) & 0xFFFFu);
+    for (uint32_t i = 0; i < g_exn.n && i < MAX_PAYLOAD; i++) g_exn.w[i] = clever_wasm_exception_word(j->vm, j->vm_words, i);
+}
+
+/* Throw g_exn from the pending import call of instance `j`. Native frames have no handlers, so a call
+ * made by one (no interpreter frame is suspended) just reports the exception. */
+static uint32_t exn_raise(int slot, CwJit *j) {
+    const Slot *s = &g_slots[slot];
+    uint32_t tag = FOREIGN_TAG, n = g_exn.n < MAX_PAYLOAD ? g_exn.n : MAX_PAYLOAD;
+    for (uint32_t i = 0; i < (uint32_t)s->ntags && tag == FOREIGN_TAG; i++) {
+        Link o = tag_owner(slot, i);
+        if (o.slot == g_exn.tag.slot && o.func == g_exn.tag.func) tag = i;
+    }
+    if (tag == FOREIGN_TAG && g_exn.tag.slot == slot) tag = g_exn.tag.func;
+    if (tag == FOREIGN_TAG) {
+        g_foreign[g_nforeign & 255u] = g_exn;
+        tag += g_nforeign++ & 255u;
+        n = 0;
+    }
+    return clever_wasm_throw_host(j->vm, j->vm_words, tag, g_exn.w, n) == 0 ? 0u : 12u;
+}
+
+static uint32_t host_call(Slot *s, int jit, uint32_t func_idx, const uint64_t *args, uint32_t nargs,
+                          uint64_t *results, uint32_t nresults) {
     for (uint32_t i = 0; i < nresults; i++) results[i] = 0;
-    return 0;
+    if (func_idx >= (uint32_t)s->nlinks || s->links[func_idx].slot < 0) return 0;
+    Slot *t = &g_slots[s->links[func_idx].slot];
+    uint64_t r[MAX_RES] = {0};
+    uint32_t n = 0;
+    if (!t->loaded) return 24u;
+    uint32_t rc = cw_jit_call(jit ? &t->jj : &t->ji, s->links[func_idx].func, args, nargs, SPEC_FUEL, r, &n);
+    for (uint32_t i = 0; i < nresults && i < n && i < MAX_RES; i++) results[i] = r[i];
+    if (rc == 12u) {
+        exn_take((int)(t - g_slots), jit ? &t->jj : &t->ji);
+        return exn_raise((int)(s - g_slots), jit ? &s->jj : &s->ji);
+    }
+    return rc;
+}
+
+static uint32_t host_interp(void *ud, uint32_t func_idx, const uint64_t *args, uint32_t nargs,
+                            uint64_t *results, uint32_t nresults) {
+    return host_call(ud, 0, func_idx, args, nargs, results, nresults);
+}
+
+static uint32_t host_jit(void *ud, uint32_t func_idx, const uint64_t *args, uint32_t nargs,
+                         uint64_t *results, uint32_t nresults) {
+    return host_call(ud, 1, func_idx, args, nargs, results, nresults);
 }
 
 static int slot_init(Slot *s) {
     if (s->inited) return 0;
     if (cw_jit_init(&s->ji, CW_JIT_DEFAULT_VM_WORDS, SPEC_MEM_BYTES) != 0) return -1;
     if (cw_jit_init(&s->jj, CW_JIT_DEFAULT_VM_WORDS, SPEC_MEM_BYTES) != 0) { cw_jit_free(&s->ji); return -1; }
-    cw_jit_set_host_fn(&s->ji, spectest_host, NULL);
-    cw_jit_set_host_fn(&s->jj, spectest_host, NULL);
+    cw_jit_set_host_fn(&s->ji, host_interp, s);
+    cw_jit_set_host_fn(&s->jj, host_jit, s);
     s->inited = 1;
     return 0;
 }
@@ -103,8 +190,8 @@ static void cmd_load(int slot, const char *path) {
     if (slot_init(s) != 0) { printf("L 997 997 997\n"); return; }
     cw_jit_reset(&s->ji);
     cw_jit_reset(&s->jj);
-    cw_jit_set_host_fn(&s->ji, spectest_host, NULL);
-    cw_jit_set_host_fn(&s->jj, spectest_host, NULL);
+    cw_jit_set_host_fn(&s->ji, host_interp, s);
+    cw_jit_set_host_fn(&s->jj, host_jit, s);
     free(s->wasm);
     s->wasm = NULL;
     s->loaded = 0;
@@ -173,12 +260,39 @@ int main(int argc, char **argv) {
             uint8_t *wasm = read_file(line + 9, &len);
             printf("V %u\n", wasm ? clever_wasm_validate(wasm, len) : 999u);
             free(wasm);
+        } else if (!strncmp(line, "LINK ", 5)) {
+            char *t = strtok(line + 5, " ");
+            int slot = t ? atoi(t) : -1;
+            if (slot >= 0 && slot < MAX_SLOTS) {
+                Slot *s = &g_slots[slot];
+                s->nlinks = s->ntags = 0;
+                while ((t = strtok(NULL, " ")) && s->nlinks < MAX_LINKS) {
+                    if (*t == 'T') {
+                        char *c = strchr(t, ':');
+                        int from = atoi(t + 1);
+                        if (c && from >= 0 && from < MAX_SLOTS && s->ntags < MAX_LINKS)
+                            s->tags[s->ntags++] = (Link){.slot = from, .func = (uint32_t)strtoul(c + 1, NULL, 10)};
+                        continue;
+                    }
+                    char *colon = strchr(t, ':');
+                    int target = colon ? atoi(t) : -1;
+                    s->links[s->nlinks++] = (Link){.slot = target < MAX_SLOTS ? target : -1,
+                                                   .func = colon ? (uint32_t)strtoul(colon + 1, NULL, 10) : 0u};
+                }
+            }
+            printf("K\n");
         } else if (!strncmp(line, "LOAD ", 5)) {
             char *sp = strchr(line + 5, ' ');
             if (!sp) printf("L 999 999 999\n");
             else { *sp = '\0'; cmd_load(atoi(line + 5), sp + 1); }
         } else if (!strncmp(line, "CALL ", 5)) {
             cmd_call(line + 5);
+        } else if (!strncmp(line, "WORD ", 5)) {
+            char *end = NULL;
+            long slot = strtol(line + 5, &end, 10);
+            unsigned long at = strtoul(end, NULL, 10);
+            if (slot < 0 || slot >= MAX_SLOTS || !g_slots[slot].loaded || at >= g_slots[slot].ji.vm_words) printf("W 0 0\n");
+            else printf("W %llu %llu\n", (unsigned long long)g_slots[slot].ji.vm[at], (unsigned long long)g_slots[slot].jj.vm[at]);
         } else {
             printf("E unknown\n");
         }

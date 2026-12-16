@@ -1,0 +1,108 @@
+package clever_wasm
+
+// Machine-checked laws for the Wasm 3.0 type system (src/vm_types.clvr, src/vm_gc_valid.clvr): the
+// encoded value types of typed function references and GC, and abstract heap subtyping.
+// Verified by `clever prove src/wasm3_types_laws.clvr` (bit-blasted, CaDiCaL refutation, LRAT
+// certificate re-checked by the Clever kernel) and `clever laws --vacuity`. Every law is about the
+// definitions the validator and the loader execute.
+
+inline fun w3Heap(h: U16): Bool = h >= HT_CONT && h <= HT_NOCONT
+
+// ---- Encoding ----
+
+// A concrete reference type gives its type index back, whatever its nullability.
+law w3_ty_index_round_trip(i: U32):
+  i >= 512u32 || (tyIdx(tyOfIdx(i)) == i && tyIdx(tyNonNull(tyOfIdx(i))) == i && tyIsConcrete(tyOfIdx(i)))
+  proof by bv
+
+// Dropping and adding nullability are exact inverses on the heap type and never confuse the two.
+law w3_ty_nullability(t: U16):
+  !tyNullable(tyNonNull(t)) && tyNullable(tyHeap(t)) && tyHeap(tyNonNull(t)) == tyHeap(t) &&
+    tyNonNull(tyNonNull(t)) == tyNonNull(t)
+  proof by bv
+
+// Numeric and vector types, packed storage types and bottom are never references; every abstract
+// and concrete heap type is.
+law w3_ty_reference_classes(t: U16, i: U32):
+  (!(t >= 0x77u16 && t <= 0x7Fu16) || !tyIsRef(t)) && !tyIsRef(TY_BOT) &&
+    (!w3Heap(t) || (tyIsRef(t) && tyIsRef(tyNonNull(t)) && !tyIsConcrete(t))) && tyIsRef(tyOfIdx(i))
+  proof by bv
+
+// Types with a default value are exactly those that are not non-null references.
+law w3_ty_defaultable(t: U16):
+  tyDefaultable(t) == !(tyIsRef(t) && !tyNullable(t))
+  proof by bv
+
+// The one-byte image used for slot layout takes v128 (two slots) to v128 and nothing else there,
+// and takes references to references: no type changes its width or its class.
+law w3_ty_byte_image(t: U16):
+  !(tyIsRef(t) || (t >= 0x7Bu16 && t <= 0x7Fu16)) ||
+    ((tyByte(t) == VAL_V128) == (t == VAL_V128.toU16()) && isRefType(tyByte(t)) == tyIsRef(t))
+  proof by bv
+
+// A field of packed type is read and written as an i32; every other field as itself.
+law w3_ty_unpack(s: U16):
+  tyUnpack(s) == (if (s == 0x78u16 || s == 0x77u16) { 0x7Fu16 } else { s })
+  proof by bv
+
+// ---- Abstract heap subtyping is a partial order with five separate hierarchies ----
+
+law w3_heap_sub_reflexive(a: U16):
+  heapAbsSub(a, a)
+  proof by bv
+
+// Over the sixteen codes 0x68 .. 0x77, which include every heap type.
+inline fun w3HeapOf(x: U16): U16 = 0x68u16 + (x & 15u16)
+
+law w3_heap_sub_transitive(a: U16, b: U16, c: U16):
+  !(heapAbsSub(w3HeapOf(a), w3HeapOf(b)) && heapAbsSub(w3HeapOf(b), w3HeapOf(c))) ||
+    heapAbsSub(w3HeapOf(a), w3HeapOf(c))
+  proof by bv
+
+law w3_heap_sub_antisymmetric(a: U16, b: U16):
+  !(heapAbsSub(a, b) && heapAbsSub(b, a)) || a == b
+  proof by bv
+
+inline fun w3Top(h: U16): U16 =
+  if (h == HT_FUNC || h == HT_NOFUNC) { HT_FUNC } else if (h == HT_EXTERN || h == HT_NOEXTERN) { HT_EXTERN }
+  else if (h == HT_EXN || h == HT_NOEXN) { HT_EXN } else if (h == HT_CONT || h == HT_NOCONT) { HT_CONT }
+  else { HT_ANY }
+
+// Every heap type lies below the top of its hierarchy, and subtyping never crosses hierarchies.
+law w3_heap_sub_hierarchies(a: U16, b: U16):
+  !(w3Heap(a) && w3Heap(b)) || (heapAbsSub(a, w3Top(a)) && (!heapAbsSub(a, b) || w3Top(a) == w3Top(b)))
+  proof by bv
+
+// Each hierarchy has a least element.
+law w3_heap_sub_bottoms(a: U16):
+  !w3Heap(a) || heapAbsSub(
+    if (w3Top(a) == HT_FUNC) { HT_NOFUNC } else if (w3Top(a) == HT_EXTERN) { HT_NOEXTERN }
+    else if (w3Top(a) == HT_EXN) { HT_NOEXN } else if (w3Top(a) == HT_CONT) { HT_NOCONT } else { HT_NONE }, a)
+  proof by bv
+
+// The abstract types around a concrete type: its bottom is strictly below its kind's supertype.
+law w3_kind_bounds(k: U8):
+  k > TK_CONT || (heapAbsSub(kindBottom(k), kindTop(k)) && !heapAbsSub(kindTop(k), kindBottom(k)) &&
+    w3Top(kindTop(k)) == w3Top(kindBottom(k)))
+  proof by bv
+
+// ---- Casts ----
+
+// What a failed cast leaves is the source type, without null exactly when the target accepts null.
+law w3_cast_difference(rt1: U16, rt2: U16):
+  tyHeap(tyDiff(rt1, rt2)) == tyHeap(rt1) &&
+    tyNullable(tyDiff(rt1, rt2)) == (tyNullable(rt1) && !tyNullable(rt2))
+  proof by bv
+
+// ---- Runtime descriptors and module features ----
+
+law w3_rtt_round_trip(canon: U32, kind: U8, sup: U32):
+  canon > 0xFFFFu32 || sup > 0xFFFFu32 ||
+    (rttCanon(rttPack(canon, kind, sup)) == canon && rttKind(rttPack(canon, kind, sup)) == kind &&
+      rttSuper(rttPack(canon, kind, sup)) == sup)
+  proof by bv
+
+// The modules native code must not see are among those the AOT-C backend refuses.
+law w3_interp_only_not_aot(feats: U32):
+  (feats & FEAT_INTERP_ONLY) == 0u32 || (feats & FEAT_NO_AOT) != 0u32
+  proof by bv

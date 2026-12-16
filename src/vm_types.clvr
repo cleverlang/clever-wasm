@@ -1,0 +1,543 @@
+package clever_wasm
+
+// ---------------------------------------------------------------------------------------------
+// Wasm 3.0 types: the encoded value / heap types, the per-module type table (rec groups, declared
+// supertypes, iso-recursive canonicalisation) and subtyping. Shared by the validator and the
+// loader. Zero `unsafe`, zero heap allocation, 100% `@noabort(strict)`.
+//
+// A value type is a U16:
+//   0                  bottom (a stack slot of unreachable code)
+//   0x7B .. 0x7F       numeric and v128 types (their binary encoding)
+//   0x68 .. 0x75       nullable abstract references (the binary shorthand)
+//   0x8000 | i         (ref null $i)
+//   TY_NONNULL | t     the non-null version of the reference type t
+//   TY_NONNULL         a non-null reference to the bottom heap type (ref.as_non_null of bottom)
+// Field storage types add 0x78 (i8) and 0x77 (i16).
+// ---------------------------------------------------------------------------------------------
+
+const TY_BOT: U16      = 0x0000u16
+const TY_NONNULL: U16  = 0x4000u16
+const TY_CONCRETE: U16 = 0x8000u16
+const TY_IDX_MASK: U16 = 0x03FFu16
+const TY_NULLMASK: U16 = 0xBFFFu16
+
+const HT_CONT: U16     = 0x68u16
+const HT_EXN: U16      = 0x69u16
+const HT_ARRAY: U16    = 0x6Au16
+const HT_STRUCT: U16   = 0x6Bu16
+const HT_I31: U16      = 0x6Cu16
+const HT_EQ: U16       = 0x6Du16
+const HT_ANY: U16      = 0x6Eu16
+const HT_EXTERN: U16   = 0x6Fu16
+const HT_FUNC: U16     = 0x70u16
+const HT_NONE: U16     = 0x71u16
+const HT_NOEXTERN: U16 = 0x72u16
+const HT_NOFUNC: U16   = 0x73u16
+const HT_NOEXN: U16    = 0x74u16
+const HT_NOCONT: U16   = 0x75u16
+
+const ST_I8: U16  = 0x78u16
+const ST_I16: U16 = 0x77u16
+
+const TK_FUNC: U8   = 0u8
+const TK_STRUCT: U8 = 1u8
+const TK_ARRAY: U8  = 2u8
+const TK_CONT: U8   = 3u8
+
+// Proposal features met while validating a module (TypeTab.feats).
+const FEAT_GC: U32        = 1u32    // struct / array types, declared supertypes or 0xFB instructions
+const FEAT_TYPEDREF: U32  = 2u32    // (ref ..) types, the Wasm 3.0 abstract heap types, call_ref, ...
+const FEAT_TABLE64: U32   = 4u32
+const FEAT_TABLEINIT: U32 = 8u32    // a table with an initialiser expression
+const FEAT_CONT: U32      = 16u32   // continuation types / stack switching
+const FEAT_LEGACY_EH: U32 = 32u32
+const FEAT_FUNCSUB: U32   = 64u32   // a function type with a declared supertype
+const FEAT_STD_EH: U32    = 128u32  // try_table, throw_ref or the exn heap types
+const FEAT_TAGRES: U32    = 256u32  // a tag with results (stack switching only)
+// What the AOT-C backend does not translate.
+const FEAT_NO_AOT: U32    = 0x7Fu32
+// What keeps a whole module out of the JITs: they would misread 64-bit table indices and compare
+// function types by identity, and cannot show the collector or a continuation their frames.
+const FEAT_INTERP_ONLY: U32 = 0x75u32
+
+const MAX_REC_WALK: U32 = 512u32
+
+data TypeTab(
+  val kind: Array<U8, 512>,
+  val isFinal: Array<U8, 512>,
+  val superOf: Array<U16, 512>,   // declared supertype index, 0xFFFF = none
+  val canon: Array<U16, 512>,     // least equivalent type index
+  // func: parameters at off, results at rOff; struct: fields at off; array: its field at off;
+  // cont: its function type (TY_CONCRETE | i) at off.
+  val off: Array<U16, 512>,
+  val cnt: Array<U16, 512>,
+  val rOff: Array<U16, 512>,
+  val rCnt: Array<U16, 512>,
+  val pool: Array<U16, 8192>,
+  val fmut: Array<U8, 8192>,       // field mutability, parallel to pool
+  val used: U32,
+  val num: U32,
+  val limit: U32,                 // type indices below this bound may be mentioned
+  val feats: U32
+)
+
+@noabort(strict)
+fun initTypeTab(): TypeTab = TypeTab(
+  [0u8; 512], [0u8; 512], [0xFFFFu16; 512], [0u16; 512],
+  [0u16; 512], [0u16; 512], [0u16; 512], [0u16; 512],
+  [0u16; 8192], [0u8; 8192], 0u32, 0u32, 0u32, 0u32
+)
+
+// ---- Predicates ----
+
+@noabort(strict)
+fun tyIsRef(t: U16): Bool = (t & 0xC000u16) != 0u16 || (t >= 0x68u16 && t <= 0x75u16)
+
+@noabort(strict)
+fun tyIsConcrete(t: U16): Bool = (t & TY_CONCRETE) != 0u16
+
+@noabort(strict)
+fun tyIdx(t: U16): U32 = (t & TY_IDX_MASK).toU32()
+
+@noabort(strict)
+fun tyOfIdx(i: U32): U16 = TY_CONCRETE | ((i & 0x3FFu32).truncU16())
+
+@noabort(strict)
+fun tyHeap(t: U16): U16 = t & TY_NULLMASK
+
+@noabort(strict)
+fun tyNullable(t: U16): Bool = (t & TY_NONNULL) == 0u16
+
+@noabort(strict)
+fun tyNonNull(t: U16): U16 = t | TY_NONNULL
+
+// Has the type a default value (numeric, vector or nullable reference)?
+@noabort(strict)
+fun tyDefaultable(t: U16): Bool = (t & TY_NONNULL) == 0u16
+
+// Value type of a field of storage type `s`.
+@noabort(strict)
+fun tyUnpack(s: U16): U16 = if (s == ST_I8 || s == ST_I16) { VAL_I32.toU16() } else { s }
+
+// One-byte image of a type, for code that only tells numeric types, v128 and references apart
+// (slot widths, the native allocator's local types).
+@noabort(strict)
+fun tyByte(t: U16): U8 =
+  if (tyIsRef(t) && t != HT_FUNC) { VAL_EXTERNREF } else { (t & 0xFFu16).truncU8() }
+
+// Subtyping of abstract heap types (reflexive).
+@noabort(strict)
+fun heapAbsSub(a: U16, b: U16): Bool =
+  a == b ||
+  (b == HT_ANY && (a == HT_EQ || a == HT_I31 || a == HT_STRUCT || a == HT_ARRAY || a == HT_NONE)) ||
+  (b == HT_EQ && (a == HT_I31 || a == HT_STRUCT || a == HT_ARRAY || a == HT_NONE)) ||
+  (a == HT_NONE && (b == HT_I31 || b == HT_STRUCT || b == HT_ARRAY)) ||
+  (a == HT_NOFUNC && b == HT_FUNC) || (a == HT_NOEXTERN && b == HT_EXTERN) ||
+  (a == HT_NOEXN && b == HT_EXN) || (a == HT_NOCONT && b == HT_CONT)
+
+// The abstract heap type directly above concrete types of kind `k`.
+@noabort(strict)
+fun kindTop(k: U8): U16 =
+  if (k == TK_FUNC) { HT_FUNC } else if (k == TK_STRUCT) { HT_STRUCT }
+  else if (k == TK_ARRAY) { HT_ARRAY } else { HT_CONT }
+
+// The uninhabited heap type below concrete types of kind `k`.
+@noabort(strict)
+fun kindBottom(k: U8): U16 =
+  if (k == TK_FUNC) { HT_NOFUNC } else if (k == TK_CONT) { HT_NOCONT } else { HT_NONE }
+
+@noabort(strict)
+fun ttKind(tt: &TypeTab, i: U32): U8 =
+  if (i < tt.num && i < 512u32) { tt.kind[i.toU64() & 511u64] } else { 0xFFu8 }
+
+@noabort(strict)
+fun ttIsKind(tt: &TypeTab, i: U32, k: U8): Bool = i < tt.num && i < 512u32 && tt.kind[i.toU64() & 511u64] == k
+
+// The k-th entry of the list at pool[off ..].
+@noabort(strict)
+fun ttAt(tt: &TypeTab, off: U16, k: U32): U16 = tt.pool[(off.toU64() +% k.toU64()) & 8191u64]
+
+// The function type of continuation type `i`.
+@noabort(strict)
+fun ttContFunc(tt: &TypeTab, i: U32): U32 = tyIdx(tt.pool[tt.off[i.toU64() & 511u64].toU64() & 8191u64])
+
+// Is concrete type `a` a (reflexive, transitive) declared subtype of `b`?
+@noabort(strict)
+fun ttIdxSub(tt: &TypeTab, a: U32, b: U32): Bool {
+  val cb = tt.canon[b.toU64() & 511u64]
+  var x = a
+  for (step in 0u32 until MAX_REC_WALK) {
+    if (tt.canon[x.toU64() & 511u64] == cb) { return true }
+    val s = tt.superOf[x.toU64() & 511u64].toU32()
+    if (s >= 512u32) { return false }
+    x = s
+  }
+  false
+}
+
+@noabort(strict)
+fun ttHeapSub(tt: &TypeTab, a: U16, b: U16): Bool {
+  if (a == b || a == 0u16) { return true }
+  if (b == 0u16) { return false }
+  if (tyIsConcrete(a)) {
+    if (tyIsConcrete(b)) { return ttIdxSub(tt, tyIdx(a), tyIdx(b)) }
+    return heapAbsSub(kindTop(tt.kind[tyIdx(a).toU64() & 511u64]), b)
+  }
+  if (tyIsConcrete(b)) { return a == kindBottom(tt.kind[tyIdx(b).toU64() & 511u64]) }
+  heapAbsSub(a, b)
+}
+
+// Value subtyping `a <: b` (bottom is below everything).
+@noabort(strict)
+fun ttSub(tt: &TypeTab, a: U16, b: U16): Bool {
+  if (a == b || a == TY_BOT) { return true }
+  if (!tyIsRef(a) || !tyIsRef(b)) { return false }
+  if (tyNullable(a) && !tyNullable(b)) { return false }
+  ttHeapSub(tt, tyHeap(a), tyHeap(b))
+}
+
+// Subtyping of field types: mutable fields are invariant.
+@noabort(strict)
+private fun ttFieldSub(tt: &TypeTab, ia: U64, ib: U64): Bool {
+  val a = tt.pool[ia & 8191u64]
+  val b = tt.pool[ib & 8191u64]
+  if (tt.fmut[ia & 8191u64] != tt.fmut[ib & 8191u64]) { return false }
+  if (tt.fmut[ib & 8191u64] != 0u8) { return ttSub(tt, a, b) && ttSub(tt, b, a) }
+  ttSub(tt, a, b)
+}
+
+// Do the first `n` types at `oa` match those at `ob` pointwise (`a <: b`)?
+@noabort(strict)
+fun ttListSub(tt: &TypeTab, oa: U64, ob: U64, n: U32): Bool {
+  for (k in 0u32 until n) {
+    if (!ttSub(tt, tt.pool[(oa +% k.toU64()) & 8191u64], tt.pool[(ob +% k.toU64()) & 8191u64])) { return false }
+  }
+  true
+}
+
+// Structural match of composite type `a` against `b` (what a declared supertype must satisfy).
+@noabort(strict)
+fun ttCompSub(tt: &TypeTab, a: U32, b: U32): Bool {
+  val ia = a.toU64() & 511u64
+  val ib = b.toU64() & 511u64
+  val k = tt.kind[ia]
+  if (k != tt.kind[ib]) { return false }
+  val oa = tt.off[ia].toU64()
+  val ob = tt.off[ib].toU64()
+  if (k == TK_FUNC) {
+    if (tt.cnt[ia] != tt.cnt[ib] || tt.rCnt[ia] != tt.rCnt[ib]) { return false }
+    return ttListSub(tt, ob, oa, tt.cnt[ia].toU32()) &&
+      ttListSub(tt, tt.rOff[ia].toU64(), tt.rOff[ib].toU64(), tt.rCnt[ia].toU32())
+  }
+  if (k == TK_CONT) { return ttIdxSub(tt, ttContFunc(tt, a), ttContFunc(tt, b)) }
+  if (tt.cnt[ia] < tt.cnt[ib]) { return false }
+  for (f in 0u32 until tt.cnt[ib].toU32()) {
+    if (!ttFieldSub(tt, oa +% f.toU64(), ob +% f.toU64())) { return false }
+  }
+  true
+}
+
+// ---- Decoding ----
+
+// Heap type: a one-byte abstract heap type or a non-negative s33 type index below tt.limit.
+@noabort(strict)
+fun readHeapType(tt: &mut TypeTab, buf: &Slice<U8>, pos: U64, end: U64): (U16, U64, U32) {
+  if (pos >= end || pos >= buf.len) { return (0u16, pos, ERR_TRUNCATED) }
+  val b = buf[pos]
+  if (b >= 0x68u8 && b <= 0x75u8) {
+    if (b != VAL_FUNCREF && b != VAL_EXTERNREF && b != VAL_EXNREF) { ttFeat(tt, FEAT_TYPEDREF) }
+    if (b == VAL_EXNREF || b == 0x74u8) { ttFeat(tt, FEAT_STD_EH) }
+    return (b.toU16(), pos +% 1u64, WASM_OK)
+  }
+  val (s, p1, ok) = decodeS33(buf, pos, end)
+  if (!ok || s < 0i64) { return (0u16, pos, ERR_BAD_REFTYPE) }
+  val i = s.truncU64()
+  if (i >= tt.limit.toU64() || i >= 512u64) { return (0u16, pos, ERR_TYPE_INDEX_OOB) }
+  ttFeat(tt, FEAT_TYPEDREF)
+  (tyOfIdx(i.truncU32()), p1, WASM_OK)
+}
+
+@noabort(strict)
+fun ttFeat(tt: &mut TypeTab, f: U32) { tt.feats = tt.feats | f }
+
+// Reference type: shorthand, (ref ht) = 0x64 ht or (ref null ht) = 0x63 ht.
+@noabort(strict)
+fun readRefType(tt: &mut TypeTab, buf: &Slice<U8>, pos: U64, end: U64): (U16, U64, U32) {
+  if (pos >= end || pos >= buf.len) { return (0u16, pos, ERR_TRUNCATED) }
+  val b = buf[pos]
+  if (b == 0x63u8 || b == 0x64u8) {
+    val (h, p1, e) = readHeapType(tt, buf, pos +% 1u64, end)
+    if (e != WASM_OK) { return (0u16, pos, e) }
+    ttFeat(tt, FEAT_TYPEDREF)
+    return (if (b == 0x64u8) { tyNonNull(h) } else { h }, p1, WASM_OK)
+  }
+  if (b >= 0x68u8 && b <= 0x75u8) { return readHeapType(tt, buf, pos, end) }
+  (0u16, pos, ERR_BAD_REFTYPE)
+}
+
+@noabort(strict)
+fun readValType(tt: &mut TypeTab, buf: &Slice<U8>, pos: U64, end: U64): (U16, U64, U32) {
+  if (pos >= end || pos >= buf.len) { return (0u16, pos, ERR_TRUNCATED) }
+  val b = buf[pos]
+  if (b >= 0x7Bu8 && b <= 0x7Fu8) { return (b.toU16(), pos +% 1u64, WASM_OK) }
+  val (t, p1, e) = readRefType(tt, buf, pos, end)
+  if (e == ERR_BAD_REFTYPE && b != 0x63u8 && b != 0x64u8) { return (0u16, pos, ERR_BAD_VALTYPE) }
+  (t, p1, e)
+}
+
+@noabort(strict)
+private fun ttPush(tt: &mut TypeTab, t: U16, m: U8): U32 {
+  if (tt.used >= MAX_SIG_POOL) { return ERR_CAPACITY_EXCEEDED }
+  tt.pool[tt.used.toU64() & 8191u64] = t
+  tt.fmut[tt.used.toU64() & 8191u64] = m
+  tt.used = tt.used +% 1u32
+  WASM_OK
+}
+
+// vec(valtype) appended to the pool. Returns (count, next, err).
+@noabort(strict)
+private fun readTypeList(tt: &mut TypeTab, buf: &Slice<U8>, pos: U64, end: U64): (U32, U64, U32) {
+  val (n, p0, ok) = decodeU32(buf, pos, end)
+  if (!ok) { return (0u32, pos, ERR_BAD_LEB128) }
+  if (n > MAX_SIG_POOL || tt.used > MAX_SIG_POOL -% n) { return (0u32, pos, ERR_CAPACITY_EXCEEDED) }
+  var p = p0
+  for (k in 0u32 until n) {
+    val (t, p1, e) = readValType(tt, buf, p, end)
+    if (e != WASM_OK) { return (0u32, pos, e) }
+    val eP = ttPush(tt, t, 0u8)
+    if (eP != WASM_OK) { return (0u32, pos, eP) }
+    p = p1
+  }
+  (n, p, WASM_OK)
+}
+
+// Field type: storage type then mutability, appended to the pool. Returns (next, err).
+@noabort(strict)
+private fun readField(tt: &mut TypeTab, buf: &Slice<U8>, pos: U64, end: U64): (U64, U32) {
+  if (pos >= end || pos >= buf.len) { return (pos, ERR_TRUNCATED) }
+  var t = 0u16
+  var p = pos +% 1u64
+  if (buf[pos] == 0x78u8 || buf[pos] == 0x77u8) { t = buf[pos].toU16() }
+  else {
+    val (v, p1, e) = readValType(tt, buf, pos, end)
+    if (e != WASM_OK) { return (pos, e) }
+    t = v; p = p1
+  }
+  if (p >= end || p >= buf.len) { return (pos, ERR_TRUNCATED) }
+  if (buf[p] > 1u8) { return (pos, ERR_BAD_MUTABILITY) }
+  val e = ttPush(tt, t, buf[p])
+  (p +% 1u64, e)
+}
+
+// One subtype definition, recorded as type `i`. Returns (next, err).
+@noabort(strict)
+private fun readSubType(tt: &mut TypeTab, buf: &Slice<U8>, pos: U64, end: U64, i: U32): (U64, U32) {
+  if (pos >= end || pos >= buf.len) { return (pos, ERR_TRUNCATED) }
+  val x = i.toU64() & 511u64
+  var p = pos
+  tt.isFinal[x] = 1u8
+  tt.superOf[x] = 0xFFFFu16
+  if (buf[p] == 0x50u8 || buf[p] == 0x4Fu8) {
+    if (buf[p] == 0x50u8) { tt.isFinal[x] = 0u8 }
+    val (nSup, p1, ok) = decodeU32(buf, p +% 1u64, end)
+    if (!ok) { return (pos, ERR_BAD_LEB128) }
+    if (nSup > 1u32) { return (pos, ERR_BAD_FUNCTYPE) }
+    p = p1
+    ttFeat(tt, FEAT_TYPEDREF)
+    if (nSup == 1u32) {
+      val (s, p2, okS) = decodeU32(buf, p, end)
+      if (!okS) { return (pos, ERR_BAD_LEB128) }
+      if (s >= i || s >= 512u32) { return (pos, ERR_TYPE_INDEX_OOB) }
+      tt.superOf[x] = (s & 0xFFFFu32).truncU16()
+      p = p2
+    }
+  }
+  if (p >= end || p >= buf.len) { return (pos, ERR_TRUNCATED) }
+  val form = buf[p]
+  p = p +% 1u64
+  tt.off[x] = (tt.used & 0xFFFFu32).truncU16()
+  tt.rCnt[x] = 0u16
+  if (form == FUNC_TYPE_TAG) {
+    tt.kind[x] = TK_FUNC
+    val (nP, p1, e1) = readTypeList(tt, buf, p, end)
+    if (e1 != WASM_OK) { return (pos, e1) }
+    tt.cnt[x] = (nP & 0xFFFFu32).truncU16()
+    tt.rOff[x] = (tt.used & 0xFFFFu32).truncU16()
+    val (nR, p2, e2) = readTypeList(tt, buf, p1, end)
+    if (e2 != WASM_OK) { return (pos, e2) }
+    tt.rCnt[x] = (nR & 0xFFFFu32).truncU16()
+    if (tt.superOf[x] != 0xFFFFu16) { ttFeat(tt, FEAT_FUNCSUB) }
+    return (p2, WASM_OK)
+  }
+  if (form == 0x5Fu8) {
+    tt.kind[x] = TK_STRUCT
+    ttFeat(tt, FEAT_GC)
+    val (nF, p1, ok) = decodeU32(buf, p, end)
+    if (!ok) { return (pos, ERR_BAD_LEB128) }
+    if (nF > MAX_SIG_POOL || tt.used > MAX_SIG_POOL -% nF) { return (pos, ERR_CAPACITY_EXCEEDED) }
+    p = p1
+    for (k in 0u32 until nF) {
+      val (p2, e) = readField(tt, buf, p, end)
+      if (e != WASM_OK) { return (pos, e) }
+      p = p2
+    }
+    tt.cnt[x] = (nF & 0xFFFFu32).truncU16()
+    return (p, WASM_OK)
+  }
+  if (form == 0x5Eu8) {
+    tt.kind[x] = TK_ARRAY
+    ttFeat(tt, FEAT_GC)
+    tt.cnt[x] = 1u16
+    return readField(tt, buf, p, end)
+  }
+  if (form == 0x5Du8) {
+    tt.kind[x] = TK_CONT
+    ttFeat(tt, FEAT_CONT)
+    tt.cnt[x] = 1u16
+    val (h, p1, e) = readHeapType(tt, buf, p, end)
+    if (e != WASM_OK) { return (pos, e) }
+    if (!tyIsConcrete(h)) { return (pos, ERR_BAD_FUNCTYPE) }
+    return (p1, ttPush(tt, h, 0u8))
+  }
+  (pos, ERR_BAD_FUNCTYPE)
+}
+
+// Are two type uses equal, for a rec group at `sa` compared with one at `sb` (both `n` long)?
+// References into the own group compare by position, all others by canonical index.
+@noabort(strict)
+private fun ttUseEq(tt: &TypeTab, a: U16, b: U16, sa: U32, sb: U32, n: U32): Bool {
+  if (!tyIsConcrete(a) || !tyIsConcrete(b)) { return a == b }
+  if (((a ^ b) & TY_NONNULL) != 0u16) { return false }
+  val ia = tyIdx(a)
+  val ib = tyIdx(b)
+  val inA = ia >= sa && ia -% sa < n
+  val inB = ib >= sb && ib -% sb < n
+  if (inA != inB) { return false }
+  if (inA) { return ia -% sa == ib -% sb }
+  tt.canon[ia.toU64() & 511u64] == tt.canon[ib.toU64() & 511u64]
+}
+
+@noabort(strict)
+private fun ttListEq(tt: &TypeTab, oa: U64, ob: U64, n: U32, sa: U32, sb: U32, rn: U32): Bool {
+  for (k in 0u32 until n) {
+    val xa = (oa +% k.toU64()) & 8191u64
+    val xb = (ob +% k.toU64()) & 8191u64
+    if (tt.fmut[xa] != tt.fmut[xb] || !ttUseEq(tt, tt.pool[xa], tt.pool[xb], sa, sb, rn)) { return false }
+  }
+  true
+}
+
+// Are the rec groups [sa, sa + n) and [sb, sb + n) iso-recursively equal?
+@noabort(strict)
+private fun ttGroupEq(tt: &TypeTab, sa: U32, sb: U32, n: U32): Bool {
+  for (k in 0u32 until n) {
+    val a = (sa +% k).toU64() & 511u64
+    val b = (sb +% k).toU64() & 511u64
+    if (tt.kind[a] != tt.kind[b] || tt.isFinal[a] != tt.isFinal[b] || tt.cnt[a] != tt.cnt[b] ||
+        tt.rCnt[a] != tt.rCnt[b]) { return false }
+    val ua = tt.superOf[a]
+    val ub = tt.superOf[b]
+    if ((ua == 0xFFFFu16) != (ub == 0xFFFFu16)) { return false }
+    if (ua != 0xFFFFu16 && !ttUseEq(tt, TY_CONCRETE | (ua & TY_IDX_MASK), TY_CONCRETE | (ub & TY_IDX_MASK), sa, sb, n)) {
+      return false
+    }
+    if (!ttListEq(tt, tt.off[a].toU64(), tt.off[b].toU64(), tt.cnt[a].toU32(), sa, sb, n) ||
+        !ttListEq(tt, tt.rOff[a].toU64(), tt.rOff[b].toU64(), tt.rCnt[a].toU32(), sa, sb, n)) { return false }
+  }
+  true
+}
+
+// Canonicalise and check the rec group [s, s + n); `groupLen` holds earlier groups' lengths at
+// their first index. Returns an error code.
+@noabort(strict)
+private fun ttCloseGroup(tt: &mut TypeTab, groupLen: &mut Array<U16, 512>, s: U32, n: U32): U32 {
+  if (n == 0u32) { return WASM_OK }
+  groupLen[s.toU64() & 511u64] = (n & 0xFFFFu32).truncU16()
+  var found = 0xFFFFu32
+  for (g in 0u32 until s) {
+    // groupLen is nonzero exactly at the first index of each group.
+    if (groupLen[g.toU64() & 511u64].toU32() == n && tt.canon[g.toU64() & 511u64].toU32() == g && ttGroupEq(tt, g, s, n)) {
+      found = g
+      break
+    }
+  }
+  for (k in 0u32 until n) {
+    val c = if (found != 0xFFFFu32) { found +% k } else { s +% k }
+    tt.canon[(s +% k).toU64() & 511u64] = (c & 0xFFFFu32).truncU16()
+  }
+  for (k in 0u32 until n) {
+    val i = s +% k
+    val x = i.toU64() & 511u64
+    if (tt.kind[x] == TK_CONT && tt.kind[ttContFunc(tt, i).toU64() & 511u64] != TK_FUNC) { return ERR_BAD_FUNCTYPE }
+    val sup = tt.superOf[x].toU32()
+    if (sup < 512u32) {
+      if (tt.isFinal[sup.toU64() & 511u64] != 0u8) { return ERR_TYPE_MISMATCH }
+      if (!ttCompSub(tt, i, sup)) { return ERR_TYPE_MISMATCH }
+    }
+  }
+  WASM_OK
+}
+
+// Decode and check the whole type section content [pos, end).
+@noabort(strict)
+fun readTypeSection(tt: &mut TypeTab, buf: &Slice<U8>, pos: U64, end: U64): U32 {
+  val (cnt, p0, ok) = decodeU32(buf, pos, end)
+  if (!ok) { return ERR_BAD_LEB128 }
+  var groupLen: Array<U16, 512> = [0u16; 512]
+  var p = p0
+  var i = 0u32
+  while (i < cnt) decreases (cnt - i) {
+    if (p >= end || p >= buf.len) { return ERR_TRUNCATED }
+    var n = 1u32
+    if (buf[p] == 0x4Eu8) {
+      val (k, p1, okK) = decodeU32(buf, p +% 1u64, end)
+      if (!okK) { return ERR_BAD_LEB128 }
+      n = k
+      p = p1
+      ttFeat(tt, FEAT_TYPEDREF)
+    }
+    val s = tt.num
+    if (n > MAX_TYPES || s > MAX_TYPES -% n) { return ERR_CAPACITY_EXCEEDED }
+    tt.limit = s +% n
+    tt.num = s +% n
+    for (k in 0u32 until n) {
+      val (p1, e) = readSubType(tt, buf, p, end, s +% k)
+      if (e != WASM_OK) { return e }
+      p = p1
+    }
+    val eG = ttCloseGroup(tt, groupLen, s, n)
+    if (eG != WASM_OK) { return eG }
+    i = i +% 1u32
+  }
+  if (p != end) { return ERR_TRAILING_BYTES }
+  WASM_OK
+}
+
+// ---- Runtime type descriptors ----
+//
+// One word per type index: canonical index (bits 0..15) | kind (16..23) | canonical index of the
+// declared supertype, 0xFFFF if none (24..39).
+
+@noabort(strict)
+fun rttPack(canon: U32, kind: U8, sup: U32): U64 =
+  (canon.toU64() & 0xFFFFu64) | (kind.toU64() << 16u64) | ((sup.toU64() & 0xFFFFu64) << 24u64)
+
+@noabort(strict)
+fun rttCanon(w: U64): U32 = (w & 0xFFFFu64).truncU32()
+@noabort(strict)
+fun rttKind(w: U64): U8 = ((w >> 16u64) & 0xFFu64).truncU8()
+@noabort(strict)
+fun rttSuper(w: U64): U32 = ((w >> 24u64) & 0xFFFFu64).truncU32()
+
+// Is canonical type `a` a declared subtype of canonical type `b`?
+@noabort(strict)
+fun rttSub(vmBuf: &Slice<U64>, a: U32, b: U32): Bool {
+  val base = w3Get(vmBuf, W3X_RTT)
+  var x = a
+  for (step in 0u32 until MAX_REC_WALK) {
+    if (x == b) { return true }
+    if (base == 0u64 || x >= 512u32) { return false }
+    x = rttSuper(vmGet(vmBuf, base +% x.toU64()))
+  }
+  false
+}

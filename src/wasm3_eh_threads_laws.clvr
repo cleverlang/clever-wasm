@@ -1,0 +1,229 @@
+package clever_wasm
+
+// Machine-checked laws for the Wasm 3.0 exception-handling and `threads` (0xFE atomics) support.
+// Verified by `clever prove src/wasm3_eh_threads_laws.clvr` (bit-blasted, CaDiCaL refutation,
+// LRAT certificate re-checked by the Clever kernel) and `clever laws --vacuity` (no law's guard
+// is unsatisfiable-to-falsify). Every law is about the exact definitions in src/wasm3_ops.clvr
+// and src/types.clvr that the validator, compiler and interpreter execute.
+
+// ============================================================================
+// 1. Atomic alignment: validation (memarg) and execution (effective address)
+// ============================================================================
+
+// Every memory-access atomic touches at most 8 bytes, and i32-typed ones at most 4.
+law atomic_width_natural(sub: U32):
+  !(sub >= ATOMIC_FIRST && sub <= ATOMIC_LAST) ||
+    (atomicWidthLog2(sub) <= 3u32 && (atomicIs64(sub) || atomicWidthLog2(sub) <= 2u32))
+  proof by bv
+
+// The only memarg alignment an atomic accepts is the natural one: it is a legal plain-load
+// alignment for that width (checkAlign) and the next larger exponent is not.
+law atomic_align_exactly_natural(align: U32, sub: U32):
+  !checkAtomicAlign(align, sub) ||
+    (checkAlign(align, 1u32 << atomicWidthLog2(sub)) && !checkAlign(align +% 1u32, 1u32 << atomicWidthLog2(sub)))
+  proof by bv
+
+// Under-aligned memargs (legal for plain loads) are rejected for atomics.
+law atomic_align_under_rejected(align: U32, sub: U32):
+  align >= atomicWidthLog2(sub) || !checkAtomicAlign(align, sub)
+  proof by bv
+
+// The fence carries no memarg and invalid sub-opcodes never validate.
+law atomic_align_fence_and_invalid_rejected(align: U32, sub: U32):
+  (atomicSubValid(sub) && sub != ATOMIC_FENCE) || !checkAtomicAlign(align, sub)
+  proof by bv
+
+// Runtime alignment check == "effective address is a multiple of the access width".
+law atomic_aligned_iff_multiple(ea: U64, log2w: U32):
+  log2w > 3u32 || atomicAligned(ea, log2w) == (ea % (1u64 << log2w.toU64()) == 0u64)
+  proof by bv
+
+// A naturally aligned access never straddles an 8-byte boundary (so never a page boundary).
+law atomic_aligned_no_straddle(ea: U64, log2w: U32):
+  log2w > 3u32 || !atomicAligned(ea, log2w) || ((ea & 7u64) +% (1u64 << log2w.toU64()) <= 8u64)
+  proof by bv
+
+// A memarg offset never makes the overflow-free U64 effective address wrap, so alignment is
+// judged on the true address base + offset.
+law atomic_effective_addr_exact(base: U32, off: U32):
+  effectiveAddr(base, off).toU128() == base.toU128() + off.toU128()
+  proof by bv
+
+// ============================================================================
+// 2. Read-modify-write: width wrapping exactness
+// ============================================================================
+
+// Whatever an RMW computes, the value written back fits the access width.
+law rmw_result_fits_width(group: U32, old: U64, v: U64, log2w: U32):
+  log2w > 3u32 || atomicRmwNew(group, old, v, log2w) <= atomicWidthMask(log2w)
+  proof by bv
+
+// Sub-word add / sub in 64-bit-then-mask == native 8/16/32-bit wrapping arithmetic, whatever
+// garbage sits in the operands' upper bits.
+law rmw8_add_is_u8_add(old: U64, v: U64):
+  atomicRmwNew(AG_ADD, old, v, 0u32) == (old.truncU8() +% v.truncU8()).toU64()
+  proof by bv
+
+law rmw16_sub_is_u16_sub(old: U64, v: U64):
+  atomicRmwNew(AG_SUB, old, v, 1u32) == (old.truncU16() -% v.truncU16()).toU64()
+  proof by bv
+
+law rmw32_add_is_u32_add(old: U64, v: U64):
+  atomicRmwNew(AG_ADD, old, v, 2u32) == (old.truncU32() +% v.truncU32()).toU64()
+  proof by bv
+
+law rmw32_sub_is_u32_sub(old: U64, v: U64):
+  atomicRmwNew(AG_SUB, old, v, 2u32) == (old.truncU32() -% v.truncU32()).toU64()
+  proof by bv
+
+// Bitwise RMWs commute with the width mask (operating on wrapped operands is the same).
+law rmw_bitwise_commute_with_wrap(group: U32, old: U64, v: U64, log2w: U32):
+  log2w > 3u32 || !(group == AG_AND || group == AG_OR || group == AG_XOR) ||
+    atomicRmwNew(group, old, v, log2w) ==
+      atomicRmwNew(group, old & atomicWidthMask(log2w), v & atomicWidthMask(log2w), log2w)
+  proof by bv
+
+// xchg writes the operand (wrapped) and ignores the old value.
+law rmw_xchg_ignores_old(a: U64, b: U64, v: U64, log2w: U32):
+  atomicRmwNew(AG_XCHG, a, v, log2w) == atomicRmwNew(AG_XCHG, b, v, log2w)
+  proof by bv
+
+// ============================================================================
+// 3. cmpxchg exactness (the instruction always returns `old`; these fix what it stores)
+// ============================================================================
+
+law cmpxchg_success_stores_replacement(old: U64, expected: U64, repl: U64, log2w: U32):
+  (old & atomicWidthMask(log2w)) != (expected & atomicWidthMask(log2w)) ||
+    atomicCmpxchgNew(old, expected, repl, log2w) == (repl & atomicWidthMask(log2w))
+  proof by bv
+
+law cmpxchg_failure_leaves_memory(old: U64, expected: U64, repl: U64, log2w: U32):
+  (old & atomicWidthMask(log2w)) == (expected & atomicWidthMask(log2w)) ||
+    atomicCmpxchgNew(old, expected, repl, log2w) == (old & atomicWidthMask(log2w))
+  proof by bv
+
+// Sub-word cmpxchg wraps `expected` to the access width: its upper bits never matter.
+law cmpxchg_expected_wrapped(old: U64, expected: U64, junk: U64, repl: U64, log2w: U32):
+  log2w > 3u32 ||
+    atomicCmpxchgNew(old, expected, repl, log2w) ==
+      atomicCmpxchgNew(old, (expected & atomicWidthMask(log2w)) | (junk & ~atomicWidthMask(log2w)), repl, log2w)
+  proof by bv
+
+// cmpxchg with replacement == expected never changes memory.
+law cmpxchg_same_value_idempotent(old: U64, e: U64, log2w: U32):
+  atomicCmpxchgNew(old, e, e, log2w) == (old & atomicWidthMask(log2w))
+  proof by bv
+
+// ============================================================================
+// 4. memory.atomic.wait in a single-agent store
+// ============================================================================
+
+law wait_result_range(loaded: U64, expected: U64, timeout: U64, is64: Bool):
+  atomicWaitResult(loaded, expected, timeout, is64) <= 2u32
+  proof by bv
+
+// "not-equal" (1) exactly when the compared width differs; otherwise timed-out (2) for a
+// finite (non-negative) timeout, and the deadlock marker (0) only for an infinite one.
+law wait_not_equal_exact(loaded: U64, expected: U64, timeout: U64):
+  (atomicWaitResult(loaded, expected, timeout, false) == 1u32) == (loaded.truncU32() != expected.truncU32())
+  proof by bv
+
+law wait_deadlock_only_infinite(loaded: U64, expected: U64, timeout: U64, is64: Bool):
+  (atomicWaitResult(loaded, expected, timeout, is64) == 0u32) ==
+    ((timeout >> 63u64) == 1u64 && loaded.truncU32() == expected.truncU32() && (!is64 || loaded == expected))
+  proof by bv
+
+// ============================================================================
+// 5. Exception references and the fixed-capacity exception store
+// ============================================================================
+
+law exnref_roundtrip(slot: U32):
+  slot >= EXN_SLOTS || (exnRefIs(exnRefMake(slot)) && exnRefSlot(exnRefMake(slot)) == slot)
+  proof by bv
+
+// No exnref is ever confused with null (ref.is_null / throw_ref of null stay exact).
+law exnref_never_null(slot: U32):
+  exnRefMake(slot) != VM_NULL_REF && !exnRefIs(VM_NULL_REF)
+  proof by bv
+
+// Anything accepted as an exnref names an in-range slot of the store.
+law exnref_slot_in_store(v: U64):
+  !exnRefIs(v) || exnRefSlot(v) < EXN_SLOTS
+  proof by bv
+
+law exn_header_roundtrip(tag: U32, n: U32):
+  n > 0xFFFFu32 ||
+    (exnHeaderTag(exnHeader(tag, n)) == tag && exnHeaderCount(exnHeader(tag, n)) == n &&
+     (exnHeader(tag, n) & EXN_LIVE) != 0u64 && (exnHeader(tag, n) & EXN_MARK) == 0u64)
+  proof by bv
+
+// ============================================================================
+// 6. try_table regions, catch clauses, handler landing and table-depth bounds
+// ============================================================================
+
+// try_table nesting: a pc inside an inner region is inside every enclosing region, so the
+// backwards (innermost-first) scan meets inner handlers before outer ones.
+law eh_region_nesting(inS: U32, inE: U32, outS: U32, outE: U32, pc: U32):
+  !(outS <= inS && inE <= outE && ehRegionContains(ehRegionPack(inS, inE), pc)) ||
+    ehRegionContains(ehRegionPack(outS, outE), pc)
+  proof by bv
+
+// An empty try_table body covers no instruction.
+law eh_region_empty(s: U32, pc: U32):
+  !ehRegionContains(ehRegionPack(s, s), pc)
+  proof by bv
+
+// Clause matching: catch / catch_ref match exactly their tag, catch_all(_ref) match every tag.
+law eh_clause_match_exact(kind: U32, t: U32, u: U32):
+  kind > CATCH_ALL_REF ||
+    ehClauseMatches(ehClausePack(kind, t), u) == (kind >= CATCH_ALL || t == u)
+  proof by bv
+
+// Values a handler leaves for its label: payload for catch / catch_ref, plus one exnref for the
+// _ref kinds (the validator requires the label to take exactly these).
+law eh_handler_arity(kind: U32, n: U32):
+  kind > CATCH_ALL_REF || n > 0xFFFFu32 ||
+    ehHandlerArity(ehClausePack(kind, 0u32), n) ==
+      (if (kind <= CATCH_TAG_REF) { n } else { 0u32 }) +% (if (kind == CATCH_TAG_REF || kind == CATCH_ALL_REF) { 1u32 } else { 0u32 })
+  proof by bv
+
+// A handler only lands if its label's values fit the value stack: no overflow, no OOB write.
+law eh_land_within_stack(fp: U32, tgtH: U32, arity: U32, cap: U32):
+  !ehLandOk(fp, tgtH, arity, cap) || fp.toU64() + tgtH.toU64() + arity.toU64() <= cap.toU64()
+  proof by bv
+
+// Region-table depth bound: a region is recorded only below MAX_EH_REGIONS, its index is then
+// exactly the masked array index used by the compiler, and the count never exceeds the bound.
+law eh_region_table_bound(n: U32):
+  n >= MAX_EH_REGIONS ||
+    ((n.toU64() & 4095u64) == n.toU64() && pushDepthNext(n, MAX_EH_REGIONS) <= MAX_EH_REGIONS)
+  proof by bv
+
+// Tag table bound: tag indices accepted by the validator index the 1024-entry tables exactly.
+law eh_tag_table_bound(n: U32):
+  n >= MAX_TAGS || (n.toU64() & 1023u64) == n.toU64()
+  proof by bv
+
+// Unwinding visits frames csp, csp-1, ..., csp0: the step budget csp - csp0 + 1 is exact and
+// never wraps for any call depth the interpreter allows.
+law eh_unwind_budget(csp: U32, csp0: U32):
+  csp < csp0 || csp > VM_CSTACK_CAP || (csp -% csp0 +% 1u32 >= 1u32 && csp -% csp0 +% 1u32 <= VM_CSTACK_CAP +% 1u32)
+  proof by bv
+
+// ============================================================================
+// 7. Shared-memory limits and Wasm 3.0 section order
+// ============================================================================
+
+// An accepted memory limits byte is shared only together with a declared maximum.
+law limits_shared_requires_max(flags: U8):
+  !memLimitsFlagOk(flags) || !limitsShared(flags) || memLimitsFlagHasMax(flags)
+  proof by bv
+
+law section_tag_between_memory_and_global():
+  sectionRank(SEC_MEMORY) < sectionRank(SEC_TAG) && sectionRank(SEC_TAG) < sectionRank(SEC_GLOBAL)
+  proof by bv
+
+// Section ranks are injective on the 14 known ids, so each standard section appears at most once.
+law section_rank_injective(a: U8, b: U8):
+  a > 13u8 || b > 13u8 || a == b || sectionRank(a) != sectionRank(b)
+  proof by bv
