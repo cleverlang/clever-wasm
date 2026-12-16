@@ -72,6 +72,13 @@ fun vmExecFromMode(
 
   val nImports = vmGet(vmBuf, HDR_NUM_IMPORTED_FUNCS)
   vmSet(vmBuf, HDR_HOST_FUNC, 0u64)
+  w3Set(vmBuf, W3X_HOST_THROW, 0u64)
+  val escaped = w3Get(vmBuf, W3X_ESCAPED)
+  if (escaped != 0u64) {
+    // The host has had its chance to read the exception the previous call let escape.
+    exnRelease(vmBuf, (escaped -% 1u64).truncU32())
+    w3Set(vmBuf, W3X_ESCAPED, 0u64)
+  }
   val fBase0 = OFF_FUNCS +% (funcIdx.toU64() *% 2u64)
   val fw0 = vmGet(vmBuf, fBase0)
   val fw1 = vmGet(vmBuf, fBase0 +% 1u64)
@@ -232,21 +239,114 @@ fun ehFindHandler(vmBuf: &Slice<U64>, pc: U32, tag: U32): (Bool, U64, U64) {
   val tab = w3Get(vmBuf, W3X_EH_REGIONS)
   val nR = w3Get(vmBuf, W3X_EH_NREGIONS)
   var r = if (nR > MAX_EH_REGIONS.toU64()) { MAX_EH_REGIONS.toU64() } else { nR }
-  while (r > 0u64) decreases (r) {
+  for (step in 0u64 until MAX_EH_REGIONS.toU64()) {
+    if (r == 0u64) { break }
     r = r -% 1u64
     if (ehRegionContains(vmGet(vmBuf, tab +% r *% 2u64), pc)) {
       val info = vmGet(vmBuf, tab +% r *% 2u64 +% 1u64)
-      val off = info & 0xFFFF_FFFFu64
-      val nc = info >> 32u64
-      for (c in 0u64 until VM_BRTAB_CAP.toU64()) {
-        if (c >= nc) { break }
-        val ent = vmGet(vmBuf, OFF_BRTAB +% off +% c *% 2u64)
-        val cl = vmGet(vmBuf, OFF_BRTAB +% off +% c *% 2u64 +% 1u64)
-        if (ehClauseMatches(cl, tag)) { return (true, ent, cl) }
+      if ((info & EH_DELEGATE) != 0u64) { r = ehDelegateNext(info, r) }
+      else {
+        var at = info & 0xFFFF_FFFFu64
+        var left = info >> 32u64
+        for (c in 0u64 until VM_BRTAB_CAP.toU64()) {
+          if (left == 0u64) { break }
+          val ent = vmGet(vmBuf, OFF_BRTAB +% at)
+          val cl = vmGet(vmBuf, OFF_BRTAB +% at +% 1u64)
+          if (ehClauseMatches(cl, tag)) { return (true, ent, cl) }
+          // Legacy clauses are linked, try_table clauses follow one another.
+          val next = ehClauseNext(cl)
+          if (next != 0u64) { at = next } else { at = at +% 2u64; left = left -% 1u64 }
+        }
       }
     }
   }
   (false, 0u64, 0u64)
+}
+
+// ---- Interpreter registers handed between vmRunFrames and the unwinder ----
+
+@noabort(strict)
+fun regSave(vmBuf: &mut Slice<U64>, pc: U32, end: U32, fp: U32, sp: U32, csp: U32, nres: U32) {
+  w3Set(vmBuf, W3X_R_PC, pc.toU64() | (end.toU64() << 32u64))
+  w3Set(vmBuf, W3X_R_FP, fp.toU64() | (sp.toU64() << 32u64))
+  w3Set(vmBuf, W3X_R_CSP, csp.toU64() | (nres.toU64() << 32u64))
+}
+
+// (pc, code end, fp, sp, call depth, result count)
+@noabort(strict)
+fun regLoad(vmBuf: &Slice<U64>): (U32, U32, U32, U32, U32, U32) {
+  val a = w3Get(vmBuf, W3X_R_PC)
+  val b = w3Get(vmBuf, W3X_R_FP)
+  val c = w3Get(vmBuf, W3X_R_CSP)
+  ((a & 0xFFFF_FFFFu64).truncU32(), (a >> 32u64).truncU32(), (b & 0xFFFF_FFFFu64).truncU32(), (b >> 32u64).truncU32(),
+   (c & 0xFFFF_FFFFu64).truncU32(), (c >> 32u64).truncU32())
+}
+
+// Create an exception of tag `tag` whose payload is the `n` words from `at`. Returns its slot.
+@noabort(strict)
+fun exnMake(vmBuf: &mut Slice<U64>, sp: U32, tag: U32, at: U64, n: U32): U32 {
+  val slot = exnAlloc(vmBuf, sp)
+  if (slot == EXN_NONE) { return EXN_NONE }
+  val b = exnSlotBase(vmBuf, slot)
+  val nCopy = if (n.toU64() < exnSlotWords(vmBuf)) { n } else { 0u32 }
+  vmSet(vmBuf, b, exnHeader(tag, nCopy))
+  for (k in 0u64 until nCopy.toU64()) { vmSet(vmBuf, b +% 1u64 +% k, vmGet(vmBuf, at +% k)) }
+  slot
+}
+
+// Throw the stored exception `slot` from the registers in W3X_R_* (pc just after the throwing
+// instruction): search that frame, then each caller at its call site, down to depth csp0. On
+// WASM_OK the registers are those of the handler; TRAP_UNCAUGHT_EXN leaves the exception in
+// W3X_ESCAPED for the host.
+@noabort(strict)
+fun ehUnwind(vmBuf: &mut Slice<U64>, slot: U32, csp0: U32): U32 {
+  val (pc0, end0, fp0, _, depth, nr0) = regLoad(vmBuf)
+  var pc = pc0
+  var codeEnd = end0
+  var fp = fp0
+  var csp = depth
+  var nres = nr0
+  val sb = exnSlotBase(vmBuf, slot)
+  val tag = exnHeaderTag(vmGet(vmBuf, sb))
+  for (step in 0u32 until VM_CSTACK_CAP +% 1u32) {
+    val (found, ent, cl) = ehFindHandler(vmBuf, pc -% 1u32, tag)
+    if (found) {
+      val nPay = exnHeaderCount(vmGet(vmBuf, sb))
+      val arity = ehHandlerArity(cl, nPay)
+      val tgtH = ((ent >> 48u64) & 0xFFFFu64).truncU32()
+      if (!ehLandOk(fp, tgtH, arity, VM_VSTACK_CAP)) { return TRAP_VALUE_STACK_OVERFLOW }
+      var at = fp +% tgtH
+      if (ehClauseIsLegacy(cl)) {
+        vmSet(vmBuf, OFF_VSTACK +% at.toU64(), exnRefMake(slot))
+        at = at +% 1u32
+      }
+      if (ehClausePushesPayload(cl)) {
+        for (k in 0u64 until nPay.toU64()) {
+          vmSet(vmBuf, OFF_VSTACK +% at.toU64() +% k, vmGet(vmBuf, sb +% 1u64 +% k))
+        }
+        at = at +% nPay
+      }
+      if (ehClauseIsRef(cl)) {
+        vmSet(vmBuf, OFF_VSTACK +% at.toU64(), exnRefMake(slot))
+        at = at +% 1u32
+      } else {
+        exnRelease(vmBuf, slot)
+      }
+      regSave(vmBuf, (ent & 0xFFFF_FFFFu64).truncU32(), codeEnd, fp, at, csp, nres)
+      return WASM_OK
+    }
+    if (csp <= csp0) { break }
+    csp = csp -% 1u32
+    val csBase = OFF_CSTACK +% (csp.toU64() *% 2u64)
+    val cw0 = vmGet(vmBuf, csBase)
+    val cw1 = vmGet(vmBuf, csBase +% 1u64)
+    pc = (cw0 & 0xFFFF_FFFFu64).truncU32()
+    codeEnd = (cw0 >> 32u64).truncU32()
+    fp = (cw1 & 0xFFFF_FFFFu64).truncU32()
+    nres = ((cw1 >> 32u64) & 0xFFFFu64).truncU32()
+  }
+  w3Set(vmBuf, W3X_ESCAPED, slot.toU64() +% 1u64)
+  TRAP_UNCAUGHT_EXN
 }
 
 // Little-endian load of 2^log2w bytes at an already bounds-checked address.
@@ -363,7 +463,7 @@ fun vmRunFrames(vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>, pc0: U32, end0: U32
       pc = (cw0 & 0xFFFF_FFFFu64).truncU32()
       codeEnd = (cw0 >> 32u64).truncU32()
       fp = (cw1 & 0xFFFF_FFFFu64).truncU32()
-      curNumRes = (cw1 >> 32u64).truncU32()
+      curNumRes = ((cw1 >> 32u64) & 0xFFFFu64).truncU32()
     } else {
 
     val iBase = OFF_CODE +% (pc.toU64() *% 2u64)
@@ -498,7 +598,7 @@ fun vmRunFrames(vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>, pc0: U32, end0: U32
       pc = (cw0 & 0xFFFF_FFFFu64).truncU32()
       codeEnd = (cw0 >> 32u64).truncU32()
       fp = (cw1 & 0xFFFF_FFFFu64).truncU32()
-      curNumRes = (cw1 >> 32u64).truncU32()
+      curNumRes = ((cw1 >> 32u64) & 0xFFFFu64).truncU32()
     } else if ((op >= 0x10u8 && op <= 0x13u8) || op == OP_CALL_TABLE || op == OP_CALL_REF || op == OP_RETURN_CALL_REF) {
       val tail = op == 0x12u8 || op == 0x13u8 || op == OP_RETURN_CALL_REF
       val indirect = op == 0x11u8 || op == 0x13u8 || op == OP_CALL_TABLE
@@ -1054,14 +1154,8 @@ fun vmRunFrames(vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>, pc0: U32, end0: U32
       if (op == OP_THROW) {
         val n = insnAux1(w0)
         if (sp < n) { return TRAP_VALUE_STACK_OVERFLOW }
-        slot = exnAlloc(vmBuf, sp)
+        slot = exnMake(vmBuf, sp, w1.truncU32(), OFF_VSTACK +% (sp -% n).toU64(), n)
         if (slot == EXN_NONE) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return TRAP_EXN_STORE_FULL }
-        val b = exnSlotBase(vmBuf, slot)
-        val nCopy = if (n.toU64() < exnSlotWords(vmBuf)) { n } else { 0u32 }
-        vmSet(vmBuf, b, exnHeader(w1.truncU32(), nCopy))
-        for (k in 0u64 until nCopy.toU64()) {
-          vmSet(vmBuf, b +% 1u64 +% k, vmGet(vmBuf, OFF_VSTACK +% (sp -% n).toU64() +% k))
-        }
         sp = sp -% n
       } else {
         if (sp == 0u32) { return TRAP_VALUE_STACK_OVERFLOW }
@@ -1073,55 +1167,15 @@ fun vmRunFrames(vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>, pc0: U32, end0: U32
         }
         slot = exnRefSlot(ref)
       }
-      val sb = exnSlotBase(vmBuf, slot)
-      val tag = exnHeaderTag(vmGet(vmBuf, sb))
-      // Unwind: search the throwing frame, then each caller at its call site, down to csp0.
-      var throwPc = pc -% 1u32
-      var handled = false
-      var steps = if (csp >= csp0) { csp -% csp0 +% 1u32 } else { 1u32 }
-      while (steps > 0u32) decreases (steps) {
-        steps = steps -% 1u32
-        val (found, ent, cl) = ehFindHandler(vmBuf, throwPc, tag)
-        if (found) {
-          val nPay = exnHeaderCount(vmGet(vmBuf, sb))
-          val arity = ehHandlerArity(cl, nPay)
-          val tgtH = ((ent >> 48u64) & 0xFFFFu64).truncU32()
-          if (!ehLandOk(fp, tgtH, arity, VM_VSTACK_CAP)) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return TRAP_VALUE_STACK_OVERFLOW }
-          var at = fp +% tgtH
-          if (ehClausePushesPayload(cl)) {
-            for (k in 0u64 until nPay.toU64()) {
-              vmSet(vmBuf, OFF_VSTACK +% at.toU64() +% k, vmGet(vmBuf, sb +% 1u64 +% k))
-            }
-            at = at +% nPay
-          }
-          if (ehClauseIsRef(cl)) {
-            vmSet(vmBuf, OFF_VSTACK +% at.toU64(), exnRefMake(slot))
-            at = at +% 1u32
-          } else {
-            exnRelease(vmBuf, slot)
-          }
-          sp = at
-          pc = (ent & 0xFFFF_FFFFu64).truncU32()
-          handled = true
-          break
-        }
-        if (csp <= csp0) { break }
-        csp = csp -% 1u32
-        val csBase = OFF_CSTACK +% (csp.toU64() *% 2u64)
-        val cw0 = vmGet(vmBuf, csBase)
-        val cw1 = vmGet(vmBuf, csBase +% 1u64)
-        pc = (cw0 & 0xFFFF_FFFFu64).truncU32()
-        codeEnd = (cw0 >> 32u64).truncU32()
-        fp = (cw1 & 0xFFFF_FFFFu64).truncU32()
-        curNumRes = (cw1 >> 32u64).truncU32()
-        throwPc = pc -% 1u32
-      }
-      if (!handled) {
-        exnRelease(vmBuf, slot)
+      regSave(vmBuf, pc, codeEnd, fp, sp, csp, curNumRes)
+      val tr = ehUnwind(vmBuf, slot, csp0)
+      if (tr != WASM_OK) {
         vmSet(vmBuf, HDR_FUEL_REM, fuel)
         vmSet(vmBuf, HDR_MEM_PAGES, curMemPages)
-        return TRAP_UNCAUGHT_EXN
+        return tr
       }
+      val (rPc, rEnd, rFp, rSp, rCsp, rNres) = regLoad(vmBuf)
+      pc = rPc; codeEnd = rEnd; fp = rFp; sp = rSp; csp = rCsp; curNumRes = rNres
     } else {
       vmSet(vmBuf, HDR_FUEL_REM, fuel)
       return ERR_UNSUPPORTED_RUNTIME

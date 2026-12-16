@@ -158,6 +158,11 @@ const CATCH_TAG: U32         = 0u32
 const CATCH_TAG_REF: U32     = 1u32
 const CATCH_ALL: U32         = 2u32
 const CATCH_ALL_REF: U32     = 3u32
+// Clauses of a legacy `try`: the handler's frame starts with a hidden slot holding the exception
+// (for `rethrow`), then the payload. They are met one by one while the body is compiled, so they
+// are linked through the clause word instead of being contiguous.
+const CATCH_LEGACY_TAG: U32  = 4u32
+const CATCH_LEGACY_ALL: U32  = 5u32
 const MAX_EH_REGIONS: U32    = 4096u32
 const MAX_TAGS: U32          = 1024u32
 
@@ -171,11 +176,40 @@ fun ehRegionContains(region: U64, pc: U32): Bool =
 @noabort(strict)
 fun ehClausePack(kind: U32, tag: U32): U64 = (kind.toU64() & 0xFFu64) | (tag.toU64() << 8u64)
 
+// Clause word with the br-table index `next` of the following legacy clause in bits 40..63.
+@noabort(strict)
+fun ehClauseLink(clause: U64, next: U32): U64 =
+  (clause & 0xFF_FFFF_FFFFu64) | ((next.toU64() & 0xFF_FFFFu64) << 40u64)
+
+@noabort(strict)
+fun ehClauseNext(clause: U64): U64 = clause >> 40u64
+
 @noabort(strict)
 fun ehClauseMatches(clause: U64, tag: U32): Bool {
   val kind = clause & 0xFFu64
-  kind == CATCH_ALL.toU64() || kind == CATCH_ALL_REF.toU64() ||
-    ((kind == CATCH_TAG.toU64() || kind == CATCH_TAG_REF.toU64()) && (clause >> 8u64) == tag.toU64())
+  kind == CATCH_ALL.toU64() || kind == CATCH_ALL_REF.toU64() || kind == CATCH_LEGACY_ALL.toU64() ||
+    ((kind == CATCH_TAG.toU64() || kind == CATCH_TAG_REF.toU64() || kind == CATCH_LEGACY_TAG.toU64()) &&
+      ((clause >> 8u64) & 0xFFFF_FFFFu64) == tag.toU64())
+}
+
+@noabort(strict)
+fun ehClauseIsLegacy(clause: U64): Bool {
+  val kind = clause & 0xFFu64
+  kind == CATCH_LEGACY_TAG.toU64() || kind == CATCH_LEGACY_ALL.toU64()
+}
+
+// Region info word of a legacy `try .. delegate`: an exception goes on to the handlers of the
+// regions below index `to`, i.e. those around the label it delegates to.
+const EH_DELEGATE: U64 = 0x8000_0000_0000_0000u64
+
+@noabort(strict)
+fun ehDelegatePack(to: U32): U64 = EH_DELEGATE | to.toU64()
+
+// Region index to search below, after region `r` delegated to `to`.
+@noabort(strict)
+fun ehDelegateNext(info: U64, r: U64): U64 {
+  val to = info & 0xFFFF_FFFFu64
+  if (to < r) { to } else { r }
 }
 
 @noabort(strict)
@@ -187,15 +221,15 @@ fun ehClauseIsRef(clause: U64): Bool {
 @noabort(strict)
 fun ehClausePushesPayload(clause: U64): Bool {
   val kind = clause & 0xFFu64
-  kind == CATCH_TAG.toU64() || kind == CATCH_TAG_REF.toU64()
+  kind == CATCH_TAG.toU64() || kind == CATCH_TAG_REF.toU64() || kind == CATCH_LEGACY_TAG.toU64()
 }
 
 // Values a matching handler leaves for its label: the payload (catch / catch_ref) plus the
-// exnref (catch_ref / catch_all_ref).
+// exnref (catch_ref / catch_all_ref) or the hidden exception slot of a legacy handler.
 @noabort(strict)
 fun ehHandlerArity(clause: U64, nPayload: U32): U32 {
   val base = if (ehClausePushesPayload(clause)) { nPayload } else { 0u32 }
-  if (ehClauseIsRef(clause)) { base +% 1u32 } else { base }
+  if (ehClauseIsRef(clause) || ehClauseIsLegacy(clause)) { base +% 1u32 } else { base }
 }
 
 // A handler may land only if its label's operand area fits in the value stack.

@@ -6,9 +6,12 @@
  *
  *   spec_driver session      line protocol on stdin / stdout:
  *     VALIDATE <path>                          -> "V <rc>"
- *     LINK <slot> [- | <slot>:<function> ...]  -> "K": targets of the next LOAD's function imports, in
- *                                                 order (- = host stub); calls go to the same kind of
- *                                                 instance (I or J) of the target slot
+ *     LINK <slot> [- | <slot>:<function> | T<slot>:<tag> ...]
+ *                                              -> "K": targets of the next LOAD's function imports, in
+ *                                                 order (- = host stub), and of its tag imports. Calls
+ *                                                 go to the same kind of instance (I or J) of the
+ *                                                 target slot; an exception the callee lets escape is
+ *                                                 rethrown in the caller under its own tag index
  *     LOAD <slot 0..15> <path>                 -> "L <interp rc> <jit-instance rc> <jit compile rc>"
  *     CALL <slot> <export hex | -> <n> [u64 args]
  *                                              -> "C <interp rc> <jit rc> <native> <ni> <res,..|-> <nj> <res,..|->"
@@ -44,6 +47,8 @@ typedef struct {
     int inited, loaded;
     int nlinks;
     Link links[MAX_LINKS];
+    int ntags;
+    Link tags[MAX_LINKS]; /* func = tag index in the exporting instance */
     CwJit ji, jj;
     uint8_t *wasm;
     size_t wasm_len;
@@ -91,7 +96,58 @@ static void print_res(const uint64_t *r, uint32_t n) {
     for (uint32_t i = 0; i < n && i < MAX_RES; i++) printf("%s%llu", i ? "," : "", (unsigned long long)r[i]);
 }
 
-static uint32_t host_call(const Slot *s, int jit, uint32_t func_idx, const uint64_t *args, uint32_t nargs,
+/* ---- exceptions crossing instances ---- */
+
+#define MAX_PAYLOAD 64
+#define FOREIGN_TAG 0x10000u
+typedef struct {
+    Link tag; /* defining instance and tag index */
+    uint32_t n;
+    uint64_t w[MAX_PAYLOAD];
+} Exn;
+static Exn g_exn;          /* the exception escaping right now */
+static Exn g_foreign[256]; /* exceptions passing through instances that do not know their tag */
+static uint32_t g_nforeign;
+
+static Link tag_owner(int slot, uint32_t tag) {
+    for (int hops = 0; hops < MAX_SLOTS && tag < (uint32_t)g_slots[slot].ntags; hops++) {
+        Link l = g_slots[slot].tags[tag];
+        slot = l.slot;
+        tag = l.func;
+    }
+    return (Link){slot, tag};
+}
+
+/* Read the exception instance `j` of slot `slot` let escape; one it merely passed on stays as it is. */
+static void exn_take(int slot, const CwJit *j) {
+    uint64_t h = clever_wasm_exception(j->vm, j->vm_words);
+    if (!h) return;
+    uint32_t tag = (uint32_t)h;
+    if (tag >= FOREIGN_TAG) { g_exn = g_foreign[(tag - FOREIGN_TAG) & 255u]; return; }
+    g_exn.tag = tag_owner(slot, tag);
+    g_exn.n = (uint32_t)((h >> 32) & 0xFFFFu);
+    for (uint32_t i = 0; i < g_exn.n && i < MAX_PAYLOAD; i++) g_exn.w[i] = clever_wasm_exception_word(j->vm, j->vm_words, i);
+}
+
+/* Throw g_exn from the pending import call of instance `j`. Native frames have no handlers, so a call
+ * made by one (no interpreter frame is suspended) just reports the exception. */
+static uint32_t exn_raise(int slot, CwJit *j) {
+    const Slot *s = &g_slots[slot];
+    uint32_t tag = FOREIGN_TAG, n = g_exn.n < MAX_PAYLOAD ? g_exn.n : MAX_PAYLOAD;
+    for (uint32_t i = 0; i < (uint32_t)s->ntags && tag == FOREIGN_TAG; i++) {
+        Link o = tag_owner(slot, i);
+        if (o.slot == g_exn.tag.slot && o.func == g_exn.tag.func) tag = i;
+    }
+    if (tag == FOREIGN_TAG && g_exn.tag.slot == slot) tag = g_exn.tag.func;
+    if (tag == FOREIGN_TAG) {
+        g_foreign[g_nforeign & 255u] = g_exn;
+        tag += g_nforeign++ & 255u;
+        n = 0;
+    }
+    return clever_wasm_throw_host(j->vm, j->vm_words, tag, g_exn.w, n) == 0 ? 0u : 12u;
+}
+
+static uint32_t host_call(Slot *s, int jit, uint32_t func_idx, const uint64_t *args, uint32_t nargs,
                           uint64_t *results, uint32_t nresults) {
     for (uint32_t i = 0; i < nresults; i++) results[i] = 0;
     if (func_idx >= (uint32_t)s->nlinks || s->links[func_idx].slot < 0) return 0;
@@ -101,6 +157,10 @@ static uint32_t host_call(const Slot *s, int jit, uint32_t func_idx, const uint6
     if (!t->loaded) return 24u;
     uint32_t rc = cw_jit_call(jit ? &t->jj : &t->ji, s->links[func_idx].func, args, nargs, SPEC_FUEL, r, &n);
     for (uint32_t i = 0; i < nresults && i < n && i < MAX_RES; i++) results[i] = r[i];
+    if (rc == 12u) {
+        exn_take((int)(t - g_slots), jit ? &t->jj : &t->ji);
+        return exn_raise((int)(s - g_slots), jit ? &s->jj : &s->ji);
+    }
     return rc;
 }
 
@@ -205,8 +265,15 @@ int main(int argc, char **argv) {
             int slot = t ? atoi(t) : -1;
             if (slot >= 0 && slot < MAX_SLOTS) {
                 Slot *s = &g_slots[slot];
-                s->nlinks = 0;
+                s->nlinks = s->ntags = 0;
                 while ((t = strtok(NULL, " ")) && s->nlinks < MAX_LINKS) {
+                    if (*t == 'T') {
+                        char *c = strchr(t, ':');
+                        int from = atoi(t + 1);
+                        if (c && from >= 0 && from < MAX_SLOTS && s->ntags < MAX_LINKS)
+                            s->tags[s->ntags++] = (Link){.slot = from, .func = (uint32_t)strtoul(c + 1, NULL, 10)};
+                        continue;
+                    }
                     char *colon = strchr(t, ':');
                     int target = colon ? atoi(t) : -1;
                     s->links[s->nlinks++] = (Link){.slot = target < MAX_SLOTS ? target : -1,

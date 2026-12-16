@@ -97,7 +97,44 @@ export fun clever_wasm_aot_emit_c(
 ): U32 =
   aotEmitC(bytes, outC, outLen)
 
-// Continue after a host thunk has replaced the pending arguments with results.
+// The exception the last call let escape (status 12): 0 if there is none, else its tag index
+// (bits 0..31), payload word count (bits 32..47) and a set bit 48. Valid until the next call.
+@noabort(strict)
+export fun clever_wasm_exception(vmBuf: &Slice<U64>): U64 {
+  if (vmBuf.len < VM_MIN_WORDS || vmGet(vmBuf, HDR_MAGIC) != VM_MAGIC) { return 0u64 }
+  val e = w3Get(vmBuf, W3X_ESCAPED)
+  if (e == 0u64) { 0u64 } else { vmGet(vmBuf, exnSlotBase(vmBuf, (e -% 1u64).truncU32())) & ~EXN_MARK }
+}
+
+// Payload word `i` of that exception.
+@noabort(strict)
+export fun clever_wasm_exception_word(vmBuf: &Slice<U64>, i: U32): U64 {
+  val h = clever_wasm_exception(vmBuf)
+  if (h == 0u64 || i >= exnHeaderCount(h)) { return 0u64 }
+  vmGet(vmBuf, exnSlotBase(vmBuf, (w3Get(vmBuf, W3X_ESCAPED) -% 1u64).truncU32()) +% 1u64 +% i.toU64())
+}
+
+// Let the pending host call throw instead of returning: the next `clever_wasm_resume_host` unwinds
+// from the call with an exception of tag index `tag`. A tag the module does not have (an index
+// beyond its tags) is caught by the catch-all clauses only and escapes unchanged.
+@noabort(strict)
+export fun clever_wasm_throw_host(vmBuf: &mut Slice<U64>, tag: U32, payload: &Slice<U64>): U32 {
+  if (vmBuf.len < VM_MIN_WORDS || vmGet(vmBuf, HDR_MAGIC) != VM_MAGIC || payload.len > 0xFFFFu64) { return ERR_BAD_FUNC_INDEX }
+  val pending = vmGet(vmBuf, HDR_HOST_FUNC)
+  if (pending == 0u64 || pending > vmGet(vmBuf, HDR_NUM_IMPORTED_FUNCS)) { return ERR_BAD_FUNC_INDEX }
+  if (w3Get(vmBuf, W3X_EXN_POOL) == 0u64) { return TRAP_UNCAUGHT_EXN }
+  if (payload.len >= exnSlotWords(vmBuf)) { return TRAP_EXN_STORE_FULL }
+  val np = (vmGet(vmBuf, OFF_FUNCS +% (pending *% 2u64) -% 1u64) >> 16u64) & 0xFFFFu64
+  val slot = exnMake(vmBuf, (vmGet(vmBuf, HDR_HOST_BASE) +% np).truncU32(), tag, 0u64, 0u32)
+  if (slot == EXN_NONE) { return TRAP_EXN_STORE_FULL }
+  val b = exnSlotBase(vmBuf, slot)
+  vmSet(vmBuf, b, exnHeader(tag, payload.len.truncU32()))
+  for (k in 0u64 until payload.len) { vmSet(vmBuf, b +% 1u64 +% k, payload[k]) }
+  w3Set(vmBuf, W3X_HOST_THROW, slot.toU64() +% 1u64)
+  WASM_OK
+}
+
+// Continue after a host thunk has replaced the pending arguments with results, or thrown.
 @noabort(strict)
 export fun clever_wasm_resume_host(vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>, outRes: &mut Slice<U64>): U32 {
   val pending = vmGet(vmBuf, HDR_HOST_FUNC)
@@ -115,5 +152,14 @@ export fun clever_wasm_resume_host(vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>, 
   val root = vmGet(vmBuf, HDR_HOST_ROOT).truncU32()
   val nRes = vmGet(vmBuf, HDR_HOST_NRES).truncU32()
   val fuel = vmGet(vmBuf, HDR_FUEL_REM)
+  val thrown = w3Get(vmBuf, W3X_HOST_THROW)
+  if (thrown != 0u64) {
+    w3Set(vmBuf, W3X_HOST_THROW, 0u64)
+    regSave(vmBuf, pc, end, fp, base.truncU32(), depth, nRes)
+    val tr = ehUnwind(vmBuf, (thrown -% 1u64).truncU32(), root)
+    if (tr != WASM_OK) { return tr }
+    val (hPc, hEnd, hFp, hSp, hDepth, hRes) = regLoad(vmBuf)
+    return vmRunFrames(vmBuf, mem, hPc, hEnd, hFp, hSp, hDepth, root, hRes, fuel, outRes)
+  }
   vmRunFrames(vmBuf, mem, pc, end, fp, (base +% nr).truncU32(), depth, root, nRes, fuel, outRes)
 }

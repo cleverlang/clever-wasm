@@ -26,6 +26,9 @@ const CTRL_LOOP: U8  = 2u8
 const CTRL_IF: U8    = 3u8
 const CTRL_ELSE: U8  = 4u8
 const CTRL_TRY: U8   = 5u8   // try_table (compiler only; the validator types it as a block)
+const CTRL_LTRY: U8  = 6u8   // legacy try, in its body
+const CTRL_LCATCH: U8 = 7u8  // legacy try, in a catch
+const CTRL_LCATCH_ALL: U8 = 8u8
 
 // Block type representation kinds
 const BTYPE_EMPTY: U8  = 0u8
@@ -1288,8 +1291,8 @@ fun validateFunctionBody(st: &mut ValState, buf: &Slice<U8>, bodyStart: U64, bod
       if (err != WASM_OK) { return err }
     } else if (op == 0x01u8) {
       // nop
-    } else if (op == 0x02u8 || op == 0x03u8 || op == 0x04u8) {
-      // block (0x02), loop (0x03), if (0x04)
+    } else if (op == 0x02u8 || op == 0x03u8 || op == 0x04u8 || op == 0x06u8) {
+      // block (0x02), loop (0x03), if (0x04), legacy try (0x06)
       val (bk, singleT, btIdx, p1, errBt) = readBlockType(st, buf, p, bodyEnd)
       if (errBt != WASM_OK) { return errBt }
       p = p1
@@ -1301,7 +1304,8 @@ fun validateFunctionBody(st: &mut ValState, buf: &Slice<U8>, bodyStart: U64, bod
         val ePop = vPopTypeParams(st, btIdx)
         if (ePop != WASM_OK) { return ePop }
       }
-      val cKind = if (op == 0x02u8) { CTRL_BLOCK } else if (op == 0x03u8) { CTRL_LOOP } else { CTRL_IF }
+      val cKind = if (op == 0x02u8) { CTRL_BLOCK } else if (op == 0x03u8) { CTRL_LOOP } else if (op == 0x04u8) { CTRL_IF } else { CTRL_LTRY }
+      if (op == 0x06u8) { ttFeat(st.tt, FEAT_LEGACY_EH) }
       val eC = vPushCtrl(st, cKind, bk, singleT, btIdx)
       if (eC != WASM_OK) { return eC }
     } else if (op == 0x05u8) {
@@ -1322,6 +1326,51 @@ fun validateFunctionBody(st: &mut ValState, buf: &Slice<U8>, bodyStart: U64, bod
         val eP = vPushTypeParams(st, st.ctrlTypeIdx[ti64 & 1023u64].toU32())
         if (eP != WASM_OK) { return eP }
       }
+    } else if (op == 0x07u8 || op == 0x19u8) {
+      // legacy catch tagidx / catch_all: ends the body or the previous catch
+      val topIdx = st.ctrlSp -% 1u32
+      val ti = topIdx.toU64() & 1023u64
+      if (st.ctrlOp[ti] != CTRL_LTRY && st.ctrlOp[ti] != CTRL_LCATCH) { return ERR_BAD_REGION }
+      val eRes = vPopFrameResults(st, topIdx)
+      if (eRes != WASM_OK) { return eRes }
+      if (st.valSp != st.ctrlHeight[ti].toU32()) { return ERR_STACK_LEFTOVER }
+      vResetLocals(st, topIdx)
+      st.ctrlOp[ti] = if (op == 0x07u8) { CTRL_LCATCH } else { CTRL_LCATCH_ALL }
+      st.ctrlUnreach[ti] = 0u8
+      if (op == 0x07u8) {
+        val (x, p1, okX) = decodeU32(buf, p, bodyEnd)
+        if (!okX) { return ERR_BAD_LEB128 }
+        if (x >= st.numTags) { return ERR_TAG_INDEX_OOB }
+        p = p1
+        val eP = vPushTypeParams(st, st.tagTypeIdx[x.toU64() & 1023u64].toU32())
+        if (eP != WASM_OK) { return eP }
+      }
+    } else if (op == 0x09u8) {
+      // legacy rethrow labelidx: the label must be a catch
+      val (lbl, p1, okL) = decodeU32(buf, p, bodyEnd)
+      if (!okL) { return ERR_BAD_LEB128 }
+      if (lbl >= st.ctrlSp) { return ERR_LABEL_INDEX_OOB }
+      p = p1
+      val k = st.ctrlOp[(st.ctrlSp -% 1u32 -% lbl).toU64() & 1023u64]
+      if (k != CTRL_LCATCH && k != CTRL_LCATCH_ALL) { return ERR_BAD_REGION }
+      val eU = vSetUnreachable(st)
+      if (eU != WASM_OK) { return eU }
+    } else if (op == 0x18u8) {
+      // legacy delegate labelidx: ends a try without catches; the label is resolved outside the try
+      val topIdx = st.ctrlSp -% 1u32
+      val ti = topIdx.toU64() & 1023u64
+      if (st.ctrlOp[ti] != CTRL_LTRY) { return ERR_BAD_REGION }
+      val (lbl, p1, okL) = decodeU32(buf, p, bodyEnd)
+      if (!okL) { return ERR_BAD_LEB128 }
+      if (lbl >= topIdx) { return ERR_LABEL_INDEX_OOB }
+      p = p1
+      val eRes = vPopFrameResults(st, topIdx)
+      if (eRes != WASM_OK) { return eRes }
+      if (st.valSp != st.ctrlHeight[ti].toU32()) { return ERR_STACK_LEFTOVER }
+      vResetLocals(st, topIdx)
+      st.ctrlSp = topIdx
+      val ePush = vPushFrameResults(st, topIdx)
+      if (ePush != WASM_OK) { return ePush }
     } else if (op == 0x0Bu8) {
       // end
       if (st.ctrlSp == 0u32) { return ERR_STACK_UNDERFLOW }
@@ -1434,6 +1483,7 @@ fun validateFunctionBody(st: &mut ValState, buf: &Slice<U8>, bodyStart: U64, bod
       if (eU != WASM_OK) { return eU }
     } else if (op == 0x0Au8) {
       // throw_ref: [exnref] -> stack-polymorphic
+      ttFeat(st.tt, FEAT_STD_EH)
       val (_, eR) = vPopValExpect(st, VAL_EXNREF)
       if (eR != WASM_OK) { return eR }
       val eU = vSetUnreachable(st)
@@ -1441,6 +1491,7 @@ fun validateFunctionBody(st: &mut ValState, buf: &Slice<U8>, bodyStart: U64, bod
     } else if (op == 0x1Fu8) {
       // try_table blocktype vec(catch) instr* end. Catch labels are resolved in the context
       // OUTSIDE the try_table (its own label is pushed only for the body).
+      ttFeat(st.tt, FEAT_STD_EH)
       val (bk, singleT, btIdx, p1, errBt) = readBlockType(st, buf, p, bodyEnd)
       if (errBt != WASM_OK) { return errBt }
       val (nCatch, p2, okN) = decodeU32(buf, p1, bodyEnd)
@@ -2052,6 +2103,7 @@ fun validateModuleFeats(buf: &Slice<U8>): (U32, U32) {
   // 2. If DataCount > 0, Data section must have appeared with matching count.
   if (st.hasDataCount && !st.hasDataSec && st.dataCount > 0u32) { return (ERR_DATACOUNT_MISMATCH, 0u32) }
 
+  if ((st.tt.feats & (FEAT_LEGACY_EH | FEAT_STD_EH)) == (FEAT_LEGACY_EH | FEAT_STD_EH)) { return (ERR_MIXED_EH, 0u32) }
   (WASM_OK, st.tt.feats)
 }
 

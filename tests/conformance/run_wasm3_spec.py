@@ -12,7 +12,8 @@ Suites (--suites, all gated by default):
   legacy-exceptions         test/legacy/exceptions/core of the same checkout
   stack-switching           test/core/stack-switching of a WebAssembly/stack-switching checkout (--ss-dir)
   clever-wasm               this repository's own scripts (tests/conformance/wast): what the official
-                            suites leave out, such as garbage collection under memory pressure
+                            suites leave out: garbage collection under memory pressure,
+                            legacy exception interplay, exceptions crossing instances
 
 Converters: `wasm-tools json-from-wast` ($WASM_TOOLS, PATH or out/tools/wasm-tools; install with
 `cargo install wasm-tools`), else `wast2json` (wabt), which is also used for the legacy exception
@@ -34,8 +35,10 @@ Import policy (clever-wasm instantiates one module at a time, with no host linki
                                            the spectest item, by rewriting the import section and
                                            prepending a definition to the table / global section
   * functions imported from a registered module, with numeric signatures -> calls go to the exporting
-                                           instance through the host interface
-  * any other import from a registered module (shared memories, tables, globals, tags, reference-typed
+                                           instance through the host interface; exceptions cross it
+                                           too (clever_wasm_throw_host), and keep their tag
+  * tags imported from a registered module -> the exporting instance's tag
+  * any other import from a registered module (shared memories, tables, globals, reference-typed
                                            functions) -> skip:cross_module_import
 
   python3 tests/conformance/run_wasm3_spec.py [--spec-dir DIR] [--ss-dir DIR] [--suites a,b] [--only SUBSTR]
@@ -259,8 +262,6 @@ def bind_spectest(data, imports):
                 return None, "global"
             globs.append(want)
             continue
-        elif kind == 4:
-            return None, "tag"
         else:
             body += data[e0:d1]
         n += 1
@@ -478,8 +479,8 @@ def run_wast(path, work, driver, legacy=False):
         return st.get("tainted") or any(tainted(d) for d in st.get("deps", ()))
 
     def link_functions(data, imports):
-        """`slot:function` of each function import (`-` for spectest), or None if an import is not linkable
-        here; and the instances linked to."""
+        """`slot:function` of each function import (`-` for spectest) and `Tslot:tag` of each tag import, or
+        None if an import is not linkable here; and the instances linked to."""
         links, deps, types = [], [], func_types(data)
         for mod, name, kind, _, d0, _ in imports:
             if mod == "spectest":
@@ -487,11 +488,12 @@ def run_wast(path, work, driver, legacy=False):
                     links.append("-")
                 continue
             exp = slots.get(registered.get(mod))
-            if (kind != 0 or exp is None or not exp.get("ok") or exp.get("evicted") or tainted(exp) or
-                    name not in exp["exports"][0] or types[leb(data, d0)[0]] is None or exp.get("throws")):
+            tidx = leb(data, d0 + (kind == 4))[0] if kind in (0, 4) else None
+            if (tidx is None or exp is None or not exp.get("ok") or exp.get("evicted") or tainted(exp) or
+                    name not in exp["exports"].get(kind, {}) or types[tidx] is None):
                 return None, deps
             deps.append(exp)
-            links.append(f"{exp['slot']}:{exp['exports'][0][name]}")
+            links.append(f"{'T' if kind == 4 else ''}{exp['slot']}:{exp['exports'][kind][name]}")
         return links, deps
 
     def load(cmd, gate=True):
@@ -500,9 +502,7 @@ def run_wast(path, work, driver, legacy=False):
         wf = os.path.join(work, cmd["filename"])
         data = open(wf, "rb").read()
         imports, exports = analyze(data)
-        # A throw does not cross the host interface: importers of a module with tags are not linked.
-        throws = any(sid == 13 for sid, _, _, _ in sections(data)) or any(i[2] == 4 for i in imports)
-        st = {"throws": throws, "file": cmd["filename"], "ok": False, "exports": exports}
+        st = {"file": cmd["filename"], "ok": False, "exports": exports}
         links, st["deps"] = link_functions(data, imports)
         if links is None:
             st["skip"] = "cross_module_import"
@@ -512,7 +512,7 @@ def run_wast(path, work, driver, legacy=False):
                 exporter = slots.get(registered.get(i[0]))
                 if exporter is not None:
                     exporter["tainted"] = True
-        elif any(i[2] != 0 for i in imports):
+        elif any(i[2] not in (0, 4) for i in imports):
             data, why = bind_spectest(data, imports)
             if why:
                 st["skip"] = "unlinkable_spectest_" + why

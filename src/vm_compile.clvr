@@ -168,6 +168,7 @@ fun compileCode(
   cs.cResCnt[0] = (nResults & 0xFFFFu32).truncU16()
   cs.cUnreach[0] = 0u8
   cs.cBlockType[0] = 0x40u32
+  cs.cRegions[0] = (cs.numRegions & 0xFFFFu32).truncU16()
   cs.curStackH = totalLocals
 
   while (p < bodyEnd) decreases (bodyEnd - p) {
@@ -209,6 +210,7 @@ fun compileCode(
       cs.cStartPc[ci & 1023u64] = if (op == 0x03u8) { cs.codeLen } else { ifPc }
       cs.cElseJmpPc[ci & 1023u64] = 0u32
       cs.cUnreach[ci & 1023u64] = 0u8
+      cs.cRegions[ci & 1023u64] = (cs.numRegions & 0xFFFFu32).truncU16()
       cs.cBlockType[ci & 1023u64] = bType
       cs.cSp = cs.cSp +% 1u32
     } else if (op == 0x05u8) {
@@ -238,12 +240,17 @@ fun compileCode(
         if (e != WASM_OK) { return (pos, e) }
         if (isConst) { return (p, WASM_OK) }
       } else {
+        if (kind == CTRL_LCATCH) {
+          // Move the results down over the handler's exception slot.
+          val eM = emitBranch(cs, vmBuf, 0x0Cu8, 0u32)
+          if (eM != WASM_OK) { return (pos, eM) }
+        }
         val endPc = cs.codeLen
         if (kind == CTRL_IF) {
           patchInsnW1(vmBuf, cs.cStartPc[ci & 1023u64], endPc.toU64())
         } else if (kind == CTRL_ELSE) {
           patchInsnW1(vmBuf, cs.cElseJmpPc[ci & 1023u64], endPc.toU64())
-        } else if (kind == CTRL_TRY) {
+        } else if (kind == CTRL_TRY || kind == CTRL_LTRY) {
           // Close the try_table's static region [start, end).
           val ri = cs.cElseJmpPc[ci & 1023u64].toU64()
           if (ri < 4096u64) { cs.rgEnd[ri & 4095u64] = endPc }
@@ -317,6 +324,10 @@ fun compileCode(
       if (e != WASM_OK) { return (pos, e) }
       val top = (cs.cSp -% 1u32).toU64()
       if (top < 1024u64) { cs.cUnreach[top & 1023u64] = 1u8 }
+    } else if (op == 0x06u8 || op == 0x07u8 || op == 0x09u8 || op == 0x18u8 || op == 0x19u8) {
+      val (p1, eL) = compileLegacyEh(cs, vmBuf, buf, p, bodyEnd, op)
+      if (eL != WASM_OK) { return (pos, eL) }
+      p = p1
     } else if (op == 0x1Fu8) {
       // try_table blocktype vec(catch) instr* end
       val (bParams, bRes, bType, p1, eBt) = compileBlockType(cs, vmBuf, buf, p, bodyEnd)
@@ -335,7 +346,7 @@ fun compileCode(
         var tagIdx = 0u32
         if (kind == CATCH_TAG || kind == CATCH_TAG_REF) {
           val (x, pt, _) = decodeU32(buf, p, bodyEnd)
-          tagIdx = x
+          tagIdx = csTag(cs, x)
           p = pt
         }
         if (kind == CATCH_TAG_REF || kind == CATCH_ALL_REF) { cs.hasRefCatch = true }
@@ -378,6 +389,7 @@ fun compileCode(
       cs.cStartPc[ci & 1023u64] = 0u32
       cs.cElseJmpPc[ci & 1023u64] = ri.truncU32()
       cs.cUnreach[ci & 1023u64] = 0u8
+      cs.cRegions[ci & 1023u64] = (cs.numRegions & 0xFFFFu32).truncU16()
       cs.cBlockType[ci & 1023u64] = bType
       cs.cSp = cs.cSp +% 1u32
     } else if (op == 0x08u8) {
@@ -387,7 +399,7 @@ fun compileCode(
       p = p1
       val n = if (tagIdx < 1024u32) { cs.tagParams[tagIdx.toU64() & 1023u64].toU32() } else { 0u32 }
       adjStack(cs, n, 0u32)
-      val (_, e) = emitInsn(cs, vmBuf, packInsn0(OP_THROW, n, 0u32, 0u32), tagIdx.toU64())
+      val (_, e) = emitInsn(cs, vmBuf, packInsn0(OP_THROW, n, 0u32, 0u32), csTag(cs, tagIdx).toU64())
       if (e != WASM_OK) { return (pos, e) }
       cs.cUnreach[(cs.cSp -% 1u32).toU64() & 1023u64] = 1u8
     } else if (op == 0x0Au8) {
@@ -797,13 +809,141 @@ private fun loadTypes(cs: &mut CompileState, vmBuf: &mut Slice<U64>): U32 {
   WASM_OK
 }
 
+// Legacy exception handling: try 0x06, catch 0x07, rethrow 0x09, delegate 0x18, catch_all 0x19.
+//
+// A try is one region of the try_table machinery. A handler is entered with the operand stack of
+// the try's entry plus a hidden slot for the exception and the payload; `rethrow` throws the
+// exception in that slot again. Results of a handler are moved down by a branch to the try's end.
+@noabort(strict)
+private fun compileLegacyEh(cs: &mut CompileState, vmBuf: &mut Slice<U64>, buf: &Slice<U8>, pos: U64, end: U64, op: U8): (U64, U32) {
+  cs.hasRefCatch = true
+  if (op == 0x06u8) {
+    val (bParams, bRes, bType, p1, eBt) = compileBlockType(cs, vmBuf, buf, pos, end)
+    if (eBt != WASM_OK) { return (pos, eBt) }
+    if (cs.numRegions >= MAX_EH_REGIONS || cs.cSp >= 1024u32) { return (pos, ERR_CAPACITY_EXCEEDED) }
+    val (_, eM) = emitInsn(cs, vmBuf, packInsn0(OP_TRY_MARK, 0u32, 0u32, 0u32), 0u64)
+    if (eM != WASM_OK) { return (pos, eM) }
+    val ri = cs.numRegions.toU64() & 4095u64
+    cs.rgStart[ri] = cs.codeLen
+    cs.rgEnd[ri] = cs.codeLen
+    cs.rgCatchOff[ri] = 0u32
+    cs.rgNCatch[ri] = 0u32
+    cs.numRegions = cs.numRegions +% 1u32
+    val ci = cs.cSp.toU64() & 1023u64
+    val baseH = if (cs.curStackH >= bParams) { cs.curStackH -% bParams } else { 0u32 }
+    cs.cKind[ci] = CTRL_LTRY
+    cs.cHeight[ci] = (baseH & 0xFFFFu32).truncU16()
+    cs.cParamCnt[ci] = (bParams & 0xFFFFu32).truncU16()
+    cs.cResCnt[ci] = (bRes & 0xFFFFu32).truncU16()
+    cs.cLabelArity[ci] = (bRes & 0xFFFFu32).truncU16()
+    cs.cStartPc[ci] = 0u32               // last clause, as br-table index + 1
+    cs.cElseJmpPc[ci] = ri.truncU32()
+    cs.cUnreach[ci] = 0u8
+    cs.cRegions[ci] = (cs.numRegions & 0xFFFFu32).truncU16()
+    cs.cBlockType[ci] = bType
+    cs.cSp = cs.cSp +% 1u32
+    return (p1, WASM_OK)
+  }
+  if (cs.cSp == 0u32) { return (pos, ERR_BAD_REGION) }
+  val top = cs.cSp -% 1u32
+  val ci = top.toU64() & 1023u64
+  val ri = cs.cElseJmpPc[ci].toU64() & 4095u64
+  if (op == 0x19u8) { return (pos, legacyCatch(cs, vmBuf, ci, ri, CATCH_LEGACY_ALL, 0u32)) }
+  val (x, p1, ok) = decodeU32(buf, pos, end)
+  if (!ok) { return (pos, ERR_BAD_LEB128) }
+  if (op == 0x07u8) { return (p1, legacyCatch(cs, vmBuf, ci, ri, CATCH_LEGACY_TAG, x)) }
+  if (op == 0x09u8) {
+    if (x > top) { return (pos, ERR_LABEL_INDEX_OOB) }
+    val slot = cs.cHeight[(top -% x).toU64() & 1023u64].toU64()
+    adjStack(cs, 0u32, 1u32)
+    val (_, e1) = emitInsn(cs, vmBuf, packInsn0(0x20u8, VAL_EXNREF.toU32(), 0u32, 0u32), slot)
+    if (e1 != WASM_OK) { return (pos, e1) }
+    adjStack(cs, 1u32, 0u32)
+    val (_, e2) = emitInsn(cs, vmBuf, packInsn0(OP_THROW_REF, 0u32, 0u32, 0u32), 0u64)
+    cs.cUnreach[ci] = 1u8
+    return (p1, e2)
+  }
+  // delegate: the region passes exceptions on to the regions around the target label.
+  if (x >= top) { return (pos, ERR_LABEL_INDEX_OOB) }
+  val tf = (top -% 1u32 -% x).toU64() & 1023u64
+  cs.rgEnd[ri] = cs.codeLen
+  cs.rgCatchOff[ri] = cs.cRegions[tf].toU32()
+  cs.rgNCatch[ri] = REGION_DELEGATES
+  resolveFixups(cs, vmBuf, top, cs.codeLen)
+  cs.curStackH = cs.cHeight[ci].toU32() +% cs.cResCnt[ci].toU32()
+  csMarkBlock(cs, cs.cBlockType[ci], cs.cHeight[ci].toU32(), true)
+  cs.cSp = top
+  (p1, WASM_OK)
+}
+
+// rgNCatch of a delegating region: the top bit of its packed info word is EH_DELEGATE.
+const REGION_DELEGATES: U32 = 0x8000_0000u32
+
+// Start the handler of a legacy catch clause for the try frame `ci` with region `ri`.
+@noabort(strict)
+private fun legacyCatch(cs: &mut CompileState, vmBuf: &mut Slice<U64>, ci: U64, ri: U64, kind: U32, tag: U32): U32 {
+  if (cs.cKind[ci & 1023u64] == CTRL_LTRY) { cs.rgEnd[ri & 4095u64] = cs.codeLen }
+  // The body or previous handler leaves through the try's end.
+  val eB = emitBranch(cs, vmBuf, 0x0Cu8, 0u32)
+  if (eB != WASM_OK) { return eB }
+  if (cs.brTabLen > VM_BRTAB_CAP -% 2u32) { return ERR_CAPACITY_EXCEEDED }
+  val slot = cs.brTabLen
+  cs.brTabLen = slot +% 2u32
+  val base = cs.cHeight[ci & 1023u64].toU32()
+  vmSet(vmBuf, OFF_BRTAB +% slot.toU64(), packBrEntry(cs.codeLen, 0u32, base))
+  vmSet(vmBuf, OFF_BRTAB +% slot.toU64() +% 1u64, ehClausePack(kind, csTag(cs, tag)))
+  val prev = cs.cStartPc[ci & 1023u64].toU64()
+  if (prev == 0u64) {
+    cs.rgCatchOff[ri & 4095u64] = slot
+    cs.rgNCatch[ri & 4095u64] = 1u32
+  } else {
+    val at = OFF_BRTAB +% prev
+    vmSet(vmBuf, at, ehClauseLink(vmGet(vmBuf, at), slot))
+  }
+  cs.cStartPc[ci & 1023u64] = slot +% 1u32
+  cs.cKind[ci & 1023u64] = CTRL_LCATCH
+  cs.cUnreach[ci & 1023u64] = 0u8
+  cs.curStackH = base
+  adjStack(cs, 0u32, 1u32)
+  if (kind == CATCH_LEGACY_TAG) {
+    val n = cs.tagParams[tag.toU64() & 1023u64].toU32()
+    val ti = cs.tagType[tag.toU64() & 1023u64].toU64() & 511u64
+    adjStack(cs, 0u32, n)
+    csMarkTypes(cs, base +% 1u32, cs.typeParamOff[ti].toU32(), cs.typeParamLen[ti].toU32())
+  }
+  WASM_OK
+}
+
+// The one index that stands for tag `x` at run time.
+@noabort(strict)
+fun csTag(cs: &CompileState, x: U32): U32 = cs.tagCanon[x.toU64() & 1023u64].toU32()
+
 // Record a tag of function type `tIdx` (imported or defined) with its payload size in slots.
 @noabort(strict)
-fun compileAddTag(cs: &mut CompileState, tIdx: U32) {
+fun compileAddTag(cs: &mut CompileState, buf: &Slice<U8>, tIdx: U32, nameAt: U64, nameEnd: U64) {
   val ti = tIdx.toU64()
   val n = if (ti < 512u64) { cs.typeParamSlots[ti & 511u64].toU32() } else { 0u32 }
   if (cs.numTags < 1024u32) {
     cs.tagParams[cs.numTags.toU64() & 1023u64] = (n & 0xFFFFu32).truncU16()
+    cs.tagType[cs.numTags.toU64() & 1023u64] = (tIdx & 0x1FFu32).truncU16()
+    // Two imports of one external tag are the same tag.
+    val me = cs.numTags.toU64() & 1023u64
+    val len = nameEnd -% nameAt
+    cs.tagNameAt[me] = nameAt.truncU32()
+    cs.tagNameLen[me] = len.truncU32()
+    cs.tagCanon[me] = me.truncU16()
+    for (k in 0u64 until me) {
+      if (len == 0u64 || cs.tagCanon[me] != me.truncU16()) { break }
+      if (cs.tagNameLen[k & 1023u64].toU64() == len) {
+        val at = cs.tagNameAt[k & 1023u64].toU64()
+        var same = true
+        for (b in 0u64 until len) {
+          if (at +% b >= buf.len || nameAt +% b >= buf.len) { same = false; break }
+          if (buf[at +% b] != buf[nameAt +% b]) { same = false; break }
+        }
+        if (same) { cs.tagCanon[me] = cs.tagCanon[k & 1023u64] }
+      }
+    }
     cs.numTags = cs.numTags +% 1u32
     if (n > cs.maxTagParams) { cs.maxTagParams = n }
   }
@@ -925,9 +1065,9 @@ fun vmLoad(buf: &Slice<U8>, vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>): U32 {
           }
           p = p3
         } else if (kind == 0x04u8) {
-          // Tag import: a fresh tag identity of this instance (attribute 0x00, typeidx).
+          // Tag import (attribute 0x00, typeidx).
           val (tIdx, p3, _) = decodeU32(buf, p2 +% 2u64, secEnd)
-          compileAddTag(cs, tIdx)
+          compileAddTag(cs, buf, tIdx, p, p2)
           p = p3
         } else {
           return ERR_UNSUPPORTED_RUNTIME
@@ -1033,7 +1173,7 @@ fun vmLoad(buf: &Slice<U8>, vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>): U32 {
       var i = 0u32
       while (i < cnt) decreases (cnt - i) {
         val (tIdx, p1, _) = decodeU32(buf, p +% 1u64, secEnd)
-        compileAddTag(cs, tIdx)
+        compileAddTag(cs, buf, tIdx, 0u64, 0u64)
         p = p1; i = i +% 1u32
       }
     } else if (secId == SEC_GLOBAL) {
@@ -1143,7 +1283,8 @@ fun vmLoad(buf: &Slice<U8>, vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>): U32 {
       }
     } else if (secId == SEC_CODE) {
       val (cnt, p0, _) = decodeU32(buf, secStart, secEnd)
-      if (cs.numTags > 0u32) {
+      // Catch-all clauses can also meet exceptions a host function throws.
+      if (cs.numTags > 0u32 || (feats & (FEAT_STD_EH | FEAT_LEGACY_EH)) != 0u32) {
         // Fixed-capacity exception store: EXN_SLOTS slots of (header + max tag payload) words.
         val slotWords = cs.maxTagParams.toU64() +% 1u64
         val pool = reserveWords(cs, EXN_SLOTS.toU64() *% slotWords)
@@ -1168,7 +1309,8 @@ fun vmLoad(buf: &Slice<U8>, vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>): U32 {
         for (r in 0u64 until nR) {
           val ri = r & 4095u64
           vmSet(vmBuf, tab +% r *% 2u64, ehRegionPack(cs.rgStart[ri], cs.rgEnd[ri]))
-          vmSet(vmBuf, tab +% r *% 2u64 +% 1u64, cs.rgCatchOff[ri].toU64() | (cs.rgNCatch[ri].toU64() << 32u64))
+          vmSet(vmBuf, tab +% r *% 2u64 +% 1u64, if (cs.rgNCatch[ri] == REGION_DELEGATES) { ehDelegatePack(cs.rgCatchOff[ri]) }
+            else { cs.rgCatchOff[ri].toU64() | (cs.rgNCatch[ri].toU64() << 32u64) })
         }
         w3Set(vmBuf, W3X_EH_REGIONS, tab)
         w3Set(vmBuf, W3X_EH_NREGIONS, nR)
