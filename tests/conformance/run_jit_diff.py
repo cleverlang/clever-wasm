@@ -1501,6 +1501,89 @@ def adv_cold_holes():
     return wat, calls
 
 
+def adv_inline_chains():
+    # Hot-loop helper chains the IR inliner may flatten: traps deep inside
+    # inlined helpers after memory writes, helpers that keep call_indirect
+    # out of line, recursion through an inlinable wrapper near the call
+    # depth limit, multi-value helpers and br_table inside a helper.
+    wat = """(module
+      (type $ii (func (param i32) (result i32)))
+      (type $iI (func (param i32) (result i64)))
+      (memory 1)
+      (table 4 funcref) (elem (i32.const 0) $sq $neg $sq)
+      (global $g (mut i32) (i32.const 0))
+      (func $sq (type $ii) local.get 0 local.get 0 i32.mul)
+      (func $neg (type $ii) i32.const 0 local.get 0 i32.sub)
+      (func $leaf (param $x i32) (param $d i32) (result i32)
+        (i32.store (i32.const 512) (local.get $x))
+        (global.set $g (i32.add (global.get $g) (i32.const 1)))
+        (i32.div_s (local.get $x) (local.get $d)))
+      (func $mid (param $x i32) (param $d i32) (result i32)
+        (i32.add (call $leaf (i32.add (local.get $x) (i32.const 3)) (local.get $d)) (i32.const 1)))
+      (func $top (param $x i32) (param $d i32) (result i32)
+        (i32.xor (call $mid (local.get $x) (local.get $d)) (i32.load8_u (i32.and (local.get $x) (i32.const 255)))))
+      (func (export "chain") (param $n i32) (param $bad i32) (result i32) (local $i i32) (local $s i32)
+        (block $d (loop $l
+          (br_if $d (i32.ge_u (local.get $i) (local.get $n)))
+          (local.set $s (i32.add (local.get $s)
+            (call $top (local.get $i) (select (i32.const 0) (i32.const 7) (i32.eq (local.get $i) (local.get $bad))))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $l)))
+        (i32.add (local.get $s) (global.get $g)))
+      (func $disp (param $k i32) (param $x i32) (result i32)
+        (i32.store (i32.const 600) (local.get $k))
+        (call_indirect (type $ii) (local.get $x) (local.get $k)))
+      (func (export "indirect") (param $n i32) (param $k0 i32) (result i32) (local $i i32) (local $s i32)
+        (block $d (loop $l
+          (br_if $d (i32.ge_u (local.get $i) (local.get $n)))
+          (local.set $s (i32.add (local.get $s) (call $disp (i32.add (local.get $k0) (i32.and (local.get $i) (i32.const 1))) (local.get $i))))
+          (local.set $s (i32.add (local.get $s) (call $disp (local.get $k0) (local.get $s))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $l)))
+        (local.get $s))
+      (func $wrap (param $n i32) (result i32) (call $rec (local.get $n)))
+      (func $rec (export "rec") (param $n i32) (result i32)
+        (if (result i32) (i32.eqz (local.get $n)) (then (i32.const 0))
+          (else (i32.add (i32.const 1) (call $wrap (i32.sub (local.get $n) (i32.const 1)))))))
+      (func $pair (param $x i32) (result i32 i64)
+        (i32.add (local.get $x) (i32.const 1))
+        (i64.mul (i64.extend_i32_u (local.get $x)) (i64.const 3)))
+      (func (export "multi") (param $n i32) (result i64) (local $i i32) (local $a i32) (local $b i64)
+        (block $d (loop $l
+          (br_if $d (i32.ge_u (local.get $i) (local.get $n)))
+          (call $pair (local.get $i))
+          (local.set $b (i64.add (local.get $b)))
+          (local.set $a (i32.add (local.get $a)))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $l)))
+        (i64.add (local.get $b) (i64.extend_i32_u (local.get $a))))
+      (func $cls (param $c i32) (result i32)
+        (block $z (block $y (block $x
+          (br_table $x $y $z (i32.and (local.get $c) (i32.const 3))))
+          (return (i32.const 10)))
+          (return (i32.const 20)))
+        (i32.load8_u (i32.add (local.get $c) (i32.const 65530))))
+      (func (export "table") (param $n i32) (result i32) (local $i i32) (local $s i32)
+        (block $d (loop $l
+          (br_if $d (i32.ge_u (local.get $i) (local.get $n)))
+          (local.set $s (i32.add (local.get $s) (call $cls (local.get $i))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $l)))
+        (local.get $s)))"""
+    calls = []
+    for n, bad in ((0, 99), (20, 99), (20, 5), (300, 299), (64, 0)):
+        calls.append(("chain", [n, bad], None))
+    for n, k in ((10, 0), (10, 1), (5, 2), (5, 3), (5, 4), (40, 1)):
+        calls.append(("indirect", [n, k], None))
+    for n in (0, 10, 500, 511, 512, 513, 1000, 5000):
+        calls.append(("rec", [n], None))
+    for n in (0, 1, 100):
+        calls.append(("multi", [n], None))
+    for n in (0, 3, 4, 8, 9):
+        calls.append(("table", [n], None))
+    return wat, calls
+
+
 def adv_bounds_fold():
     # Signed bounds checks the nonnegative fold must keep, next to the
     # shapes it removes, and base + k forwarding where the i32 add wraps.
@@ -2659,7 +2742,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("fastpaths", adv_fastpaths, True), ("arm64_abi", adv_arm64_abi, True),
                              ("ir", adv_ir, True), ("ir_edges", adv_ir_edges, True),
                              ("ir_frames", adv_ir_frames, True), ("ir_pressure", adv_ir_pressure, True),
-                             ("call_pressure", adv_call_pressure, True), ("pinned", adv_pinned, True), ("cold_holes", adv_cold_holes, True), ("bounds_fold", adv_bounds_fold, True), ("byte_swap", adv_byte_swap, True),
+                              ("call_pressure", adv_call_pressure, True), ("pinned", adv_pinned, True), ("cold_holes", adv_cold_holes, True), ("bounds_fold", adv_bounds_fold, True), ("byte_swap", adv_byte_swap, True), ("inline_chains", adv_inline_chains, True),
                              ("unique_table", adv_unique_table, True), ("changed_table", adv_changed_table, True),
                              ("ranges", adv_ranges, True), ("vectors", adv_vectors, True), ("flag_shift", adv_flag_shift, True),
                              ("dsp_tail", adv_dsp_tail, True),
