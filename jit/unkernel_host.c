@@ -1,16 +1,18 @@
-/* clever-wasm native Linux (unkernel.wasm) host runner.
+/* clever-unkernel: run Linux (unkernel.wasm) on the verified clever-wasm JIT.
  *
- * Boots a real Linux 7.3.8 kernel + kwemu AArch64 emulator + BusyBox initramfs
- * (unkernel.wasm) directly on cleverWASM's formally verified JIT with native fiber
- * context switching (256 KiB mmap stacks + guard page):
+ * One Module (the compiled kernel, shared and read-only) backs any number of sandboxes.
+ * A sandbox is one Linux machine: copy-on-write guest RAM, one vCPU per OS thread, and the
+ * devices Linux asks its host for (console, clock, entropy, vsock with a 9P file server).
  *
- *   Apple Silicon macOS   ARM64 JIT + jit/fiber_arm64.S + kwemu host-JIT bridge
- *   Linux AArch64         ARM64 JIT + jit/fiber_arm64.S (kwemu bridge reports caps=0)
- *   Linux x86_64 (Zen 5)  x86_64 JIT + jit/fiber_x86_64.S (kwemu bridge reports caps=0)
+ *   code cache   The load and compile results are stored once and mapped afterwards.
+ *   snapshots    Linux parks every task, so that the whole machine is in its RAM, and calls
+ *                wasm_snapshot_point(). The host takes a copy-on-write view of the RAM there.
+ *                A restore maps such a view into a new instance and calls kw_resume().
+ *   mounts       9P2000.L over vsock, resolved component by component below one directory.
+ *   SMP          jit/unkernel_smp.c: vCPU threads, futexes and Wasm atomics.
  *
- * kwemu probes kw_host_jit_caps(); with caps=0 the guest's own AArch64 interpreter runs,
- * exactly as with --no-kwemu-jit on macOS. The bridge emits ARM64 code into the Darwin
- * MAP_JIT image and is therefore only built for Apple Silicon.
+ * Hosts: Apple Silicon macOS (with the kwemu host-JIT bridge), Linux AArch64 and Linux x86_64
+ * (kwemu interprets guest code there, as with --no-kwemu-jit). See docs/UNKERNEL.md.
  */
 #if defined(__APPLE__)
 #define _DARWIN_C_SOURCE
@@ -29,28 +31,43 @@
 #if defined(__APPLE__) && defined(__aarch64__)
 #define CW_UNK_KWEMU_JIT 1
 #include "unkernel_kwemu_jit.h"
+#include <CommonCrypto/CommonDigest.h>
+#include <libkern/OSCacheControl.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <sys/mount.h>
+#else
+#include <sys/random.h>
+#include <sys/statfs.h>
 #endif
 #include "cw_interp.h"
+#include "unkernel_smp.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/select.h>
 #include <sys/stat.h>
-#if defined(__linux__) && !defined(__ANDROID__)
-#include <sys/syscall.h>
-#endif
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 
-/* ---- Fiber assembly helpers (jit/fiber_arm64.S, jit/fiber_x86_64.S) ----
- * fiber_arm64.S spells its symbols the Mach-O way (leading underscore); ELF C symbols have
- * none, so bind to those names explicitly on Linux AArch64. */
+/* fiber_arm64.S spells its symbols the Mach-O way; ELF C symbols have no underscore. */
 #if defined(__aarch64__) && !defined(__APPLE__)
 extern void cw_fiber_switch(void **save_sp, void *new_sp) __asm__("_cw_fiber_switch");
 extern void cw_fiber_trampoline(void) __asm__("_cw_fiber_trampoline");
@@ -59,54 +76,53 @@ extern void cw_fiber_switch(void **save_sp, void *new_sp);
 extern void cw_fiber_trampoline(void);
 #endif
 
-/* Per-fiber interpreter call depth and value-stack base saved across switch_to. */
+/* Interpreter call depth and value-stack base, saved per fiber. */
 #if defined(__x86_64__)
 #define CTX_DEPTH(c) ((c)->depth)
 #define CTX_VFP(c) ((c)->vfp)
-#define CW_CODE_BYTES(img) ((double)(img)->meta[CW_META_BYTES])
+#define IMAGE_USED(img) ((size_t)(img)->meta[CW_META_BYTES])
 #else
 #define CTX_DEPTH(c) ((c)->reserved[25])
 #define CTX_VFP(c) ((c)->reserved[26])
-#define CW_CODE_BYTES(img) ((double)(img)->meta[CW_META_WORDS] * 4.0)
+#define IMAGE_USED(img) ((size_t)(img)->meta[CW_META_WORDS] * 4u)
 #endif
 
-#if !CW_UNK_KWEMU_JIT
-/* No host JIT for guest AArch64 blocks on this host: kwemu keeps interpreting them. */
-typedef struct KwJit { int unused; } KwJit;
-static KwJit kw_unavailable;
-static KwJit *kw_jit_create(CwJit *jit, int disabled) { (void)jit; (void)disabled; return &kw_unavailable; }
-static uint32_t kw_host_jit_caps(const KwJit *kw) { (void)kw; return 0; }
-static int kw_host_jit_compile(KwJit *kw, uint64_t ptr, uint64_t len, uint32_t slot, uint32_t flags) {
-    (void)kw; (void)ptr; (void)len; (void)slot; (void)flags;
-    return -1;
-}
-static void kw_host_jit_free(KwJit *kw, uint32_t slot) { (void)kw; (void)slot; }
-static void kw_jit_destroy(KwJit *kw) {
-    (void)kw;
-    fprintf(stderr, "  kwemu JIT:      caps=0 (host JIT bridge is Apple Silicon only; guest interpreter)\n");
-}
+/* Changes to the engine or the host must invalidate cached code: build_unkernel.sh passes a
+ * digest of every source that goes into the cached state. */
+#ifndef CW_UNK_BUILD_ID
+#define CW_UNK_BUILD_ID "unversioned-build"
 #endif
 
-#define FIBER_STACK_SIZE  (256u * 1024u)
-#define FIBER_GUARD_SIZE  (16u * 1024u)
-#define FIBER_TOTAL_SIZE  (FIBER_GUARD_SIZE + FIBER_STACK_SIZE)
-#define FIBER_POOL_MAX    64
-#define FIBER_MAP_CAP     1024 /* open-addressed hash table of parked tasks */
+#define VM_WORDS ((12ull << 20) - CW_JIT_CTX_WORDS) /* interpreter buffer: whole pages with its context */
+#define VM_MEM_PAGES 5u                  /* vm header words (src/vm_layout.clvr) */
+#define VM_TABLE_LEN 8u
+#define VM_GLOBALS 32u
+#define VM_TABLE 544u
+#define VM_FUNCS 16928u
+#define WASM_PAGE 65536u
+#define CODE_MAP_BYTES (128ull << 20)    /* branch range: kernel code, then the kwemu arena */
+#define ALIGN_FILE 65536u                /* file sections map on any page size up to 64 KiB */
 
-#define WASI_ESUCCESS 0u
-#define WASI_EAGAIN   6u
-#define WASI_EBADF    8u
-#define WASI_EFAULT   21u
-#define WASI_EINVAL   28u
-#define WASI_ENOENT   44u
-#define WASI_ENOSYS   52u
+#define FIBER_STACK_SIZE (256u * 1024u)
+#define FIBER_GUARD_SIZE (64u * 1024u)
+#define FIBER_TOTAL_SIZE (FIBER_GUARD_SIZE + FIBER_STACK_SIZE)
+#define FIBER_POOL_MAX 64
+#define FIBER_MAP_CAP 4096u              /* open-addressed table of parked tasks */
 
-#define ENODEV_VAL    19
+enum { WASI_ESUCCESS = 0, WASI_EAGAIN = 6, WASI_EBADF = 8, WASI_EFAULT = 21, WASI_EINVAL = 28, WASI_ENOENT = 44 };
+enum { LINUX_EAGAIN = 11, LINUX_EBUSY = 16, LINUX_ENODEV = 19, LINUX_EINVAL = 22 };
+/* Bits of the pending-interrupt word the kernel exports as wasm_host_irqs. */
+enum { IRQ_CONSOLE = 1, IRQ_VSOCK = 6, IRQ_SNAPSHOT = 8 };
+
+#define EXIT_TIMEOUT 124u
+#define EXIT_HOST 255u
+
+#define log_err(...) (fprintf(stderr, "clever-unkernel: " __VA_ARGS__), fputc('\n', stderr))
 
 static double now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+    return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec / 1e6;
 }
 
 static uint64_t clock_ns(clockid_t clk) {
@@ -115,27 +131,201 @@ static uint64_t clock_ns(clockid_t clk) {
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
-/* ---- Fiber pool & task map ---- */
-typedef struct Fiber {
-    void *base;       /* mmap base (includes guard page) */
-    void *sp;         /* saved stack pointer when parked */
-    struct Fiber *next_free;
-} Fiber;
+static size_t align_up(size_t n, size_t a) { return (n + a - 1u) / a * a; }
 
-typedef struct {
-    uint64_t key;     /* Linux task_struct pointer (0 = empty, 1 = tombstone) */
-    Fiber *fiber;
-} FiberEntry;
+static void put_u16(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void put_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static void put_u64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
+static uint16_t get_u16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
+static uint32_t get_u32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static uint64_t get_u64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
 
-/* ---- Import dispatch table (parsed dynamically from Wasm Import section) ---- */
+static int write_all(int fd, const void *data, size_t n) {
+    const uint8_t *p = data;
+    while (n) {
+        ssize_t w = write(fd, p, n);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN) {
+                struct pollfd pfd = {.fd = fd, .events = POLLOUT};
+                poll(&pfd, 1, -1);
+                continue;
+            }
+            return -1;
+        }
+        p += w;
+        n -= (size_t)w;
+    }
+    return 0;
+}
+
+static int read_at(int fd, void *data, size_t n, off_t off) {
+    uint8_t *p = data;
+    while (n) {
+        ssize_t r = pread(fd, p, n, off);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return -1;
+        p += r;
+        off += r;
+        n -= (size_t)r;
+    }
+    return 0;
+}
+
+static int write_at(int fd, const void *data, size_t n, off_t off) {
+    const uint8_t *p = data;
+    while (n) {
+        ssize_t w = pwrite(fd, p, n, off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) return -1;
+        p += w;
+        off += w;
+        n -= (size_t)w;
+    }
+    return 0;
+}
+
+static int all_zero(const uint8_t *p, size_t n) {
+    const uint64_t *w = (const uint64_t *)(const void *)p;
+    for (size_t i = 0; i < n / 8; i += 8)
+        if (w[i] | w[i + 1] | w[i + 2] | w[i + 3] | w[i + 4] | w[i + 5] | w[i + 6] | w[i + 7]) return 0;
+    return 1;
+}
+
+/* Write page-aligned memory and leave holes for pages that are zero or that `skip` (one bit
+ * per 4 KiB page, may be NULL) marks as free. Returns the bytes written, or -1. */
+static int64_t write_sparse(int fd, const uint8_t *p, size_t n, off_t off, const uint64_t *skip, uint64_t skip_bits) {
+    int64_t written = 0;
+    size_t run = SIZE_MAX;
+    for (size_t at = 0; at <= n; at += 4096) {
+        uint64_t page = at / 4096;
+        int hole = at == n || (skip && page < skip_bits && (skip[page / 64] >> (page & 63) & 1)) ||
+                   all_zero(p + at, 4096);
+        if (!hole && run == SIZE_MAX) run = at;
+        if (hole && run != SIZE_MAX) {
+            if (write_at(fd, p + run, at - run, off + (off_t)run)) return -1;
+            written += (int64_t)(at - run);
+            run = SIZE_MAX;
+        }
+    }
+    return written;
+}
+
+static int host_random(void *buf, size_t len) {
+#if defined(__APPLE__)
+    arc4random_buf(buf, len);
+    return 0;
+#else
+    uint8_t *p = buf;
+    while (len) {
+        ssize_t n = getrandom(p, len < 1u << 20 ? len : 1u << 20, 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return -1;
+        p += n;
+        len -= (size_t)n;
+    }
+    return 0;
+#endif
+}
+
+#if defined(__APPLE__)
+static void sha256(const void *data, size_t n, uint8_t out[32]) { CC_SHA256(data, (CC_LONG)n, out); }
+#else
+static void sha256_block(uint32_t h[8], const uint8_t *p) {
+    static const uint32_t k[64] = {
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+#define ROR(x, n) ((x) >> (n) | (x) << (32 - (n)))
+    uint32_t w[64], s[8];
+    for (int i = 0; i < 16; i++)
+        w[i] = (uint32_t)p[4 * i] << 24 | (uint32_t)p[4 * i + 1] << 16 | (uint32_t)p[4 * i + 2] << 8 | p[4 * i + 3];
+    for (int i = 16; i < 64; i++)
+        w[i] = w[i - 16] + w[i - 7] + (ROR(w[i - 15], 7) ^ ROR(w[i - 15], 18) ^ w[i - 15] >> 3) +
+               (ROR(w[i - 2], 17) ^ ROR(w[i - 2], 19) ^ w[i - 2] >> 10);
+    memcpy(s, h, sizeof s);
+    for (int i = 0; i < 64; i++) {
+        uint32_t a = s[7] + (ROR(s[4], 6) ^ ROR(s[4], 11) ^ ROR(s[4], 25)) + ((s[4] & s[5]) ^ (~s[4] & s[6])) + k[i] + w[i];
+        uint32_t b = (ROR(s[0], 2) ^ ROR(s[0], 13) ^ ROR(s[0], 22)) + ((s[0] & s[1]) ^ (s[0] & s[2]) ^ (s[1] & s[2]));
+        memmove(s + 1, s, 28);
+        s[4] += a;
+        s[0] = a + b;
+    }
+    for (int i = 0; i < 8; i++) h[i] += s[i];
+#undef ROR
+}
+
+static void sha256(const void *data, size_t n, uint8_t out[32]) {
+    uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+    const uint8_t *p = data;
+    uint8_t tail[128] = {0};
+    size_t rest = n % 64, pad = rest < 56 ? 64 : 128;
+    for (size_t i = 0; i + 64 <= n; i += 64) sha256_block(h, p + i);
+    memcpy(tail, p + n - rest, rest);
+    tail[rest] = 0x80;
+    for (int i = 0; i < 8; i++) tail[pad - 1 - (size_t)i] = (uint8_t)((uint64_t)n * 8 >> (8 * i));
+    for (size_t i = 0; i < pad; i += 64) sha256_block(h, tail + i);
+    for (int i = 0; i < 32; i++) out[i] = (uint8_t)(h[i / 4] >> (24 - 8 * (i % 4)));
+}
+#endif
+
+static void hex(const uint8_t *p, size_t n, char *out) {
+    for (size_t i = 0; i < n; i++) snprintf(out + 2 * i, 3, "%02x", p[i]);
+}
+
+#if !CW_UNK_KWEMU_JIT
+/* No host JIT for guest code blocks on this host: kwemu interprets them. */
+typedef struct KwJit { int unused; } KwJit;
+static uint32_t kw_host_jit_caps(const KwJit *kw) { (void)kw; return 0; }
+static int kw_host_jit_compile(KwJit *kw, uint64_t ptr, uint64_t len, uint32_t slot, uint32_t flags) {
+    (void)kw; (void)ptr; (void)len; (void)slot; (void)flags;
+    return -1;
+}
+static void kw_host_jit_free(KwJit *kw, uint32_t slot) { (void)kw; (void)slot; }
+static void kw_jit_destroy(KwJit *kw, int report) {
+    (void)kw;
+    if (report) fprintf(stderr, "  kwemu JIT:      caps=0 (the host JIT bridge is Apple Silicon only)\n");
+}
+#endif
+
+#if defined(__x86_64__)
+/* As the ARM64 host's: expose `pages` of zero-filled guest RAM. */
+static int cw_jit_set_mem_pages(CwJit *j, uint32_t pages) {
+    uint64_t bytes = (uint64_t)pages * WASM_PAGE, old = j->ctx->reserved[0];
+    if (pages < j->vm[VM_MEM_PAGES] || pages > j->vm[VM_MEM_PAGES + 1] || bytes > j->mem_len) return -1;
+    if (bytes > old && mprotect(j->mem + old, bytes - old, PROT_READ | PROT_WRITE)) return -1;
+    if (bytes > old) j->ctx->reserved[0] = bytes;
+    j->vm[VM_MEM_PAGES] = pages;
+    j->ctx->memlim = (int64_t)j->ctx->reserved[0] - 8;
+    return 0;
+}
+#endif
+
+/* ---- the module: imports, metadata and compiled code shared by every sandbox ---- */
 typedef enum {
-    IMP_UNKNOWN = 0,
+    IMP_RET_ZERO = 0,
+    IMP_RET_ENODEV_I32,
+    IMP_RET_ENODEV_I64,
     IMP_KW_CAPS,
     IMP_KW_COMPILE,
     IMP_KW_FREE,
     IMP_SWITCH_TO,
+    IMP_STACK_DROP,
     IMP_SNAPSHOT_POINT,
-    IMP_DUMP_STACKTRACE,
+    IMP_CPU_COUNT,
+    IMP_CPU_START,
+    IMP_INIT_FLAG,
+    IMP_ATOMIC,
+    IMP_CONSOLE_SIZE,
+    IMP_VSOCK_INIT,
+    IMP_VSOCK_SEND,
+    IMP_VSOCK_RX_LEN,
+    IMP_VSOCK_RECV,
     IMP_RANDOM_GET,
     IMP_CLOCK_TIME_GET,
     IMP_PROC_EXIT,
@@ -150,86 +340,791 @@ typedef enum {
     IMP_PATH_OPEN,
     IMP_FD_CLOSE,
     IMP_FD_FILESTAT_GET,
-    IMP_RET_ZERO,
-    IMP_RET_ENODEV_I32,
-    IMP_RET_ENODEV_I64,
 } ImpKind;
 
-typedef struct UnkernelHost {
-    CwJit *jit;
-    KwJit *kw;
-    CwJitFn fn_start;
-    CwJitFn fn_ret_from_fork;
+static const struct { const char *name; ImpKind kind; } import_table[] = {
+    {"wasi_snapshot_preview1.random_get", IMP_RANDOM_GET},
+    {"wasi_snapshot_preview1.clock_time_get", IMP_CLOCK_TIME_GET},
+    {"wasi_snapshot_preview1.proc_exit", IMP_PROC_EXIT},
+    {"wasi_snapshot_preview1.fd_write", IMP_FD_WRITE},
+    {"wasi_snapshot_preview1.fd_read", IMP_FD_READ},
+    {"wasi_snapshot_preview1.poll_oneoff", IMP_POLL_ONE_OFF},
+    {"wasi_snapshot_preview1.sched_yield", IMP_SCHED_YIELD},
+    {"wasi_snapshot_preview1.args_sizes_get", IMP_ARGS_SIZES_GET},
+    {"wasi_snapshot_preview1.args_get", IMP_ARGS_GET},
+    {"wasi_snapshot_preview1.fd_prestat_get", IMP_FD_PRESTAT_GET},
+    {"wasi_snapshot_preview1.fd_prestat_dir_name", IMP_FD_PRESTAT_DIR_NAME},
+    {"wasi_snapshot_preview1.path_open", IMP_PATH_OPEN},
+    {"wasi_snapshot_preview1.fd_close", IMP_FD_CLOSE},
+    {"wasi_snapshot_preview1.fd_filestat_get", IMP_FD_FILESTAT_GET},
+    {"unkernel.wasm_switch_to", IMP_SWITCH_TO},
+    {"unkernel.wasm_stack_drop", IMP_STACK_DROP},
+    {"unkernel.wasm_snapshot_point", IMP_SNAPSHOT_POINT},
+    {"unkernel.wasm_cpu_count", IMP_CPU_COUNT},
+    {"unkernel.wasm_cpu_start", IMP_CPU_START},
+    {"unkernel.wasm_init_flag", IMP_INIT_FLAG},
+    {"unkernel.kw_host_jit_caps", IMP_KW_CAPS},
+    {"unkernel.kw_host_jit_compile", IMP_KW_COMPILE},
+    {"unkernel.kw_host_jit_free", IMP_KW_FREE},
+    {"unkernel.wasm_driver_console_size", IMP_CONSOLE_SIZE},
+    {"unkernel.wasm_driver_vsock_init", IMP_VSOCK_INIT},
+    {"unkernel.wasm_driver_vsock_send", IMP_VSOCK_SEND},
+    {"unkernel.wasm_driver_vsock_rx_len", IMP_VSOCK_RX_LEN},
+    {"unkernel.wasm_driver_vsock_recv", IMP_VSOCK_RECV},
+    {"unkernel.wasm_driver_fb_init", IMP_RET_ENODEV_I64},
+    {"unkernel.wasm_driver_net_init", IMP_RET_ENODEV_I64},
+    {"unkernel.wasm_driver_input_init", IMP_RET_ENODEV_I64},
+    {"unkernel.wasm_driver_camera_init", IMP_RET_ENODEV_I64},
+    {"unkernel.wasm_driver_sound_init", IMP_RET_ENODEV_I64},
+    {"unkernel.wasm_driver_block_info", IMP_RET_ENODEV_I32},
+    {"unkernel.wasm_driver_block_submit", IMP_RET_ENODEV_I32},
+    {"unkernel.wasm_driver_shm_init", IMP_RET_ENODEV_I32},
+    {"unkernel.wasm_driver_virtio_set_features", IMP_RET_ENODEV_I32},
+    {"unkernel.wasm_driver_virtio_queue_set", IMP_RET_ENODEV_I32},
+    {"unkernel.wasm_driver_serial_init", IMP_RET_ENODEV_I32},
+    {"unkernel.wasm_driver_serial_open", IMP_RET_ENODEV_I32},
+    {"unkernel.wasm_driver_bt_init", IMP_RET_ENODEV_I32},
+    {"unkernel.wasm_driver_bt_info", IMP_RET_ENODEV_I32},
+    {"unkernel.wasm_driver_bt_open", IMP_RET_ENODEV_I32},
+    {"unkernel.wasm_driver_bt_send", IMP_RET_ENODEV_I32},
+    {"unkernel.wasm_driver_usb_init", IMP_RET_ENODEV_I32},
+    {"unkernel.wasm_driver_usb_port_op", IMP_RET_ENODEV_I32},
+    {"unkernel.wasm_driver_usb_submit", IMP_RET_ENODEV_I32},
+};
 
-    ImpKind imports[256];
-    uint32_t num_imports;
+#define MAX_IMPORTS 256u
+#define NO_FUNC UINT32_MAX
+#define CACHE_MAGIC 0x31454843414b5543ull /* "CUKACHE1" */
+#define CACHE_ABI 1u
+#define MAX_CPUS 16u
 
-    /* Embedded or overridden initrd & cmdline */
+/* First section of a cache file. Offsets are from the start of the file; each section is
+ * ALIGN_FILE aligned. The code is a second file, named by `nonce`, because on macOS it has
+ * to be a signed file of its own to be mapped executable. */
+typedef struct {
+    uint64_t magic;
+    uint32_t abi, header_bytes;
+    char build[72], arch[16];
+    uint8_t sha[32], nonce[8];
+    uint32_t smp, nimports, nfuncs, native, defined, defined_native, insns, nthunks;
+    uint32_t f_start, f_fork, f_resume, f_cpu_entry, f_cpu_resume;
+    uint32_t g_irqs, g_init_flag; /* exported globals, NO_FUNC if absent */
+    uint32_t init_pages, max_pages;
+    uint8_t imports[MAX_IMPORTS];
+    uint64_t initrd_off, initrd_len; /* within the wasm file */
+    char cmdline[1024];
+    uint64_t image_off, thunks_off, vm_off, vm_bytes, ram_off, ram_bytes, total;
+    uint64_t text_bytes, text_code; /* mapped length; bytes of compiled kernel code in it */
+    double load_ms, compile_ms;
+    uint64_t check; /* FNV-1a of everything above */
+} CacheHeader;
+
+typedef struct {
+    CacheHeader h;
+    char path[PATH_MAX];
+    const uint8_t *wasm; /* the bundle, mapped read-only */
+    size_t wasm_len;
     const uint8_t *initrd;
     size_t initrd_len;
+    uint8_t *own_initrd;
+    int fd, text_fd;
+    const uint8_t *text; /* read-only view of the code, for the copying fallback */
+    int text_exec;       /* the code file can be mapped executable */
+    const uint32_t *thunks; /* nthunks functions with a per-instance slot, then index_of[] */
+    int warm;
+    double open_ms, hash_ms, load_ms, compile_ms, store_ms;
+} Module;
+
+static uint64_t fnv1a(const void *data, size_t n) {
+    uint64_t h = 14695981039346656037ull;
+    for (size_t i = 0; i < n; i++) h = (h ^ ((const uint8_t *)data)[i]) * 1099511628211ull;
+    return h;
+}
+
+static int leb32(const uint8_t **p, const uint8_t *end, uint32_t *out) {
+    uint32_t v = 0;
+    for (unsigned s = 0; s <= 28 && *p < end; s += 7) {
+        uint8_t b = *(*p)++;
+        v |= (uint32_t)(b & 127u) << s;
+        if (b < 128) { *out = v; return 1; }
+    }
+    return 0;
+}
+
+static int leb_name(const uint8_t **p, const uint8_t *end, const char **s, uint32_t *n) {
+    if (!leb32(p, end, n) || *n > (size_t)(end - *p)) return 0;
+    *s = (const char *)*p;
+    *p += *n;
+    return 1;
+}
+
+static ImpKind classify_import(const char *mod, uint32_t mlen, const char *name, uint32_t nlen) {
+    for (size_t i = 0; i < sizeof import_table / sizeof *import_table; i++) {
+        const char *s = import_table[i].name, *dot = strchr(s, '.');
+        if ((size_t)(dot - s) == mlen && strlen(dot + 1) == nlen && !memcmp(s, mod, mlen) &&
+            !memcmp(dot + 1, name, nlen))
+            return import_table[i].kind;
+    }
+    return IMP_RET_ZERO;
+}
+
+/* Imports, exported globals and limits of the kernel module. */
+static int parse_kernel(CacheHeader *h, const uint8_t *wasm, size_t len) {
+    if (len < 8 || memcmp(wasm, "\0asm\1\0\0\0", 8)) return -1;
+    const uint8_t *p = wasm + 8, *end = wasm + len;
+    h->g_irqs = h->g_init_flag = NO_FUNC;
+    while (p < end) {
+        uint32_t id = *p++, size, n;
+        if (!leb32(&p, end, &size) || size > (size_t)(end - p)) return -1;
+        const uint8_t *next = p + size;
+        if (id == 2) {
+            if (!leb32(&p, next, &n)) return -1;
+            while (n--) {
+                const char *mod, *name;
+                uint32_t mlen, nlen, flags, lo, hi = 0;
+                if (!leb_name(&p, next, &mod, &mlen) || !leb_name(&p, next, &name, &nlen) || p == next) return -1;
+                uint8_t kind = *p++;
+                if (kind == 0) {
+                    if (!leb32(&p, next, &lo) || h->nimports == MAX_IMPORTS) return -1;
+                    h->imports[h->nimports++] = (uint8_t)classify_import(mod, mlen, name, nlen);
+                } else if (kind == 2) {
+                    if (!leb32(&p, next, &flags) || !leb32(&p, next, &lo)) return -1;
+                    if ((flags & 1) && !leb32(&p, next, &hi)) return -1;
+                    h->init_pages = lo;
+                    h->max_pages = flags & 1 ? hi : 65536;
+                } else
+                    return -1; /* the kernel imports functions and its memory only */
+            }
+        } else if (id == 7) {
+            if (!leb32(&p, next, &n)) return -1;
+            while (n--) {
+                const char *name;
+                uint32_t nlen, index;
+                if (!leb_name(&p, next, &name, &nlen) || p == next) return -1;
+                uint8_t kind = *p++;
+                if (!leb32(&p, next, &index)) return -1;
+                if (kind == 3 && nlen == 14 && !memcmp(name, "wasm_host_irqs", 14)) h->g_irqs = index;
+                if (kind == 3 && nlen == 23 && !memcmp(name, "__wasm_init_memory_flag", 23)) h->g_init_flag = index;
+            }
+        }
+        p = next;
+    }
+    return h->init_pages && h->g_irqs < 512 && (h->g_init_flag == NO_FUNC || h->g_init_flag < 512) ? 0 : -1;
+}
+
+/* The bundle's initramfs and command line. */
+static void parse_bundle(CacheHeader *h, const uint8_t *wasm, size_t len) {
+    const uint8_t *p = wasm + 8, *end = wasm + len;
+    snprintf(h->cmdline, sizeof h->cmdline, "console=hvc0 rdinit=/init");
+    while (p < end) {
+        uint32_t id = *p++, size, n;
+        if (!leb32(&p, end, &size) || size > (size_t)(end - p)) return;
+        const uint8_t *next = p + size;
+        const char *name;
+        if (!id && leb_name(&p, next, &name, &n)) {
+            if (n == 15 && !memcmp(name, "unkernel.initrd", 15)) {
+                h->initrd_off = (uint64_t)(p - wasm);
+                h->initrd_len = (uint64_t)(next - p);
+            } else if (n == 16 && !memcmp(name, "unkernel.cmdline", 16) && next - p < (ptrdiff_t)sizeof h->cmdline) {
+                size_t k = (size_t)(next - p);
+                memcpy(h->cmdline, p, k);
+                h->cmdline[k] = 0;
+                h->cmdline[strcspn(h->cmdline, "\r\n")] = 0;
+            }
+        }
+        p = next;
+    }
+}
+
+/* ---- code file ---- */
+#if CW_UNK_KWEMU_JIT
+static void put_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
+}
+
+/* An ad-hoc code signature (a CodeDirectory of SHA-256 page hashes in a SuperBlob) for the
+ * raw code. macOS maps a signed file executable without copying it and checks each page
+ * against these hashes when it is first used. */
+static uint8_t *code_signature(const uint8_t *code, size_t n, size_t *size) {
+    static const char id[] = "clever-unkernel-code";
+    const uint32_t page = 16384, count = (uint32_t)(n / page), hashes = 88 + sizeof id, dir = hashes + count * 32;
+    uint8_t *s = calloc(1, 20 + dir), *d = s + 20;
+    if (!s) return NULL;
+    put_be32(s, 0xfade0cc0); put_be32(s + 4, 20 + dir); put_be32(s + 8, 1); put_be32(s + 16, 20);
+    put_be32(d, 0xfade0c02); put_be32(d + 4, dir); put_be32(d + 8, 0x20400);
+    put_be32(d + 12, 0x20002); /* ad hoc, linker signed */
+    put_be32(d + 16, hashes); put_be32(d + 20, 88); put_be32(d + 28, count); put_be32(d + 32, (uint32_t)n);
+    d[36] = 32; d[37] = 2; d[39] = 14;
+    memcpy(d + 88, id, sizeof id);
+    for (uint32_t i = 0; i < count; i++) sha256(code + (size_t)i * page, page, d + hashes + 32 * i);
+    *size = 20 + dir;
+    return s;
+}
+#endif
+
+static int text_write(int fd, const uint8_t *code, size_t n) {
+    if (write_at(fd, code, n, 0)) return -1;
+#if CW_UNK_KWEMU_JIT
+    size_t size = 0;
+    uint8_t *sig = code_signature(code, n, &size);
+    int rc = sig ? write_at(fd, sig, size, (off_t)n) : -1;
+    free(sig);
+    return rc;
+#else
+    return 0;
+#endif
+}
+
+/* Attach the code file. text_exec stays 0 if the system does not let us execute from it. */
+static int text_attach(Module *m) {
+    struct stat st;
+    size_t n = m->h.text_bytes;
+    if (fstat(m->text_fd, &st) || (uint64_t)st.st_size < n) return -1;
+    m->text = mmap(NULL, n, PROT_READ, MAP_PRIVATE, m->text_fd, 0);
+    if (m->text == MAP_FAILED) return -1;
+    if (getenv("CW_UNK_COPY_CODE")) return 0;
+#if CW_UNK_KWEMU_JIT
+    fsignatures_t sig = {.fs_blob_start = (void *)(uintptr_t)n, .fs_blob_size = (size_t)st.st_size - n};
+    if (fcntl(m->text_fd, F_ADDFILESIGS_RETURN, &sig) == -1) return 0;
+#endif
+    void *probe = mmap(NULL, n, PROT_READ | PROT_EXEC, MAP_PRIVATE, m->text_fd, 0);
+    if (probe != MAP_FAILED) {
+        munmap(probe, n);
+        m->text_exec = 1;
+    }
+    return 0;
+}
+
+/* Where kwemu may install code, the function table branches to a thunk that loads the
+ * target from the instance (jit/unkernel_kwemu_jit.h). Those are the table's functions with
+ * kwemu's block signature. `out` receives their indices, then the index by function. */
+static uint32_t collect_thunks(const CwJit *j, uint32_t *out) {
+#if CW_UNK_KWEMU_JIT
+    uint32_t n = 0, nfuncs = j->image->meta[CW_META_NFUNCS];
+    uint16_t *index_of = (uint16_t *)(void *)(out + KW_MAX_THUNKS);
+    for (uint64_t i = 0; i < j->vm[VM_TABLE_LEN]; i++) {
+        uint64_t f = j->vm[VM_TABLE + i];
+        if (f >= nfuncs || index_of[f] || n == KW_MAX_THUNKS) continue;
+        uint64_t sig = j->vm[VM_FUNCS + 2 * f + 1];
+        if ((sig >> 16 & 65535) != 4 || sig >> 48 != 1 || j->image->fp_params[f] || j->image->fp_results[f]) continue;
+        out[n] = (uint32_t)f;
+        index_of[f] = (uint16_t)++n;
+    }
+    return n;
+#else
+    (void)j; (void)out;
+    return 0;
+#endif
+}
+
+#define THUNKS_BYTES ((4096u * 4u) + 2u * CW_JIT_MAX_FUNCS)
+
+/* ---- cache directory ---- */
+static int make_dirs(char *path) {
+    for (char *p = path + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = 0;
+        int rc = mkdir(path, 0700);
+        *p = '/';
+        if (rc && errno != EEXIST && errno != EISDIR && errno != EROFS) return -1;
+    }
+    return mkdir(path, 0700) && errno != EEXIST ? -1 : 0;
+}
+
+/* The cache holds code this process will run: use only a directory nobody else can write. */
+static int open_cache_dir(const char *dir, char *path, size_t size) {
+    const char *xdg = getenv("XDG_CACHE_HOME"), *home = getenv("HOME");
+    if (dir) snprintf(path, size, "%s", dir);
+    else if (xdg && *xdg == '/') snprintf(path, size, "%s/clever-wasm/unkernel", xdg);
+    else if (home && *home == '/') snprintf(path, size, "%s/.cache/clever-wasm/unkernel", home);
+    else return -1;
+    size_t n = strlen(path);
+    while (n > 1 && path[n - 1] == '/') path[--n] = 0;
+    if (!n || make_dirs(path)) return -1;
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    struct stat st;
+    if (fd >= 0 && (fstat(fd, &st) || st.st_uid != geteuid() || (st.st_mode & 022))) {
+        log_err("ignoring the cache directory %s: it must belong to you and not be writable by others", path);
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int own_file(int fd, struct stat *st) {
+    return !fstat(fd, st) && S_ISREG(st->st_mode) && st->st_uid == geteuid() && !(st->st_mode & 022);
+}
+
+/* Remembers a file's digest by its identity, so that a warm start need not read 13 MiB. */
+typedef struct {
+    uint64_t magic, dev, ino, size, mtime_ns, ctime_ns;
+    uint8_t sha[32];
+    uint64_t check;
+} DigestRef;
+
+#if defined(__APPLE__)
+#define ST_NS(st, f) ((uint64_t)(st)->st_##f##timespec.tv_sec * 1000000000ull + (uint64_t)(st)->st_##f##timespec.tv_nsec)
+#else
+#define ST_NS(st, f) ((uint64_t)(st)->st_##f##tim.tv_sec * 1000000000ull + (uint64_t)(st)->st_##f##tim.tv_nsec)
+#endif
+
+static void wasm_digest(Module *m, int dir, const struct stat *st) {
+    DigestRef want = {.magic = CACHE_MAGIC, .dev = (uint64_t)st->st_dev, .ino = (uint64_t)st->st_ino,
+                      .size = (uint64_t)st->st_size, .mtime_ns = ST_NS(st, m), .ctime_ns = ST_NS(st, c)}, got;
+    const size_t id = offsetof(DigestRef, sha);
+    char name[64];
+    snprintf(name, sizeof name, "%016llx.digest", (unsigned long long)fnv1a(&want, id));
+    int fd = dir >= 0 ? openat(dir, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC) : -1;
+    if (fd >= 0) {
+        struct stat own;
+        int ok = own_file(fd, &own) && !read_at(fd, &got, sizeof got, 0) && !memcmp(&got, &want, id) &&
+                 got.check == fnv1a(&got, offsetof(DigestRef, check));
+        close(fd);
+        if (ok) { memcpy(m->h.sha, got.sha, 32); return; }
+    }
+    double t = now_ms();
+    sha256(m->wasm, m->wasm_len, m->h.sha);
+    m->hash_ms = now_ms() - t;
+    /* A file changed this recently could change again within its timestamp's resolution. */
+    if (dir < 0 || clock_ns(CLOCK_REALTIME) < want.ctime_ns + 2000000000ull) return;
+    memcpy(want.sha, m->h.sha, 32);
+    want.check = fnv1a(&want, offsetof(DigestRef, check));
+    char tmp[96];
+    snprintf(tmp, sizeof tmp, "%s.%ld", name, (long)getpid());
+    if ((fd = openat(dir, tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600)) < 0) return;
+    int bad = write_at(fd, &want, sizeof want, 0);
+    close(fd);
+    if (bad || renameat(dir, tmp, dir, name)) unlinkat(dir, tmp, 0);
+}
+
+static void cache_names(const CacheHeader *h, char *prefix, char *image, char *text, size_t size) {
+    char sha[65], nonce[17];
+    hex(h->sha, 32, sha);
+    hex(h->nonce, 8, nonce);
+    snprintf(prefix, size, "%s-%s-", sha, h->smp ? "smp" : "up");
+    snprintf(image, size, "%s%016llx.image", prefix, (unsigned long long)fnv1a(CW_UNK_BUILD_ID, sizeof CW_UNK_BUILD_ID));
+    snprintf(text, size, "%s%s.code", prefix, nonce);
+}
+
+static int header_valid(const CacheHeader *h, const CacheHeader *want, uint64_t file_size) {
+    if (h->magic != CACHE_MAGIC || h->abi != CACHE_ABI || h->header_bytes != sizeof *h ||
+        h->check != fnv1a(h, offsetof(CacheHeader, check)) || h->total != file_size ||
+        memcmp(h->sha, want->sha, 32) || h->smp != want->smp || strncmp(h->build, CW_UNK_BUILD_ID, sizeof h->build - 1) ||
+        strcmp(h->arch, CW_UNK_ARCH))
+        return 0;
+    return h->image_off + sizeof(CwJitImage) <= h->thunks_off && h->thunks_off + THUNKS_BYTES <= h->vm_off &&
+           h->vm_off + h->vm_bytes <= h->ram_off && h->ram_off + h->ram_bytes <= h->total &&
+           h->text_bytes % ALIGN_FILE == 0 && h->text_bytes < CODE_MAP_BYTES && h->nimports <= MAX_IMPORTS;
+}
+
+static int map_thunks(Module *m) {
+    m->thunks = mmap(NULL, align_up(THUNKS_BYTES, ALIGN_FILE), PROT_READ, MAP_PRIVATE, m->fd, (off_t)m->h.thunks_off);
+    return m->thunks == MAP_FAILED ? -1 : 0;
+}
+
+static int cache_load(Module *m, int dir) {
+    char prefix[128], image[160], text[160];
+    for (int attempt = 0; attempt < 2; attempt++) { /* a concurrent store may replace both files */
+        CacheHeader h;
+        struct stat st;
+        cache_names(&m->h, prefix, image, text, sizeof image);
+        int fd = openat(dir, image, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) return -1;
+        if (!own_file(fd, &st) || read_at(fd, &h, sizeof h, 0) || !header_valid(&h, &m->h, (uint64_t)st.st_size)) {
+            close(fd);
+            return -1;
+        }
+        cache_names(&h, prefix, image, text, sizeof image);
+        int text_fd = openat(dir, text, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (text_fd < 0) { close(fd); continue; }
+        m->h = h;
+        m->fd = fd;
+        m->text_fd = text_fd;
+        if (own_file(text_fd, &st) && !text_attach(m) && !map_thunks(m)) return 0;
+        close(fd);
+        close(text_fd);
+        return -1;
+    }
+    return -1;
+}
+
+static uint32_t loader_host_call(void *ud, uint32_t f, const uint64_t *args, uint32_t np, uint64_t *res, uint32_t nr) {
+    struct { CwJit *j; const CacheHeader *h; } *l = ud;
+    (void)np;
+    if (f < l->h->nimports && l->h->imports[f] == IMP_ATOMIC)
+        return us_atomic_call(NULL, l->j->mem, l->h->init_pages * (uint64_t)WASM_PAGE, args, res);
+    for (uint32_t i = 0; i < nr; i++) res[i] = 0;
+    return 0;
+}
+
+static uint32_t find_export(const CwJit *j, const uint8_t *wasm, size_t len, const char *name) {
+    return clever_wasm_find_export(wasm, len, j->vm, j->vm_words, (const uint8_t *)name, strlen(name));
+}
+
+/* Load and compile the kernel with the verified engine and write both cache files. */
+static int cold_build(Module *m, int dir) {
+    CacheHeader *h = &m->h;
+    const uint8_t *wasm = m->wasm;
+    uint8_t *own = NULL, *code = NULL, *thunks = NULL;
+    size_t len = m->wasm_len;
+    int rc = -1;
+    UsAtomics atomics = {.import = NO_FUNC};
+    CwJit j = {0};
+    char prefix[128], image[160] = "", text[160] = "", tmp[200] = "";
+    parse_bundle(h, m->wasm, m->wasm_len);
+    if (h->smp) {
+        char why[160] = "";
+        if (us_smp_kernel(m->wasm, m->wasm_len, &own, &len, sha256, why, sizeof why) ||
+            us_lower_atomics(&own, &len, &atomics, why, sizeof why)) {
+            log_err("no SMP kernel: %s", why);
+            goto out;
+        }
+        wasm = own;
+    }
+    if (parse_kernel(h, wasm, len)) { log_err("not an unkernel module"); goto out; }
+    if (atomics.import < h->nimports) h->imports[atomics.import] = IMP_ATOMIC;
+
+    double t = now_ms();
+    struct { CwJit *j; const CacheHeader *h; } loader = {&j, h};
+    if (cw_jit_init(&j, VM_WORDS, (uint64_t)h->init_pages * WASM_PAGE)) { log_err("out of address space"); goto out; }
+    cw_jit_set_host_fn(&j, loader_host_call, &loader);
+    uint32_t err = cw_jit_load(&j, wasm, len);
+    if (err) { log_err("the engine rejected the kernel: error %u", err); goto out; }
+    m->load_ms = now_ms() - t;
+    t = now_ms();
+    if ((err = cw_jit_compile(&j, wasm, len))) { log_err("compilation failed: error %u", err); goto out; }
+    m->compile_ms = now_ms() - t;
+
+    t = now_ms();
+    h->f_start = find_export(&j, wasm, len, "_start");
+    h->f_fork = find_export(&j, wasm, len, "ret_from_fork");
+    h->f_resume = find_export(&j, wasm, len, "kw_resume");
+    h->f_cpu_entry = find_export(&j, wasm, len, "kw_secondary_entry");
+    h->f_cpu_resume = find_export(&j, wasm, len, "kw_secondary_resume");
+    if (h->f_start == NO_FUNC || h->f_fork == NO_FUNC) { log_err("the module has no _start or ret_from_fork"); goto out; }
+    CwJitImage *img = calloc(1, align_up(sizeof *img, ALIGN_FILE));
+    thunks = calloc(1, align_up(THUNKS_BYTES, ALIGN_FILE));
+    if (!img || !thunks) { free(img); goto out; }
+    *img = *j.image;
+    img->code = NULL;
+    img->wasm_copy = NULL;
+    h->nthunks = collect_thunks(&j, (uint32_t *)(void *)thunks);
+    size_t used = IMAGE_USED(img);
+    h->text_code = used;
+    h->text_bytes = align_up(align_up(used, 64) + h->nthunks * 12u + atomics.count * 96u, ALIGN_FILE);
+    h->nfuncs = img->meta[CW_META_NFUNCS];
+    h->native = img->meta[CW_META_NATIVE];
+    h->defined = h->nfuncs - h->nimports;
+    h->defined_native = 0;
+    for (uint32_t f = h->nimports; f < h->nfuncs; f++) h->defined_native += cw_jit_native(&j, f) != 0;
+    h->insns = clever_wasm_code_len(j.vm, j.vm_words);
+    code = calloc(1, h->text_bytes);
+    if (!code) { free(img); goto out; }
+    memcpy(code, j.image->code, used);
+#if defined(__aarch64__)
+    uint32_t *w = (uint32_t *)(void *)code, at = (uint32_t)(align_up(used, 64) / 4);
+    at += us_native_atomics(w, at, &atomics, &img->meta[CW_META_ENTRY(0)], img->meta[CW_META_TRAP_EXIT]);
+#endif
+#if CW_UNK_KWEMU_JIT
+    for (uint32_t k = 0; k < h->nthunks; k++, at += 3) {
+        uint32_t from = img->meta[CW_META_FUNCTAB] + ((const uint32_t *)(const void *)thunks)[k];
+        w[from] = 0x14000000u | ((at - from) & 0x3ffffffu);
+        w[at] = 0xf9400000u | (KW_CTX_SLOTS / 8) << 10 | 28u << 5 | 16; /* ldr x16, [x28, #slots] */
+        w[at + 1] = 0xf9400000u | k << 10 | 16u << 5 | 16;              /* ldr x16, [x16, #8k]    */
+        w[at + 2] = 0xd61f0200u;                                        /* br  x16                */
+    }
+#endif
+#if defined(__aarch64__)
+    (void)at;
+#endif
+
+    /* vmBuf words past the last one in use are zero and need no file space. */
+    size_t words = VM_WORDS;
+    while (words > 1 && !j.vm[words - 1]) words--;
+    h->magic = CACHE_MAGIC;
+    h->abi = CACHE_ABI;
+    h->header_bytes = sizeof *h;
+    snprintf(h->build, sizeof h->build, "%s", CW_UNK_BUILD_ID);
+    snprintf(h->arch, sizeof h->arch, "%s", CW_UNK_ARCH);
+    host_random(h->nonce, sizeof h->nonce);
+    h->image_off = align_up(sizeof *h, ALIGN_FILE);
+    h->thunks_off = h->image_off + align_up(sizeof *img, ALIGN_FILE);
+    h->vm_off = h->thunks_off + align_up(THUNKS_BYTES, ALIGN_FILE);
+    h->vm_bytes = align_up((CW_JIT_CTX_WORDS + words) * 8, ALIGN_FILE);
+    h->ram_off = h->vm_off + h->vm_bytes;
+    h->ram_bytes = (uint64_t)h->init_pages * WASM_PAGE;
+    h->total = h->ram_off + h->ram_bytes;
+    h->load_ms = m->load_ms;
+    h->compile_ms = m->compile_ms;
+    h->check = fnv1a(h, offsetof(CacheHeader, check));
+
+    if (dir >= 0) {
+        cache_names(h, prefix, image, text, sizeof image);
+        snprintf(tmp, sizeof tmp, "%s.%ld", image, (long)getpid());
+        m->fd = openat(dir, tmp, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        m->text_fd = openat(dir, text, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    } else { /* no cache: the same files, without names */
+        char a[] = "/tmp/clever-unkernel.XXXXXX", b[] = "/tmp/clever-unkernel.XXXXXX";
+        if ((m->fd = mkstemp(a)) >= 0) unlink(a);
+        if ((m->text_fd = mkstemp(b)) >= 0) unlink(b);
+    }
+    uint8_t *vm_copy = (uint8_t *)j.block; /* the context before vmBuf is per instance */
+    memset(vm_copy, 0, CW_JIT_CTX_WORDS * 8);
+    int bad = m->fd < 0 || m->text_fd < 0 || ftruncate(m->fd, (off_t)h->total) ||
+              write_at(m->fd, img, sizeof *img, (off_t)h->image_off) ||
+              write_at(m->fd, thunks, THUNKS_BYTES, (off_t)h->thunks_off) ||
+              write_sparse(m->fd, vm_copy, h->vm_bytes, (off_t)h->vm_off, NULL, 0) < 0 ||
+              write_sparse(m->fd, j.mem, h->ram_bytes, (off_t)h->ram_off, NULL, 0) < 0 ||
+              write_at(m->fd, h, sizeof *h, 0) || text_write(m->text_fd, code, h->text_bytes);
+    free(img);
+    if (bad) { log_err("cannot store the compiled kernel: %s", strerror(errno)); goto out; }
+    if (dir >= 0) {
+        /* macOS ties a signature to a file that is no longer open for writing. */
+        close(m->text_fd);
+        m->text_fd = openat(dir, text, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (m->text_fd < 0 || renameat(dir, tmp, dir, image)) { log_err("cannot store the cache: %s", strerror(errno)); goto out; }
+        tmp[0] = 0;
+        /* Drop what earlier builds left for this kernel. Running processes keep their maps. */
+        int dup_fd = openat(dir, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        DIR *d = dup_fd >= 0 ? fdopendir(dup_fd) : NULL;
+        for (struct dirent *e; d && (e = readdir(d));)
+            if (!strncmp(e->d_name, prefix, strlen(prefix)) && strcmp(e->d_name, image) && strcmp(e->d_name, text))
+                unlinkat(dir, e->d_name, 0);
+        if (d) closedir(d);
+    }
+    if (text_attach(m) || map_thunks(m)) { log_err("cannot map the compiled kernel: %s", strerror(errno)); goto out; }
+    m->store_ms = now_ms() - t;
+    rc = 0;
+out:
+    if (rc && dir >= 0) {
+        if (tmp[0]) unlinkat(dir, tmp, 0);
+        if (text[0]) unlinkat(dir, text, 0);
+    }
+    if (j.block) cw_jit_free(&j);
+    cw_jit_cache_clear();
+    free(own);
+    free(code);
+    free(thunks);
+    return rc;
+}
+
+static int module_open(Module *m, const char *path, int smp, const char *cache_dir, int no_cache) {
+    memset(m, 0, sizeof *m);
+    double t = now_ms();
+    struct stat st;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 8) {
+        log_err("cannot read %s: %s", path, fd < 0 ? strerror(errno) : "not a WebAssembly file");
+        if (fd >= 0) close(fd);
+        return -1;
+    }
+    m->wasm_len = (size_t)st.st_size;
+    m->wasm = mmap(NULL, m->wasm_len, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (m->wasm == MAP_FAILED) { log_err("cannot map %s: %s", path, strerror(errno)); return -1; }
+    snprintf(m->path, sizeof m->path, "%s", path);
+    m->h.smp = smp != 0;
+    char dir_path[PATH_MAX];
+    int dir = no_cache ? -1 : open_cache_dir(cache_dir, dir_path, sizeof dir_path);
+    if (!no_cache && dir < 0 && cache_dir) { log_err("cannot use the cache directory %s", cache_dir); return -1; }
+    wasm_digest(m, dir, &st);
+    m->warm = dir >= 0 && !cache_load(m, dir);
+    int lock = -1;
+    if (!m->warm && dir >= 0) {
+        /* One process compiles; others that start meanwhile wait and then load its result. */
+        lock = openat(dir, "lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (lock >= 0 && !flock(lock, LOCK_EX)) m->warm = !cache_load(m, dir);
+    }
+    int rc = m->warm ? 0 : cold_build(m, dir);
+    if (lock >= 0) close(lock);
+    if (dir >= 0) close(dir);
+    if (rc) return -1;
+    if (m->h.initrd_len && m->h.initrd_off + m->h.initrd_len <= m->wasm_len) {
+        m->initrd = m->wasm + m->h.initrd_off;
+        m->initrd_len = m->h.initrd_len;
+    }
+    m->open_ms = now_ms() - t;
+    return 0;
+}
+
+/* ---- sandboxes ---- */
+typedef struct Sandbox Sandbox;
+
+typedef struct Fiber {
+    void *base, *sp; /* mapping including its guard; saved stack pointer while parked */
+    struct Fiber *next;
+} Fiber;
+
+typedef struct {
+    uint64_t task; /* Linux task_struct: 0 empty, 1 deleted */
+    Fiber *fiber;
+} FiberEntry;
+
+typedef struct {
+    Sandbox *sb;
+    uint32_t id;
+    CwJit jit;
+    CwJitImage *image; /* private view of the shared image, with this vCPU's code address */
+    uint8_t *code;
+    KwJit *kw;
+    CwJitFn fn_entry, fn_fork;
+    uint64_t entry_arg;
+    uint64_t *slots; /* targets of the function-table thunks */
+    pthread_t thread;
+    int started, entered;
+    /* Fiber scheduler: every Linux task of this CPU runs on a stack of its own. */
+    void *main_sp;
+    Fiber *cur, *dead, *pool;
+    int pooled;
+    uint64_t switch_from, fork_prev, fork_next, switches, forks;
+    FiberEntry map[FIBER_MAP_CAP];
+} Vcpu;
+
+/* A machine at its consistent point: all its state is in the RAM. */
+typedef struct {
+    uint64_t magic;
+    uint32_t version, header_bytes;
+    uint8_t sha[32]; /* the kernel bundle */
+    uint32_t smp, cpus, pages, vsock_cid, vsock_rx_max, pad;
+    uint64_t mono_ns;       /* the guest's monotonic clock */
+    uint64_t ram_off, stored_bytes;
+    char prompt[128];
+    uint64_t check;
+} SnapHeader;
+
+typedef struct {
+    SnapHeader h;
+    const uint8_t *base; /* copy-on-write view in this process, or NULL */
+    int fd;              /* file with the RAM at h.ram_off, or -1 */
+    uint64_t *free_map;  /* pages that were free */
+    uint64_t free_bits;
+    double pause_ms, write_ms;
+} Snapshot;
+
+#define SNAP_MAGIC 0x3150414e534b5543ull /* "CUKSNAP1" */
+#define SNAP_VERSION 1u
+
+typedef struct {
+    char *host, *guest;
+    int read_only, root_fd;
+    char name[8];
+} Mount;
+
+typedef struct Packet {
+    struct Packet *next;
+    uint32_t len;
+    uint8_t data[];
+} Packet;
+
+typedef struct {
+    uint8_t *p;
+    size_t n, cap;
+} Buffer;
+
+typedef struct NineFid {
+    struct NineFid *next;
+    uint32_t fid;
+    int fd; /* open file, or -1 */
+    int dir, append;
+    char *path; /* below the root, "" for the root itself */
+    Buffer list; /* directory listing being read: u64 ino, u8 type, NUL-terminated name */
+} NineFid;
+
+typedef struct Conn {
+    struct Conn *next;
+    uint32_t guest_port, host_port;
+    uint32_t rx_count, rx_told, tx_count, peer_alloc, peer_fwd;
+    int closing;
+    const Mount *mount;
+    uint32_t msize;
+    Buffer in, out;
+    size_t out_at;
+    NineFid *fids[256];
+} Conn;
+
+enum { SETUP_NONE, SETUP_RUNNING, SETUP_OK, SETUP_FAILED };
+enum { SNAP_NONE, SNAP_REQUESTED, SNAP_DONE, SNAP_FAILED };
+
+typedef struct {
+    const char *cmd;      /* run at the prompt, then power off */
+    int interactive;      /* forward this process's stdin */
+    int raw_tty;          /* stdin is a terminal in raw mode */
+    int label;            /* prefix each line with the sandbox number */
+    int quiet;            /* drop the console output */
+    int want_snapshot;    /* take one at the prompt */
+    int stop_at_snapshot; /* and end the machine there */
+    int stop_at_prompt;
+    const char *save_path;
+    const char *prompt, *cmdline;
+    const uint8_t *initrd;
+    size_t initrd_len;
+    uint32_t mem_mib, cpus;
+    const Mount *mounts;
+    uint32_t nmounts;
+    int no_kwemu_jit;
+    double timeout_ms;
+} RunOptions;
+
+struct Sandbox {
+    const Module *m;
+    const RunOptions *o;
+    uint32_t index, pages, ncpus;
+    Vcpu *cpu;
+    const CwJitImage *shared_image;
+
+    /* console */
+    char tail[256];
+    size_t tail_len;
+    int prompt_seen;
+    Buffer line; /* labelled output waits here for its newline */
+    Buffer input;
+    size_t input_at;
+    int stdin_eof, input_ready, muted, setup;
+    uint32_t setup_next;
+    Buffer hidden;
+
+    /* initramfs file */
     int initrd_open;
     size_t initrd_pos;
-    char cmdline[1024];
 
-    /* Console input queue (for --cmd automated execution) */
-    char *script_cmd;
-    const char *prompt_match;
-    int prompt_seen;
-    double t_boot_start;
-    double t_prompt_ms;
-    double t_cmd_inject_ms;
+    /* devices */
+    uint32_t vsock_cid, vsock_rx_max;
+    Packet *rx_head, *rx_tail;
+    Conn *conns;
 
-    char in_buf[65536];
-    size_t in_head;
-    size_t in_tail;
-    int use_stdin;
-    int stdin_eof;
+    int snap_state, snap_tries;
+    Snapshot snap;
+    pthread_t saver;
+    int saving, save_error;
+    int64_t mono_offset;
+    int restored;
+    pthread_mutex_t console_lock; /* any vCPU may print */
 
-    /* Rolling tail of console output for prompt detection */
-    char out_tail[256];
-    size_t out_tail_len;
-
-    /* Fiber scheduler state */
-    void *main_sp;
-    Fiber *cur_fiber;
-    Fiber *dead_fiber;
-    Fiber *free_pool;
-    int free_count;
-    FiberEntry map[FIBER_MAP_CAP];
-
-    /* Handoff registers across fiber_switch */
-    uint64_t switch_from_task;
-    uint64_t fork_prev;
-    uint64_t fork_next;
-    uint64_t switch_count;
-    uint64_t fork_count;
-
-    /* Exit / error state */
     int exited;
     uint32_t exit_code;
-    uint32_t trap_rc;
-    char trap_msg[256];
+    char why[256];
+    double deadline;
+    /* CPU 0 sleeps in select(); a notify on its interrupt word ends the sleep. */
+    int wake[2];
+    uint32_t asleep;
+    uint64_t snap_at; /* when to ask for the snapshot; 0: not waiting to */
+    UsBus bus;
 
-    /* Timeout */
-    double deadline_ms;
-} UnkernelHost;
+    double t_create, t_enter, t_prompt, t_command, t_ready, t_end;
+};
 
+static volatile sig_atomic_t winch_flag, quit_flag;
 
-/* ---- Fiber allocation & map ---- */
-static Fiber *fiber_alloc(UnkernelHost *h) {
-    if (h->free_pool) {
-        Fiber *f = h->free_pool;
-        h->free_pool = f->next_free;
-        h->free_count--;
-        f->next_free = NULL;
-        f->sp = NULL;
+static Fiber *fiber_alloc(Vcpu *v) {
+    Fiber *f = v->pool;
+    if (f) {
+        v->pool = f->next;
+        v->pooled--;
         return f;
     }
     void *mem = mmap(NULL, FIBER_TOTAL_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (mem == MAP_FAILED) return NULL;
-    mprotect(mem, FIBER_GUARD_SIZE, PROT_NONE);
-    Fiber *f = (Fiber *)calloc(1, sizeof *f);
-    if (!f) {
+    if (mprotect(mem, FIBER_GUARD_SIZE, PROT_NONE) || !(f = calloc(1, sizeof *f))) {
         munmap(mem, FIBER_TOTAL_SIZE);
         return NULL;
     }
@@ -237,1006 +1132,2146 @@ static Fiber *fiber_alloc(UnkernelHost *h) {
     return f;
 }
 
-static void fiber_recycle(UnkernelHost *h, Fiber *f) {
-    if (!f) return;
-    if (h->free_count < FIBER_POOL_MAX) {
-        f->next_free = h->free_pool;
-        h->free_pool = f;
-        h->free_count++;
-    } else {
-        munmap(f->base, FIBER_TOTAL_SIZE);
-        free(f);
-    }
+static void fiber_free(Fiber *f) {
+    munmap(f->base, FIBER_TOTAL_SIZE);
+    free(f);
 }
 
-static void fiber_reap_dead(UnkernelHost *h) {
-    if (h->dead_fiber) {
-        Fiber *d = h->dead_fiber;
-        h->dead_fiber = NULL;
-        fiber_recycle(h, d);
-    }
+static void fiber_recycle(Vcpu *v, Fiber *f) {
+    if (!f) return;
+    if (v->pooled == FIBER_POOL_MAX) { fiber_free(f); return; }
+    f->next = v->pool;
+    v->pool = f;
+    v->pooled++;
+}
+
+static void fiber_reap(Vcpu *v) {
+    fiber_recycle(v, v->dead);
+    v->dead = NULL;
 }
 
 static void fiber_init_stack(Fiber *f, void (*entry)(void *), void *arg) {
     uint8_t *top = (uint8_t *)f->base + FIBER_TOTAL_SIZE;
 #if defined(__x86_64__)
-    /* Frame popped by cw_fiber_switch (jit/fiber_x86_64.S), lowest address first:
-     * [mxcsr | x87 cw], r15, r14, r13, r12, rbx, rbp, return address. The trampoline then
-     * runs with rsp = top (16-byte aligned) and calls entry(arg) from r12 / rbx. */
-    uint64_t *frame = (uint64_t *)(top - 64u);
-    memset(frame, 0, 64u);
-    frame[0] = 0x1F80ull | (0x037Full << 32);             /* SysV default MXCSR, x87 CW */
-    frame[4] = (uint64_t)(uintptr_t)arg;                  /* r12 */
-    frame[5] = (uint64_t)(uintptr_t)entry;                /* rbx */
-    frame[6] = 0;                                         /* rbp: end of frame chain */
-    frame[7] = (uint64_t)(uintptr_t)cw_fiber_trampoline;  /* ret */
-    f->sp = frame;
+    /* Popped by cw_fiber_switch (jit/fiber_x86_64.S): mxcsr and x87 control word, r15, r14,
+     * r13, r12, rbx, rbp, return address. */
+    uint64_t *frame = (uint64_t *)(top - 64);
+    memset(frame, 0, 64);
+    frame[0] = 0x1F80ull | (0x037Full << 32);
+    frame[4] = (uint64_t)(uintptr_t)arg;
+    frame[5] = (uint64_t)(uintptr_t)entry;
+    frame[7] = (uint64_t)(uintptr_t)cw_fiber_trampoline;
 #else
-    uint64_t *frame = (uint64_t *)(top - 160u);
-    memset(frame, 0, 160u);
-    frame[0] = (uint64_t)(uintptr_t)entry;               /* x19 */
-    frame[1] = (uint64_t)(uintptr_t)arg;                 /* x20 */
-    frame[10] = 0;                                       /* x29 */
-    frame[11] = (uint64_t)(uintptr_t)cw_fiber_trampoline;/* x30 */
-    f->sp = frame;
+    uint64_t *frame = (uint64_t *)(void *)(top - 160);
+    memset(frame, 0, 160);
+    frame[0] = (uint64_t)(uintptr_t)entry;                /* x19 */
+    frame[1] = (uint64_t)(uintptr_t)arg;                  /* x20 */
+    frame[11] = (uint64_t)(uintptr_t)cw_fiber_trampoline; /* x30 */
 #endif
+    f->sp = frame;
 }
 
-static inline uint32_t task_hash(uint64_t k) {
+static uint32_t task_hash(uint64_t k) {
     k ^= k >> 33;
-    k *= 0xff51afd7ed558ccdULL;
-    k ^= k >> 33;
-    return (uint32_t)k & (FIBER_MAP_CAP - 1u);
+    k *= 0xff51afd7ed558ccdull;
+    return (uint32_t)(k ^ k >> 33) & (FIBER_MAP_CAP - 1);
 }
 
-static void map_put(UnkernelHost *h, uint64_t task, Fiber *f) {
-    uint32_t idx = task_hash(task);
-    uint32_t tomb = FIBER_MAP_CAP;
-    for (uint32_t step = 0; step < FIBER_MAP_CAP; step++) {
-        uint32_t i = (idx + step) & (FIBER_MAP_CAP - 1u);
-        uint64_t k = h->map[i].key;
-        if (k == task) {
-            if (h->map[i].fiber && h->map[i].fiber != f) fiber_recycle(h, h->map[i].fiber);
-            h->map[i].fiber = f;
-            return;
+static int map_put(Vcpu *v, uint64_t task, Fiber *f) {
+    FiberEntry *slot = NULL;
+    uint32_t at = task_hash(task);
+    for (uint32_t i = 0; i < FIBER_MAP_CAP; i++, at = (at + 1) & (FIBER_MAP_CAP - 1)) {
+        FiberEntry *e = &v->map[at];
+        if (e->task == task) {
+            if (e->fiber != f) fiber_recycle(v, e->fiber);
+            e->fiber = f;
+            return 0;
         }
-        if (k == 1u && tomb == FIBER_MAP_CAP) tomb = i;
-        if (k == 0u) {
-            uint32_t dst = (tomb != FIBER_MAP_CAP) ? tomb : i;
-            h->map[dst].key = task;
-            h->map[dst].fiber = f;
-            return;
-        }
+        if (e->task <= 1 && !slot) slot = e;
+        if (!e->task) break;
     }
-    fprintf(stderr, "[unkernel_host] fiber map full!\n");
-    abort();
+    if (!slot) return -1;
+    *slot = (FiberEntry){task, f};
+    return 0;
 }
 
-static Fiber *map_take(UnkernelHost *h, uint64_t task) {
-    uint32_t idx = task_hash(task);
-    for (uint32_t step = 0; step < FIBER_MAP_CAP; step++) {
-        uint32_t i = (idx + step) & (FIBER_MAP_CAP - 1u);
-        uint64_t k = h->map[i].key;
-        if (k == 0u) return NULL;
-        if (k == task) {
-            Fiber *f = h->map[i].fiber;
-            h->map[i].key = 1u; /* tombstone */
-            h->map[i].fiber = NULL;
-            return f;
-        }
+static Fiber *map_take(Vcpu *v, uint64_t task) {
+    uint32_t at = task_hash(task);
+    for (uint32_t i = 0; i < FIBER_MAP_CAP && v->map[at].task; i++, at = (at + 1) & (FIBER_MAP_CAP - 1)) {
+        FiberEntry *e = &v->map[at];
+        if (e->task != task) continue;
+        Fiber *f = e->fiber;
+        /* A deletion before an empty entry needs no marker. */
+        *e = (FiberEntry){v->map[(at + 1) & (FIBER_MAP_CAP - 1)].task != 0, NULL};
+        return f;
     }
     return NULL;
 }
 
-static void map_delete_and_recycle(UnkernelHost *h, uint64_t task) {
-    Fiber *old = map_take(h, task);
-    if (old) fiber_recycle(h, old);
-}
-
-static void host_abort_to_main(UnkernelHost *h, uint32_t exit_code, uint32_t trap_rc, const char *msg) {
-    h->exited = 1;
-    h->exit_code = exit_code;
-    h->trap_rc = trap_rc;
-    if (msg) snprintf(h->trap_msg, sizeof h->trap_msg, "%s", msg);
-    cw_fiber_switch(NULL, h->main_sp);
-}
-
-/* ---- Fiber entry points ---- */
-static void fiber_entry_start(void *arg) {
-    UnkernelHost *h = (UnkernelHost *)arg;
-    uint64_t res[8] = {0};
-    uint32_t nres = 0;
-    uint32_t rc = cw_jit_call_fn(h->jit, &h->fn_start, NULL, 0, res, &nres);
-    char buf[128];
-    snprintf(buf, sizeof buf, "_start returned unexpectedly (rc=%u)", rc);
-    host_abort_to_main(h, 255, rc, buf);
-}
-
-static void fiber_entry_fork(void *arg) {
-    UnkernelHost *h = (UnkernelHost *)arg;
-    fiber_reap_dead(h);
-    uint64_t args[2] = { h->fork_prev, h->fork_next };
-    uint64_t res[8] = {0};
-    uint32_t nres = 0;
-#if defined(__x86_64__)
-    /* x86_64 JIT code counts call depth / value-stack use in the context itself, so a new
-     * task would otherwise inherit (and keep stacking on) its creator's depth. A fresh fiber
-     * has an empty Wasm stack; switch_to restores every parked fiber's own values. */
-    CTX_DEPTH(h->jit->ctx) = 0;
-    CTX_VFP(h->jit->ctx) = 0;
-#endif
-    /* Fresh fiber starts with clean depth/vfp inside nested_call -> trampoline */
-    uint32_t rc = cw_jit_call_fn(h->jit, &h->fn_ret_from_fork, args, 2, res, &nres);
-    char buf[128];
-    snprintf(buf, sizeof buf, "ret_from_fork returned unexpectedly (rc=%u)", rc);
-    host_abort_to_main(h, 255, rc, buf);
-}
-
-/* ---- Host entropy for WASI random_get ---- */
-static int host_random(uint8_t *buf, size_t len) {
-#if defined(__APPLE__) || defined(__ANDROID__) || defined(__FreeBSD__) || defined(__OpenBSD__)
-    arc4random_buf(buf, len);
-    return 0;
-#else
-    /* glibc < 2.36 and musl have no arc4random_buf: use the getrandom(2) syscall directly. */
-    while (len) {
-        long n = syscall(SYS_getrandom, buf, len < 33554431u ? len : 33554431u, 0u);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        buf += n;
-        len -= (size_t)n;
-    }
-    return 0;
-#endif
-}
-
-/* ---- Linear memory helpers ---- */
-static inline int mem_ok(CwJit *j, uint64_t off, uint64_t len) {
-    uint64_t active = j->ctx->reserved[0];
+static int mem_ok(const Vcpu *v, uint64_t off, uint64_t len) {
+    uint64_t active = v->jit.ctx->reserved[0];
     return off <= active && len <= active - off;
 }
 
-static inline void put_u16(uint8_t *p, uint16_t v) { memcpy(p, &v, 2); }
-static inline void put_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
-static inline void put_u64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
-static inline uint16_t get_u16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
-static inline uint32_t get_u32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
-static inline uint64_t get_u64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
-
-/* ---- Console script queue ---- */
-static void queue_input_str(UnkernelHost *h, const char *s) {
-    size_t n = strlen(s);
-    for (size_t i = 0; i < n; i++) {
-        if (h->in_tail < sizeof(h->in_buf)) h->in_buf[h->in_tail++] = s[i];
-    }
+/* Ask the kernel for a snapshot after a pause, when CPU 0 next has nothing to do. A task that is
+ * in an uninterruptible sleep when a park cycle begins can block all of it, for 2 s. */
+static void snapshot_later(Sandbox *sb, double ms) {
+    __atomic_store_n(&sb->snap_at, clock_ns(CLOCK_MONOTONIC) + (uint64_t)(ms * 1e6), __ATOMIC_SEQ_CST);
 }
 
-static size_t queue_available(const UnkernelHost *h) {
-    return h->in_tail - h->in_head;
+static uint32_t *irq_word(const Sandbox *sb) {
+    const Vcpu *v = &sb->cpu[0];
+    uint64_t at = (uint32_t)v->jit.vm[VM_GLOBALS + sb->m->h.g_irqs];
+    return at % 4 == 0 && mem_ok(v, at, 4) ? (uint32_t *)(void *)(v->jit.mem + at) : NULL;
 }
 
-static void check_prompt_output(UnkernelHost *h, const uint8_t *data, size_t len) {
-    if (h->prompt_seen || !h->prompt_match || !h->prompt_match[0]) return;
-    for (size_t i = 0; i < len; i++) {
-        if (h->out_tail_len < sizeof(h->out_tail) - 1) {
-            h->out_tail[h->out_tail_len++] = (char)data[i];
-        } else {
-            memmove(h->out_tail, h->out_tail + 1, sizeof(h->out_tail) - 2);
-            h->out_tail[sizeof(h->out_tail) - 2] = (char)data[i];
-        }
-        h->out_tail[h->out_tail_len] = '\0';
-        if (strstr(h->out_tail, h->prompt_match)) {
-            h->prompt_seen = 1;
-            h->t_prompt_ms = now_ms() - h->t_boot_start;
-            if (h->script_cmd) {
-                h->t_cmd_inject_ms = now_ms();
-                queue_input_str(h, h->script_cmd);
-                queue_input_str(h, "\npoweroff -f\n");
-            }
-            break;
+static void raise_irq(Sandbox *sb, uint32_t bit) {
+    uint32_t *w = irq_word(sb);
+    if (w) __atomic_fetch_or(w, 1u << bit, __ATOMIC_SEQ_CST);
+}
+
+/* Ends CPU 0's sleep. Called after a store that it checks before it sleeps. */
+static void wake_cpu0(void *arg) {
+    Sandbox *sb = arg;
+    if (__atomic_exchange_n(&sb->asleep, 0, __ATOMIC_SEQ_CST)) (void)!write(sb->wake[1], "", 1);
+}
+
+/* End the machine: leave the fiber this vCPU runs on for good. */
+static void __attribute__((noreturn)) leave(Vcpu *v, uint32_t code, const char *why, ...) {
+    Sandbox *sb = v->sb;
+    if (!__atomic_exchange_n(&sb->exited, 1, __ATOMIC_SEQ_CST)) {
+        sb->exit_code = code;
+        if (why) {
+            va_list ap;
+            va_start(ap, why);
+            vsnprintf(sb->why, sizeof sb->why, why, ap);
+            va_end(ap);
         }
     }
+    us_bus_stop(&sb->bus);
+    wake_cpu0(sb);
+    cw_fiber_switch(NULL, v->main_sp);
+    abort();
 }
 
-static int stdin_is_ready(UnkernelHost *h, int timeout_ms) {
-    if (queue_available(h) > 0) return 1;
-    if (!h->use_stdin || h->stdin_eof) return 0;
-    struct pollfd pfd = { .fd = STDIN_FILENO, .events = POLLIN };
-    int r = poll(&pfd, 1, timeout_ms);
-    if (r > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR))) return 1;
+static void fiber_main(void *arg) {
+    Vcpu *v = arg;
+    uint64_t res[8] = {0};
+    uint32_t n = 0;
+    uint32_t rc = cw_jit_call_fn(&v->jit, &v->fn_entry, &v->entry_arg, v->fn_entry.nparams, res, &n);
+    leave(v, EXIT_HOST, "the kernel's entry function ended (trap %u on CPU %u)", rc, v->id);
+}
+
+static void fiber_fork(void *arg) {
+    Vcpu *v = arg;
+    fiber_reap(v);
+    uint64_t args[2] = {v->fork_prev, v->fork_next}, res[8] = {0};
+    uint32_t n = 0;
+#if defined(__x86_64__)
+    /* x86-64 code counts call depth in the context. A new task starts on an empty stack. */
+    CTX_DEPTH(v->jit.ctx) = 0;
+    CTX_VFP(v->jit.ctx) = 0;
+#endif
+    uint32_t rc = cw_jit_call_fn(&v->jit, &v->fn_fork, args, 2, res, &n);
+    leave(v, EXIT_HOST, "ret_from_fork ended (trap %u on CPU %u)", rc, v->id);
+}
+
+static void switch_to(Vcpu *v, const uint64_t *args, uint64_t *results) {
+    uint64_t prev = args[0], next = args[1];
+    int is_new = (uint32_t)args[2] != 0, prev_dead = (uint32_t)args[3] != 0;
+    CwJitCtx *ctx = v->jit.ctx;
+    uint64_t entry_sp = ctx->entry_sp, depth = CTX_DEPTH(ctx), vfp = CTX_VFP(ctx);
+    Fiber *from = v->cur, *to = map_take(v, next);
+    if (is_new) {
+        fiber_recycle(v, to); /* the stack of a task that was parked, or an older task's */
+        if (!(to = fiber_alloc(v))) leave(v, EXIT_HOST, "out of memory for task stacks");
+        fiber_init_stack(to, fiber_fork, v);
+        v->fork_prev = prev;
+        v->fork_next = next;
+        v->forks++;
+    } else if (!to)
+        leave(v, EXIT_HOST, "switch to unknown task 0x%llx", (unsigned long long)next);
+    if (prev_dead) v->dead = from;
+    else if (map_put(v, prev, from)) leave(v, EXIT_HOST, "more than %u tasks", FIBER_MAP_CAP);
+    v->switch_from = prev;
+    v->cur = to;
+    v->switches++;
+    cw_fiber_switch(prev_dead ? NULL : &from->sp, to->sp);
+    fiber_reap(v);
+    ctx->entry_sp = entry_sp;
+    CTX_DEPTH(ctx) = depth;
+    CTX_VFP(ctx) = vfp;
+    results[0] = v->switch_from;
+}
+
+static int buffer_add(Buffer *b, const void *p, size_t n) {
+    if (b->cap - b->n < n) {
+        size_t cap = b->cap ? b->cap : 256;
+        while (cap - b->n < n) cap *= 2;
+        uint8_t *q = realloc(b->p, cap);
+        if (!q) return -1;
+        b->p = q;
+        b->cap = cap;
+    }
+    if (n) memcpy(b->p + b->n, p, n);
+    b->n += n;
     return 0;
 }
 
-/* ---- Host import dispatcher ---- */
-static uint32_t unkernel_host_call(void *ud, uint32_t func_idx, const uint64_t *args,
-                                   uint32_t nargs, uint64_t *results, uint32_t nresults) {
-    UnkernelHost *h = (UnkernelHost *)ud;
-    CwJit *j = h->jit;
-    uint8_t *mem = j->mem;
+static void buffer_free(Buffer *b) {
+    free(b->p);
+    *b = (Buffer){0};
+}
 
-    if (h->deadline_ms > 0.0 && now_ms() >= h->deadline_ms) {
-        host_abort_to_main(h, 124, 0, "timeout reached");
+/* ---- vsock (virtio-vsock packets over wasm_driver_vsock_*) ---- */
+enum { VS_REQUEST = 1, VS_RESPONSE, VS_RST, VS_SHUTDOWN, VS_RW, VS_CREDIT_UPDATE, VS_CREDIT_REQUEST };
+#define VS_HEADER 44u
+#define VS_WINDOW (512u << 10) /* what the guest may have in flight to us */
+#define NINE_PORT 564u
+#define NINE_MSIZE 131072u
+
+static void vs_send(Sandbox *sb, Conn *c, uint32_t op, uint32_t flags, const uint8_t *data, uint32_t len) {
+    Packet *p = malloc(sizeof *p + VS_HEADER + len);
+    if (!p) return;
+    uint8_t *h = p->data;
+    memset(h, 0, VS_HEADER);
+    put_u64(h, 2);
+    put_u64(h + 8, sb->vsock_cid);
+    put_u32(h + 16, c->host_port);
+    put_u32(h + 20, c->guest_port);
+    put_u32(h + 24, len);
+    put_u16(h + 28, 1);
+    put_u16(h + 30, op);
+    put_u32(h + 32, flags);
+    put_u32(h + 36, VS_WINDOW);
+    put_u32(h + 40, c->rx_count);
+    c->rx_told = c->rx_count;
+    if (len) memcpy(h + VS_HEADER, data, len);
+    p->len = VS_HEADER + len;
+    p->next = NULL;
+    if (sb->rx_tail) sb->rx_tail->next = p;
+    else sb->rx_head = p;
+    sb->rx_tail = p;
+    raise_irq(sb, IRQ_VSOCK);
+}
+
+/* Send what the guest has room for. */
+static void vs_flush(Sandbox *sb, Conn *c) {
+    while (c->out_at < c->out.n) {
+        uint32_t room = c->peer_alloc - (c->tx_count - c->peer_fwd), n = (uint32_t)(c->out.n - c->out_at);
+        if (room > c->peer_alloc || !room) return;
+        if (n > room) n = room;
+        if (n > sb->vsock_rx_max - VS_HEADER) n = sb->vsock_rx_max - VS_HEADER;
+        vs_send(sb, c, VS_RW, 0, c->out.p + c->out_at, n);
+        c->tx_count += n;
+        c->out_at += n;
     }
+    c->out.n = c->out_at = 0;
+}
 
-    ImpKind kind = (func_idx < h->num_imports) ? h->imports[func_idx] : IMP_UNKNOWN;
+/* ---- 9P2000.L file server: one host directory for each connection ----
+ *
+ * The guest is not trusted. Every name is one path component, checked, and looked up with
+ * openat(O_NOFOLLOW) from the mount's directory, so neither "..", a symbolic link nor a
+ * rename on the host can lead outside it. Symbolic links are resolved by the guest, in the
+ * guest's own tree. Only regular files are opened; set-id bits and devices are refused. */
+enum {
+    T_LERROR = 6, T_STATFS = 8, T_LOPEN = 12, T_LCREATE = 14, T_SYMLINK = 16, T_MKNOD = 18, T_RENAME = 20,
+    T_READLINK = 22, T_GETATTR = 24, T_SETATTR = 26, T_XATTRWALK = 30, T_READDIR = 40, T_FSYNC = 50, T_LOCK = 52,
+    T_GETLOCK = 54, T_LINK = 70, T_MKDIR = 72, T_RENAMEAT = 74, T_UNLINKAT = 76, T_VERSION = 100, T_ATTACH = 104,
+    T_FLUSH = 108, T_WALK = 110, T_READ = 116, T_WRITE = 118, T_CLUNK = 120, T_REMOVE = 122,
+};
+
+/* errno as Linux numbers it: the values 9P2000.L carries. */
+static uint32_t linux_errno(int e) {
+#if defined(__linux__)
+    return (uint32_t)e;
+#else
+    static const struct { int host; uint32_t guest; } t[] = {
+        {EAGAIN, 11}, {EDEADLK, 35}, {ENAMETOOLONG, 36}, {ENOSYS, 38}, {ENOTEMPTY, 39}, {ELOOP, 40},
+        {ENOTSUP, 95}, {EOPNOTSUPP, 95}, {EOVERFLOW, 75}, {ESTALE, 116}, {EDQUOT, 122}, {ENOATTR, 61}};
+    for (size_t i = 0; i < sizeof t / sizeof *t; i++)
+        if (t[i].host == e) return t[i].guest;
+    return e > 0 && e <= 34 ? (uint32_t)e : 5; /* 1..34 agree except EAGAIN/EDEADLK; else EIO */
+#endif
+}
+
+typedef struct {
+    const uint8_t *p, *end;
+    int bad;
+} Reader;
+
+static const uint8_t *rd(Reader *r, size_t n) {
+    static const uint8_t zero[8];
+    if (r->bad || n > (size_t)(r->end - r->p)) { r->bad = 1; return zero; }
+    r->p += n;
+    return r->p - n;
+}
+static uint32_t rd16(Reader *r) { return get_u16(rd(r, 2)); }
+static uint32_t rd32(Reader *r) { return get_u32(rd(r, 4)); }
+static uint64_t rd64(Reader *r) { return get_u64(rd(r, 8)); }
+
+/* A string without NUL bytes. */
+static int rd_str(Reader *r, char *out, size_t size) {
+    uint32_t n = rd16(r);
+    const uint8_t *s = r->bad || n > (size_t)(r->end - r->p) ? NULL : r->p;
+    if (!s) { r->bad = 1; return EINVAL; }
+    r->p += n;
+    if (n >= size) return ENAMETOOLONG;
+    if (memchr(s, 0, n)) return EINVAL;
+    memcpy(out, s, n);
+    out[n] = 0;
+    return 0;
+}
+
+static int rd_name(Reader *r, char name[256]) {
+    int e = rd_str(r, name, 256);
+    if (e) return e;
+    return !name[0] || !strcmp(name, ".") || !strcmp(name, "..") || strchr(name, '/') ? EINVAL : 0;
+}
+
+static void wr8(Buffer *b, uint32_t v) { uint8_t c = (uint8_t)v; buffer_add(b, &c, 1); }
+static void wr16(Buffer *b, uint32_t v) { uint8_t c[2]; put_u16(c, v); buffer_add(b, c, 2); }
+static void wr32(Buffer *b, uint32_t v) { buffer_add(b, &v, 4); }
+static void wr64(Buffer *b, uint64_t v) { buffer_add(b, &v, 8); }
+
+/* The directory that holds `path` (which may be "" for the root) and its last component. */
+static int nine_parent(const Mount *m, const char *path, char name[256], int *out) {
+    int fd = fcntl(m->root_fd, F_DUPFD_CLOEXEC, 0);
+    if (fd < 0) return errno;
+    strcpy(name, ".");
+    while (*path) {
+        size_t n = strcspn(path, "/");
+        if (n > 255) { close(fd); return ENAMETOOLONG; }
+        memcpy(name, path, n);
+        name[n] = 0;
+        path += n;
+        if (!*path) break;
+        path++;
+        int next = openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int e = errno;
+        close(fd);
+        if (next < 0) return e == ELOOP ? ENOTDIR : e;
+        fd = next;
+    }
+    *out = fd;
+    return 0;
+}
+
+static int nine_stat(const Mount *m, const char *path, struct stat *st) {
+    char name[256];
+    int dir, e = nine_parent(m, path, name, &dir);
+    if (e) return e;
+    e = fstatat(dir, name, st, AT_SYMLINK_NOFOLLOW) ? errno : 0;
+    close(dir);
+    return e;
+}
+
+/* Open an existing directory or regular file. Nothing else: a FIFO or a device could block
+ * the machine or act on the host. */
+static int nine_open(const Mount *m, const char *path, int flags, int *out, struct stat *st) {
+    char name[256];
+    int dir, e = nine_parent(m, path, name, &dir);
+    if (e) return e;
+    if (fstatat(dir, name, st, AT_SYMLINK_NOFOLLOW)) e = errno;
+    else if (S_ISDIR(st->st_mode)) flags = O_RDONLY | O_DIRECTORY;
+    else if (!S_ISREG(st->st_mode)) e = S_ISLNK(st->st_mode) ? ELOOP : EPERM;
+    int fd = e ? -1 : openat(dir, name, flags | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (!e && fd < 0) e = errno;
+    if (fd >= 0 && (fstat(fd, st) || !(S_ISREG(st->st_mode) || S_ISDIR(st->st_mode)))) {
+        close(fd);
+        e = EPERM;
+    }
+    close(dir);
+    *out = fd;
+    return e;
+}
+
+static int nine_join(const char *dir, const char *name, char *out) {
+    int n = snprintf(out, PATH_MAX, "%s%s%s", dir, *dir ? "/" : "", name);
+    return n < 0 || n >= PATH_MAX ? ENAMETOOLONG : 0;
+}
+
+static NineFid *nine_fid(Conn *c, uint32_t fid) {
+    NineFid *f = c->fids[fid & 255];
+    while (f && f->fid != fid) f = f->next;
+    return f;
+}
+
+static void nine_clunk(Conn *c, uint32_t fid) {
+    for (NineFid **at = &c->fids[fid & 255], *f; (f = *at); at = &f->next) {
+        if (f->fid != fid) continue;
+        *at = f->next;
+        if (f->fd >= 0) close(f->fd);
+        buffer_free(&f->list);
+        free(f->path);
+        free(f);
+        return;
+    }
+}
+
+static int nine_set(Conn *c, uint32_t fid, const char *path, int dir) {
+    char *copy = strdup(path);
+    nine_clunk(c, fid);
+    NineFid *f = calloc(1, sizeof *f);
+    if (!f || !copy) { free(f); free(copy); return ENOMEM; }
+    *f = (NineFid){.next = c->fids[fid & 255], .fid = fid, .fd = -1, .dir = dir, .path = copy};
+    c->fids[fid & 255] = f;
+    return 0;
+}
+
+static void nine_reset(Conn *c) {
+    for (uint32_t i = 0; i < 256; i++)
+        while (c->fids[i]) nine_clunk(c, c->fids[i]->fid);
+}
+
+static void wr_qid(Buffer *b, const struct stat *st) {
+    wr8(b, S_ISDIR(st->st_mode) ? 0x80 : S_ISLNK(st->st_mode) ? 2 : 0);
+    wr32(b, 0); /* no version: the guest revalidates by attributes */
+    wr64(b, (uint64_t)st->st_ino ^ (uint64_t)st->st_dev << 48);
+}
+
+/* A rename moves open fids along with the names they were opened by. */
+static void nine_renamed(Conn *c, const char *from, const char *to) {
+    size_t n = strlen(from);
+    for (uint32_t i = 0; i < 256; i++)
+        for (NineFid *f = c->fids[i]; f; f = f->next) {
+            if (strncmp(f->path, from, n) || (f->path[n] && f->path[n] != '/')) continue;
+            char path[PATH_MAX];
+            int len = snprintf(path, sizeof path, "%s%s", to, f->path + n);
+            char *copy = len > 0 && len < (int)sizeof path ? strdup(path) : NULL;
+            if (copy) { free(f->path); f->path = copy; }
+        }
+}
+
+static int nine_list(const Mount *m, NineFid *f) {
+    struct stat st;
+    int fd = -1, e = nine_open(m, f->path, O_RDONLY, &fd, &st);
+    if (e) return e;
+    DIR *d = fdopendir(fd);
+    if (!d) { e = errno; close(fd); return e; }
+    f->list.n = 0;
+    errno = 0;
+    for (struct dirent *ent; (ent = readdir(d)); errno = 0) {
+        uint8_t type = ent->d_type == DT_UNKNOWN ? DT_REG : ent->d_type;
+        wr64(&f->list, (uint64_t)ent->d_ino);
+        wr8(&f->list, type);
+        if (buffer_add(&f->list, ent->d_name, strlen(ent->d_name) + 1)) { closedir(d); return ENOMEM; }
+    }
+    e = errno;
+    closedir(d);
+    return e;
+}
+
+static int nine_setattr(const Mount *m, const NineFid *f, Reader *r) {
+    uint32_t valid = rd32(r), mode = rd32(r), uid = rd32(r), gid = rd32(r);
+    uint64_t size = rd64(r);
+    uint64_t t[4];
+    for (int i = 0; i < 4; i++) t[i] = rd64(r);
+    if (r->bad) return EINVAL;
+    /* Files appear as root's: keeping that is all a change of owner may do. */
+    if (((valid & 2) && uid) || ((valid & 4) && gid)) return EPERM;
+    if ((valid & 8) && f->fd >= 0 && !ftruncate(f->fd, (off_t)size)) valid &= ~8u; /* it may have no name left */
+    if ((valid & 1) || (valid & 8)) {
+        struct stat st;
+        int fd = -1, e = nine_open(m, f->path, valid & 8 ? O_WRONLY : O_RDONLY, &fd, &st);
+        if (e) return e;
+        if ((valid & 8) && ftruncate(fd, (off_t)size)) e = errno;
+        if (!e && (valid & 1) && fchmod(fd, mode & 0777)) e = errno;
+        close(fd);
+        if (e) return e;
+    }
+    if (valid & 0x30) {
+        struct timespec ts[2] = {{.tv_nsec = UTIME_OMIT}, {.tv_nsec = UTIME_OMIT}};
+        if (valid & 0x10) ts[0] = (struct timespec){.tv_sec = (time_t)t[0], .tv_nsec = valid & 0x80 ? (long)t[1] : UTIME_NOW};
+        if (valid & 0x20) ts[1] = (struct timespec){.tv_sec = (time_t)t[2], .tv_nsec = valid & 0x100 ? (long)t[3] : UTIME_NOW};
+        char name[256];
+        int dir, e = nine_parent(m, f->path, name, &dir);
+        if (e) return e;
+        e = utimensat(dir, name, ts, AT_SYMLINK_NOFOLLOW) ? errno : 0;
+        close(dir);
+        if (e) return e;
+    }
+    return 0;
+}
+
+/* Answer one request: append the body of the reply to `w`, or return an errno. */
+static int nine_request(Sandbox *sb, Conn *c, uint32_t type, Reader *r, Buffer *w) {
+    const Mount *m = c->mount;
+    char name[256], path[PATH_MAX], path2[PATH_MAX];
+    struct stat st;
+    NineFid *f;
+    int e, dir;
+    if (type == T_VERSION) {
+        uint32_t msize = rd32(r);
+        if ((e = rd_str(r, name, sizeof name))) return e;
+        c->msize = msize < 4096 ? 4096 : msize < NINE_MSIZE ? msize : NINE_MSIZE;
+        nine_reset(c);
+        const char *version = strncmp(name, "9P2000.L", 8) ? "unknown" : "9P2000.L";
+        wr32(w, c->msize);
+        wr16(w, (uint32_t)strlen(version));
+        buffer_add(w, version, strlen(version));
+        return 0;
+    }
+    if (type == T_FLUSH) return 0; /* requests are answered in order, so it is done */
+    uint32_t fid = rd32(r);
+    if (type == T_ATTACH) {
+        rd32(r);
+        if ((e = rd_str(r, name, sizeof name)) || (e = rd_str(r, path, sizeof path))) return e;
+        const Mount *found = NULL;
+        for (uint32_t i = 0; i < sb->o->nmounts; i++)
+            if (!strcmp(path, sb->o->mounts[i].name)) found = &sb->o->mounts[i];
+        if (!found || (m && m != found)) return ENOENT;
+        c->mount = found;
+        if ((e = nine_stat(found, "", &st)) || (e = nine_set(c, fid, "", 1))) return e;
+        wr_qid(w, &st);
+        return 0;
+    }
+    f = nine_fid(c, fid);
+    if (!m || !f || r->bad) return EBADF;
+    int changes = type == T_LCREATE || type == T_SYMLINK || type == T_RENAME || type == T_SETATTR || type == T_LINK ||
+                  type == T_MKDIR || type == T_RENAMEAT || type == T_UNLINKAT || type == T_WRITE || type == T_REMOVE;
+    if (changes && m->read_only) {
+        if (type == T_REMOVE) nine_clunk(c, fid);
+        return EROFS;
+    }
+    switch (type) {
+    case T_WALK: {
+        uint32_t newfid = rd32(r), n = rd16(r), done = 0;
+        size_t count_at = w->n;
+        int is_dir = f->dir;
+        if (n > 16) return EINVAL;
+        strcpy(path, f->path);
+        wr16(w, 0);
+        for (e = 0; done < n; done++) {
+            if ((e = rd_str(r, name, sizeof name))) break;
+            if (!is_dir) { e = ENOTDIR; break; }
+            if (!strcmp(name, "..")) {
+                char *slash = strrchr(path, '/');
+                *(slash ? slash : path) = 0;
+            } else if (!*name || !strcmp(name, ".") || strchr(name, '/')) {
+                e = EINVAL;
+                break;
+            } else {
+                if ((e = nine_join(path, name, path2))) break;
+                strcpy(path, path2);
+            }
+            if ((e = nine_stat(m, path, &st))) break;
+            is_dir = S_ISDIR(st.st_mode);
+            wr_qid(w, &st);
+        }
+        if (e && !done) return e;
+        put_u16(w->p + count_at, done);
+        return done == n ? nine_set(c, newfid, path, is_dir) : 0;
+    }
+    case T_CLUNK:
+        nine_clunk(c, fid);
+        return 0;
+    case T_STATFS: {
+#if defined(__APPLE__) || defined(__linux__)
+        struct statfs s;
+        if (fstatfs(m->root_fd, &s)) return errno;
+        wr32(w, 0x01021997);
+        wr32(w, (uint32_t)s.f_bsize);
+        wr64(w, (uint64_t)s.f_blocks); wr64(w, (uint64_t)s.f_bfree); wr64(w, (uint64_t)s.f_bavail);
+        wr64(w, (uint64_t)s.f_files); wr64(w, (uint64_t)s.f_ffree);
+        wr64(w, 0);
+        wr32(w, 255);
+        return 0;
+#endif
+    }
+    case T_LOPEN: {
+        uint32_t flags = rd32(r), access = flags & 3;
+        int host = access == 1 ? O_WRONLY : access == 2 ? O_RDWR : O_RDONLY, fd = -1;
+        if (flags & 0x200) host |= O_TRUNC;
+        if (m->read_only && (access || (flags & 0x200))) return EROFS;
+        if (f->fd >= 0) return EINVAL;
+        if ((e = nine_open(m, f->path, host, &fd, &st))) return e;
+        if (S_ISDIR(st.st_mode) != f->dir) { close(fd); return ESTALE; }
+        if (f->dir) close(fd);
+        else f->fd = fd;
+        wr_qid(w, &st);
+        wr32(w, 0);
+        return 0;
+    }
+    case T_LCREATE: {
+        if ((e = rd_name(r, name))) return e;
+        uint32_t flags = rd32(r), mode = rd32(r), access = flags & 3;
+        char last[256];
+        if (!f->dir || f->fd >= 0) return EINVAL;
+        if ((e = nine_join(f->path, name, path)) || (e = nine_parent(m, path, last, &dir))) return e;
+        int host = (access == 1 ? O_WRONLY : access == 2 ? O_RDWR : O_RDONLY) | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
+        int fd = openat(dir, last, host | O_CREAT | O_EXCL, mode & 0777);
+        e = fd < 0 ? errno : 0;
+        close(dir);
+        if (e == EEXIST && !(flags & 0x80)) e = nine_open(m, path, host | (flags & 0x200 ? O_TRUNC : 0), &fd, &st);
+        if (e) return e;
+        if (fstat(fd, &st) || !S_ISREG(st.st_mode)) { close(fd); return EISDIR; }
+        if ((e = nine_set(c, fid, path, 0))) { close(fd); return e; }
+        nine_fid(c, fid)->fd = fd;
+        wr_qid(w, &st);
+        wr32(w, 0);
+        return 0;
+    }
+    case T_MKDIR:
+    case T_SYMLINK: {
+        char last[256], target[PATH_MAX];
+        if ((e = rd_name(r, name))) return e;
+        if (type == T_SYMLINK && (e = rd_str(r, target, sizeof target))) return e;
+        uint32_t mode = type == T_MKDIR ? rd32(r) : 0;
+        if (r->bad || !f->dir) return EINVAL;
+        if ((e = nine_join(f->path, name, path)) || (e = nine_parent(m, path, last, &dir))) return e;
+        e = (type == T_MKDIR ? mkdirat(dir, last, mode & 0777) : symlinkat(target, dir, last)) ? errno : 0;
+        if (!e && fstatat(dir, last, &st, AT_SYMLINK_NOFOLLOW)) e = errno;
+        close(dir);
+        if (!e) wr_qid(w, &st);
+        return e;
+    }
+    case T_LINK: {
+        NineFid *old = nine_fid(c, rd32(r));
+        char last[256];
+        int from;
+        if ((e = rd_name(r, name))) return e;
+        if (!old || !f->dir) return EINVAL;
+        if ((e = nine_stat(m, old->path, &st))) return e;
+        if (!S_ISREG(st.st_mode)) return EPERM;
+        if ((e = nine_join(f->path, name, path)) || (e = nine_parent(m, old->path, last, &from))) return e;
+        if (!(e = nine_parent(m, path, path2, &dir))) {
+            e = linkat(from, last, dir, path2, 0) ? errno : 0;
+            close(dir);
+        }
+        close(from);
+        return e;
+    }
+    case T_UNLINKAT:
+    case T_REMOVE: {
+        int flags = 0;
+        char last[256];
+        if (type == T_UNLINKAT) {
+            if ((e = rd_name(r, name))) return e;
+            flags = rd32(r) & 0x200 ? AT_REMOVEDIR : 0;
+            if ((e = nine_join(f->path, name, path))) return e;
+        } else {
+            strcpy(path, f->path);
+            flags = f->dir ? AT_REMOVEDIR : 0;
+            nine_clunk(c, fid);
+            if (!*path) return EBUSY;
+        }
+        if ((e = nine_parent(m, path, last, &dir))) return e;
+        e = unlinkat(dir, last, flags) ? errno : 0;
+        close(dir);
+        return e;
+    }
+    case T_RENAME:
+    case T_RENAMEAT: {
+        char from_name[256], to_name[256];
+        int from, to;
+        if (type == T_RENAMEAT) {
+            if ((e = rd_name(r, name)) || (e = nine_join(f->path, name, path))) return e;
+        } else
+            strcpy(path, f->path);
+        NineFid *d = nine_fid(c, rd32(r));
+        if ((e = rd_name(r, name))) return e;
+        if (!d || !d->dir) return EBADF;
+        if (!*path) return EBUSY;
+        if ((e = nine_join(d->path, name, path2))) return e;
+        if ((e = nine_parent(m, path, from_name, &from))) return e;
+        if (!(e = nine_parent(m, path2, to_name, &to))) {
+            e = renameat(from, from_name, to, to_name) ? errno : 0;
+            close(to);
+        }
+        close(from);
+        if (!e) nine_renamed(c, path, path2);
+        return e;
+    }
+    case T_READLINK: {
+        char last[256];
+        if ((e = nine_parent(m, f->path, last, &dir))) return e;
+        ssize_t n = readlinkat(dir, last, path, sizeof path - 1);
+        e = n < 0 ? errno : 0;
+        close(dir);
+        if (e) return e;
+        wr16(w, (uint32_t)n);
+        buffer_add(w, path, (size_t)n);
+        return 0;
+    }
+    case T_GETATTR: {
+        if ((e = f->fd < 0 ? nine_stat(m, f->path, &st) : fstat(f->fd, &st) ? errno : 0)) return e;
+        wr64(w, 0x7ff);
+        wr_qid(w, &st);
+        uint32_t fmt = S_ISDIR(st.st_mode) ? 0040000 : S_ISLNK(st.st_mode) ? 0120000 : S_ISREG(st.st_mode) ? 0100000
+                     : S_ISFIFO(st.st_mode) ? 0010000 : S_ISSOCK(st.st_mode) ? 0140000 : S_ISBLK(st.st_mode) ? 0060000 : 0020000;
+        wr32(w, fmt | (st.st_mode & 0777));
+        wr32(w, 0); wr32(w, 0); /* owned by the guest's root */
+        wr64(w, (uint64_t)st.st_nlink); wr64(w, 0); wr64(w, (uint64_t)st.st_size);
+        wr64(w, 4096); wr64(w, (uint64_t)st.st_blocks);
+        uint64_t t[3] = {ST_NS(&st, a), ST_NS(&st, m), ST_NS(&st, c)};
+        for (int i = 0; i < 3; i++) { wr64(w, t[i] / 1000000000ull); wr64(w, t[i] % 1000000000ull); }
+        wr64(w, 0); wr64(w, 0); wr64(w, 0); wr64(w, 0);
+        return 0;
+    }
+    case T_SETATTR:
+        return nine_setattr(m, f, r);
+    case T_READDIR: {
+        uint64_t offset = rd64(r);
+        uint32_t count = rd32(r);
+        if (!f->dir) return ENOTDIR;
+        if (count > c->msize - 11) count = c->msize - 11;
+        if ((!offset || !f->list.p) && (e = nine_list(m, f))) return e;
+        size_t at = w->n;
+        wr32(w, 0);
+        /* An entry's offset is the position of the next one in the listing. */
+        while (offset < f->list.n) {
+            const uint8_t *ent = f->list.p + offset;
+            size_t len = strnlen((const char *)ent + 9, f->list.n - offset > 9 ? f->list.n - offset - 9 : 0);
+            if (w->n - at - 4 + 24 + len > count || offset + 10 + len > f->list.n) break;
+            offset += 10 + len;
+            wr8(w, ent[8] == DT_DIR ? 0x80 : ent[8] == DT_LNK ? 2 : 0);
+            wr32(w, 0);
+            wr64(w, get_u64(ent));
+            wr64(w, offset);
+            wr8(w, ent[8]);
+            wr16(w, (uint32_t)len);
+            buffer_add(w, ent + 9, len);
+        }
+        put_u32(w->p + at, (uint32_t)(w->n - at - 4));
+        return 0;
+    }
+    case T_READ: {
+        uint64_t offset = rd64(r);
+        uint32_t count = rd32(r);
+        if (f->fd < 0) return f->dir ? EISDIR : EBADF;
+        if (count > c->msize - 11) count = c->msize - 11;
+        wr32(w, 0);
+        size_t at = w->n;
+        static const uint8_t zero[4096];
+        for (uint32_t left = count; left;) { /* room for the data */
+            uint32_t n = left < sizeof zero ? left : (uint32_t)sizeof zero;
+            if (buffer_add(w, zero, n)) return ENOMEM;
+            left -= n;
+        }
+        ssize_t n = pread(f->fd, w->p + at, count, (off_t)offset);
+        if (n < 0) return errno;
+        w->n = at + (size_t)n;
+        put_u32(w->p + at - 4, (uint32_t)n);
+        return 0;
+    }
+    case T_WRITE: {
+        uint64_t offset = rd64(r);
+        uint32_t count = rd32(r);
+        const uint8_t *data = rd(r, count);
+        if (r->bad) return EINVAL;
+        if (f->fd < 0) return f->dir ? EISDIR : EBADF;
+        ssize_t n = pwrite(f->fd, data, count, (off_t)offset);
+        if (n < 0) return errno;
+        wr32(w, (uint32_t)n);
+        return 0;
+    }
+    case T_FSYNC:
+        return f->fd >= 0 && fsync(f->fd) ? errno : 0;
+    case T_LOCK: /* locks are the guest's own */
+        wr8(w, 0);
+        return 0;
+    case T_GETLOCK: {
+        rd(r, 1);
+        uint64_t start = rd64(r), length = rd64(r);
+        uint32_t id = rd32(r);
+        if ((e = rd_str(r, path, sizeof path))) return e;
+        wr8(w, 2);
+        wr64(w, start); wr64(w, length);
+        wr32(w, id);
+        wr16(w, (uint32_t)strlen(path));
+        buffer_add(w, path, strlen(path));
+        return 0;
+    }
+    default:
+        return EOPNOTSUPP;
+    }
+}
+
+/* Serve every complete request in the connection's input. Returns -1 to reset it. */
+static int nine_serve(Sandbox *sb, Conn *c) {
+    size_t at = 0;
+    while (c->in.n - at >= 7) {
+        uint32_t size = get_u32(c->in.p + at);
+        if (size < 7 || size > NINE_MSIZE) return -1;
+        if (c->in.n - at < size) break;
+        const uint8_t *q = c->in.p + at;
+        uint32_t type = q[4];
+        Reader r = {q + 7, q + size, 0};
+        size_t start = c->out.n;
+        uint8_t head[7] = {0};
+        memcpy(head + 5, q + 5, 2);
+        head[4] = (uint8_t)(type + 1);
+        if (buffer_add(&c->out, head, 7)) return -1;
+        errno = 0;
+        int e = nine_request(sb, c, type, &r, &c->out);
+        if (e) {
+            c->out.n = start + 7;
+            c->out.p[start + 4] = T_LERROR + 1;
+            wr32(&c->out, linux_errno(e));
+        }
+        put_u32(c->out.p + start, (uint32_t)(c->out.n - start));
+        at += size;
+    }
+    memmove(c->in.p, c->in.p + at, c->in.n - at);
+    c->in.n -= at;
+    return 0;
+}
+
+static void conn_free(Sandbox *sb, Conn *c) {
+    for (Conn **at = &sb->conns; *at; at = &(*at)->next)
+        if (*at == c) { *at = c->next; break; }
+    nine_reset(c);
+    buffer_free(&c->in);
+    buffer_free(&c->out);
+    free(c);
+}
+
+static void vs_packet(Sandbox *sb, const uint8_t *h, const uint8_t *data, uint32_t len) {
+    uint32_t guest = get_u32(h + 16), host = get_u32(h + 20), op = get_u16(h + 30);
+    Conn *c = sb->conns;
+    while (c && (c->guest_port != guest || c->host_port != host)) c = c->next;
+    if (!c) {
+        Conn none = {.guest_port = guest, .host_port = host};
+        if (op == VS_RST) return;
+        if (op != VS_REQUEST || host != NINE_PORT || !sb->o->nmounts || !(c = calloc(1, sizeof *c))) {
+            vs_send(sb, &none, VS_RST, 0, NULL, 0);
+            return;
+        }
+        *c = (Conn){.next = sb->conns, .guest_port = guest, .host_port = host, .msize = NINE_MSIZE};
+        sb->conns = c;
+    }
+    c->peer_alloc = get_u32(h + 36);
+    c->peer_fwd = get_u32(h + 40);
+    switch (op) {
+    case VS_REQUEST:
+        vs_send(sb, c, VS_RESPONSE, 0, NULL, 0);
+        break;
+    case VS_RW:
+        c->rx_count += len; /* consumed at once: requests are served here */
+        if (buffer_add(&c->in, data, len) || nine_serve(sb, c)) {
+            vs_send(sb, c, VS_RST, 0, NULL, 0);
+            conn_free(sb, c);
+            return;
+        }
+        vs_flush(sb, c);
+        if (c->rx_count - c->rx_told > VS_WINDOW / 4) vs_send(sb, c, VS_CREDIT_UPDATE, 0, NULL, 0);
+        break;
+    case VS_CREDIT_UPDATE:
+        vs_flush(sb, c);
+        break;
+    case VS_CREDIT_REQUEST:
+        vs_send(sb, c, VS_CREDIT_UPDATE, 0, NULL, 0);
+        break;
+    case VS_SHUTDOWN:
+        if ((get_u32(h + 32) & 3) != 3) break;
+        vs_send(sb, c, VS_RST, 0, NULL, 0);
+        conn_free(sb, c);
+        break;
+    default: /* RST, or not a stream packet */
+        conn_free(sb, c);
+    }
+}
+
+static void vsock_close(Sandbox *sb) {
+    while (sb->conns) conn_free(sb, sb->conns);
+    while (sb->rx_head) {
+        Packet *p = sb->rx_head;
+        sb->rx_head = p->next;
+        free(p);
+    }
+    sb->rx_tail = NULL;
+}
+
+/* ---- snapshots ---- */
+static void snapshot_free(Snapshot *s) {
+    if (s->base) munmap((void *)(uintptr_t)s->base, (size_t)s->h.pages * WASM_PAGE);
+    if (s->fd >= 0) close(s->fd);
+    free(s->free_map);
+    *s = (Snapshot){.fd = -1};
+}
+
+static uint64_t guest_mono(const Sandbox *sb) { return clock_ns(CLOCK_MONOTONIC) + (uint64_t)sb->mono_offset; }
+
+/* Called by the kernel at its consistent point: keep the RAM as it is now. */
+static int snapshot_take(Vcpu *v, uint64_t free_map, uint64_t free_bits) {
+    Sandbox *sb = v->sb;
+    double t = now_ms();
+    size_t n = (size_t)sb->pages * WASM_PAGE;
+    Snapshot s = {.fd = -1};
+    s.h = (SnapHeader){.magic = SNAP_MAGIC, .version = SNAP_VERSION, .header_bytes = sizeof s.h, .smp = sb->m->h.smp,
+                       .cpus = sb->ncpus, .pages = sb->pages, .vsock_cid = sb->vsock_cid,
+                       .vsock_rx_max = sb->vsock_rx_max, .mono_ns = guest_mono(sb), .ram_off = ALIGN_FILE};
+    memcpy(s.h.sha, sb->m->h.sha, 32);
+    size_t at = sb->tail_len;
+    while (at && sb->tail[at - 1] != '\n') at--;
+    snprintf(s.h.prompt, sizeof s.h.prompt, "%s", sb->tail + at);
+    if (free_map && free_bits <= n / 4096 && mem_ok(v, free_map, (free_bits + 63) / 64 * 8) &&
+        (s.free_map = malloc((free_bits + 63) / 64 * 8))) {
+        memcpy(s.free_map, v->jit.mem + free_map, (free_bits + 63) / 64 * 8);
+        s.free_bits = free_bits;
+    }
+#if CW_UNK_KWEMU_JIT
+    mach_vm_address_t addr = 0;
+    vm_prot_t cur, max;
+    if (mach_vm_remap(mach_task_self(), &addr, n, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
+                      (mach_vm_address_t)v->jit.mem, TRUE, &cur, &max, VM_INHERIT_NONE) != KERN_SUCCESS)
+        goto fail;
+    s.base = (const uint8_t *)addr;
+#else
+    /* No call copies a mapping of this process on write, so copy the pages in use. */
+    s.h.ram_off = 0;
+    s.fd = (int)syscall(SYS_memfd_create, "clever-unkernel-snapshot", 1u);
+    if (s.fd < 0 || ftruncate(s.fd, (off_t)n) || write_sparse(s.fd, v->jit.mem, n, 0, s.free_map, s.free_bits) < 0)
+        goto fail;
+    void *map = mmap(NULL, n, PROT_READ, MAP_SHARED, s.fd, 0);
+    if (map == MAP_FAILED) goto fail;
+    s.base = map;
+#endif
+    s.pause_ms = now_ms() - t;
+    sb->snap = s;
+    return 0;
+fail:
+    snapshot_free(&s);
+    return -LINUX_EINVAL;
+}
+
+/* Store a snapshot. Free and zero pages are holes. */
+static int snapshot_write(Snapshot *s, const char *path) {
+    double t = now_ms();
+    char tmp[PATH_MAX];
+    if (snprintf(tmp, sizeof tmp, "%s.%ld.tmp", path, (long)getpid()) >= (int)sizeof tmp) { errno = ENAMETOOLONG; return -1; }
+    int fd = open(tmp, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    SnapHeader h = s->h;
+    h.ram_off = ALIGN_FILE;
+    size_t n = (size_t)h.pages * WASM_PAGE;
+    int64_t stored = ftruncate(fd, (off_t)(h.ram_off + n)) ? -1
+                   : write_sparse(fd, s->base, n, (off_t)h.ram_off, s->free_map, s->free_bits);
+    h.stored_bytes = stored < 0 ? 0 : (uint64_t)stored;
+    h.check = fnv1a(&h, offsetof(SnapHeader, check));
+    if (stored < 0 || write_at(fd, &h, sizeof h, 0) || rename(tmp, path)) {
+        int e = errno;
+        close(fd);
+        unlink(tmp);
+        errno = e;
+        return -1;
+    }
+    close(fd);
+    s->h.stored_bytes = h.stored_bytes;
+    s->write_ms = now_ms() - t;
+    return 0;
+}
+
+static void *save_thread(void *arg) {
+    Sandbox *sb = arg;
+    if (snapshot_write(&sb->snap, sb->o->save_path)) sb->save_error = errno ? errno : EIO;
+    return NULL;
+}
+
+static int snapshot_open(Snapshot *s, const char *path, const Module *m) {
+    struct stat st;
+    *s = (Snapshot){.fd = open(path, O_RDONLY | O_CLOEXEC)};
+    SnapHeader *h = &s->h;
+    const char *why = NULL;
+    if (s->fd < 0) why = strerror(errno);
+    else if (fstat(s->fd, &st) || read_at(s->fd, h, sizeof *h, 0) || h->magic != SNAP_MAGIC ||
+             h->version != SNAP_VERSION || h->header_bytes != sizeof *h || h->check != fnv1a(h, offsetof(SnapHeader, check)) ||
+             memchr(h->prompt, 0, sizeof h->prompt) == NULL)
+        why = "not a snapshot of this version";
+    else if (memcmp(h->sha, m->h.sha, 32)) why = "taken with another kernel";
+    else if (h->smp != m->h.smp || !h->cpus || h->cpus > MAX_CPUS) why = "taken with another kernel variant (--cpus)";
+    else if (h->pages < m->h.init_pages || h->pages > m->h.max_pages || h->pages > 65536 || h->ram_off != ALIGN_FILE ||
+             (uint64_t)st.st_size != h->ram_off + (uint64_t)h->pages * WASM_PAGE)
+        why = "damaged";
+    if (!why) return 0;
+    log_err("cannot restore %s: %s", path, why);
+    if (s->fd >= 0) close(s->fd);
+    s->fd = -1;
+    return -1;
+}
+
+/* ---- console ---- */
+static pthread_mutex_t stdout_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void console_out(Sandbox *sb, const uint8_t *p, size_t n) {
+    if (!n) return;
+    if (sb->muted) { buffer_add(&sb->hidden, p, n); return; }
+    if (sb->o->quiet) return;
+    if (!sb->o->label) { write_all(STDOUT_FILENO, p, n); return; }
+    while (n) {
+        const uint8_t *nl = memchr(p, '\n', n);
+        size_t k = nl ? (size_t)(nl - p) + 1 : n;
+        buffer_add(&sb->line, p, k);
+        p += k;
+        n -= k;
+        if (!nl) break;
+        char label[24];
+        int len = snprintf(label, sizeof label, "[%u] ", sb->index);
+        pthread_mutex_lock(&stdout_lock);
+        write_all(STDOUT_FILENO, label, (size_t)len);
+        write_all(STDOUT_FILENO, sb->line.p, sb->line.n);
+        pthread_mutex_unlock(&stdout_lock);
+        sb->line.n = 0;
+    }
+}
+
+static void type_text(Sandbox *sb, const char *s) { buffer_add(&sb->input, s, strlen(s)); }
+
+/* Type `cmd`, with each {} replaced by the sandbox's number. */
+static void type_command(Sandbox *sb, const char *cmd) {
+    char number[16];
+    snprintf(number, sizeof number, "%u", sb->index);
+    for (const char *at; (at = strstr(cmd, "{}")); cmd = at + 2) {
+        buffer_add(&sb->input, cmd, (size_t)(at - cmd));
+        type_text(sb, number);
+    }
+    type_text(sb, cmd);
+}
+
+/* The shell is at its prompt: do the next thing that was asked for. Returns 1 to stop. */
+static int advance(Sandbox *sb) {
+    const RunOptions *o = sb->o;
+    if (sb->setup_next < o->nmounts) {
+        /* Mount the host's directories with the guest's own tool. The line is hidden; its
+         * outcome comes back behind a control character that typing it cannot produce. */
+        const Mount *m = &o->mounts[sb->setup_next++];
+        sb->muted = 1;
+        sb->setup = SETUP_RUNNING;
+        type_text(sb, " /usr/bin/kwbox 9p ");
+        type_text(sb, m->name);
+        type_text(sb, " '");
+        type_text(sb, m->guest);
+        type_text(sb, m->read_only ? "' ro" : "'");
+        type_text(sb, " && printf '\\036ok\\n' || printf '\\036no\\n'\n");
+        return 0;
+    }
+    if (o->want_snapshot && sb->snap_state != SNAP_DONE) {
+        sb->snap_state = SNAP_REQUESTED;
+        /* With several CPUs, 1 cycle in 130 begun right at the prompt found the shell in such a
+         * sleep; after a pause none did. On one CPU none does, and a machine saved at once
+         * runs its first command 20 ms sooner than one saved while its shell waits. */
+        if (sb->ncpus > 1) snapshot_later(sb, 5);
+        else raise_irq(sb, IRQ_SNAPSHOT);
+        wake_cpu0(sb);
+        return 0;
+    }
+    if (o->stop_at_prompt) return 1;
+    if (sb->muted) {
+        size_t at = sb->tail_len;
+        while (at && sb->tail[at - 1] != '\n' && sb->tail[at - 1] != '\r') at--;
+        sb->muted = 0;
+        sb->hidden.n = 0;
+        console_out(sb, (const uint8_t *)sb->tail + at, sb->tail_len - at);
+    }
+    if (o->cmd && !sb->input_ready) {
+        sb->t_command = now_ms();
+        type_command(sb, o->cmd);
+        type_text(sb, "\npoweroff -f\n");
+    }
+    sb->input_ready = 1;
+    return 0;
+}
+
+/* Console output. Returns 1 if the machine should stop. */
+static int console_write(Sandbox *sb, const uint8_t *p, size_t n) {
+    int stop = 0;
+    const char *prompt = sb->o->prompt;
+    size_t shown = 0;
+    if (sb->input_ready || !*prompt) { console_out(sb, p, n); return 0; }
+    for (size_t i = 0; i < n && !sb->input_ready && !stop; i++) {
+        if (sb->tail_len == sizeof sb->tail - 1) memmove(sb->tail, sb->tail + 1, --sb->tail_len);
+        sb->tail[sb->tail_len++] = p[i] ? (char)p[i] : ' ';
+        sb->tail[sb->tail_len] = 0;
+        if (sb->setup == SETUP_RUNNING && sb->tail_len >= 3 && sb->tail[sb->tail_len - 3] == '\036') {
+            sb->setup = strcmp(sb->tail + sb->tail_len - 2, "ok") ? SETUP_FAILED : SETUP_OK;
+            sb->tail_len = 0;
+        }
+        if (sb->setup == SETUP_RUNNING || !strstr(sb->tail, prompt)) continue;
+        console_out(sb, p + shown, i + 1 - shown);
+        shown = i + 1;
+        if (!sb->prompt_seen) sb->t_prompt = now_ms();
+        sb->prompt_seen = 1;
+        if (sb->snap_state == SNAP_REQUESTED) continue;
+        if (sb->setup == SETUP_FAILED) return 1;
+        sb->setup = SETUP_NONE;
+        stop = advance(sb);
+        if (!sb->input_ready && !sb->o->want_snapshot) sb->tail_len = 0; /* look for the prompt after the setup line */
+    }
+    console_out(sb, p + shown, n - shown);
+    return stop;
+}
+
+static int wants_stdin(const Sandbox *sb) {
+    return sb->o->interactive && !sb->stdin_eof && sb->input_at == sb->input.n &&
+           (sb->input_ready || now_ms() > sb->t_enter + 5000.0); /* a custom initrd may have no such prompt */
+}
+
+static int stdin_ready(void) {
+    struct pollfd pfd = {.fd = STDIN_FILENO, .events = POLLIN};
+    return poll(&pfd, 1, 0) > 0;
+}
+
+static void console_fill(Vcpu *v) {
+    Sandbox *sb = v->sb;
+    if (!wants_stdin(sb) || !stdin_ready()) return;
+    char data[4096];
+    ssize_t n = read(STDIN_FILENO, data, sizeof data);
+    if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
+    if (n > 0 && sb->o->raw_tty && memchr(data, 0x1d, (size_t)n)) leave(v, 0, "ended with Ctrl-]");
+    if (n > 0) buffer_add(&sb->input, data, (size_t)n);
+    else {
+        sb->stdin_eof = 1;
+        type_text(sb, "\npoweroff -f\n");
+    }
+}
+
+static size_t iov_copy(Vcpu *v, uint32_t iovs, uint32_t count, const uint8_t *src, size_t n, int *bad) {
+    size_t done = 0;
+    for (uint32_t i = 0; i < count && done < n; i++) {
+        uint32_t ptr = get_u32(v->jit.mem + iovs + 8ull * i), len = get_u32(v->jit.mem + iovs + 8ull * i + 4);
+        if (!mem_ok(v, ptr, len)) { *bad = 1; return 0; }
+        size_t k = len < n - done ? len : n - done;
+        memcpy(v->jit.mem + ptr, src + done, k);
+        done += k;
+    }
+    return done;
+}
+
+/* ---- imports ---- */
+static void poll_oneoff(Vcpu *v, const uint64_t *args, uint64_t *results) {
+    Sandbox *sb = v->sb;
+    uint8_t *mem = v->jit.mem;
+    uint32_t in = (uint32_t)args[0], out = (uint32_t)args[1], n = (uint32_t)args[2], count = (uint32_t)args[3];
+    results[0] = n ? WASI_EFAULT : WASI_EINVAL;
+    if (!n || !mem_ok(v, in, n * 48ull) || !mem_ok(v, out, n * 32ull) || !mem_ok(v, count, 4)) return;
+    results[0] = WASI_ESUCCESS;
+    int has_stdin = 0, has_clock = 0;
+    uint64_t stdin_data = 0, clock_data = 0, wait = UINT64_MAX;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint8_t *s = mem + in + 48ull * i;
+        if (s[8] == 1 && get_u32(s + 16) == 0) {
+            has_stdin = 1;
+            stdin_data = get_u64(s);
+        } else if (s[8] == 0) {
+            uint64_t t = get_u64(s + 24), now = get_u32(s + 16) ? guest_mono(sb) : clock_ns(CLOCK_REALTIME);
+            if (get_u16(s + 40) & 1) t = t > now ? t - now : 0;
+            if (!has_clock || t < wait) {
+                wait = t;
+                clock_data = get_u64(s);
+            }
+            has_clock = 1;
+        }
+    }
+    const uint32_t *irqs = irq_word(sb);
+    int input = 0;
+    for (;;) {
+        if (quit_flag) leave(v, 128u + (uint32_t)quit_flag, "stopped by a signal");
+        if (winch_flag) { winch_flag = 0; raise_irq(sb, IRQ_CONSOLE); }
+        if (has_stdin) console_fill(v);
+        input = has_stdin && sb->input_at < sb->input.n;
+        if (input || !wait || (irqs && __atomic_load_n(irqs, __ATOMIC_SEQ_CST)) || sb->bus.stopping) break;
+        uint64_t ns = wait;
+        double left = sb->deadline ? (sb->deadline - now_ms()) * 1e6 : 1e18;
+        uint64_t snap_at = __atomic_load_n(&sb->snap_at, __ATOMIC_SEQ_CST);
+        if (snap_at) {
+            uint64_t now = clock_ns(CLOCK_MONOTONIC);
+            if (snap_at <= now) {
+                __atomic_store_n(&sb->snap_at, 0, __ATOMIC_SEQ_CST);
+                raise_irq(sb, IRQ_SNAPSHOT);
+                break;
+            }
+            if (snap_at - now < ns) ns = snap_at - now;
+        }
+        if (left <= 0) leave(v, EXIT_TIMEOUT, "timeout");
+        if ((double)ns > left) ns = (uint64_t)left;
+        if (ns > 3600000000000ull) ns = 3600000000000ull;
+        struct timeval tv = {.tv_sec = (time_t)(ns / 1000000000ull), .tv_usec = (suseconds_t)(ns % 1000000000ull / 1000)};
+        fd_set set;
+        FD_ZERO(&set);
+        FD_SET(sb->wake[0], &set);
+        int top = sb->wake[0];
+        if (has_stdin && wants_stdin(sb)) FD_SET(STDIN_FILENO, &set);
+        __atomic_store_n(&sb->asleep, 1, __ATOMIC_SEQ_CST);
+        int rc = 0;
+        if ((!irqs || !__atomic_load_n(irqs, __ATOMIC_SEQ_CST)) && __atomic_load_n(&sb->snap_at, __ATOMIC_SEQ_CST) == snap_at)
+            rc = select(top + 1, &set, NULL, NULL, &tv);
+        __atomic_store_n(&sb->asleep, 0, __ATOMIC_SEQ_CST);
+        if (rc > 0 && FD_ISSET(sb->wake[0], &set)) {
+            char drain[64];
+            (void)!read(sb->wake[0], drain, sizeof drain);
+        }
+        if (!rc && ns == wait) break; /* the kernel's own timeout passed */
+        if (!rc && has_clock && wait != UINT64_MAX) wait = 0;
+    }
+    uint32_t events = 0;
+    if (input || has_clock) {
+        uint8_t *ev = mem + out;
+        memset(ev, 0, 32);
+        put_u64(ev, input ? stdin_data : clock_data);
+        ev[10] = input != 0;
+        if (input) put_u64(ev + 16, sb->input.n - sb->input_at);
+        events = 1;
+    }
+    put_u32(mem + count, events);
+}
+
+static int start_cpu(Sandbox *sb, uint32_t id, uint64_t idle);
+
+static uint32_t host_call(void *ud, uint32_t func, const uint64_t *a, uint32_t np, uint64_t *res, uint32_t nr) {
+    Vcpu *v = ud;
+    Sandbox *sb = v->sb;
+    uint8_t *mem = v->jit.mem;
+    (void)np;
+    ImpKind kind = func < sb->m->h.nimports ? (ImpKind)sb->m->h.imports[func] : IMP_RET_ZERO;
+    if (kind == IMP_ATOMIC) { /* the hot ones never get here: us_native_atomics() */
+        uint32_t rc = us_atomic_call(&sb->bus, mem, v->jit.ctx->reserved[0], a, res);
+        if (sb->bus.stopping) leave(v, 0, NULL);
+        return rc;
+    }
+    if (sb->bus.stopping) leave(v, 0, NULL);
+    if (sb->deadline && now_ms() >= sb->deadline) leave(v, EXIT_TIMEOUT, "timeout");
+    if (quit_flag) leave(v, 128u + (uint32_t)quit_flag, "stopped by a signal");
     switch (kind) {
     case IMP_KW_CAPS:
-        if (nargs || nresults != 1) return 21;
-        results[0] = kw_host_jit_caps(h->kw);
-        return 0;
+        res[0] = kw_host_jit_caps(v->kw);
+        break;
     case IMP_KW_COMPILE:
-        if (nargs != 4 || nresults != 1) return 21;
-        results[0] = (uint32_t)kw_host_jit_compile(h->kw, args[0], args[1], args[2], args[3]);
-        return 0;
+        res[0] = (uint32_t)kw_host_jit_compile(v->kw, a[0], a[1], (uint32_t)a[2], (uint32_t)a[3]);
+        break;
     case IMP_KW_FREE:
-        if (nargs != 1 || nresults) return 21;
-        kw_host_jit_free(h->kw, args[0]);
-        return 0;
-    case IMP_SWITCH_TO: {
-        uint64_t prev = args[0];
-        uint64_t next = args[1];
-        uint32_t is_new = (uint32_t)args[2];
-        uint32_t prev_dead = (uint32_t)args[3];
-
-        CwJitCtx *ctx = j->ctx;
-        uint64_t saved_entry_sp = ctx->entry_sp;
-        uint64_t saved_depth    = CTX_DEPTH(ctx);
-        uint64_t saved_vfp      = CTX_VFP(ctx);
-
-        Fiber *prev_f = h->cur_fiber;
-        Fiber *next_f = NULL;
-
-        if (is_new) {
-            /* A parked task resumes on a fresh stack (park.c). */
-            map_delete_and_recycle(h, next);
-            next_f = fiber_alloc(h);
-            if (!next_f) host_abort_to_main(h, 255, 22, "fiber_alloc failed");
-            fiber_init_stack(next_f, fiber_entry_fork, h);
-            h->fork_prev = prev;
-            h->fork_next = next;
-            h->fork_count++;
+        kw_host_jit_free(v->kw, (uint32_t)a[0]);
+        break;
+    case IMP_SWITCH_TO:
+        switch_to(v, a, res);
+        break;
+    case IMP_STACK_DROP:
+        fiber_recycle(v, map_take(v, a[0]));
+        break;
+    case IMP_CPU_COUNT:
+        res[0] = sb->ncpus;
+        break;
+    case IMP_CPU_START:
+        res[0] = (uint32_t)start_cpu(sb, (uint32_t)a[0], a[1]);
+        break;
+    case IMP_INIT_FLAG:
+        res[0] = sb->m->h.g_init_flag == NO_FUNC ? 0 : (uint32_t)v->jit.vm[VM_GLOBALS + sb->m->h.g_init_flag];
+        break;
+    case IMP_SNAPSHOT_POINT: {
+        int32_t result = (int32_t)a[0], rc = -LINUX_EINVAL;
+        if (sb->snap_state != SNAP_REQUESTED) { res[0] = (uint32_t)rc; break; }
+        if (!result) rc = sb->rx_head ? -LINUX_EBUSY : snapshot_take(v, a[2], a[3]);
+        if (!result && !rc) {
+            sb->snap_state = SNAP_DONE;
+            if (sb->o->save_path) sb->saving = !pthread_create(&sb->saver, NULL, save_thread, sb);
+            if (sb->o->stop_at_snapshot) leave(v, 0, NULL);
+            if (advance(sb)) leave(v, 0, NULL);
+        } else if ((result || rc == -LINUX_EBUSY) && ++sb->snap_tries < 8) {
+            snapshot_later(sb, 20); /* a task or a device was busy */
         } else {
-            next_f = map_take(h, next);
-            if (!next_f) {
-                char msg[128];
-                snprintf(msg, sizeof msg, "switch to unknown task 0x%llx", (unsigned long long)next);
-                host_abort_to_main(h, 255, 22, msg);
-            }
+            char who[64] = "";
+            for (size_t i = 0; i < sizeof who - 1 && a[1] && mem_ok(v, a[1] + i, 1) && mem[a[1] + i]; i++)
+                who[i] = (char)mem[a[1] + i];
+            sb->snap_state = SNAP_FAILED;
+            leave(v, EXIT_HOST, "snapshot failed: error %d%s%s", result ? result : rc, *who ? ", blocked by " : "", who);
         }
-
-        if (prev_dead) {
-            h->dead_fiber = prev_f;
-        } else {
-            map_put(h, prev, prev_f);
-        }
-
-        h->switch_from_task = prev;
-        h->cur_fiber = next_f;
-        h->switch_count++;
-
-        cw_fiber_switch(prev_dead ? NULL : &prev_f->sp, next_f->sp);
-
-        /* Resumed back on prev_f! */
-        fiber_reap_dead(h);
-        ctx->entry_sp     = saved_entry_sp;
-        CTX_DEPTH(ctx)    = saved_depth;
-        CTX_VFP(ctx)      = saved_vfp;
-        results[0] = h->switch_from_task;
-        return 0;
+        res[0] = (uint32_t)rc;
+        break;
     }
-
+    case IMP_CONSOLE_SIZE: {
+        struct winsize ws;
+        res[0] = sb->o->interactive && !ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) ? (uint32_t)ws.ws_row << 16 | ws.ws_col : 0;
+        break;
+    }
+    case IMP_VSOCK_INIT:
+        sb->vsock_cid = (uint32_t)a[0];
+        sb->vsock_rx_max = (uint32_t)a[1];
+        res[0] = sb->vsock_rx_max > VS_HEADER ? 0 : (uint32_t)-LINUX_ENODEV;
+        break;
+    case IMP_VSOCK_SEND: {
+        uint32_t len = (uint32_t)a[2];
+        res[0] = (uint32_t)-LINUX_EINVAL;
+        if (!mem_ok(v, a[0], VS_HEADER) || (len && !mem_ok(v, a[1], len))) break;
+        vs_packet(sb, mem + a[0], mem + a[1], len);
+        res[0] = 0;
+        break;
+    }
+    case IMP_VSOCK_RX_LEN:
+        res[0] = sb->rx_head ? sb->rx_head->len : 0;
+        break;
+    case IMP_VSOCK_RECV: {
+        Packet *p = sb->rx_head;
+        uint32_t max = (uint32_t)a[1];
+        res[0] = 0;
+        if (!p) break;
+        uint32_t n = p->len < max ? p->len : max;
+        if (a[0] && !mem_ok(v, a[0], n)) break;
+        if (a[0]) memcpy(mem + a[0], p->data, n);
+        res[0] = p->len;
+        if (!(sb->rx_head = p->next)) sb->rx_tail = NULL;
+        free(p);
+        break;
+    }
     case IMP_CLOCK_TIME_GET: {
-        uint32_t clk_id = (uint32_t)args[0];
-        uint32_t out_ptr = (uint32_t)args[2];
-        if (!mem_ok(j, out_ptr, 8)) { results[0] = WASI_EFAULT; return 0; }
-        uint64_t ns = (clk_id == 0u) ? clock_ns(CLOCK_REALTIME) : clock_ns(CLOCK_MONOTONIC);
-        put_u64(mem + out_ptr, ns);
-        results[0] = WASI_ESUCCESS;
-        return 0;
+        uint32_t out = (uint32_t)a[2];
+        if (!mem_ok(v, out, 8)) { res[0] = WASI_EFAULT; break; }
+        put_u64(mem + out, (uint32_t)a[0] ? guest_mono(sb) : clock_ns(CLOCK_REALTIME));
+        res[0] = WASI_ESUCCESS;
+        break;
     }
-
-    case IMP_RANDOM_GET: {
-        uint32_t buf_ptr = (uint32_t)args[0];
-        uint32_t buf_len = (uint32_t)args[1];
-        if (!mem_ok(j, buf_ptr, buf_len)) { results[0] = WASI_EFAULT; return 0; }
-        results[0] = host_random(mem + buf_ptr, buf_len) ? WASI_EFAULT : WASI_ESUCCESS;
-        return 0;
-    }
-
-    case IMP_PROC_EXIT: {
-        uint32_t code = (uint32_t)args[0];
-        host_abort_to_main(h, code, 0, NULL);
-        return 0;
-    }
-
+    case IMP_RANDOM_GET:
+        res[0] = mem_ok(v, (uint32_t)a[0], (uint32_t)a[1]) && !host_random(mem + (uint32_t)a[0], (uint32_t)a[1])
+                     ? WASI_ESUCCESS : WASI_EFAULT;
+        break;
+    case IMP_PROC_EXIT:
+        leave(v, (uint32_t)a[0], NULL);
     case IMP_FD_WRITE: {
-        uint32_t fd = (uint32_t)args[0];
-        uint32_t iovs = (uint32_t)args[1];
-        uint32_t iovs_len = (uint32_t)args[2];
-        uint32_t nwritten_ptr = (uint32_t)args[3];
-        if (fd != 1u && fd != 2u) { results[0] = WASI_EBADF; return 0; }
-        if (!mem_ok(j, iovs, (uint64_t)iovs_len * 8u) || !mem_ok(j, nwritten_ptr, 4)) {
-            results[0] = WASI_EFAULT; return 0;
+        uint32_t fd = (uint32_t)a[0], iovs = (uint32_t)a[1], n = (uint32_t)a[2], out = (uint32_t)a[3], total = 0;
+        if (fd != 1 && fd != 2) { res[0] = WASI_EBADF; break; }
+        res[0] = WASI_EFAULT;
+        if (!mem_ok(v, iovs, n * 8ull) || !mem_ok(v, out, 4)) break;
+        int stop = 0;
+        for (uint32_t i = 0; i < n && !stop; i++) {
+            uint32_t ptr = get_u32(mem + iovs + 8ull * i), len = get_u32(mem + iovs + 8ull * i + 4);
+            if (!mem_ok(v, ptr, len)) return 0;
+            pthread_mutex_lock(&sb->console_lock);
+            if (fd == 1) stop = console_write(sb, mem + ptr, len);
+            else if (!sb->o->quiet) write_all(STDERR_FILENO, mem + ptr, len);
+            pthread_mutex_unlock(&sb->console_lock);
+            total += len;
         }
-        FILE *out = (fd == 2u) ? stderr : stdout;
-        uint32_t total = 0;
-        for (uint32_t i = 0; i < iovs_len; i++) {
-            uint32_t ptr = get_u32(mem + iovs + i * 8u);
-            uint32_t len = get_u32(mem + iovs + i * 8u + 4u);
-            if (!mem_ok(j, ptr, len)) { results[0] = WASI_EFAULT; return 0; }
-            if (len > 0) {
-                fwrite(mem + ptr, 1, len, out);
-                if (fd == 1u) check_prompt_output(h, mem + ptr, len);
-                total += len;
-            }
+        if (stop && sb->setup == SETUP_FAILED) {
+            write_all(STDERR_FILENO, sb->hidden.p, sb->hidden.n);
+            leave(v, EXIT_HOST, "cannot mount %s", sb->o->mounts[sb->setup_next - 1].guest);
         }
-        fflush(out);
-        put_u32(mem + nwritten_ptr, total);
-        results[0] = WASI_ESUCCESS;
-        return 0;
+        if (stop) leave(v, 0, NULL);
+        put_u32(mem + out, total);
+        res[0] = WASI_ESUCCESS;
+        break;
     }
-
     case IMP_FD_READ: {
-        uint32_t fd = (uint32_t)args[0];
-        uint32_t iovs = (uint32_t)args[1];
-        uint32_t iovs_len = (uint32_t)args[2];
-        uint32_t nread_ptr = (uint32_t)args[3];
-        if (!mem_ok(j, iovs, (uint64_t)iovs_len * 8u) || !mem_ok(j, nread_ptr, 4)) {
-            results[0] = WASI_EFAULT; return 0;
-        }
-        if (fd == 4u && h->initrd_open) {
-            uint32_t total = 0;
-            for (uint32_t i = 0; i < iovs_len && h->initrd_pos < h->initrd_len; i++) {
-                uint32_t ptr = get_u32(mem + iovs + i * 8u);
-                uint32_t len = get_u32(mem + iovs + i * 8u + 4u);
-                if (!mem_ok(j, ptr, len)) { results[0] = WASI_EFAULT; return 0; }
-                size_t rem = h->initrd_len - h->initrd_pos;
-                size_t take = len < rem ? len : rem;
-                if (take > 0) {
-                    memcpy(mem + ptr, h->initrd + h->initrd_pos, take);
-                    h->initrd_pos += take;
-                    total += (uint32_t)take;
-                }
-            }
-            put_u32(mem + nread_ptr, total);
-            results[0] = WASI_ESUCCESS;
-            return 0;
-        }
-        if (fd == 0u) {
-            uint32_t total = 0;
-            if (queue_available(h) > 0) {
-                for (uint32_t i = 0; i < iovs_len && queue_available(h) > 0; i++) {
-                    uint32_t ptr = get_u32(mem + iovs + i * 8u);
-                    uint32_t len = get_u32(mem + iovs + i * 8u + 4u);
-                    if (!mem_ok(j, ptr, len)) { results[0] = WASI_EFAULT; return 0; }
-                    size_t avail = queue_available(h);
-                    size_t take = len < avail ? len : avail;
-                    memcpy(mem + ptr, h->in_buf + h->in_head, take);
-                    h->in_head += take;
-                    total += (uint32_t)take;
-                }
-                if (h->in_head == h->in_tail) h->in_head = h->in_tail = 0;
-                put_u32(mem + nread_ptr, total);
-                results[0] = WASI_ESUCCESS;
-                return 0;
-            }
-            if (h->use_stdin && !h->stdin_eof) {
-                for (uint32_t i = 0; i < iovs_len; i++) {
-                    uint32_t ptr = get_u32(mem + iovs + i * 8u);
-                    uint32_t len = get_u32(mem + iovs + i * 8u + 4u);
-                    if (!mem_ok(j, ptr, len)) { results[0] = WASI_EFAULT; return 0; }
-                    if (len == 0) continue;
-                    ssize_t r = read(STDIN_FILENO, mem + ptr, len);
-                    if (r > 0) {
-                        total += (uint32_t)r;
-                        break;
-                    } else if (r == 0) {
-                        h->stdin_eof = 1;
-                        break;
-                    } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                        results[0] = WASI_EAGAIN;
-                        return 0;
-                    } else {
-                        h->stdin_eof = 1;
-                        break;
-                    }
-                }
-                put_u32(mem + nread_ptr, total);
-                results[0] = WASI_ESUCCESS;
-                return 0;
-            }
-            results[0] = WASI_EAGAIN;
-            return 0;
-        }
-        results[0] = WASI_EBADF;
-        return 0;
-    }
-
-    case IMP_POLL_ONE_OFF: {
-        uint32_t in_ptr = (uint32_t)args[0];
-        uint32_t out_ptr = (uint32_t)args[1];
-        uint32_t nsubs = (uint32_t)args[2];
-        uint32_t nevents_ptr = (uint32_t)args[3];
-        if (nsubs == 0) { results[0] = WASI_EINVAL; return 0; }
-        if (!mem_ok(j, in_ptr, (uint64_t)nsubs * 48u) ||
-            !mem_ok(j, out_ptr, (uint64_t)nsubs * 32u) ||
-            !mem_ok(j, nevents_ptr, 4)) {
-            results[0] = WASI_EFAULT; return 0;
-        }
-        int has_stdin = 0, has_clock = 0;
-        uint64_t stdin_ud = 0, clock_ud = 0;
-        uint64_t sleep_ns = UINT64_MAX;
-        for (uint32_t i = 0; i < nsubs; i++) {
-            const uint8_t *s = mem + in_ptr + i * 48u;
-            uint64_t ud = get_u64(s + 0);
-            uint8_t tag = s[8];
-            if (tag == 1u) { /* FD_READ */
-                uint32_t fd = get_u32(s + 16);
-                if (fd == 0u) { has_stdin = 1; stdin_ud = ud; }
-            } else if (tag == 0u) { /* CLOCK */
-                uint32_t cid = get_u32(s + 16);
-                uint64_t timeout = get_u64(s + 24);
-                uint16_t flags = get_u16(s + 40);
-                uint64_t rel = timeout;
-                if (flags & 1u) {
-                    uint64_t now = (cid == 0u) ? clock_ns(CLOCK_REALTIME) : clock_ns(CLOCK_MONOTONIC);
-                    rel = (timeout > now) ? (timeout - now) : 0;
-                }
-                if (!has_clock || rel < sleep_ns) {
-                    has_clock = 1;
-                    clock_ud = ud;
-                    sleep_ns = rel;
-                }
-            }
-        }
-
-        uint32_t nev = 0;
-        /* Check stdin / script buffer first (zero-timeout poll MUST report ready stdin!) */
-        if (has_stdin && stdin_is_ready(h, 0)) {
-            uint8_t *ev = mem + out_ptr + nev * 32u;
-            memset(ev, 0, 32);
-            put_u64(ev + 0, stdin_ud);
-            put_u16(ev + 8, WASI_ESUCCESS);
-            ev[10] = 1u; /* FD_READ */
-            put_u64(ev + 16, queue_available(h) ? queue_available(h) : 1u);
-            nev++;
-        } else if (has_clock && sleep_ns == 0) {
-            uint8_t *ev = mem + out_ptr + nev * 32u;
-            memset(ev, 0, 32);
-            put_u64(ev + 0, clock_ud);
-            put_u16(ev + 8, WASI_ESUCCESS);
-            ev[10] = 0u; /* CLOCK */
-            nev++;
+        uint32_t fd = (uint32_t)a[0], iovs = (uint32_t)a[1], n = (uint32_t)a[2], out = (uint32_t)a[3];
+        int bad = 0;
+        size_t k;
+        res[0] = WASI_EFAULT;
+        if (!mem_ok(v, iovs, n * 8ull) || !mem_ok(v, out, 4)) break;
+        if (fd == 4 && sb->initrd_open) {
+            k = iov_copy(v, iovs, n, sb->o->initrd + sb->initrd_pos, sb->o->initrd_len - sb->initrd_pos, &bad);
+            sb->initrd_pos += k;
+        } else if (fd == 0) {
+            if (!sb->t_ready && sb->prompt_seen) sb->t_ready = now_ms();
+            console_fill(v);
+            if (sb->input_at == sb->input.n) { res[0] = WASI_EAGAIN; break; }
+            k = iov_copy(v, iovs, n, sb->input.p + sb->input_at, sb->input.n - sb->input_at, &bad);
+            sb->input_at += k;
+            if (sb->input_at == sb->input.n) sb->input_at = sb->input.n = 0;
         } else {
-            /* Blocking wait up to sleep_ns (or poll stdin) */
-            if (h->deadline_ms > 0.0) {
-                double rem_ms = h->deadline_ms - now_ms();
-                if (rem_ms <= 0.0) host_abort_to_main(h, 124, 0, "timeout reached");
-                uint64_t cap_ns = (uint64_t)(rem_ms * 1e6);
-                if (sleep_ns > cap_ns) sleep_ns = cap_ns;
-            }
-            if (has_stdin && h->use_stdin && !h->stdin_eof) {
-                int ms = (sleep_ns == UINT64_MAX) ? -1 : (int)(sleep_ns / 1000000ull);
-                if (ms == 0 && sleep_ns > 0) ms = 1;
-                if (stdin_is_ready(h, ms)) {
-                    uint8_t *ev = mem + out_ptr + nev * 32u;
-                    memset(ev, 0, 32);
-                    put_u64(ev + 0, stdin_ud);
-                    put_u16(ev + 8, WASI_ESUCCESS);
-                    ev[10] = 1u;
-                    put_u64(ev + 16, 1u);
-                    nev++;
-                } else if (has_clock) {
-                    uint8_t *ev = mem + out_ptr + nev * 32u;
-                    memset(ev, 0, 32);
-                    put_u64(ev + 0, clock_ud);
-                    put_u16(ev + 8, WASI_ESUCCESS);
-                    ev[10] = 0u;
-                    nev++;
-                }
-            } else if (has_clock) {
-                if (sleep_ns > 0) {
-                    struct timespec req;
-                    req.tv_sec = (time_t)(sleep_ns / 1000000000ull);
-                    req.tv_nsec = (long)(sleep_ns % 1000000000ull);
-                    nanosleep(&req, NULL);
-                }
-                uint8_t *ev = mem + out_ptr + nev * 32u;
-                memset(ev, 0, 32);
-                put_u64(ev + 0, clock_ud);
-                put_u16(ev + 8, WASI_ESUCCESS);
-                ev[10] = 0u;
-                nev++;
-            }
+            res[0] = WASI_EBADF;
+            break;
         }
-        put_u32(mem + nevents_ptr, nev);
-        results[0] = WASI_ESUCCESS;
-        return 0;
+        if (bad) break;
+        put_u32(mem + out, (uint32_t)k);
+        res[0] = WASI_ESUCCESS;
+        break;
     }
-
-    case IMP_SCHED_YIELD:
-        results[0] = WASI_ESUCCESS;
-        return 0;
-
+    case IMP_POLL_ONE_OFF:
+        poll_oneoff(v, a, res);
+        break;
     case IMP_ARGS_SIZES_GET: {
-        uint32_t argc_ptr = (uint32_t)args[0];
-        uint32_t buf_sz_ptr = (uint32_t)args[1];
-        if (!mem_ok(j, argc_ptr, 4) || !mem_ok(j, buf_sz_ptr, 4)) {
-            results[0] = WASI_EFAULT; return 0;
-        }
-        const char *a0 = "vmlinux";
-        uint32_t argc = h->cmdline[0] ? 2u : 1u;
-        uint32_t sz = (uint32_t)(strlen(a0) + 1u) + (h->cmdline[0] ? (uint32_t)(strlen(h->cmdline) + 1u) : 0u);
-        put_u32(mem + argc_ptr, argc);
-        put_u32(mem + buf_sz_ptr, sz);
-        results[0] = WASI_ESUCCESS;
-        return 0;
+        uint32_t count = (uint32_t)a[0], size = (uint32_t)a[1];
+        if (!mem_ok(v, count, 4) || !mem_ok(v, size, 4)) { res[0] = WASI_EFAULT; break; }
+        put_u32(mem + count, 2);
+        put_u32(mem + size, (uint32_t)(sizeof "vmlinux" + strlen(sb->o->cmdline) + 1));
+        res[0] = WASI_ESUCCESS;
+        break;
     }
-
     case IMP_ARGS_GET: {
-        uint32_t argv_ptr = (uint32_t)args[0];
-        uint32_t buf_ptr = (uint32_t)args[1];
-        const char *a0 = "vmlinux";
-        size_t l0 = strlen(a0) + 1u;
-        size_t l1 = h->cmdline[0] ? strlen(h->cmdline) + 1u : 0u;
-        uint32_t argc = h->cmdline[0] ? 2u : 1u;
-        if (!mem_ok(j, argv_ptr, argc * 4u) || !mem_ok(j, buf_ptr, l0 + l1)) {
-            results[0] = WASI_EFAULT; return 0;
-        }
-        put_u32(mem + argv_ptr, buf_ptr);
-        memcpy(mem + buf_ptr, a0, l0);
-        if (l1) {
-            put_u32(mem + argv_ptr + 4u, buf_ptr + (uint32_t)l0);
-            memcpy(mem + buf_ptr + l0, h->cmdline, l1);
-        }
-        results[0] = WASI_ESUCCESS;
-        return 0;
+        uint32_t argv = (uint32_t)a[0], buf = (uint32_t)a[1];
+        size_t n = strlen(sb->o->cmdline) + 1;
+        if (!mem_ok(v, argv, 8) || !mem_ok(v, buf, sizeof "vmlinux" + n)) { res[0] = WASI_EFAULT; break; }
+        put_u32(mem + argv, buf);
+        put_u32(mem + argv + 4, buf + (uint32_t)sizeof "vmlinux");
+        memcpy(mem + buf, "vmlinux", sizeof "vmlinux");
+        memcpy(mem + buf + sizeof "vmlinux", sb->o->cmdline, n);
+        res[0] = WASI_ESUCCESS;
+        break;
     }
-
     case IMP_FD_PRESTAT_GET: {
-        uint32_t fd = (uint32_t)args[0];
-        uint32_t buf_ptr = (uint32_t)args[1];
-        if (fd != 3u) { results[0] = WASI_EBADF; return 0; }
-        if (!mem_ok(j, buf_ptr, 8)) { results[0] = WASI_EFAULT; return 0; }
-        memset(mem + buf_ptr, 0, 8);
-        mem[buf_ptr] = 0u; /* PREOPENTYPE_DIR */
-        put_u32(mem + buf_ptr + 4u, 1u); /* "/" */
-        results[0] = WASI_ESUCCESS;
-        return 0;
+        uint32_t out = (uint32_t)a[1];
+        if ((uint32_t)a[0] != 3) { res[0] = WASI_EBADF; break; }
+        if (!mem_ok(v, out, 8)) { res[0] = WASI_EFAULT; break; }
+        put_u64(mem + out, 1ull << 32); /* a directory whose name has one byte */
+        res[0] = WASI_ESUCCESS;
+        break;
     }
-
-    case IMP_FD_PRESTAT_DIR_NAME: {
-        uint32_t fd = (uint32_t)args[0];
-        uint32_t path_ptr = (uint32_t)args[1];
-        uint32_t path_len = (uint32_t)args[2];
-        if (fd != 3u) { results[0] = WASI_EBADF; return 0; }
-        if (path_len < 1u || !mem_ok(j, path_ptr, path_len)) { results[0] = WASI_EFAULT; return 0; }
-        mem[path_ptr] = '/';
-        results[0] = WASI_ESUCCESS;
-        return 0;
-    }
-
+    case IMP_FD_PRESTAT_DIR_NAME:
+        if ((uint32_t)a[0] != 3) { res[0] = WASI_EBADF; break; }
+        if (!(uint32_t)a[2] || !mem_ok(v, (uint32_t)a[1], 1)) { res[0] = WASI_EFAULT; break; }
+        mem[(uint32_t)a[1]] = '/';
+        res[0] = WASI_ESUCCESS;
+        break;
     case IMP_PATH_OPEN: {
-        uint32_t dirfd = (uint32_t)args[0];
-        uint32_t path_ptr = (uint32_t)args[2];
-        uint32_t path_len = (uint32_t)args[3];
-        uint32_t opened_fd_ptr = (uint32_t)args[8];
-        if (dirfd != 3u) { results[0] = WASI_EBADF; return 0; }
-        if (!mem_ok(j, path_ptr, path_len) || !mem_ok(j, opened_fd_ptr, 4)) {
-            results[0] = WASI_EFAULT; return 0;
-        }
-        if (h->initrd && path_len == 6u && memcmp(mem + path_ptr, "initrd", 6) == 0) {
-            h->initrd_open = 1;
-            h->initrd_pos = 0;
-            put_u32(mem + opened_fd_ptr, 4u);
-            results[0] = WASI_ESUCCESS;
-            return 0;
-        }
-        results[0] = WASI_ENOENT;
-        return 0;
+        uint32_t path = (uint32_t)a[2], len = (uint32_t)a[3], out = (uint32_t)a[8];
+        if ((uint32_t)a[0] != 3) { res[0] = WASI_EBADF; break; }
+        if (!mem_ok(v, path, len) || !mem_ok(v, out, 4)) { res[0] = WASI_EFAULT; break; }
+        res[0] = WASI_ENOENT;
+        if (!sb->o->initrd || len != 6 || memcmp(mem + path, "initrd", 6)) break;
+        sb->initrd_open = 1;
+        sb->initrd_pos = 0;
+        put_u32(mem + out, 4);
+        res[0] = WASI_ESUCCESS;
+        break;
     }
-
     case IMP_FD_FILESTAT_GET: {
-        uint32_t fd = (uint32_t)args[0];
-        uint32_t buf_ptr = (uint32_t)args[1];
-        if (fd != 4u || !h->initrd_open) { results[0] = WASI_EBADF; return 0; }
-        if (!mem_ok(j, buf_ptr, 64)) { results[0] = WASI_EFAULT; return 0; }
-        memset(mem + buf_ptr, 0, 64);
-        mem[buf_ptr + 16u] = 4u; /* WASI_FILETYPE_REGULAR_FILE */
-        put_u64(mem + buf_ptr + 24u, 1u); /* nlink */
-        put_u64(mem + buf_ptr + 32u, (uint64_t)h->initrd_len);
-        results[0] = WASI_ESUCCESS;
-        return 0;
+        uint32_t out = (uint32_t)a[1];
+        if ((uint32_t)a[0] != 4 || !sb->initrd_open) { res[0] = WASI_EBADF; break; }
+        if (!mem_ok(v, out, 64)) { res[0] = WASI_EFAULT; break; }
+        memset(mem + out, 0, 64);
+        mem[out + 16ull] = 4; /* a regular file */
+        put_u64(mem + out + 24ull, 1);
+        put_u64(mem + out + 32ull, sb->o->initrd_len);
+        res[0] = WASI_ESUCCESS;
+        break;
     }
-
-    case IMP_FD_CLOSE: {
-        uint32_t fd = (uint32_t)args[0];
-        if (fd == 4u && h->initrd_open) {
-            h->initrd_open = 0;
-            h->initrd_pos = 0;
-            results[0] = WASI_ESUCCESS;
-            return 0;
-        }
-        results[0] = WASI_EBADF;
-        return 0;
-    }
-
-    case IMP_SNAPSHOT_POINT:
-        results[0] = (uint64_t)(uint32_t)(-95); /* -EOPNOTSUPP */
-        return 0;
-
-    case IMP_DUMP_STACKTRACE:
-        return 0;
-
-    case IMP_RET_ZERO:
-        if (nresults > 0) results[0] = 0;
-        return 0;
-
+    case IMP_FD_CLOSE:
+        res[0] = (uint32_t)a[0] == 4 && sb->initrd_open ? WASI_ESUCCESS : WASI_EBADF;
+        if ((uint32_t)a[0] == 4) sb->initrd_open = 0;
+        break;
     case IMP_RET_ENODEV_I32:
-        results[0] = (uint64_t)(uint32_t)(-ENODEV_VAL);
-        return 0;
-
+        res[0] = (uint32_t)-LINUX_ENODEV;
+        break;
     case IMP_RET_ENODEV_I64:
-        results[0] = (uint64_t)(int64_t)(-ENODEV_VAL);
-        return 0;
-
-    default:
-        if (nresults > 0) results[0] = 0;
-        return 0;
-    }
-}
-
-/* ---- Wasm section parser (imports + custom sections) ---- */
-static int read_uleb32(const uint8_t **p, const uint8_t *end, uint32_t *out) {
-    uint32_t v = 0;
-    for (unsigned s = 0; s <= 28 && *p < end; s += 7) {
-        uint8_t b = *(*p)++;
-        v |= (uint32_t)(b & 0x7fu) << s;
-        if (!(b & 0x80u)) { *out = v; return 1; }
+        res[0] = (uint64_t)-(int64_t)LINUX_ENODEV;
+        break;
+    default: /* IMP_SCHED_YIELD succeeds; absent devices report nothing */
+        if (nr) res[0] = 0;
     }
     return 0;
 }
 
-static ImpKind classify_import(const char *mod, size_t mlen, const char *name, size_t nlen) {
-    #define EQ(s, slen, lit) ((slen) == sizeof(lit) - 1 && memcmp((s), (lit), sizeof(lit) - 1) == 0)
-    if (EQ(mod, mlen, "wasi_snapshot_preview1")) {
-        if (EQ(name, nlen, "random_get")) return IMP_RANDOM_GET;
-        if (EQ(name, nlen, "clock_time_get")) return IMP_CLOCK_TIME_GET;
-        if (EQ(name, nlen, "proc_exit")) return IMP_PROC_EXIT;
-        if (EQ(name, nlen, "fd_write")) return IMP_FD_WRITE;
-        if (EQ(name, nlen, "fd_read")) return IMP_FD_READ;
-        if (EQ(name, nlen, "poll_oneoff")) return IMP_POLL_ONE_OFF;
-        if (EQ(name, nlen, "sched_yield")) return IMP_SCHED_YIELD;
-        if (EQ(name, nlen, "args_sizes_get")) return IMP_ARGS_SIZES_GET;
-        if (EQ(name, nlen, "args_get")) return IMP_ARGS_GET;
-        if (EQ(name, nlen, "fd_prestat_get")) return IMP_FD_PRESTAT_GET;
-        if (EQ(name, nlen, "fd_prestat_dir_name")) return IMP_FD_PRESTAT_DIR_NAME;
-        if (EQ(name, nlen, "path_open")) return IMP_PATH_OPEN;
-        if (EQ(name, nlen, "fd_close")) return IMP_FD_CLOSE;
-        if (EQ(name, nlen, "fd_filestat_get")) return IMP_FD_FILESTAT_GET;
-        return IMP_RET_ZERO;
+/* ---- machine setup ---- */
+static int map_code(const Module *m, Vcpu *v) {
+    const size_t n = m->h.text_bytes;
+#if CW_UNK_KWEMU_JIT
+    /* One branch range: the shared kernel code, then this vCPU's own executable arena. */
+    uint8_t *p = mmap(NULL, CODE_MAP_BYTES, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+    if (p == MAP_FAILED) return -1;
+    v->code = p;
+    if (m->text_exec && mmap(p, n, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, m->text_fd, 0) != MAP_FAILED) return 0;
+    pthread_jit_write_protect_np(0);
+    memcpy(p, m->text, n);
+    pthread_jit_write_protect_np(1);
+    sys_icache_invalidate(p, n);
+#else
+    if (m->text_exec) {
+        uint8_t *p = mmap(NULL, n, PROT_READ | PROT_EXEC, MAP_PRIVATE, m->text_fd, 0);
+        if (p != MAP_FAILED) { v->code = p; return 0; }
     }
-    if (EQ(mod, mlen, "unkernel")) {
-        if (EQ(name, nlen, "wasm_switch_to")) return IMP_SWITCH_TO;
-        if (EQ(name, nlen, "wasm_snapshot_point")) return IMP_SNAPSHOT_POINT;
-        if (EQ(name, nlen, "wasm_dump_stacktrace")) return IMP_DUMP_STACKTRACE;
-        if (EQ(name, nlen, "kw_host_jit_compile")) return IMP_KW_COMPILE;
-        if (EQ(name, nlen, "kw_host_jit_caps")) return IMP_KW_CAPS;
-        if (EQ(name, nlen, "kw_host_jit_free")) return IMP_KW_FREE;
-        /* i64 -ENODEV drivers */
-        if (EQ(name, nlen, "wasm_driver_fb_init") ||
-            EQ(name, nlen, "wasm_driver_net_init") ||
-            EQ(name, nlen, "wasm_driver_input_init") ||
-            EQ(name, nlen, "wasm_driver_camera_init") ||
-            EQ(name, nlen, "wasm_driver_sound_init")) return IMP_RET_ENODEV_I64;
-        /* i32 -ENODEV drivers */
-        if (EQ(name, nlen, "wasm_driver_block_info") ||
-            EQ(name, nlen, "wasm_driver_block_submit") ||
-            EQ(name, nlen, "wasm_driver_vsock_init") ||
-            EQ(name, nlen, "wasm_driver_vsock_send") ||
-            EQ(name, nlen, "wasm_driver_shm_init") ||
-            EQ(name, nlen, "wasm_driver_virtio_set_features") ||
-            EQ(name, nlen, "wasm_driver_virtio_queue_set") ||
-            EQ(name, nlen, "wasm_driver_serial_init") ||
-            EQ(name, nlen, "wasm_driver_serial_open") ||
-            EQ(name, nlen, "wasm_driver_bt_init") ||
-            EQ(name, nlen, "wasm_driver_bt_info") ||
-            EQ(name, nlen, "wasm_driver_bt_open") ||
-            EQ(name, nlen, "wasm_driver_bt_send") ||
-            EQ(name, nlen, "wasm_driver_usb_init") ||
-            EQ(name, nlen, "wasm_driver_usb_port_op") ||
-            EQ(name, nlen, "wasm_driver_usb_submit")) return IMP_RET_ENODEV_I32;
-        return IMP_RET_ZERO;
-    }
-    #undef EQ
-    return IMP_RET_ZERO;
-}
-
-static void parse_wasm_metadata(UnkernelHost *h, const uint8_t *wasm, size_t len,
-                                int keep_cmdline, int keep_initrd) {
-    if (len < 8) return;
-    const uint8_t *p = wasm + 8, *end = wasm + len;
-    while (p < end) {
-        uint8_t sid = *p++;
-        uint32_t sz;
-        if (!read_uleb32(&p, end, &sz) || sz > (size_t)(end - p)) break;
-        const uint8_t *sec_end = p + sz;
-        if (sid == 2u) { /* Import section */
-            uint32_t cnt;
-            if (read_uleb32(&p, sec_end, &cnt)) {
-                uint32_t fidx = 0;
-                for (uint32_t i = 0; i < cnt && p < sec_end; i++) {
-                    uint32_t mlen, nlen;
-                    if (!read_uleb32(&p, sec_end, &mlen) || mlen > (size_t)(sec_end - p)) break;
-                    const char *mod = (const char *)p; p += mlen;
-                    if (!read_uleb32(&p, sec_end, &nlen) || nlen > (size_t)(sec_end - p)) break;
-                    const char *name = (const char *)p; p += nlen;
-                    if (p >= sec_end) break;
-                    uint8_t kind = *p++;
-                    if (kind == 0u) {
-                        uint32_t tidx;
-                        if (!read_uleb32(&p, sec_end, &tidx)) break;
-                        if (fidx < 256u) h->imports[fidx] = classify_import(mod, mlen, name, nlen);
-                        fidx++;
-                    } else if (kind == 1u) {
-                        uint32_t fl, mn, mx;
-                        if (p >= sec_end) break;
-                        p++;
-                        if (!read_uleb32(&p, sec_end, &fl) || !read_uleb32(&p, sec_end, &mn)) break;
-                        if (fl & 1u) read_uleb32(&p, sec_end, &mx);
-                    } else if (kind == 2u) {
-                        uint32_t fl, mn, mx;
-                        if (!read_uleb32(&p, sec_end, &fl) || !read_uleb32(&p, sec_end, &mn)) break;
-                        if (fl & 1u) read_uleb32(&p, sec_end, &mx);
-                    } else if (kind == 3u) {
-                        if (sec_end - p < 2) break;
-                        p += 2;
-                    }
-                }
-                h->num_imports = fidx;
-            }
-        } else if (sid == 0u) { /* Custom section */
-            uint32_t nlen;
-            if (read_uleb32(&p, sec_end, &nlen) && nlen <= (size_t)(sec_end - p)) {
-                const char *cname = (const char *)p;
-                const uint8_t *body = p + nlen;
-                size_t blen = (size_t)(sec_end - body);
-                if (!keep_initrd && nlen == 15 && memcmp(cname, "unkernel.initrd", 15) == 0) {
-                    h->initrd = body;
-                    h->initrd_len = blen;
-                } else if (!keep_cmdline && nlen == 16 && memcmp(cname, "unkernel.cmdline", 16) == 0) {
-                    size_t copy = blen < sizeof(h->cmdline) - 1 ? blen : sizeof(h->cmdline) - 1;
-                    memcpy(h->cmdline, body, copy);
-                    h->cmdline[copy] = '\0';
-                    while (copy > 0 && (h->cmdline[copy - 1] == '\n' || h->cmdline[copy - 1] == '\r'))
-                        h->cmdline[--copy] = '\0';
-                }
-            }
-        }
-        p = sec_end;
-    }
-}
-
-static uint8_t *slurp_file(const char *path, size_t *out_len) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-    struct stat st;
-    if (fstat(fileno(f), &st) != 0) { fclose(f); return NULL; }
-    size_t n = (size_t)st.st_size;
-    uint8_t *buf = (uint8_t *)malloc(n ? n : 1);
-    if (!buf) { fclose(f); return NULL; }
-    if (n > 0 && fread(buf, 1, n, f) != n) { free(buf); fclose(f); return NULL; }
-    fclose(f);
-    *out_len = n;
-    return buf;
-}
-
-#if defined(__x86_64__)
-/* The x86_64 host has no cw_jit_set_mem_pages: expose `target_pages` of zero-filled guest RAM
- * the same way its memory.grow does (reserved[0] = active bytes, memlim = bytes - 8).
- * ctx->padding[0] (the host's "may be dirty" high-water mark) is deliberately left alone:
- * newly exposed pages are untouched zero pages, so nothing above the mark became dirty. */
-static int cw_jit_set_mem_pages(CwJit *j, uint32_t target_pages) {
-    if (!j || !j->vm || !j->ctx) return -1;
-    uint64_t cur_pages = j->vm[5u]; /* HDR_MEM_PAGES */
-    uint64_t max_pages = j->vm[6u]; /* HDR_MEM_MAX_PAGES */
-    if (target_pages < cur_pages || target_pages > max_pages) return -1;
-    uint64_t new_bytes = (uint64_t)target_pages * 65536ull;
-    if (new_bytes > j->mem_len) return -1;
-    uint64_t old_bytes = j->ctx->reserved[0];
-    if (new_bytes > old_bytes) {
-        if (mprotect(j->mem + old_bytes, (size_t)(new_bytes - old_bytes), PROT_READ | PROT_WRITE))
-            return -1;
-        j->ctx->reserved[0] = new_bytes;
-    }
-    j->vm[5u] = target_pages;
-    j->ctx->memlim = (int64_t)j->ctx->reserved[0] - 8;
-    return 0;
-}
+    uint8_t *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (p == MAP_FAILED) return -1;
+    v->code = p;
+    memcpy(p, m->text, n);
+    if (mprotect(p, n, PROT_READ | PROT_EXEC)) return -1;
+    __builtin___clear_cache((char *)p, (char *)p + n);
 #endif
+    return 0;
+}
 
+static size_t code_map_bytes(const Module *m) {
+#if CW_UNK_KWEMU_JIT
+    (void)m;
+    return CODE_MAP_BYTES;
+#else
+    return m->h.text_bytes;
+#endif
+}
+
+static int map_fixed(void *at, size_t n, int fd, uint64_t off) {
+    return mmap(at, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, (off_t)off) == MAP_FAILED ? -1 : 0;
+}
+
+static int map_ram(Sandbox *sb, CwJit *j, const Snapshot *snap) {
+    const CacheHeader *h = &sb->m->h;
+    size_t n = (size_t)sb->pages * WASM_PAGE;
+    if (!snap) {
+        if (map_fixed(j->mem, h->ram_bytes, sb->m->fd, h->ram_off)) return -1;
+        j->ctx->reserved[0] = h->ram_bytes;
+        j->vm[VM_MEM_PAGES] = h->init_pages;
+        return cw_jit_set_mem_pages(j, sb->pages);
+    }
+    if (snap->fd >= 0) {
+        if (map_fixed(j->mem, n, snap->fd, snap->h.ram_off)) return -1;
+    } else {
+#if CW_UNK_KWEMU_JIT
+        mach_vm_address_t addr = (mach_vm_address_t)j->mem;
+        vm_prot_t cur, max;
+        /* Not atomic: while it replaces the range, another thread's mmap could land there. So
+         * machines that share a snapshot in memory are created by one thread (run_all). */
+        if (mach_vm_remap(mach_task_self(), &addr, n, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(),
+                          (mach_vm_address_t)snap->base, TRUE, &cur, &max, VM_INHERIT_NONE) != KERN_SUCCESS)
+            return -1;
+#else
+        return -1;
+#endif
+    }
+    j->ctx->reserved[0] = n;
+    j->vm[VM_MEM_PAGES] = sb->pages;
+    return cw_jit_set_mem_pages(j, sb->pages);
+}
+
+static int vcpu_create(Sandbox *sb, uint32_t id, const Snapshot *snap, uint32_t entry) {
+    const Module *m = sb->m;
+    const CacheHeader *h = &m->h;
+    Vcpu *v = &sb->cpu[id];
+    CwJit *j = &v->jit;
+    const size_t head = ALIGN_FILE;
+    v->sb = sb;
+    v->id = id;
+    if (cw_jit_init(j, VM_WORDS, id ? 0 : (uint64_t)sb->pages * WASM_PAGE)) return -1;
+    /* Everything after the first pages of the block is a copy-on-write view of the file. */
+    if (read_at(m->fd, (uint8_t *)j->block + CW_JIT_CTX_WORDS * 8, head - CW_JIT_CTX_WORDS * 8,
+                (off_t)h->vm_off + CW_JIT_CTX_WORDS * 8) ||
+        (h->vm_bytes > head && map_fixed((uint8_t *)j->block + head, h->vm_bytes - head, m->fd, h->vm_off + head)))
+        return -1;
+    if (id) { /* share CPU 0's memory */
+        CwJit *first = &sb->cpu[0].jit;
+        munmap(j->mem, (8ull << 30) + WASM_PAGE); /* its own, unused reservation */
+        j->mem = j->ctx->mem = first->mem;
+        j->mem_len = j->ctx->mem_len = first->mem_len;
+        j->ctx->reserved[0] = first->ctx->reserved[0];
+        j->vm[VM_MEM_PAGES] = sb->pages;
+        if (cw_jit_set_mem_pages(j, sb->pages)) return -1;
+    } else if (map_ram(sb, j, snap))
+        return -1;
+    size_t image_bytes = align_up(sizeof(CwJitImage), ALIGN_FILE);
+    void *image = mmap(NULL, image_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE, m->fd, (off_t)h->image_off);
+    if (image == MAP_FAILED) return -1;
+    v->image = image;
+    if (map_code(m, v)) return -1;
+    v->image->code = (void *)v->code;
+    v->image->code_bytes = code_map_bytes(m);
+    j->image = v->image;
+    cw_jit_set_host_fn(j, host_call, v);
+#if CW_UNK_KWEMU_JIT
+    v->image->meta[CW_META_WORDS] = CODE_MAP_BYTES / 4; /* guard faults in kwemu's code are traps too */
+    if (!(v->slots = malloc(KW_MAX_THUNKS * sizeof *v->slots))) return -1;
+    for (uint32_t k = 0; k < h->nthunks; k++)
+        v->slots[k] = (uint64_t)(uintptr_t)(v->code + 4ull * v->image->meta[CW_META_ENTRY(m->thunks[k])]);
+    j->ctx->reserved[KW_CTX_SLOTS_WORD] = (uint64_t)(uintptr_t)v->slots;
+    KwSlots table = {h->nthunks, (const uint16_t *)(const void *)(m->thunks + KW_MAX_THUNKS), v->slots};
+    v->kw = kw_jit_create(j, sb->o->no_kwemu_jit, table, (uint32_t)(h->text_bytes / 4),
+                          (uint32_t)((CODE_MAP_BYTES - h->text_bytes) / 4));
+    if (!v->kw) return -1;
+#endif
+    if (entry == NO_FUNC || cw_jit_prepare(j, entry, &v->fn_entry) || cw_jit_prepare(j, h->f_fork, &v->fn_fork)) return -1;
+    return 0;
+}
+
+static void vcpu_destroy(Vcpu *v, int report) {
+    if (!v->sb) return;
+    kw_jit_destroy(v->kw, report);
+    free(v->slots);
+    if (v->cur) fiber_free(v->cur);
+    if (v->dead) fiber_free(v->dead);
+    for (Fiber *f; (f = v->pool);) { v->pool = f->next; fiber_free(f); }
+    for (uint32_t i = 0; i < FIBER_MAP_CAP; i++)
+        if (v->map[i].fiber) fiber_free(v->map[i].fiber);
+    if (v->code) munmap(v->code, code_map_bytes(v->sb->m));
+    if (v->image) munmap(v->image, align_up(sizeof(CwJitImage), ALIGN_FILE));
+    v->jit.image = NULL;
+    if (v->id) v->jit.mem = NULL;
+    if (v->jit.block) cw_jit_free(&v->jit);
+}
+
+static void vcpu_run(Vcpu *v) {
+    Fiber *f = fiber_alloc(v);
+    if (!f) {
+        snprintf(v->sb->why, sizeof v->sb->why, "out of memory for task stacks");
+        v->sb->exit_code = EXIT_HOST;
+        return;
+    }
+    fiber_init_stack(f, fiber_main, v);
+    v->cur = f;
+    cw_fiber_switch(&v->main_sp, f->sp);
+}
+
+static void *cpu_thread(void *arg) {
+    us_thread_setup("vcpu");
+    vcpu_run(arg);
+    return NULL;
+}
+
+static int start_cpu(Sandbox *sb, uint32_t id, uint64_t idle) {
+    if (!id || id >= sb->ncpus || sb->cpu[id].started) return -LINUX_EINVAL;
+    Vcpu *v = &sb->cpu[id];
+    if (vcpu_create(sb, id, NULL, sb->restored ? sb->m->h.f_cpu_resume : sb->m->h.f_cpu_entry)) return -LINUX_EAGAIN;
+    v->entry_arg = idle;
+    if (pthread_create(&v->thread, NULL, cpu_thread, v)) return -LINUX_EAGAIN;
+    v->started = 1;
+    return 0;
+}
+
+static int sandbox_create(Sandbox *sb, const Module *m, const RunOptions *o, uint32_t index, const Snapshot *snap) {
+    memset(sb, 0, sizeof *sb);
+    sb->t_create = now_ms();
+    sb->m = m;
+    sb->o = o;
+    sb->index = index;
+    sb->snap.fd = sb->wake[0] = sb->wake[1] = -1;
+    sb->pages = snap ? snap->h.pages : o->mem_mib * 16u;
+    pthread_mutex_init(&sb->console_lock, NULL);
+    sb->ncpus = snap ? snap->h.cpus : o->cpus;
+    sb->cpu = calloc(sb->ncpus, sizeof *sb->cpu);
+    if (!sb->cpu || pipe(sb->wake) || sb->wake[0] >= FD_SETSIZE) return -1;
+    for (int i = 0; i < 2; i++) {
+        fcntl(sb->wake[i], F_SETFL, O_NONBLOCK);
+        fcntl(sb->wake[i], F_SETFD, FD_CLOEXEC);
+    }
+    if (snap) {
+        sb->mono_offset = (int64_t)(snap->h.mono_ns - clock_ns(CLOCK_MONOTONIC));
+        sb->restored = 1;
+        sb->vsock_cid = snap->h.vsock_cid;
+        sb->vsock_rx_max = snap->h.vsock_rx_max;
+        sb->tail_len = strlen(strcpy(sb->tail, snap->h.prompt));
+        sb->prompt_seen = 1;
+    }
+    if (vcpu_create(sb, 0, snap, snap ? m->h.f_resume : m->h.f_start) || !irq_word(sb)) return -1;
+    if (o->timeout_ms > 0) sb->deadline = now_ms() + o->timeout_ms;
+    sb->bus = (UsBus){.cpu0_word = irq_word(sb), .wake_cpu0 = wake_cpu0, .arg = sb};
+    if (snap) {
+        *irq_word(sb) = 0;
+        if (o->interactive && !o->nmounts) console_out(sb, (const uint8_t *)sb->tail, sb->tail_len);
+        advance(sb);
+        if (!sb->input_ready) sb->tail_len = 0;
+    }
+    return 0;
+}
+
+static void sandbox_run(Sandbox *sb) {
+    sb->t_enter = now_ms();
+    vcpu_run(&sb->cpu[0]);
+    sb->t_end = now_ms();
+    for (uint32_t i = 1; i < sb->ncpus; i++)
+        if (sb->cpu[i].started) pthread_join(sb->cpu[i].thread, NULL);
+    if (sb->saving) pthread_join(sb->saver, NULL);
+    if (sb->line.n) console_out(sb, (const uint8_t *)"\n", 1);
+}
+
+static void sandbox_destroy(Sandbox *sb, int report) {
+    vsock_close(sb);
+    for (uint32_t i = sb->cpu ? sb->ncpus : 0; i-- > 0;) vcpu_destroy(&sb->cpu[i], report && !i);
+    free(sb->cpu);
+    for (int i = 0; i < 2; i++)
+        if (sb->wake[i] >= 0) close(sb->wake[i]);
+    buffer_free(&sb->line);
+    buffer_free(&sb->input);
+    buffer_free(&sb->hidden);
+}
+
+/* ---- terminal ---- */
+static struct termios saved_tty;
+static volatile sig_atomic_t tty_is_raw;
+
+static void tty_restore(void) {
+    if (tty_is_raw) tcsetattr(STDIN_FILENO, TCSADRAIN, &saved_tty);
+    tty_is_raw = 0;
+}
+
+static void on_signal(int sig) {
+    if (sig == SIGWINCH) { winch_flag = 1; return; }
+    if (quit_flag) { /* the guest did not give way to the first one */
+        tty_restore();
+        _exit(128 + sig);
+    }
+    quit_flag = sig;
+}
+
+/* Pass every key to the guest, Ctrl-C included. The terminal is put back on every way out. */
+static void tty_raw(void) {
+    if (tcgetattr(STDIN_FILENO, &saved_tty)) return;
+    struct sigaction sa = {.sa_handler = on_signal};
+    sigemptyset(&sa.sa_mask);
+    static const int sigs[] = {SIGWINCH, SIGTERM, SIGHUP, SIGINT, SIGQUIT, SIGPIPE};
+    for (size_t i = 0; i < sizeof sigs / sizeof *sigs; i++) sigaction(sigs[i], &sa, NULL);
+    atexit(tty_restore);
+    struct termios raw = saved_tty;
+    cfmakeraw(&raw);
+    tty_is_raw = 1;
+    tcsetattr(STDIN_FILENO, TCSADRAIN, &raw);
+}
+
+/* ---- command line ---- */
 static double peak_rss_mib(void) {
     struct rusage ru;
     getrusage(RUSAGE_SELF, &ru);
-#ifdef __APPLE__
-    return (double)ru.ru_maxrss / (1024.0 * 1024.0);
+#if defined(__APPLE__)
+    return (double)ru.ru_maxrss / 1048576.0;
 #else
     return (double)ru.ru_maxrss / 1024.0;
 #endif
 }
 
-int main(int argc, char **argv) {
-    if (argc < 2) {
-        fprintf(stderr,
-            "Usage: %s <unkernel.wasm> [--mem MiB] [--cmdline STR] [--initrd PATH] "
-            "[--cmd STR] [--prompt STR] [--timeout SEC] [--no-kwemu-jit]\n", argv[0]);
-        return 2;
+/* Memory that is this process's alone: what one more sandbox costs. */
+static double footprint_mib(void) {
+#if defined(__APPLE__)
+    task_vm_info_data_t info;
+    mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &n) != KERN_SUCCESS) return 0;
+    return (double)info.phys_footprint / 1048576.0;
+#else
+    FILE *f = fopen("/proc/self/smaps_rollup", "r");
+    char line[256];
+    double kib = 0, v;
+    while (f && fgets(line, sizeof line, f))
+        if (sscanf(line, "Private_Dirty: %lf", &v) == 1 || sscanf(line, "Private_Clean: %lf", &v) == 1) kib += v;
+    if (f) fclose(f);
+    return kib / 1024.0;
+#endif
+}
+
+static void print_module(const Module *m) {
+    const CacheHeader *h = &m->h;
+    if (m->warm)
+        fprintf(stderr, "  code cache:     warm, mapped in %.2f ms (the cold start took %.0f ms)\n", m->open_ms,
+                h->load_ms + h->compile_ms);
+    else
+        fprintf(stderr, "  code cache:     cold (hash %.2f ms, store %.2f ms)\n"
+                "  load+validate:  %.2f ms (bytecode insns: %u)\n"
+                "  " CW_UNK_ARCH " JIT:%*s%.2f ms\n", m->hash_ms, m->store_ms, m->load_ms, h->insns,
+                (int)(12 - sizeof CW_UNK_ARCH), "", m->compile_ms);
+    fprintf(stderr, "  native code:    %u/%u defined = %.2f%%, %.2f MiB\n", h->defined_native, h->defined,
+            h->defined ? 100.0 * h->defined_native / h->defined : 0.0, (double)h->text_code / 1048576.0);
+}
+
+static int parse_mount(const char *spec, Mount *m, uint32_t index) {
+    char *s = strdup(spec);
+    if (!s) return -1;
+    size_t n = strlen(s);
+    m->read_only = 0;
+    if (n > 3 && (!strcmp(s + n - 3, ":ro") || !strcmp(s + n - 3, ":rw"))) {
+        m->read_only = s[n - 1] == 'o';
+        s[n - 3] = 0;
     }
+    char *colon = strrchr(s, ':');
+    const char *why = NULL;
+    if (!colon || colon == s || colon[1] != '/' || !colon[2]) why = "expected HOST_DIR:/GUEST/PATH[:ro|:rw]";
+    else {
+        *colon = 0;
+        m->host = s;
+        m->guest = colon + 1;
+        for (const char *p = m->guest; *p; p++)
+            if ((unsigned char)*p < 32 || *p == 127 || *p == '\'') why = "the guest path has a quote or a control character";
+        if (strstr(m->guest, "/../") || (strlen(m->guest) > 2 && !strcmp(m->guest + strlen(m->guest) - 3, "/..")))
+            why = "the guest path has a .. component";
+        if (strlen(m->guest) > 512) why = "the guest path is too long";
+    }
+    if (!why && (m->root_fd = open(m->host, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0) why = strerror(errno);
+    if (why) {
+        log_err("--mount %s: %s", spec, why);
+        free(s);
+        return -1;
+    }
+    snprintf(m->name, sizeof m->name, "m%u", index);
+    return 0;
+}
 
-    const char *wasm_path = argv[1];
-    uint32_t mem_mib = 256u;
-    const char *override_cmdline = NULL;
-    const char *override_initrd = NULL;
-    char *script_cmd = NULL;
-    const char *prompt_match = " # ";
-    int no_kwemu_jit = 0;
-    double timeout_sec = 0.0;
+static void usage(FILE *f, const char *self) {
+    fprintf(f,
+"Usage: %s UNKERNEL_WASM [options]\n"
+"\n"
+"  --shell                 interactive shell (the default without --cmd); Ctrl-] ends it\n"
+"  --cmd COMMAND           run COMMAND at the shell prompt, then power off\n"
+"  --mount HOST:GUEST[:ro] share a host directory with the guest (repeatable; rw by default)\n"
+"  --mem MIB               guest memory (default 256)\n"
+"  --cpus N                virtual CPUs (default 1; more boots the bundle's SMP kernel)\n"
+"  --snapshot FILE         save the booted machine at its prompt; ends there unless\n"
+"                          --cmd or --shell says how to go on\n"
+"  --restore FILE          start from a snapshot instead of booting\n"
+"  --fork N                run N isolated copies of the machine in parallel; each {} in\n"
+"                          --cmd becomes the copy's number (from 0)\n"
+"  --bench                 measure cold and warm starts, snapshots and parallel sandboxes\n"
+"  --cache-dir DIR         compiled code cache (default ~/.cache/clever-wasm/unkernel)\n"
+"  --no-cache              compile from scratch and keep nothing\n"
+"  --timeout SECONDS       stop the machine after this long (exit status 124)\n"
+"  --cmdline STR  --initrd FILE  --prompt STR  --no-kwemu-jit  --quiet\n"
+"\n"
+"Exit status: the guest's (0 after poweroff), 124 timeout, 255 host error.\n", self);
+}
 
-    for (int i = 2; i < argc; i++) {
-        if (strcmp(argv[i], "--mem") == 0 && i + 1 < argc) mem_mib = (uint32_t)strtoul(argv[++i], NULL, 10);
-        else if (strcmp(argv[i], "--cmdline") == 0 && i + 1 < argc) override_cmdline = argv[++i];
-        else if (strcmp(argv[i], "--initrd") == 0 && i + 1 < argc) override_initrd = argv[++i];
-        else if (strcmp(argv[i], "--cmd") == 0 && i + 1 < argc) script_cmd = argv[++i];
-        else if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) prompt_match = argv[++i];
-        else if (strcmp(argv[i], "--no-kwemu-jit") == 0) no_kwemu_jit = 1;
-        else if (strcmp(argv[i], "--timeout") == 0 && i + 1 < argc) timeout_sec = strtod(argv[++i], NULL);
-        else {
-            fprintf(stderr, "Unknown option: %s\n", argv[i]);
-            return 2;
+typedef struct {
+    Sandbox sb;
+    int created;
+    double create, ready, total;
+} Forked;
+
+static void run_one(void *arg, uint32_t i) {
+    Forked *f = (Forked *)arg + i;
+    if (!f->created) return;
+    sandbox_run(&f->sb);
+    f->ready = f->sb.t_ready ? f->sb.t_ready - f->sb.t_enter : 0;
+    f->total = f->sb.t_end - f->sb.t_enter;
+    sandbox_destroy(&f->sb, 0);
+}
+
+/* N copies of a snapshot, each on its own thread. */
+static Forked *run_all(const Module *m, const RunOptions *o, const Snapshot *snap, uint32_t n, double *wall, double (*sample)(void),
+                       double *peak) {
+    Forked *all = calloc(n, sizeof *all);
+    double t = now_ms();
+    for (uint32_t i = 0; all && i < n; i++) {
+        Forked *f = &all[i];
+        f->created = !sandbox_create(&f->sb, m, o, i, snap);
+        if (!f->created) {
+            f->sb.exit_code = EXIT_HOST;
+            snprintf(f->sb.why, sizeof f->sb.why, "cannot create the sandbox: %s", strerror(errno));
+            sandbox_destroy(&f->sb, 0);
         }
+        f->create = now_ms() - f->sb.t_create;
     }
-
-    double t0 = now_ms();
-    size_t wasm_len = 0;
-    uint8_t *wasm = slurp_file(wasm_path, &wasm_len);
-    if (!wasm) {
-        fprintf(stderr, "[unkernel_host] failed to read %s: %s\n", wasm_path, strerror(errno));
-        return 2;
+    if (!all || us_parallel_peak(n, run_one, all, sample, peak)) {
+        log_err("cannot start %u sandboxes", n);
+        free(all);
+        return NULL;
     }
+    *wall = now_ms() - t;
+    return all;
+}
 
-    UnkernelHost host;
-    memset(&host, 0, sizeof host);
-    host.script_cmd = script_cmd;
-    host.prompt_match = prompt_match;
-    host.use_stdin = (script_cmd == NULL);
-
-    uint8_t *ext_initrd = NULL;
-    if (override_cmdline) snprintf(host.cmdline, sizeof host.cmdline, "%s", override_cmdline);
-    if (override_initrd) {
-        ext_initrd = slurp_file(override_initrd, &host.initrd_len);
-        if (!ext_initrd) {
-            fprintf(stderr, "[unkernel_host] failed to read initrd %s\n", override_initrd);
-            return 2;
-        }
-        host.initrd = ext_initrd;
+/* Boot to the prompt and keep the machine in memory. */
+static int boot_snapshot(const Module *m, const RunOptions *base, Snapshot *snap, double *boot_ms) {
+    RunOptions o = *base;
+    Sandbox sb;
+    o.cmd = NULL;
+    o.interactive = o.label = 0;
+    o.quiet = 1;
+    o.nmounts = 0;
+    o.want_snapshot = o.stop_at_snapshot = 1;
+    int rc = sandbox_create(&sb, m, &o, 0, NULL);
+    if (!rc) {
+        sandbox_run(&sb);
+        rc = sb.snap_state == SNAP_DONE ? 0 : -1;
+        *snap = sb.snap;
+        if (boot_ms) *boot_ms = sb.t_prompt - sb.t_create;
     }
+    if (rc) log_err("the machine did not reach its prompt: %s", sb.why[0] ? sb.why : "it ended");
+    sandbox_destroy(&sb, 0);
+    return rc;
+}
 
-    parse_wasm_metadata(&host, wasm, wasm_len, override_cmdline != NULL, override_initrd != NULL);
-    if (!host.cmdline[0]) snprintf(host.cmdline, sizeof host.cmdline, "console=hvc0 rdinit=/init");
-
-    /* Allocate cleverWASM instance: 12M vmBuf words (~96 MiB demand-paged) + guest RAM */
-    uint64_t vm_words = 12u * 1024u * 1024u;
-    uint64_t mem_bytes = (uint64_t)mem_mib * 1024ull * 1024ull;
-    uint32_t target_pages = (uint32_t)(mem_bytes / 65536ull);
-
-    CwJit jit;
-    if (cw_jit_init(&jit, vm_words, mem_bytes) != 0) {
-        fprintf(stderr, "[unkernel_host] cw_jit_init failed\n");
-        return 1;
+static int run_fork(const Module *m, const RunOptions *o, const Snapshot *snap, uint32_t n, int report) {
+    double wall = 0;
+    Forked *all = run_all(m, o, snap, n, &wall, NULL, NULL);
+    uint32_t code = 0;
+    if (!all) return (int)EXIT_HOST;
+    for (uint32_t i = 0; i < n; i++) {
+        if (all[i].sb.exit_code > code) code = all[i].sb.exit_code;
+        if (all[i].sb.why[0]) log_err("sandbox %u: %s", i, all[i].sb.why);
     }
-    host.jit = &jit;
-    cw_jit_set_host_fn(&jit, unkernel_host_call, &host);
-
-    double t_load0 = now_ms();
-    uint32_t rc = cw_jit_load(&jit, wasm, wasm_len);
-    double t_load_ms = now_ms() - t_load0;
-    if (rc != 0) {
-        fprintf(stderr, "[unkernel_host] cw_jit_load failed: rc=%u\n", rc);
-        return 1;
+    if (report) {
+        fprintf(stderr, "\n=== clever-unkernel: %u parallel sandboxes ===\n", n);
+        print_module(m);
+        for (uint32_t i = 0; i < n; i++)
+            fprintf(stderr, "  sandbox %-3u     created in %.3f ms, its shell read the command after %.2f ms, done after %.2f ms, exit %u\n",
+                    i, all[i].create, all[i].ready, all[i].total, all[i].sb.exit_code);
+        fprintf(stderr, "  all done:       %.2f ms (%.1f sandboxes/s)\n  peak RSS:       %.2f MiB\n", wall, n * 1e3 / wall,
+                peak_rss_mib());
     }
+    free(all);
+    return (int)code;
+}
 
-    if (cw_jit_set_mem_pages(&jit, target_pages) != 0) {
-        fprintf(stderr, "[unkernel_host] cw_jit_set_mem_pages(%u) failed\n", target_pages);
-        return 1;
-    }
+static void module_close(Module *m) {
+    munmap((void *)(uintptr_t)m->wasm, m->wasm_len);
+    if (m->text) munmap((void *)(uintptr_t)m->text, m->h.text_bytes);
+    if (m->thunks) munmap((void *)(uintptr_t)m->thunks, align_up(THUNKS_BYTES, ALIGN_FILE));
+    close(m->fd);
+    close(m->text_fd);
+}
 
-    double t_jit0 = now_ms();
-    rc = cw_jit_compile(&jit, wasm, wasm_len);
-    double t_jit_ms = now_ms() - t_jit0;
-    if (rc != 0) {
-        fprintf(stderr, "[unkernel_host] cw_jit_compile failed: rc=%u\n", rc);
-        return 1;
-    }
+static int by_value(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
 
-    uint32_t f_start = clever_wasm_find_export(wasm, wasm_len, jit.vm, jit.vm_words,
-                                               (const uint8_t *)"_start", 6);
-    uint32_t f_fork = clever_wasm_find_export(wasm, wasm_len, jit.vm, jit.vm_words,
-                                              (const uint8_t *)"ret_from_fork", 13);
-    if (f_start == 0xffffffffu || f_fork == 0xffffffffu) {
-        fprintf(stderr, "[unkernel_host] missing _start or ret_from_fork export\n");
-        return 1;
-    }
-    if (cw_jit_prepare(&jit, f_start, &host.fn_start) != 0 ||
-        cw_jit_prepare(&jit, f_fork, &host.fn_ret_from_fork) != 0) {
-        fprintf(stderr, "[unkernel_host] cw_jit_prepare failed\n");
-        return 1;
-    }
-
-    uint32_t nfuncs = jit.image->meta[CW_META_NFUNCS];
-    uint32_t native = jit.image->meta[CW_META_NATIVE];
-    uint32_t def_total = nfuncs > host.num_imports ? (nfuncs - host.num_imports) : 0u;
-    uint32_t def_native = 0u;
-    for (uint32_t f = host.num_imports; f < nfuncs; f++) {
-        if (cw_jit_native(&jit, f)) def_native++;
-    }
-    double code_bytes = CW_CODE_BYTES(jit.image);
-    host.kw = kw_jit_create(&jit, no_kwemu_jit);
-
-    if (host.use_stdin) {
-        int fl = fcntl(STDIN_FILENO, F_GETFL, 0);
-        if (fl >= 0) fcntl(STDIN_FILENO, F_SETFL, fl | O_NONBLOCK);
-    }
-
-    if (timeout_sec > 0.0) host.deadline_ms = now_ms() + timeout_sec * 1000.0;
-    host.t_boot_start = now_ms();
-
-    /* Launch _start on Fiber 0; proc_exit switches straight back to host.main_sp! */
-    Fiber *f0 = fiber_alloc(&host);
-    if (!f0) {
-        fprintf(stderr, "[unkernel_host] fiber_alloc(0) failed\n");
-        return 1;
-    }
-    fiber_init_stack(f0, fiber_entry_start, &host);
-    host.cur_fiber = f0;
-    cw_fiber_switch(&host.main_sp, f0->sp);
-
-    double t_end = now_ms();
-    double t_run_ms = t_end - host.t_boot_start;
-    double t_cmd_ms = (host.t_cmd_inject_ms > 0.0) ? (t_end - host.t_cmd_inject_ms) : 0.0;
-    double t_total_ms = t_end - t0;
-    double rss = peak_rss_mib();
-
+static void bench_row(const char *what, double *v, int n) {
+    qsort(v, (size_t)n, sizeof *v, by_value);
+    printf("  %-44s %9.3f %9.3f %9.3f   n=%d\n", what, v[0], v[n / 2], v[n - 1], n);
     fflush(stdout);
-    fprintf(stderr,
-        "\n=== cleverWASM unkernel stats ===\n"
-        "  load+validate:  %.2f ms (bytecode insns: %u)\n"
-        "  " CW_UNK_ARCH " JIT:%*s%.2f ms (%u/%u total = %.2f%%, %u/%u defined = %.2f%%, %.2f MiB code)\n"
-        "  boot-to-prompt: %.2f ms%s\n"
-        "  cmd+poweroff:   %.2f ms\n"
-        "  guest runtime:  %.2f ms (total wall: %.2f ms)\n"
-        "  fiber switches: %llu (forks: %llu)\n"
-        "  peak RSS:       %.2f MiB (guest RAM: %u MiB)\n"
-        "  exit code:      %u%s%s\n",
-        t_load_ms, clever_wasm_code_len(jit.vm, jit.vm_words),
-        (int)(12 - sizeof CW_UNK_ARCH), "", t_jit_ms, native, nfuncs, nfuncs ? (100.0 * native / nfuncs) : 0.0,
-        def_native, def_total, def_total ? (100.0 * def_native / def_total) : 0.0,
-        code_bytes / (1024.0 * 1024.0),
-        host.prompt_seen ? host.t_prompt_ms : 0.0,
-        host.prompt_seen ? "" : " (prompt not matched)",
-        t_cmd_ms,
-        t_run_ms, t_total_ms,
-        (unsigned long long)host.switch_count, (unsigned long long)host.fork_count,
-        rss, mem_mib,
-        host.exit_code,
-        host.trap_msg[0] ? " (" : "",
-        host.trap_msg[0] ? host.trap_msg : "");
-    if (host.trap_msg[0]) fprintf(stderr, ")\n");
+}
 
-    kw_jit_destroy(host.kw);
-    cw_jit_free(&jit);
-    free(ext_initrd);
-    free(wasm);
-    return (int)host.exit_code;
+static void plain_loop(void *arg, uint32_t seed) {
+    uint64_t x = seed + 1;
+    (void)arg;
+    for (uint32_t i = 0; i < 300000000; i++) {
+        x = x * 6364136223846793005ull + i;
+        if (x & 64) x ^= x >> 7;
+    }
+    *(volatile uint64_t *)&x = x;
+}
+
+#define BENCH_RUNS 20
+static int bench(const char *path, const RunOptions *base, int smp) {
+    char dir[] = "/tmp/clever-unkernel-bench.XXXXXX";
+    double v[7][BENCH_RUNS];
+    Module m;
+    int rc = -1;
+    uint32_t perf = 0, cores = us_cores(&perf);
+    if (!mkdtemp(dir)) return -1;
+    printf("clever-unkernel benchmark: %u cores (%u performance), %u MiB guests, %u vCPU\n", cores, perf, base->mem_mib, base->cpus);
+    printf("\n  %-44s %9s %9s %9s\n", "milliseconds", "min", "median", "max");
+    double t = now_ms();
+    if (module_open(&m, path, smp, dir, 0)) goto out;
+    v[0][0] = now_ms() - t;
+    v[1][0] = m.compile_ms;
+    bench_row("cold start: load, compile, store", v[0], 1);
+    bench_row("  of which compiling", v[1], 1);
+    for (int i = 0; i < BENCH_RUNS; i++) {
+        Sandbox sb;
+        RunOptions o = *base;
+        o.quiet = o.stop_at_prompt = 1;
+        o.cmd = NULL;
+        o.interactive = 0;
+        module_close(&m);
+        t = now_ms();
+        if (module_open(&m, path, smp, dir, 0)) goto out;
+        if (sandbox_create(&sb, &m, &o, 0, NULL)) { sandbox_destroy(&sb, 0); goto out; }
+        v[0][i] = now_ms() - t;
+        sandbox_run(&sb);
+        v[1][i] = sb.t_prompt - t;
+        sandbox_destroy(&sb, 0);
+        if (!sb.prompt_seen || !m.warm) { log_err("no warm boot: %s", sb.why); goto out; }
+    }
+    bench_row("warm start: until the kernel's first instruction", v[0], BENCH_RUNS);
+    bench_row("warm start: until the shell prompt", v[1], BENCH_RUNS);
+
+    Snapshot snap = {.fd = -1}, file = {.fd = -1};
+    char snap_path[64];
+    snprintf(snap_path, sizeof snap_path, "%s/machine.snap", dir);
+    for (int i = 0; i < BENCH_RUNS; i++) {
+        snapshot_free(&snap);
+        if (boot_snapshot(&m, base, &snap, NULL)) goto out;
+        v[0][i] = snap.pause_ms;
+        if (snapshot_write(&snap, snap_path)) goto out;
+        v[1][i] = snap.write_ms;
+    }
+    bench_row("snapshot: guest paused (copy-on-write)", v[0], BENCH_RUNS);
+    bench_row("snapshot: written to a file, guest running", v[1], BENCH_RUNS);
+    if (snapshot_open(&file, snap_path, &m)) goto out;
+    for (int from_file = 0; from_file < 2; from_file++) {
+        for (int i = 0; i < BENCH_RUNS; i++) {
+            RunOptions o = *base;
+            Sandbox sb;
+            o.quiet = 1;
+            o.interactive = 0;
+            o.cmd = ":";
+            if (sandbox_create(&sb, &m, &o, 0, from_file ? &file : &snap)) { sandbox_destroy(&sb, 0); goto out; }
+            sandbox_run(&sb);
+            v[0][i] = sb.t_enter - sb.t_create;
+            v[1][i] = sb.t_end - sb.t_create;
+            uint32_t code = sb.exit_code;
+            sandbox_destroy(&sb, 0);
+            if (code) goto out;
+        }
+        bench_row(from_file ? "restore from file: until the kernel resumes" : "fork in memory: until the kernel resumes", v[0], BENCH_RUNS);
+        bench_row(from_file ? "restore from file: command run, powered off" : "fork in memory: command run, powered off", v[1], BENCH_RUNS);
+    }
+    printf("  snapshot file: %.1f MiB stored of %u MiB\n", (double)file.h.stored_bytes / 1048576.0, base->mem_mib);
+
+    /* The same fixed work in each sandbox. Perfect scaling would keep the time flat; what the
+     * cores can do right now (they differ in speed, and other programs run) is measured with
+     * a loop that shares nothing. */
+    static const char work[] = "i=0; while [ $i -lt 40000 ]; do i=$((i+1)); done";
+    static const uint32_t counts[] = {1, 2, 4, 6, 8, 12, 16, 18, 24, 32, 64};
+    printf("\n  %-10s %12s %12s %10s %14s %14s\n", "sandboxes", "wall ms", "loops/s", "scaling", "plain threads", "MiB/sandbox");
+    double one = 0, plain_one = 0;
+    for (size_t k = 0; k < sizeof counts / sizeof *counts && counts[k] <= cores; k++) {
+        uint32_t n = counts[k];
+        double best = 1e18, plain = 1e18, mib = 0;
+        for (int run = 0; run < 5; run++) {
+            RunOptions o = *base;
+            o.quiet = 1;
+            o.interactive = 0;
+            o.cmd = work;
+            double before = footprint_mib(), wall = 0, peak = 0;
+            Forked *all = run_all(&m, &o, &snap, n, &wall, footprint_mib, &peak);
+            if (!all) goto out;
+            if (peak - before > mib) mib = peak - before;
+            uint32_t bad = 0;
+            for (uint32_t i = 0; i < n; i++) bad |= all[i].sb.exit_code;
+            free(all);
+            if (bad) goto out;
+            if (wall < best) best = wall;
+            t = now_ms();
+            if (us_parallel(n, plain_loop, NULL)) goto out;
+            if ((t = now_ms() - t) < plain) plain = t;
+        }
+        if (!one) { one = best; plain_one = plain; }
+        printf("  %-10u %12.1f %12.0f %9.2fx %13.2fx %14.1f\n", n, best, n * 40000e3 / best, n * one / best,
+               n * plain_one / plain, mib / n);
+        fflush(stdout);
+    }
+    printf("\n  peak RSS of this process: %.1f MiB\n", peak_rss_mib());
+    snapshot_free(&snap);
+    snapshot_free(&file);
+    rc = 0;
+out:;
+    DIR *d = opendir(dir);
+    for (struct dirent *e; d && (e = readdir(d));) unlinkat(dirfd(d), e->d_name, 0);
+    if (d) closedir(d);
+    rmdir(dir);
+    if (rc) log_err("the benchmark failed");
+    return rc;
+}
+
+int main(int argc, char **argv) {
+    const double t0 = now_ms();
+    static Mount mounts[16];
+    RunOptions o = {.prompt = " # ", .mem_mib = 256, .cpus = 1, .mounts = mounts};
+    const char *path = NULL, *initrd = NULL, *save = NULL, *restore = NULL, *cache_dir = NULL;
+    int no_cache = 0, shell = 0, want_bench = 0, quiet = 0;
+    uint32_t nfork = 0, machine_set = 0;
+
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i], *value = i + 1 < argc ? argv[i + 1] : NULL;
+        static const char *const with_value[] = {"--cmd", "--mount", "--mem", "--cpus", "--snapshot", "--restore", "--fork",
+                                                 "--cache-dir", "--timeout", "--cmdline", "--initrd", "--prompt"};
+        int takes = 0;
+        for (size_t k = 0; k < sizeof with_value / sizeof *with_value; k++) takes |= !strcmp(a, with_value[k]);
+        if (takes && !value) { log_err("%s needs a value", a); return 2; }
+        i += takes;
+        char *end = NULL;
+        unsigned long number = takes ? strtoul(value, &end, 10) : 0;
+        int is_number = takes && *value >= '0' && *value <= '9' && !*end;
+        if (!strcmp(a, "--help") || !strcmp(a, "-h")) { usage(stdout, argv[0]); return 0; }
+        else if (!strcmp(a, "--cmd")) o.cmd = value;
+        else if (!strcmp(a, "--mount")) {
+            if (o.nmounts == 16) { log_err("at most 16 mounts"); return 2; }
+            if (parse_mount(value, &mounts[o.nmounts], o.nmounts)) return 2;
+            o.nmounts++;
+        } else if (!strcmp(a, "--mem")) {
+            if (!is_number || number < 32 || number > 4095) { log_err("--mem takes 32 to 4095 MiB"); return 2; }
+            o.mem_mib = (uint32_t)number;
+            machine_set = 1;
+        } else if (!strcmp(a, "--cpus")) {
+            if (!is_number || !number || number > MAX_CPUS) { log_err("--cpus takes 1 to %u", MAX_CPUS); return 2; }
+            o.cpus = (uint32_t)number;
+            machine_set = 1;
+        } else if (!strcmp(a, "--fork")) {
+            if (!is_number || !number || number > 256) { log_err("--fork takes 1 to 256"); return 2; }
+            nfork = (uint32_t)number;
+        } else if (!strcmp(a, "--timeout")) {
+            o.timeout_ms = strtod(value, &end) * 1e3;
+            if (*end || !(o.timeout_ms > 0)) { log_err("--timeout takes seconds"); return 2; }
+        }
+        else if (!strcmp(a, "--snapshot")) save = value;
+        else if (!strcmp(a, "--restore")) restore = value;
+        else if (!strcmp(a, "--cache-dir")) cache_dir = value;
+        else if (!strcmp(a, "--cmdline")) o.cmdline = value;
+        else if (!strcmp(a, "--initrd")) initrd = value;
+        else if (!strcmp(a, "--prompt")) o.prompt = value;
+        else if (!strcmp(a, "--shell")) shell = 1;
+        else if (!strcmp(a, "--bench")) want_bench = 1;
+        else if (!strcmp(a, "--no-cache")) no_cache = 1;
+        else if (!strcmp(a, "--no-kwemu-jit")) o.no_kwemu_jit = 1;
+        else if (!strcmp(a, "--quiet")) quiet = 1;
+        else if (*a != '-' && !path) path = a;
+        else { log_err("unknown option %s", a); usage(stderr, argv[0]); return 2; }
+    }
+    const char *conflict = !path ? "no unkernel.wasm given"
+        : shell && o.cmd ? "--shell and --cmd exclude each other"
+        : nfork && (shell || save) ? "--fork runs --cmd; it takes no --shell or --snapshot"
+        : nfork && !o.cmd ? "--fork needs --cmd"
+        : save && restore ? "--snapshot saves a machine that was booted, not restored"
+        : save && o.nmounts ? "mounts belong to a running machine: give --mount with --restore"
+        : restore && (machine_set || o.cmdline || initrd) ? "a restored machine keeps its memory, CPUs, command line and initramfs"
+        : NULL;
+    if (conflict) { log_err("%s", conflict); if (!path) usage(stderr, argv[0]); return 2; }
+    us_thread_setup("main");
+
+    Snapshot snap = {.fd = -1};
+    int smp = o.cpus > 1;
+    if (restore) { /* the snapshot says which kernel it needs */
+        int fd = open(restore, O_RDONLY | O_CLOEXEC);
+        SnapHeader h;
+        if (fd >= 0 && !read_at(fd, &h, sizeof h, 0) && h.magic == SNAP_MAGIC && h.smp == 1) smp = 1;
+        if (fd >= 0) close(fd);
+    }
+    Module m;
+    if (module_open(&m, path, smp, cache_dir, no_cache)) return (int)EXIT_HOST;
+    char cmdline[sizeof m.h.cmdline + 16];
+    /* Start every CPU before the first program, which then sees them all. */
+    snprintf(cmdline, sizeof cmdline, "%s%s", m.h.cmdline, smp ? " kw.smp=boot" : "");
+    if (!o.cmdline) o.cmdline = cmdline;
+    o.initrd = m.initrd;
+    o.initrd_len = m.initrd_len;
+    if (initrd) {
+        struct stat st;
+        int fd = open(initrd, O_RDONLY | O_CLOEXEC);
+        void *p = fd < 0 || fstat(fd, &st) || !st.st_size ? MAP_FAILED : mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (p == MAP_FAILED) { log_err("cannot read the initramfs %s", initrd); return (int)EXIT_HOST; }
+        close(fd);
+        o.initrd = p;
+        o.initrd_len = (size_t)st.st_size;
+    }
+    if (want_bench) return bench(path, &o, smp) ? (int)EXIT_HOST : 0;
+    if (restore) {
+        if (snapshot_open(&snap, restore, &m)) return (int)EXIT_HOST;
+        if (m.h.f_resume == NO_FUNC) { log_err("this kernel cannot resume snapshots"); return (int)EXIT_HOST; }
+    }
+    if (nfork) {
+        o.label = 1;
+        if (!restore && boot_snapshot(&m, &o, &snap, NULL)) return (int)EXIT_HOST;
+        return run_fork(&m, &o, &snap, nfork, !quiet);
+    }
+
+    o.want_snapshot = save != NULL;
+    o.save_path = save;
+    o.stop_at_snapshot = save && !o.cmd && !shell;
+    o.interactive = !o.cmd && !o.stop_at_snapshot;
+    o.raw_tty = o.interactive && isatty(STDIN_FILENO) && isatty(STDOUT_FILENO);
+    Sandbox sb;
+    if (o.raw_tty) tty_raw(); /* first: a restored machine shows its prompt at once */
+    if (sandbox_create(&sb, &m, &o, 0, restore ? &snap : NULL)) {
+        tty_restore();
+        log_err("cannot create the machine: %s", strerror(errno));
+        return (int)EXIT_HOST;
+    }
+    sandbox_run(&sb);
+    tty_restore();
+
+    int code = (int)sb.exit_code;
+    if (sb.save_error) {
+        log_err("cannot write %s: %s", save, strerror(sb.save_error));
+        code = (int)EXIT_HOST;
+    } else if (save && !sb.saving) {
+        log_err("no snapshot was taken");
+        code = code ? code : (int)EXIT_HOST;
+    }
+    if (sb.why[0]) log_err("%s", sb.why);
+    if (!quiet) {
+        fprintf(stderr, "\n=== clever-unkernel stats ===\n");
+        print_module(&m);
+        fprintf(stderr, "  engine ready:   %.2f ms after the process started\n", sb.t_enter - t0);
+        if (restore) {
+            fprintf(stderr, "  restore:        %.3f ms to a resumed kernel", sb.t_enter - sb.t_create);
+            if (sb.t_ready) fprintf(stderr, ", %.2f ms until its shell reads input", sb.t_ready - sb.t_create);
+            fputc('\n', stderr);
+        } else
+            fprintf(stderr, "  boot-to-prompt: %.2f ms%s\n", sb.prompt_seen ? sb.t_prompt - sb.t_enter : 0.0,
+                    sb.prompt_seen ? "" : " (prompt not matched)");
+        if (sb.saving && !sb.save_error)
+            fprintf(stderr, "  snapshot:       guest paused %.3f ms; %.1f MiB written in %.2f ms\n", sb.snap.pause_ms,
+                    (double)sb.snap.h.stored_bytes / 1048576.0, sb.snap.write_ms);
+        if (sb.t_command) fprintf(stderr, "  cmd+poweroff:   %.2f ms\n", sb.t_end - sb.t_command);
+        uint64_t switches = 0, forks = 0;
+        for (uint32_t i = 0; i < sb.ncpus; i++) { switches += sb.cpu[i].switches; forks += sb.cpu[i].forks; }
+        fprintf(stderr, "  guest runtime:  %.2f ms (total wall: %.2f ms)\n"
+                "  fiber switches: %llu (forks: %llu)\n"
+                "  peak RSS:       %.2f MiB (guest RAM: %u MiB, %u vCPU)\n"
+                "  exit code:      %d\n", sb.t_end - sb.t_enter, sb.t_end - t0, (unsigned long long)switches,
+                (unsigned long long)forks, peak_rss_mib(), sb.pages / 16, sb.ncpus, code);
+    }
+    sandbox_destroy(&sb, !quiet);
+    return code;
 }

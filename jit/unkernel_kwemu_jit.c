@@ -1,6 +1,7 @@
 /* Native compiler for kwemu's single-function, memory32 Wasm regions.
- * The unkernel runner owns one image on one thread. Its cooperative fibers
- * never switch during compilation. All staging buffers live off fiber stacks.
+ * Each instance (a sandbox or a vCPU) runs on one thread and owns one arena and one
+ * slot table; the compiled kernel image itself is shared and never written. The
+ * cooperative fibers never switch during compilation. Staging buffers live off fiber stacks.
  * x27 and x28 retain the outer JIT's memory and context throughout. */
 #include "unkernel_kwemu_jit.h"
 #include <libkern/OSCacheControl.h>
@@ -49,7 +50,7 @@ typedef struct {
 
 typedef struct {
     Range range;
-    U original, func;
+    U func;
 } Slot;
 
 typedef struct {
@@ -91,8 +92,7 @@ typedef struct {
 
 struct KwJit {
     CwJit *j;
-    const CwJitImage *original_image;
-    CwJitImage view;
+    KwSlots table;
     Compiler *compiler;
     U caps, limit, nfree, live, peak;
     U chain_first, chain_count, chain_type;
@@ -1420,14 +1420,13 @@ static void release(KwJit *kw, Range r) {
     kw->live -= r.size;
 }
 
-KwJit *kw_jit_create(CwJit *j, int disabled) {
+KwJit *kw_jit_create(CwJit *j, int disabled, KwSlots table, U arena_start, U arena_words) {
     KwJit *kw = calloc(1, sizeof(*kw));
     if (!kw) return NULL;
     kw->j = j;
-    if (disabled) return kw;
-    const U *meta = j->image->meta, base = (meta[CW_META_WORDS] + 15) & ~15u;
-    size_t end = j->image->code_bytes / 4;
-    if (base >= end || end > 1u << 25 || j->vm[TABLE_LEN] > MAX_TABLE ||
+    kw->table = table;
+    const U *meta = j->image->meta, base = (arena_start + 15) & ~15u, end = arena_start + arena_words;
+    if (disabled || !table.count || base >= end || end > 1u << 25 || j->vm[TABLE_LEN] > MAX_TABLE ||
         meta[CW_META_FUNCTAB] + meta[CW_META_NFUNCS] > base)
         return kw;
     kw->limit = j->vm[TABLE_LEN];
@@ -1435,12 +1434,6 @@ KwJit *kw_jit_create(CwJit *j, int disabled) {
     kw->nfree = 1;
     kw->compiler = malloc(sizeof(Compiler));
     if (!kw->compiler) return kw;
-    /* arm_trap uses META_WORDS as its PC limit. Include the dynamic arena
-     * for this runner without changing the shared cache descriptor. */
-    kw->original_image = j->image;
-    kw->view = *j->image;
-    kw->view.meta[CW_META_WORDS] = (U)end;
-    j->image = &kw->view;
     const char *caps = getenv("CW_KWEMU_JIT_CAPS");
     kw->caps = caps ? (U)strtoul(caps, NULL, 0)
                     : KW_CAP_AVAILABLE | KW_CAP_MEM32 | KW_CAP_TABLE | KW_CAP_SIMD | KW_CAP_TAIL | KW_CAP_CHAIN |
@@ -1452,9 +1445,9 @@ U kw_host_jit_caps(const KwJit *kw) {
     return kw ? kw->caps : 0;
 }
 
-/* The original functab branch is saved across replacements. Resolve the
- * image-relative trap exits and ADRP instructions before changing either
- * the allocator or executable memory. */
+/* Resolve the image-relative trap exits and ADRP instructions before changing
+ * either the allocator or executable memory. Publishing is one store to the
+ * instance's slot table; only the instance's own thread calls through it. */
 static int install(Compiler *c, U slot) {
     if (setjmp(c->fail)) return -1;
     KwJit *kw = c->kw;
@@ -1465,9 +1458,9 @@ static int install(Compiler *c, U slot) {
     W func = j->vm[TABLE + slot];
     CHECK(func < meta[CW_META_NFUNCS] && func < CW_JIT_MAX_FUNCS);
     CHECK(!kw->owner[func] || kw->owner[func] == slot + 1);
-    U tab = meta[CW_META_FUNCTAB], at = tab + func;
+    U tab = meta[CW_META_FUNCTAB], thunk = kw->table.index_of[func];
     Slot *s = &kw->slots[slot];
-    CHECK((code[at] >> 26) == 5 && (!s->range.size || s->func == func));
+    CHECK(thunk && (!s->range.size || s->func == func));
     W sig = j->vm[FUNCS + 2 * func + 1];
     CHECK(((sig >> 16) & 65535) == 4 && (sig >> 48) == 1);
     c->canon = sig & 65535;
@@ -1490,7 +1483,6 @@ static int install(Compiler *c, U slot) {
     CHECK(i < kw->nfree);
     Range *r = &kw->ranges[i];
     U entry = r->start;
-    U jump = 0x14000000 | disp(c, at, entry, 26);
     for (U k = 0; k < c->nr; k++) {
         U p = c->reloc[k];
         if (c->words[p] == 0x14000000)
@@ -1508,17 +1500,13 @@ static int install(Compiler *c, U slot) {
         kw->nfree--;
         memmove(r, r + 1, (kw->nfree - i) * sizeof(*r));
     }
-    if (!s->range.size) {
-        s->original = code[at];
-        s->func = func;
-        kw->owner[func] = slot + 1;
-    }
+    s->func = func;
+    kw->owner[func] = slot + 1;
     pthread_jit_write_protect_np(0);
     memcpy(code + entry, c->words, c->n * 4);
-    code[at] = jump;
     pthread_jit_write_protect_np(1);
     sys_icache_invalidate(code + entry, c->n * 4);
-    sys_icache_invalidate(code + at, 4);
+    kw->table.slots[thunk - 1] = (W)(uintptr_t)(code + entry);
     if (s->range.size) release(kw, s->range);
     s->range = (Range){entry, size};
     kw->live += size;
@@ -1554,27 +1542,28 @@ void kw_host_jit_free(KwJit *kw, U slot) {
     Slot *s = &kw->slots[slot];
     if (!s->range.size) return;
     const CwJitImage *im = kw->j->image;
-    U *at = im->code + im->meta[CW_META_FUNCTAB] + s->func;
-    pthread_jit_write_protect_np(0);
-    *at = s->original;
-    pthread_jit_write_protect_np(1);
-    sys_icache_invalidate(at, 4);
+    kw->table.slots[kw->table.index_of[s->func] - 1] =
+        (W)(uintptr_t)(im->code + im->meta[CW_META_ENTRY(s->func)]);
     release(kw, s->range);
     kw->owner[s->func] = 0;
     *s = (Slot){0};
     kw->freed++;
 }
 
-void kw_jit_destroy(KwJit *kw) {
+void kw_jit_stats(const KwJit *kw, W *compiled, W *failed, double *ms) {
+    *compiled = kw ? kw->compiled : 0;
+    *failed = kw ? kw->failed : 0;
+    *ms = kw ? (double)kw->ns / 1e6 : 0.0;
+}
+
+void kw_jit_destroy(KwJit *kw, int report) {
     if (!kw) return;
-    fprintf(stderr,
-            "  kwemu JIT:      caps=%u, %llu compiled, %llu failures, %llu freed, %.2f ms, %.2f MiB "
-            "emitted, %.2f MiB peak\n",
-            kw->caps, kw->compiled, kw->failed, kw->freed, kw->ns / 1e6, kw->emitted / 262144.,
-            kw->peak / 262144.);
-    for (U i = 0; i < kw->limit; i++)
-        kw_host_jit_free(kw, i);
-    if (kw->original_image) kw->j->image = kw->original_image;
+    if (report)
+        fprintf(stderr,
+                "  kwemu JIT:      caps=%u, %llu compiled, %llu failures, %llu freed, %.2f ms, %.2f MiB "
+                "emitted, %.2f MiB peak\n",
+                kw->caps, kw->compiled, kw->failed, kw->freed, kw->ns / 1e6, kw->emitted / 262144.,
+                kw->peak / 262144.);
     free(kw->compiler);
     free(kw);
 }
