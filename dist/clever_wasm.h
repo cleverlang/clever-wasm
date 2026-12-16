@@ -88,6 +88,34 @@ uint32_t clever_wasm_code_len(const uint64_t *vmBuf, uint64_t vmBuf_len);
  */
 uint32_t clever_wasm_aot_emit_c(const uint8_t *bytes, uint64_t bytes_len, uint8_t *outC, uint64_t outC_len, uint64_t *outLen, uint64_t outLen_len);
 
+/* export clever_wasm_exception
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t clever_wasm_exception(const uint64_t *vmBuf, uint64_t vmBuf_len);
+
+/* export clever_wasm_exception_word
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t clever_wasm_exception_word(const uint64_t *vmBuf, uint64_t vmBuf_len, uint32_t i);
+
+/* export clever_wasm_throw_host
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint32_t clever_wasm_throw_host(uint64_t *vmBuf, uint64_t vmBuf_len, uint32_t tag, const uint64_t *payload, uint64_t payload_len);
+
+/* export clever_wasm_resume_host
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint32_t clever_wasm_resume_host(uint64_t *vmBuf, uint64_t vmBuf_len, uint8_t *mem, uint64_t mem_len, uint64_t *outRes, uint64_t outRes_len);
+
 #ifdef __cplusplus
 }
 #endif
