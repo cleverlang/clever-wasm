@@ -2568,6 +2568,99 @@ fun irNonNegFold(w: &mut Slice<U32>, ir: &mut IrState): Bool {
   folded
 }
 
+private fun irBoolEval(w: &Slice<U32>, v: U64): Bool {
+  val op = irOp(w, v)
+  val bb = IRS_SORT
+  if (op == IR_CMP) { return true }
+  if (op == IR_CONST) { return (irImm(w, v) & 0xFFFF_FFFFu64) <= 1u64 }
+  if (op == IR_UNOP) { return irC(w, v) == 0x45u64 || irC(w, v) == 0x50u64 }
+  if (op == IR_PHI) {
+    for (k in 0u64 until IR_MAX_BLOCKS) {
+      if (k >= irC(w, v)) { return true }
+      if (irScratch(w, bb +% irResolve(w, irArg(w, irImmLo(w, v) +% k) & IR_NONE)) == 0u64) { return false }
+    }
+    return false
+  }
+  if (op == IR_SELECT) { return irScratch(w, bb +% irResolve(w, irA(w, v))) != 0u64 && irScratch(w, bb +% irResolve(w, irB(w, v))) != 0u64 }
+  if (op != IR_BINOP) { return false }
+  val a = irResolve(w, irA(w, v))
+  val b = irResolve(w, irB(w, v))
+  val ba = irScratch(w, bb +% a) != 0u64
+  val bv = irScratch(w, bb +% b) != 0u64
+  val c = irC(w, v)
+  if (c == 0x71u64) { return ba || bv }
+  if (c == 0x72u64 || c == 0x73u64) { return ba && bv }
+  if (c == 0x76u64) { return irOp(w, b) == IR_CONST && (irImm(w, b) & 31u64) == 31u64 }
+  false
+}
+
+// i32 values that are always 0 or 1 (compares, eqz, 0/1 constants and
+// phis, selects, and/or/xor of them): the greatest fixed point over
+// phis. Then x & 1, x != 0 and x == 1 are x itself.
+fun irBoolFold(w: &mut Slice<U32>, ir: &mut IrState): Bool {
+  if (ir.failed != 0u64 || ir.nInsts >= IR_MAX_INSTS) { return false }
+  val bb = IRS_SORT
+  for (v in 0u64 until IR_MAX_INSTS) {
+    if (v >= ir.nInsts) { break }
+    irSetScratch(w, bb +% v, 0u64)
+  }
+  var cand = false
+  for (b in 0u64 until IR_MAX_BLOCKS) {
+    if (b >= ir.nBlocks) { break }
+    var i = irFirst(w, b)
+    for (j in 0u64 until IR_MAX_INSTS) {
+      if (i == IR_NONE) { break }
+      if (irTy(w, i) == IR_TY_I32 && irAlias(w, i) == i) { irSetScratch(w, bb +% i, 1u64) }
+      val c = irC(w, i)
+      if ((irOp(w, i) == IR_BINOP && c == 0x71u64) || (irOp(w, i) == IR_CMP && (c == 0x46u64 || c == 0x47u64))) { cand = true }
+      i = irNext(w, i)
+    }
+  }
+  if (!cand) { return false }
+  for (round in 0u64 until 64u64) {
+    var changed = false
+    for (b in 0u64 until IR_MAX_BLOCKS) {
+      if (b >= ir.nBlocks) { break }
+      var i = irFirst(w, b)
+      for (j in 0u64 until IR_MAX_INSTS) {
+        if (i == IR_NONE) { break }
+        if (irScratch(w, bb +% i) != 0u64 && !irBoolEval(w, i)) {
+          irSetScratch(w, bb +% i, 0u64)
+          changed = true
+        }
+        i = irNext(w, i)
+      }
+    }
+    if (!changed) { break }
+    if (round == 63u64) { return false }
+  }
+  var folded = false
+  for (b in 0u64 until IR_MAX_BLOCKS) {
+    if (b >= ir.nBlocks) { break }
+    var i = irFirst(w, b)
+    for (j in 0u64 until IR_MAX_INSTS) {
+      if (i == IR_NONE) { break }
+      val next = irNext(w, i)
+      val op = irOp(w, i)
+      val c = irC(w, i)
+      if ((op == IR_BINOP && c == 0x71u64) || (op == IR_CMP && (c == 0x46u64 || c == 0x47u64))) {
+        val a = irResolve(w, irA(w, i))
+        val z = irResolve(w, irB(w, i))
+        val want = if (op == IR_CMP && c == 0x47u64) { 0u64 } else { 1u64 }
+        val kz = irOp(w, z) == IR_CONST && (irImm(w, z) & 0xFFFF_FFFFu64) == want
+        val ka = irOp(w, a) == IR_CONST && (irImm(w, a) & 0xFFFF_FFFFu64) == want
+        val x = if (kz && irScratch(w, bb +% a) != 0u64) { a } else if (ka && irScratch(w, bb +% z) != 0u64) { z } else { IR_NONE }
+        if (x != IR_NONE && irTy(w, x) == IR_TY_I32) {
+          irReplace(w, i, x)
+          folded = true
+        }
+      }
+      i = next
+    }
+  }
+  folded
+}
+
 fun irOptimizeFunc(work: &mut Slice<U32>, st: &JitState, ir: &mut IrState) {
   if (ir.failed != 0u64 || ir.nBlocks == 0u64) { return }
   irFoldAndSimplify(work, ir)
@@ -2581,6 +2674,10 @@ fun irOptimizeFunc(work: &mut Slice<U32>, st: &JitState, ir: &mut IrState) {
   irFoldAndSimplify(work, ir)
   if (ir.failed != 0u64) { return }
   if (irNonNegFold(work, ir)) {
+    irFoldAndSimplify(work, ir)
+    if (ir.failed != 0u64) { return }
+  }
+  if (irBoolFold(work, ir)) {
     irFoldAndSimplify(work, ir)
     if (ir.failed != 0u64) { return }
   }

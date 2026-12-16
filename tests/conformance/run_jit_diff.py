@@ -1848,6 +1848,40 @@ def adv_bool_thread():
     return wat, calls
 
 
+def adv_bool_fold():
+    # x & 1, x != 0 and x == 1 fold to x only when x is provably 0/1
+    # (compares, eqz, 0/1 phis, and/or/xor of them, shr_u 31). Near misses
+    # (a 2 in a phi, shr_u 30, a loaded byte) must keep the operation.
+    wat = """(module (memory 1)
+      (data (i32.const 0) "\\01\\02\\00\\ff")
+      (func (export "state") (param $p i32) (param $n i32) (result i32) (local $i i32) (local $f i32) (local $s i32)
+        (block $d (loop $l
+          (br_if $d (i32.ge_u (local.get $i) (local.get $n)))
+          (if (i32.and (local.get $f) (i32.const 1))
+            (then (local.set $f (i32.ne (i32.load8_u (i32.and (local.get $i) (i32.const 3))) (i32.const 2))))
+            (else (local.set $f (i32.eqz (i32.and (local.get $i) (i32.const 1))))
+                  (local.set $s (i32.add (local.get $s) (i32.const 1)))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $l)))
+        (i32.add (i32.mul (local.get $s) (i32.const 10)) (local.get $f)))
+      (func (export "near") (param $a i32) (param $b i32) (result i32) (local $t i32)
+        (local.set $t (if (result i32) (local.get $a) (then (i32.const 2)) (else (i32.lt_s (local.get $b) (i32.const 0)))))
+        (i32.add (i32.and (local.get $t) (i32.const 1))
+          (i32.add (i32.ne (i32.shr_u (local.get $b) (i32.const 30)) (i32.const 0))
+            (i32.add (i32.eq (i32.shr_u (local.get $b) (i32.const 31)) (i32.const 1))
+                     (i32.ne (i32.load8_u (i32.and (local.get $a) (i32.const 3))) (i32.const 0))))))
+      (func (export "mix") (param $a i32) (param $b i32) (result i32)
+        (i32.add (i32.and (i32.xor (i32.eqz (local.get $a)) (i32.gt_u (local.get $b) (i32.const 5))) (i32.const 1))
+                 (i32.mul (i32.const 4) (i32.ne (i32.or (i32.lt_s (local.get $a) (local.get $b)) (i32.eqz (local.get $b))) (i32.const 0))))))"""
+    calls = []
+    for n in (0, 1, 2, 3, 17, 100):
+        calls.append(("state", [0, n], None))
+    for a, b in ((0, 0), (1, 0), (0, 0xFFFFFFFF), (3, 0x40000000), (2, 0x80000000), (0, 6), (7, 3)):
+        calls.append(("near", [a, b], None))
+        calls.append(("mix", [a, b], None))
+    return wat, calls
+
+
 def adv_arm64_fusion():
     # Shifted compare operands, constant select arms and paired stores.
     # Every body sits in a loop so Tier-2 compiles it.
@@ -2988,7 +3022,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("fastpaths", adv_fastpaths, True), ("arm64_abi", adv_arm64_abi, True),
                              ("ir", adv_ir, True), ("ir_edges", adv_ir_edges, True),
                              ("ir_frames", adv_ir_frames, True), ("ir_pressure", adv_ir_pressure, True),
-                             ("call_pressure", adv_call_pressure, True), ("pinned", adv_pinned, True), ("cold_holes", adv_cold_holes, True), ("bounds_fold", adv_bounds_fold, True), ("byte_swap", adv_byte_swap, True), ("inline_chains", adv_inline_chains, True),("arm64_fusion", adv_arm64_fusion, True), ("block_merge", adv_block_merge, True), ("bool_thread", adv_bool_thread, True),
+                             ("call_pressure", adv_call_pressure, True), ("pinned", adv_pinned, True), ("cold_holes", adv_cold_holes, True), ("bounds_fold", adv_bounds_fold, True), ("byte_swap", adv_byte_swap, True), ("inline_chains", adv_inline_chains, True),("arm64_fusion", adv_arm64_fusion, True), ("block_merge", adv_block_merge, True), ("bool_thread", adv_bool_thread, True), ("bool_fold", adv_bool_fold, True),
                              ("unique_table", adv_unique_table, True), ("changed_table", adv_changed_table, True),
                              ("ranges", adv_ranges, True), ("vectors", adv_vectors, True), ("flag_shift", adv_flag_shift, True),
                              ("dsp_tail", adv_dsp_tail, True),
