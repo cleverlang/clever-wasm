@@ -174,8 +174,8 @@ private fun irxFuse(w: &mut Slice<U32>, b: U64, v: U64, branch: Bool) {
   }
 }
 
-// Preserve the first IR_MAX_BLOCKS layout entries for irxEmit. The remaining
-// 22528 words cover all instruction and terminator ordinals plus zero.
+// Preserve the first IR_MAX_BLOCKS layout entries for irxEmit.
+// The ordinal table covers all instruction and terminator ordinals plus zero.
 private inline fun irxCallCostAt(w: &Slice<U32>, ord: U64): U64 =
   jwRead(w, IRW_BCBLK +% IR_MAX_BLOCKS +% ord)
 
@@ -310,27 +310,7 @@ private fun irxIntervals(w: &mut Slice<U32>, ir: &IrState) {
       i = irPrev(w, i)
     }
   }
-  // Merge latches at a common header, including late stack trampolines.
-  for (pass in 0u64 until 2u64) {
-    for (b in 0u64 until IR_MAX_BLOCKS) {
-      if (b >= ir.nBlocks) { break }
-      val start = irBlockStart(w, b)
-      var last = 0u64
-      var e = irPredHead(w, b)
-      for (k in 0u64 until IR_MAX_BLOCKS) {
-        if (e == IR_NONE) { break }
-        val end = irBlockEnd(w, irPredBlk(w, e))
-        if (end > last) { last = end }
-        e = irNextEdge(w, e)
-      }
-      if (last >= start && start != 0u64) {
-        for (v in 0u64 until IR_MAX_INSTS) {
-          if (v >= ir.nInsts) { break }
-          if (irStartOrd(w, v) < start && irEndOrd(w, v) >= start) { irxExtend(w, v, last) }
-        }
-      }
-    }
-  }
+  irCloseLoops(w, ir)
   for (v in 0u64 until IR_MAX_INSTS) {
     if (v >= ir.nInsts) { break }
     val end = irEndOrd(w, v)
@@ -572,14 +552,14 @@ private fun irxLatchExitSafe(w: &Slice<U32>, ir: &IrState, b: U64, h: U64, phi: 
   val exit = if (irSucc0(w, b) == h) { irSucc1(w, b) } else { irSucc0(w, b) }
   if (irxEdgeReads(w, b, h, phi) || irxEdgeReads(w, b, exit, phi)) { return false }
   if (exit == h || !irDominates(w, ir, h, exit)) { return true }
-  var seen: Array<U8, 2048> = [0u8; 2048]
-  var queue: Array<U16, 2048> = [0u16; 2048]
-  queue[0u64 & 2047u64] = exit.truncU16()
-  seen[exit & 2047u64] = 1u8
+  var seen: Array<U8, 4096> = [0u8; 4096]
+  var queue: Array<U16, 4096> = [0u16; 4096]
+  queue[0u64 & 4095u64] = exit.truncU16()
+  seen[exit & 4095u64] = 1u8
   var tail = 1u64
   for (head in 0u64 until IR_MAX_BLOCKS) {
     if (head >= tail) { break }
-    val dst = queue[head & 2047u64].toU64()
+    val dst = queue[head & 4095u64].toU64()
     if (dst == b || irCondVal(w, dst) == phi) { return false }
     var i = irFirst(w, dst)
     for (j in 0u64 until IR_MAX_INSTS) {
@@ -597,9 +577,9 @@ private fun irxLatchExitSafe(w: &Slice<U32>, ir: &IrState, b: U64, h: U64, phi: 
       if (k >= irSuccCount(w, dst)) { break }
       val next = irSucc(w, dst, k)
       if (irxEdgeReads(w, dst, next, phi)) { return false }
-      if (next != h && seen[next & 2047u64] == 0u8 && irDominates(w, ir, h, next)) {
-        seen[next & 2047u64] = 1u8
-        queue[tail & 2047u64] = next.truncU16()
+      if (next != h && seen[next & 4095u64] == 0u8 && irDominates(w, ir, h, next)) {
+        seen[next & 4095u64] = 1u8
+        queue[tail & 4095u64] = next.truncU16()
         tail = tail +% 1u64
       }
     }
@@ -694,6 +674,7 @@ fun irxRegAlloc(work: &mut Slice<U32>, vm: &Slice<U64>, sig: U64, ir: &mut IrSta
       irxConditionalLatch(work, ir, b, irSucc1(work, b))
     }
   }
+  irSplitSpills(work, ir, IRX_GCALLER)
   for (i in 0u64 until IR_MAX_INSTS) {
     if (i >= ir.nInsts) { break }
     val r = irReg(work, i)
@@ -2141,7 +2122,7 @@ private fun irxTable(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState
   xJmpReg(code, st, XR_S1)
   val table = st.pos
   xPatchRel32(code, st, site, table)
-  var labels: Array<U32, 2048> = [0u32; 2048]
+  var labels: Array<U32, 4096> = [0u32; 4096]
   for (k in 0u64 until 2048u64) {
     if (k >= n) { break }
     val s = irSucc(w, b, k)
@@ -2149,20 +2130,20 @@ private fun irxTable(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState
       if (ir.nPatches >= IR_MAX_PATCHES) { st.fnFailed = 1u64; return }
       val at = ir.nPatches *% 2u64
       irSetPatchWord(w, at, st.pos)
-      irSetPatchWord(w, at +% 1u64, jitPatchPack(JP_TAB32, s | (k << 11u64)))
+      irSetPatchWord(w, at +% 1u64, jitPatchPack(JP_TAB32, s | (k << 12u64)))
       ir.nPatches = ir.nPatches +% 1u64
-      labels[s & 2047u64] = 0xFFFF_FFFFu32
+      labels[s & 4095u64] = 0xFFFF_FFFFu32
     }
     xU32(code, st, 0u64)
   }
   for (k in 0u64 until 2049u64) {
     if (k > n || st.failed != 0u64 || st.fnFailed != 0u64) { break }
     val s = irSucc(w, b, k)
-    var target = labels[s & 2047u64].toU64()
+    var target = labels[s & 4095u64].toU64()
     if (target != 0xFFFF_FFFFu64 || k == n) {
       if (target == 0u64 || target == 0xFFFF_FFFFu64) {
         target = st.pos
-        labels[s & 2047u64] = target.truncU32()
+        labels[s & 4095u64] = target.truncU32()
         irxJumpEdge(code, w, st, ir, b, s, IR_NO_BLK)
       }
       if (k == n) { xPatchRel32(code, st, def, target) }
@@ -2369,8 +2350,8 @@ fun irxEmit(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st:
                    else if (kind == JP_TRAP) { st.trapOff[t & 15u64] }
                    else if (kind == JP_EPI) { st.epiOff } else { st.fbOff }
       if (kind == JP_TAB32) {
-        val table = at -% (t >> 11u64) *% 4u64
-        xPatchU32(code, st, at, irBlockPos(work, t & 2047u64) -% table)
+        val table = at -% (t >> 12u64) *% 4u64
+        xPatchU32(code, st, at, irBlockPos(work, t & 4095u64) -% table)
       } else { xPatchRel32(code, st, at, target) }
     }
   }

@@ -143,8 +143,8 @@ private fun irClaimChains(w: &mut Slice<U32>, b: U64) {
   }
 }
 
-// Preserve the first IR_MAX_BLOCKS layout entries for irEmitArm64. The remaining
-// 22528 words cover all instruction and terminator ordinals plus zero.
+// Preserve the first IR_MAX_BLOCKS layout entries for irEmitArm64.
+// The ordinal table covers all instruction and terminator ordinals plus zero.
 private inline fun irCallCostAt(w: &Slice<U32>, ord: U64): U64 =
   jwRead(w, IRW_BCBLK +% IR_MAX_BLOCKS +% ord)
 
@@ -336,6 +336,68 @@ private fun irLiveUse(w: &mut Slice<U32>, v: U64, at: U64, depth: U64) {
   }
 }
 
+// Close live ranges over backedges in layout order. The previous scan
+// visited every definition twice per header and could still miss a chain
+// of overlapping backedges. Record the innermost active header at each
+// ordinal instead. A later header reaching at least as far supersedes an
+// earlier one for all subsequent queries. The cold-call map in UNDO is
+// dead after the reverse use walk. Keep the dominator spans intact.
+fun irCloseLoops(w: &mut Slice<U32>, ir: &IrState) {
+  var top = IR_NO_BLK
+  var any = false
+  for (idx in 0u64 until IR_MAX_BLOCKS) {
+    if (idx >= ir.nBlocks) { break }
+    val b = irBcBlk(w, idx)
+    if (b == IR_NO_BLK) { break }
+    val start = irBlockStart(w, b)
+    var last = 0u64
+    var e = irPredHead(w, b)
+    for (k in 0u64 until IR_MAX_BLOCKS) {
+      if (e == IR_NONE) { break }
+      val end = irBlockEnd(w, irPredBlk(w, e))
+      if (end > last) { last = end }
+      e = irNextEdge(w, e)
+    }
+    for (k in 0u64 until IR_MAX_BLOCKS) {
+      if (top == IR_NO_BLK) { break }
+      val old = irScratch(w, top)
+      val reach = old & IR_NONE
+      if (reach >= start && reach > last) { break }
+      top = old >> (16u64 & 63u64)
+    }
+    if (last >= start) {
+      irSetScratch(w, b, irPair(last, top))
+      top = b
+      any = true
+    }
+    // A latch ends at its terminator, never midway through a block.
+    val end = irBlockEnd(w, b)
+    for (j in 0u64 until IRS_SORT) {
+      if (start +% j > end) { break }
+      jwWrite(w, IRW_UNDO +% start +% j, top)
+    }
+  }
+  if (!any) { return }
+  for (v in 0u64 until IR_MAX_INSTS) {
+    if (v >= ir.nInsts) { break }
+    val start = irStartOrd(w, v)
+    var end = irEndOrd(w, v)
+    if (start != 0u64 && end > start) {
+      var h = jwRead(w, IRW_UNDO +% end)
+      for (k in 0u64 until IR_MAX_BLOCKS *% 2u64) {
+        if (h == IR_NO_BLK || irBlockStart(w, h) <= start) { break }
+        val entry = irScratch(w, h)
+        val reach = entry & IR_NONE
+        if (reach > end) {
+          end = reach
+          h = jwRead(w, IRW_UNDO +% end)
+        } else { h = entry >> (16u64 & 63u64) }
+      }
+      irExtend(w, v, end)
+    }
+  }
+}
+
 private fun irIntervals(w: &mut Slice<U32>, ir: &IrState) {
   for (i in 0u64 until IR_MAX_INSTS) {
     if (i >= ir.nInsts) { break }
@@ -379,27 +441,7 @@ private fun irIntervals(w: &mut Slice<U32>, ir: &IrState) {
       i = irPrev(w, i)
     }
   }
-  // Merge latches at a common header, including late stack trampolines.
-  for (pass in 0u64 until 2u64) {
-    for (b in 0u64 until IR_MAX_BLOCKS) {
-      if (b >= ir.nBlocks) { break }
-      val start = irBlockStart(w, b)
-      var last = 0u64
-      var e = irPredHead(w, b)
-      for (k in 0u64 until IR_MAX_BLOCKS) {
-        if (e == IR_NONE) { break }
-        val end = irBlockEnd(w, irPredBlk(w, e))
-        if (end > last) { last = end }
-        e = irNextEdge(w, e)
-      }
-      if (last >= start && start != 0u64) {
-        for (v in 0u64 until IR_MAX_INSTS) {
-          if (v >= ir.nInsts) { break }
-          if (irStartOrd(w, v) < start && irEndOrd(w, v) >= start) { irExtend(w, v, last) }
-        }
-      }
-    }
-  }
+  irCloseLoops(w, ir)
   for (v in 0u64 until IR_MAX_INSTS) {
     if (v >= ir.nInsts) { break }
     val end = irEndOrd(w, v)
@@ -638,14 +680,14 @@ private fun irLatchExitSafe(w: &Slice<U32>, ir: &IrState, b: U64, h: U64, phi: U
   val exit = if (irSucc0(w, b) == h) { irSucc1(w, b) } else { irSucc0(w, b) }
   if (irEdgeReads(w, b, h, phi) || irEdgeReads(w, b, exit, phi)) { return false }
   if (exit == h || !irDominates(w, ir, h, exit)) { return true }
-  var seen: Array<U8, 2048> = [0u8; 2048]
-  var queue: Array<U16, 2048> = [0u16; 2048]
-  queue[0u64 & 2047u64] = exit.truncU16()
-  seen[exit & 2047u64] = 1u8
+  var seen: Array<U8, 4096> = [0u8; 4096]
+  var queue: Array<U16, 4096> = [0u16; 4096]
+  queue[0u64 & 4095u64] = exit.truncU16()
+  seen[exit & 4095u64] = 1u8
   var tail = 1u64
   for (head in 0u64 until IR_MAX_BLOCKS) {
     if (head >= tail) { break }
-    val dst = queue[head & 2047u64].toU64()
+    val dst = queue[head & 4095u64].toU64()
     if (dst == b || irCondVal(w, dst) == phi) { return false }
     var i = irFirst(w, dst)
     for (j in 0u64 until IR_MAX_INSTS) {
@@ -663,9 +705,9 @@ private fun irLatchExitSafe(w: &Slice<U32>, ir: &IrState, b: U64, h: U64, phi: U
       if (k >= irSuccCount(w, dst)) { break }
       val next = irSucc(w, dst, k)
       if (irEdgeReads(w, dst, next, phi)) { return false }
-      if (next != h && seen[next & 2047u64] == 0u8 && irDominates(w, ir, h, next)) {
-        seen[next & 2047u64] = 1u8
-        queue[tail & 2047u64] = next.truncU16()
+      if (next != h && seen[next & 4095u64] == 0u8 && irDominates(w, ir, h, next)) {
+        seen[next & 4095u64] = 1u8
+        queue[tail & 4095u64] = next.truncU16()
         tail = tail +% 1u64
       }
     }
@@ -768,6 +810,117 @@ private fun irCallClobberMask(w: &Slice<U32>, vmBuf: &Slice<U64>, st: &JitState,
   mask
 }
 
+// Split a stack-resident interval into register segments. Keep the original
+// home live for edge copies, calls and cold successors. A segment never
+// crosses a call or a branch. For a single-block loop a reload can instead
+// live from the preheader through the entire back edge.
+private inline fun irSplitUser(w: &Slice<U32>, i: U64): Bool {
+  val op = irOp(w, i)
+  (op == IR_UNOP || op == IR_BINOP || op == IR_CMP || op == IR_LOAD || op == IR_LOAD_OFF ||
+   op == IR_STORE || op == IR_STORE_OFF || op == IR_MEM_BASE) &&
+    (irAFlags(w, i) & (IRA_FUSED | IRA_CARRY_CSET | IRA_CARRY_ADC | IRA_SET_FLAGS)) == 0u64
+}
+
+private fun irSplitSegment(w: &mut Slice<U32>, ir: &mut IrState, b: U64, first: U64, v: U64, pool: U64, pre: U64) {
+  if (irReg(w, v) != IR_REG_NONE || irFp(w, v) || irFused(w, v) || ir.nInsts >= IR_MAX_INSTS) { return }
+  val loopHome = pre != IR_NO_BLK && irStartOrd(w, v) <= irBlockEnd(w, pre) && irEndOrd(w, v) >= irBlockEnd(w, b)
+  if (!loopHome && irUses(w, v) < 2u64) { return }
+  var i = first
+  var last = first
+  var uses = 0u64
+  for (j in 0u64 until 48u64) {
+    if (i == IR_NONE || irIsCall(irOp(w, i))) { break }
+    if (irSplitUser(w, i)) {
+      if (irA(w, i) == v) { uses = uses +% 1u64; last = i }
+      if (irHasB(irOp(w, i)) && irB(w, i) == v) { uses = uses +% 1u64; last = i }
+    }
+    i = irNext(w, i)
+  }
+  if (!loopHome && last == first) { return }
+  val lo = if (loopHome) { irBlockEnd(w, pre) } else { irOrd(w, first) }
+  val hi = if (loopHome) { irBlockEnd(w, b) } else { irOrd(w, last) }
+  if (hi -% lo >= 256u64) { return }
+  var busy = 0u64
+  for (k in 0u64 until 256u64) {
+    if (lo +% k > hi) { break }
+    busy = busy | irScratch(w, lo +% k)
+  }
+  val free = pool & (busy ^ 0xFFFF_FFFFu64)
+  if (free == 0u64) { return }
+  val r = i64Ctz(free)
+  val dst = if (loopHome) { pre } else { b }
+  val copy = irEmit(w, ir, dst, IR_COPY, irTy(w, v), IR_PURE, v, IR_NONE, IR_NONE, 0u64)
+  if (copy == IR_NONE) { return }
+  if (!loopHome) { irUnlinkInst(w, copy); irInsertBefore(w, b, first, copy) }
+  irSetReg(w, copy, r)
+  irSetOrd(w, copy, lo)
+  irSetStartOrd(w, copy, lo)
+  irSetEndOrd(w, copy, hi)
+  irSetUses(w, copy, uses)
+  irSetUses(w, v, irUses(w, v) +% 1u64 -% uses)
+  for (k in 0u64 until 256u64) {
+    if (lo +% k > hi) { break }
+    irSetScratch(w, lo +% k, irScratch(w, lo +% k) | (1u64 << (r & 63u64)))
+  }
+  i = first
+  for (j in 0u64 until 48u64) {
+    if (irSplitUser(w, i)) {
+      if (irA(w, i) == v) { irSetA(w, i, copy) }
+      if (irHasB(irOp(w, i)) && irB(w, i) == v) { irSetB(w, i, copy) }
+    }
+    if (i == last) { break }
+    i = irNext(w, i)
+  }
+}
+
+fun irSplitSpills(w: &mut Slice<U32>, ir: &mut IrState, pool: U64) {
+  if (ir.nSpills == 0u64 || ir.failed != 0u64) { return }
+  var found = false
+  for (v in 0u64 until IR_MAX_INSTS) {
+    if (v >= ir.nInsts) { break }
+    if (irReg(w, v) == IR_REG_NONE && irTy(w, v) != IR_TY_VOID && !irFp(w, v) &&
+        (irAFlags(w, v) & (IRA_DEAD | IRA_FUSED)) == 0u64) { found = true; break }
+  }
+  if (!found) { return }
+  for (k in 0u64 until IRS_SORT) {
+    if (k > ir.nTotalOrd) { break }
+    irSetScratch(w, k, 0u64)
+  }
+  // Occupancy includes both endpoints, even when the allocator allowed
+  // the defining instruction to overwrite a dying operand.
+  for (v in 0u64 until IR_MAX_INSTS) {
+    if (v >= ir.nInsts) { break }
+    val r = irReg(w, v)
+    if (r < 32u64 && !irFp(w, v)) {
+      val start = irStartOrd(w, v)
+      val end = irEndOrd(w, v)
+      for (j in 0u64 until IRS_SORT) {
+        if (start +% j > end) { break }
+        irSetScratch(w, start +% j, irScratch(w, start +% j) | (1u64 << (r & 63u64)))
+      }
+    }
+  }
+  for (idx in 0u64 until IR_MAX_BLOCKS) {
+    if (idx >= ir.nBlocks) { break }
+    val b = irBcBlk(w, idx)
+    if (b == IR_NO_BLK) { break }
+    var pre = irPreheader(w, b)
+    if (pre >= ir.nBlocks || irLoopHeader(w, b) != b || irTermKind(w, b) != TERM_BR_IF ||
+        (irSucc0(w, b) != b && irSucc1(w, b) != b) || irTermKind(w, pre) != TERM_JMP ||
+        irSucc0(w, pre) != b || irBlockEnd(w, pre) +% 1u64 != irBlockStart(w, b) ||
+        irCallCostAt(w, irBlockEnd(w, b)) != irCallCostAt(w, irBlockEnd(w, pre))) { pre = IR_NO_BLK }
+    var i = irFirst(w, b)
+    for (j in 0u64 until IR_MAX_INSTS) {
+      if (i == IR_NONE) { break }
+      if (irSplitUser(w, i)) {
+        irSplitSegment(w, ir, b, i, irA(w, i), pool, pre)
+        if (irHasB(irOp(w, i))) { irSplitSegment(w, ir, b, i, irB(w, i), pool, pre) }
+      }
+      i = irNext(w, i)
+    }
+  }
+}
+
 @noabort(strict)
 fun irRegAlloc(work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &JitState, ir: &mut IrState): Bool {
   if (ir.failed != 0u64 || work.len < JW_WORDS) { return false }
@@ -787,6 +940,7 @@ fun irRegAlloc(work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &JitState, ir: &mu
       irConditionalLatch(work, ir, b, irSucc1(work, b))
     }
   }
+  irSplitSpills(work, ir, IR_GCALLER)
   for (i in 0u64 until IR_MAX_INSTS) {
     if (i >= ir.nInsts) { break }
     val r = irReg(work, i)
