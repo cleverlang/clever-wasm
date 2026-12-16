@@ -189,7 +189,7 @@ fun xCanon(code: &mut Slice<U8>, st: &mut JitState, n: U64) {
 }
 
 // Before local `x` is written, copy every pending `K_LOCAL(y)` whose physical home aliases `x`.
-private fun xFlushLocal(code: &mut Slice<U8>, st: &mut JitState, x: U64, n: U64) {
+fun xFlushLocal(code: &mut Slice<U8>, st: &mut JitState, x: U64, n: U64) {
   xForgetGuard(st, x)
   val hx = xLocalHome(st, x)
   if (hx < 16u64) { xKillReg(st, hx) }
@@ -3709,7 +3709,7 @@ private fun xEmitInsnCore(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &S
     xFinishGrow(code, st, p)
     return 0u64
   }
-  if (op >= 0xE3u64 && op <= 0xE6u64) { xEmitWide(code, st, op); return 0u64 }
+  if (op >= 0xE3u64 && op <= 0xE6u64) { return xEmitWide(code, work, vmBuf, st, i, op) }
   if (op == 0xF2u64 || op == 0xF3u64) {
     xClearAll(st)
     xEmitHelperCall(code, work, st, i, 3u64, if (op == 0xF2u64) { JCTX_H_COPY } else { JCTX_H_FILL })
@@ -4770,13 +4770,16 @@ private fun xSimOp(work: &Slice<U32>, vm: &Slice<U64>, st: &JitState, i: U64,
     return used | xLowMask(keep)
   }
   if (op >= 0xE3u64 && op <= 0xE6u64) {
-    // Wide-arithmetic: every operand is read before the two results land in positions
-    // p, p+1 (xEmitWide). rax/rdx are parked and restored around MUL/IMUL.
+    // Wide-arithmetic (src/jit_wide_arith.clvr): every operand is read before the two results
+    // land in positions p, p+1. The products also write rdx (MULX operand, IMUL high half) and
+    // the signed one rax; a live operand below p in either is parked in r10/r11 and restored,
+    // and no local, global or constant that is live here may be homed in them.
     val p = nextD -% 2u64
     for (q in 0u64 until 6u64) {
       if (q >= p && q < d) { kind[q] = SIM_HOME }
     }
-    return used | (xLowMask(nextD) ^ xLowMask(p))
+    val prod = if (op == 0xE6u64) { 8u64 } else if (op == 0xE5u64) { 9u64 } else { 0u64 }
+    return used | (xLowMask(nextD) ^ xLowMask(p)) | prod
   }
   val store = op >= 0x36u64 && op <= 0x3Eu64
   val p = if (store) { nextD } else { nextD -% 1u64 }
@@ -5371,57 +5374,4 @@ fun xjitCompileModule(vmBuf: &Slice<U64>, code: &mut Slice<U8>, meta: &mut Slice
   jwWrite(meta, 6u64, st.trapExit)
   jwWrite(meta, CW_META_FAST_TRAMPOLINE, fast)
   WASM_OK
-}
-
-// ---------------------------------------------------------------------------------------------
-// Wasm 3.0 wide-arithmetic (VM ops 0xE3..0xE6)
-// ---------------------------------------------------------------------------------------------
-
-// i64.add128 / i64.sub128: ADD+ADC / SUB+SBB on the two result registers. The low halves are
-// materialized in the result registers and the right operands in r10/r11 before the flag-setting
-// instruction, so nothing runs between ADD/SUB and ADC/SBB. Deep stacks (results in frame slots)
-// take the interpreter fallback.
-// i64.mul_wide_u / i64.mul_wide_s: one MUL/IMUL r/m64 (rdx:rax = rax * src). rax and rdx are
-// operand registers 0 and 3 and may also be homes of locals/globals in shallow functions, so each
-// is parked in r10/r11 (XCHG) unless it is one of this instruction's own operand positions.
-fun xEmitWide(code: &mut Slice<U8>, st: &mut JitState, op: U64) {
-  val mul = op >= 0xE5u64
-  val n = if (mul) { 2u64 } else { 4u64 }
-  if (st.depth < n) { st.fnFailed = 1u64; return }
-  val p = st.depth -% n
-  if (!mul) {
-    if (p +% 1u64 >= st.nCanon) { st.fnFailed = 1u64; return }
-    val lo = xjitOpReg(p)
-    val hi = xjitOpReg(p +% 1u64)
-    xMaterialize(code, st, p)
-    xMaterialize(code, st, p +% 1u64)
-    xLoadTo(code, st, p +% 2u64, XR_S0)
-    xLoadTo(code, st, p +% 3u64, XR_S1)
-    val sub = op == 0xE4u64
-    xAluRR(code, st, true, if (sub) { 0x29u64 } else { 0x01u64 }, lo, XR_S0)
-    xAluRR(code, st, true, if (sub) { 0x19u64 } else { 0x11u64 }, hi, XR_S1)
-    st.depth = p
-    xFinish(code, st, p, lo, JNOLOCAL, false)
-    xFinish(code, st, p +% 1u64, hi, JNOLOCAL, false)
-    return
-  }
-  val saveRax = p != 0u64
-  val saveRdx = p != 2u64 && p != 3u64
-  xLoadTo(code, st, p, XR_S0)
-  xLoadTo(code, st, p +% 1u64, XR_S1)
-  if (saveRax) { xAluRR(code, st, true, 0x87u64, XR_RAX, XR_S0) } else { xMov64(code, st, XR_RAX, XR_S0) }
-  if (saveRdx) { xAluRR(code, st, true, 0x87u64, XR_RDX, XR_S1) } else { xMov64(code, st, XR_RDX, XR_S1) }
-  xMul1(code, st, true, op == 0xE5u64, XR_RDX)
-  st.depth = p
-  // High half first: when p == 3 the low half's register is rdx.
-  val hiReg = if (p +% 1u64 < st.nCanon) { xjitOpReg(p +% 1u64) } else { XR_RDX }
-  val loReg = if (p < st.nCanon) { xjitOpReg(p) } else { XR_RAX }
-  xMov64(code, st, hiReg, XR_RDX)
-  xMov64(code, st, loReg, XR_RAX)
-  xKillReg(st, XR_RAX)
-  xKillReg(st, XR_RDX)
-  xFinish(code, st, p, loReg, JNOLOCAL, false)
-  xFinish(code, st, p +% 1u64, hiReg, JNOLOCAL, false)
-  if (saveRax) { xMov64(code, st, XR_RAX, XR_S0) }
-  if (saveRdx) { xMov64(code, st, XR_RDX, XR_S1) }
 }
