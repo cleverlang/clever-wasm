@@ -1751,6 +1751,9 @@ def adv_byte_swap():
         calls.append(("w64", [x], None))
     for n in (0, 1, 17, 300):
         calls.append(("loop32", [n], None))
+    return wat, calls
+
+
 def adv_arm64_fusion():
     # Shifted compare operands, constant select arms and paired stores.
     # Every body sits in a loop so Tier-2 compiles it.
@@ -1897,7 +1900,7 @@ def adv_arm64_fusion():
         (local.get $s))""")
         for pv, nv in ((256, 3), (65536 - 48, 3), (65536 - 44, 3), (65536 - 40, 3), (65536 - 36, 3), (65536 - 8, 1), (65536 - 4, 1), (0xFFFFFFFC, 1)):
             calls.append((name, [pv, nv], None))
-    wat = """(module (memory 1)
+    wat = r"""(module (memory 1)
       (data (i32.const 0) "\ff\ff\ff\7f\00\00\00\80\01\00\00\00\ff\ff\ff\ff\00\00\00\80\ff\ff\ff\7f\05\00\00\00\00\00\00\00\fe\ff\ff\ff\ff\ff\ff\ff\00\00\01\00\00\00\00\40\80\00\00\00\00\00\00\00\33\33\33\33\cc\cc\cc\cc")
       """ + "\n".join(funcs) + ")"
     return wat, calls
