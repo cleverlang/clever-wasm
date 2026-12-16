@@ -157,9 +157,14 @@ involved. That would only matter for virtual CPUs in separate processes.
 
 ## What is trusted
 
-* **The guest** can reach the host only through the imports. There is no network or block
-  device. Sandboxes in one process share no writable memory, but they do share the process:
+* **The guest** can reach the host only through the imports. By default there is no network, disk
+  or display. Sandboxes in one process share no writable memory, but they do share the process:
   an engine bug that let a guest write outside its memory would reach the others.
+* **`--net`** lets the guest connect to whatever this Mac can reach, including its local network
+  and services that listen on its LAN address. Only the host's 127.0.0.1 is held back, unless
+  `--net=host` opens it. Nobody can connect in. The host's side (`jit/unkernel_net.c`) parses
+  every frame the guest sends, in C; a fuzzer runs it under sanitizers in `test_unkernel_net.py`.
+* **`--disk`** is read-only unless `:rw` is given.
 * **Mounts.** Paths are resolved one component at a time with `openat` and `O_NOFOLLOW` below the
   shared folder. `..` and symbolic links are never followed by the host; the guest
   resolves links itself, in its own tree. Device nodes are refused, only regular files and
@@ -180,13 +185,16 @@ involved. That would only matter for virtual CPUs in separate processes.
   Linux hosts it interprets, as with `--no-kwemu-jit`.
 * Changes to files are not announced to the guest (no inotify over 9P).
 * Mounts cannot be part of a snapshot. Give `--mount` with `--restore`.
+* `--net` carries IPv4 TCP, UDP and DNS lookups of addresses (type A). There is no IPv6, no ping
+  beyond the gateway, no fragmented packets and nothing inbound. The lease arrives just after the
+  first prompt; `/usr/lib/kw/net wait` waits for it. Connections do not survive a restore.
 
 ## Tests
 
 `python3 tests/conformance/test_unkernel.py` boots the real kernel for every case: cold and
 warm starts, damaged and contested caches, snapshots, 4 and 32 parallel machines, mounts and
 escape attempts, the terminal, and SMP. It skips when the kernel is missing; `--require` makes
-that a failure.
+that a failure. `test_unkernel_net.py` covers `--net` and `test_omarchy.py` the disks and the display.
 
 | Host | Result |
 |---|---|

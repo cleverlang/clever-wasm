@@ -22,7 +22,7 @@ no kernel.
 CleverBox.app
   CleverBox (Swift)                                        cleverbox-linux (helper process)
   ├─ terminal, sidebar, HUD      <-- pty, control socket -->  unkernel.wasm in the JIT
-  ├─ viewport thread             <-- shared /dev/fb0 pages --  + snapshots (kwemu_snapshot.c)
+  ├─ viewport thread             <-- shared /dev/fb0 pages --  + snapshots, virtio-gpu 2D
   │    demo_shader.wasm in the JIT
   │      │ import module "wgpu"
   │    desktop/cleverbox_bridge.c      signatures, guest memory access
@@ -39,7 +39,7 @@ CleverBox.app
 | `src/webgpu_laws.clvr` | 22 laws about the helpers that the table uses |
 | `desktop/metal_shim.{h,m}` | Metal objects by slot. Trusts its caller; only the bridge calls it |
 | `desktop/cleverbox_bridge.{h,c}` | Loads a guest, serves its imports; draws `/dev/fb0` |
-| `desktop/cleverbox_linux.c`, `kwemu_snapshot.c` | Linux helper. They include the unmodified `jit/unkernel_host.c` and `jit/unkernel_kwemu_jit.c` |
+| `desktop/cleverbox_linux.c` | Linux helper: `jit/unkernel_host.c` with a control socket |
 | `desktop/CleverBoxApp.swift`, `Machines.swift`, `Terminal.swift` | The app |
 | `desktop/guest/` | Guest programs (C, freestanding wasm32) |
 | `desktop/wgslc.m` | Command-line WGSL compiler, Metal acceptance check, fuzzer |
@@ -134,7 +134,7 @@ apply: 16,384 tokens, 1,024 symbols, 16 resource bindings and 8 entry points per
 
 ## Linux
 
-`cleverbox-linux KERNEL.wasm --control FD [--shm FD] [--mem MiB]` runs the kernel with a pty as its
+`cleverbox-linux KERNEL.wasm --control FD [--shm FD] [--cpus N] [--mem MiB] [--disk FILE]` runs the kernel with a pty as its
 console. The line protocol on the control socket is described at the top of
 `desktop/cleverbox_linux.c`.
 
@@ -161,8 +161,9 @@ exec 3>&-                                               # the demo comes back
 
 ## Guest 3D: from Linux to the CleverLang WebGPU core
 
-This part is a design. **No 3D from the Linux guest works in CleverBox today**:
-the helper answers `-ENODEV` (or 0) to the imports named below. What it builds on (the core, the WGSL compiler, the shim) exists and is tested.
+**No 3D from the Linux guest works in CleverBox today.** Route A (2D scanout) exists, in
+`jit/unkernel_host.c`; it runs the Omarchy desktop ([OMARCHY.md](OMARCHY.md)), which draws with the CPU. It is C, not the
+CleverLang module that step 2 asks for. Route B is a design: what it builds on (the core, the WGSL compiler, the shim) exists and is tested.
 
 Upstream unkernel has two separate routes to a GPU, and only one of them uses virtio-gpu:
 
