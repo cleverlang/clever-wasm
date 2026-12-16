@@ -3552,6 +3552,60 @@ def adv_prefixes():
     return f'(module (memory 1) {" ".join(pages)} {" ".join(funcs)})', calls
 
 
+def adv_bundles():
+    """Straight-line lane DAGs, overlap in both directions and observable late traps."""
+    import struct
+    pages, funcs, calls = [], [], []
+    for ty, w, bits in [
+        ("i32", 4, [0, 7, 0x80000000, 0x7fffffff, M32, 3, 5, 11]),
+        ("f32", 4, [0, 0x80000000, 0x7fc12345, 0x7f800001, 0x3f800001, 0xbf800000, 2, 0x3f7ffffe]),
+        ("f64", 8, [0, 1 << 63, 0x7ff8123456789000, 0x7ff0000000000001,
+                    0x3ff0000000000001, 0xbff0000000000000, 2, 0x3feffffffffffffe]),
+    ]:
+        lanes = 16 // w
+        a = 4096 * len(pages) + 512
+        b = a + 2048
+        for p, vs in ((a, bits), (b, bits[4:] + bits[:4])):
+            data = struct.pack("<" + ("I" if w == 4 else "Q") * 32, *(vs * 4))
+            encoded = "".join(f"\\{x:02x}" for x in data)
+            pages.append(f'(data (i32.const {p}) "{encoded}")')
+        for mode in ("static", "dynamic", "copy", "live", "different", "branch", "wrap"):
+            name = f"bundle_{ty}_{mode}"
+            seq = []
+            for lane in range(lanes):
+                off = lane * w
+                def ptr(n):
+                    if mode == "static":
+                        return f"(i32.const {(256, a, b)[n]})"
+                    if mode == "wrap":
+                        return f"(i32.add (local.get {n}) (i32.const {off}))"
+                    return f"(local.get {n})"
+                d = off if mode != "wrap" else 0
+                x = f"({ty}.load offset={d} {ptr(1)})"
+                y = f"({ty}.load offset={d} {ptr(2)})"
+                op = "sub" if mode == "different" and lane == lanes - 1 else "add"
+                expr = f"({ty}.{op} ({ty}.mul {x} (local.get 3)) {y})"
+                if mode == "copy":
+                    expr = x
+                elif mode == "live" and lane == 0:
+                    expr = f"(local.tee 4 {expr})"
+                seq.append(f"({ty}.store offset={d} {ptr(0)} {expr})")
+            body = " ".join(seq)
+            if mode == "branch":
+                body = f"(if (result i32) (i32.and (local.get 0) (i32.const 1)) (then {body} (i32.const 1)) (else (i32.const 2)))"
+            else:
+                body += " (local.get 1)"
+            funcs.append(f'''(func (export "{name}") (param i32 i32 i32 {ty})
+              (result i32 {ty}) (local {ty}) {body} (local.get 4))''')
+            for dst, x, y in [(64, a, b), (65, a + 1, b + 2), (a, a, b), (b, a, b), (a - 1, a, b),
+                              (a + 1, a, b), (a + w, a, b), (b + w, a, b), (a + 15, a, b),
+                              (65520, a, b), (65521, a, b), (65535, a, b), (67, 65521, b),
+                              (68, a, 65535 - w), (M32 - 3, a, b), (a, M32 - 2, b)]:
+                for scalar in bits[1:5]:
+                    calls.append((name, [dst, x, y, scalar], None))
+    return f'(module (memory 1) {" ".join(pages)} {" ".join(funcs)})', calls
+
+
 def adv_ir_groups():
     """Whole unroll groups, nondivisible trips, wrap, and traps on any copy."""
     funcs, calls = [], []
@@ -3887,7 +3941,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("tail_dup", adv_tail_dup, True), ("switch_bits", adv_switch_bits, True),
                              ("exit_arms", adv_exit_arms, True),
                              ("ir_selection", adv_ir_selection, True), ("ir_scaled", adv_ir_scaled, True),
-                             ("prefixes", adv_prefixes, True),
+                             ("prefixes", adv_prefixes, True), ("bundles", adv_bundles, True),
                              ("ir_vectors", adv_ir_vectors, True), ("ir_regions", adv_ir_regions, True),
                              ("ir_groups", adv_ir_groups, True), ("ir_nan_bits", adv_ir_nan_bits, True),
                              ("ir_tail", adv_ir_tail, True), ("ir_memory_edges", adv_ir_memory_edges, True),

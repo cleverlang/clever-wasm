@@ -1025,7 +1025,8 @@ private fun irxReadF(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, i:
 
 private fun irxBranch(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState,
                       cc: U64, kind: U64, target: U64) {
-  if (ir.nPatches >= IR_MAX_PATCHES || !jitPatchPackOk(kind, target)) { st.fnFailed = 1u64; return }
+  val fixup = kind == IRX_PATCH_NAN && target < 32u64
+  if (ir.nPatches >= IR_MAX_PATCHES || (!fixup && !jitPatchPackOk(kind, target))) { st.fnFailed = 1u64; return }
   val at = ir.nPatches *% 2u64
   val site = if (cc == IR_NONE) { xJmpRel(code, st) } else { xJccRel(code, st, cc) }
   irSetPatchWord(w, at, site)
@@ -1843,31 +1844,12 @@ private fun irxFpTrunc(code: &mut Slice<U8>, work: &mut Slice<U32>, st: &mut Jit
   }
 }
 
-// x86 quiets a signalling NaN but retains its payload. The interpreter
-// chooses the canonical arithmetic NaN. Give an argument a separate
-// numeric SSA value. Stores, returns, reinterprets and sign operations
-// continue to read the untouched bits.
-const IRX_NUMERIC: U64 = 0xE3u64
-
-private fun irxNumericCopy(w: &mut Slice<U32>, ir: &mut IrState, v: U64, b: U64, before: U64): U64 {
-  if (ir.nInsts >= IR_MAX_INSTS) { return v }
-  val copy = irEmit(w, ir, b, IR_UNOP, irTy(w, v), IR_PURE, v, IR_NONE, IRX_NUMERIC, 0u64)
-  if (copy == IR_NONE) { return v }
-  if (before != IR_NONE) {
-    irUnlinkInst(w, copy)
-    irInsertBefore(w, b, before, copy)
-  }
-  irSetScratch(w, v, copy)
-  copy
-}
-
-private fun irxNumericArg(w: &mut Slice<U32>, ir: &mut IrState, v: U64, before: U64): U64 {
-  if ((irOp(w, v) != IR_PARAM && irOp(w, v) != IR_FOLD) || !irFp(w, v)) { return v }
-  val copy = irScratch(w, v)
-  if (copy != 0u64) { return copy }
-  if (irOp(w, v) == IR_FOLD) { return irxNumericCopy(w, ir, v, irBlock(w, v), irNext(w, v)) }
-  irxNumericCopy(w, ir, v, 0u64, before)
-}
+// Scalar AVX quiets a NaN and may retain its sign and payload. Normalize
+// only arithmetic whose *bits* are observable. A compare or the next
+// arithmetic instruction cannot distinguish payloads. Walk back through
+// copies and merges, stopping at arithmetic or raw values. In particular
+// a zero-trip phi can return a raw argument and must not itself be fixed up.
+const IRX_OBSERVED: U64 = 1024u64
 
 private inline fun irxArithmetic(w: &Slice<U32>, i: U64): Bool {
   if (!irFp(w, i) || (irAFlags(w, i) & IRA_DEAD) != 0u64) { return false }
@@ -1877,98 +1859,68 @@ private inline fun irxArithmetic(w: &Slice<U32>, i: U64): Bool {
     (c >= 0x9Bu64 && c <= 0x9Fu64) || c == 0xB6u64 || c == 0xBBu64)
 }
 
-private fun irxNumericInputs(w: &mut Slice<U32>, ir: &mut IrState) {
-  var before = irFirst(w, 0u64)
-  var any = false
-  for (j in 0u64 until JIT_MAX_PARAMS) {
-    if (before == IR_NONE || irOp(w, before) != IR_PARAM) { break }
-    if (irFp(w, before)) { any = true }
-    before = irNext(w, before)
+private inline fun irxObserve(w: &mut Slice<U32>, v: U64, n: U64): U64 {
+  if (v >= IR_MAX_INSTS || !irFp(w, v) || (irAFlags(w, v) & IRX_OBSERVED) != 0u64) { return n }
+  val op = irOp(w, v)
+  if (irxArithmetic(w, v)) { irSetAFlags(w, v, irAFlags(w, v) | IRX_OBSERVED) }
+  else if (op == IR_PHI || op == IR_SELECT || op == IR_COPY) {
+    irSetAFlags(w, v, irAFlags(w, v) | IRX_OBSERVED)
+    irSetScratch(w, n, v)
+    return n +% 1u64
   }
-  if ((!any && ir.vectorHead >= IR_NONE) || ir.failed != 0u64) { return }
-  val count = ir.nInsts
-  for (i in 0u64 until IR_MAX_INSTS) {
-    if (i >= count) { break }
-    irSetScratch(w, i, 0u64)
-  }
-  for (i in 0u64 until IR_MAX_INSTS) {
-    if (i >= count) { break }
-    if (irxArithmetic(w, i)) {
-      val a = irA(w, i)
-      if (irOp(w, a) == IR_PHI) { irSetScratch(w, a, irScratch(w, a) +% 1u64) }
-      else {
-        val x = irxNumericArg(w, ir, a, before)
-        irSetA(w, i, x)
-      }
-      if (irOp(w, i) == IR_BINOP) {
-        val b = irB(w, i)
-        if (irOp(w, b) == IR_PHI) { irSetScratch(w, b, irScratch(w, b) +% 1u64) }
-        else {
-          val y = irxNumericArg(w, ir, b, before)
-          irSetB(w, i, y)
-        }
-      }
-    }
-  }
-  // A reduction with exclusively arithmetic uses can normalize its
-  // initial argument before the loop. A zero-trip raw exit instead
-  // requires a separate numeric value after the phi.
-  var mixed = false
-  for (i in 0u64 until IR_MAX_INSTS) {
-    if (i >= count) { break }
-    if (irOp(w, i) == IR_PHI && irScratch(w, i) != 0u64) {
-      val numeric = irUses(w, i) < IR_NONE && irScratch(w, i) == irUses(w, i)
-      irSetScratch(w, i, 0u64)
-      for (k in 0u64 until IR_MAX_BLOCKS) {
-        if (k >= irC(w, i)) { break }
-        val at = irImmLo(w, i) +% k
-        val arg = irArg(w, at)
-        if (irOp(w, arg & IR_NONE) == IR_PARAM || irOp(w, arg & IR_NONE) == IR_FOLD) {
-          if (!numeric) {
-            val b = irBlock(w, i)
-            var next = irFirst(w, b)
-            for (j in 0u64 until IR_MAX_VARS) {
-              if (next == IR_NONE || irOp(w, next) != IR_PHI) { break }
-              next = irNext(w, next)
-            }
-            irxNumericCopy(w, ir, i, b, next)
-            mixed = true
-            break
-          }
-          val v = irxNumericArg(w, ir, arg & IR_NONE, before)
-          irSetArg(w, at, (arg & 0xFFFF_0000u64) | v)
-        }
-      }
-    }
-  }
-  if (mixed) {
-    for (i in 0u64 until IR_MAX_INSTS) {
-      if (i >= count) { break }
-      if (irxArithmetic(w, i)) {
-        val a = irA(w, i)
-        if (irOp(w, a) == IR_PHI && irScratch(w, a) != 0u64) { irSetA(w, i, irScratch(w, a)) }
-        if (irOp(w, i) == IR_BINOP) {
-          val b = irB(w, i)
-          if (irOp(w, b) == IR_PHI && irScratch(w, b) != 0u64) { irSetB(w, i, irScratch(w, b)) }
-        }
-      }
-    }
-  }
-  if (ir.nInsts != count) { irCountUses(w, ir) }
+  n
 }
+
+private fun irxObserveInputs(w: &mut Slice<U32>, i: U64, n: U64): U64 {
+  val op = irOp(w, i)
+  var end = n
+  if (irHasA(op)) { end = irxObserve(w, irA(w, i), end) }
+  if (irHasB(op)) { end = irxObserve(w, irB(w, i), end) }
+  if (irHasArgs(op)) {
+    for (k in 0u64 until IR_MAX_BLOCKS) {
+      if (k >= irC(w, i)) { break }
+      end = irxObserve(w, irArg(w, irImmLo(w, i) +% k) & IR_NONE, end)
+    }
+  }
+  end
+}
+
+private fun irxNumericOutputs(w: &mut Slice<U32>, ir: &IrState) {
+  if (ir.failed != 0u64) { return }
+  var n = 0u64
+  for (b in 0u64 until IR_MAX_BLOCKS) {
+    if (b >= ir.nBlocks) { break }
+    if (irTermKind(w, b) == TERM_RET) {
+      for (k in 0u64 until JIT_MAX_ARGS) {
+        if (k >= irSucc1(w, b)) { break }
+        n = irxObserve(w, irArg(w, irSucc0(w, b) +% k), n)
+      }
+    }
+    var i = irFirst(w, b)
+    for (j in 0u64 until IR_MAX_INSTS) {
+      if (i == IR_NONE) { break }
+      val op = irOp(w, i)
+      if (op != IR_PHI && op != IR_SELECT && op != IR_COPY && op != IR_CMP && !irxArithmetic(w, i)) {
+        n = irxObserveInputs(w, i, n)
+      }
+      i = irNext(w, i)
+    }
+  }
+  for (q in 0u64 until IR_MAX_INSTS) {
+    if (q >= n) { break }
+    n = irxObserveInputs(w, irScratch(w, q), n)
+  }
+}
+
+// An unordered arithmetic result is rare. Detour around a single
+// literal load in the cold section, keeping the finite dependency
+// chain intact even on in-order reductions.
+const IRX_PATCH_NAN: U64 = 6u64
 
 private fun irxUnary(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, i: U64, d: U64) {
   val op = irC(w, i)
   val v = irA(w, i)
   val wide = irWide(w, i)
-  if (op == IRX_NUMERIC) {
-    irxMove(code, w, st, 32u64 +% d, irxHome(w, v), wide)
-    irxFpCmpRR(code, st, wide, d, d)
-    val ordered = xJccRel(code, st, 11u64)
-    irxFpConst(code, st, wide, d, if (wide) { F64_CANON_NAN } else { F32_CANON_NAN.toU64() })
-    xPatchRel32(code, st, ordered, st.pos)
-    return
-  }
   if (op >= 0xBCu64 && op <= 0xBFu64) {
     irxMove(code, w, st, if (irFp(w, i)) { 32u64 +% d } else { d }, irxHome(w, v), wide)
     return
@@ -2345,7 +2297,10 @@ private fun irxCall(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64>, s
   } else {
     val callee = if (indirect) { entry & IR_NONE } else { target }
     val site = xCallRel(code, st)
-    xCallPatch(w, st, site, if (sig == 0u64) { callee } else { callee | 32768u64 })
+    val to = st.funcEntry[callee & 32767u64]
+    if (to != 0u64 && callee != st.curFn) {
+      xPatchRel32(code, st, site, if (sig == 0u64) { to } else { jwRead(w, JW_SLOW +% callee) })
+    } else { xCallPatch(w, st, site, if (sig == 0u64) { callee } else { callee | 32768u64 }) }
   }
   irxAdjust(code, st, frames, depth, false)
   if (entry != 0u64) {
@@ -2556,6 +2511,10 @@ private fun irxEmitInst(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64
   else if (op == IR_MAP || op == IR_PACK) { irxVector(code, w, st, ir, i, d) }
   else if (op == IR_COPY) { irxMove(code, w, st, irxHome(w, i), irxHome(w, irA(w, i)), irWide(w, i)); return }
   else { st.fnFailed = 1u64; return }
+  if (fp && (irAFlags(w, i) & IRX_OBSERVED) != 0u64 && irxArithmetic(w, i)) {
+    irxFpCmpRR(code, st, irWide(w, i), d, d)
+    irxBranch(code, w, st, ir, 10u64, IRX_PATCH_NAN, d | (if (irWide(w, i)) { 16u64 } else { 0u64 }))
+  }
   if (r == IR_REG_NONE && irTy(w, i) != IR_TY_VOID) {
     val src = if (fp) { 32u64 +% d } else { d }
     irxMove(code, w, st, irxHome(w, i), src, irWide(w, i))
@@ -2970,7 +2929,6 @@ fun irxEmit(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st:
         xPatchRel32(code, st, site, st.trapExit)
       }
     }
-    xFpPool(code, st)
     for (k in 0u64 until IR_MAX_PATCHES) {
       if (k >= ir.nPatches || st.failed != 0u64 || st.fnFailed != 0u64) { break }
       val at = irPatchWord(work, k *% 2u64)
@@ -2983,8 +2941,15 @@ fun irxEmit(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st:
       if (kind == JP_TAB32) {
         val table = at -% (t >> IR_BLOCK_BITS) *% 4u64
         xPatchU32(code, st, at, irBlockPos(work, t & IR_BLOCK_MASK) -% table)
+      } else if (kind == IRX_PATCH_NAN) {
+        val wide = (t & 16u64) != 0u64
+        xPatchRel32(code, st, at, st.pos)
+        irxFpConst(code, st, wide, t & 15u64, if (wide) { F64_CANON_NAN } else { F32_CANON_NAN.toU64() })
+        val done = xJmpRel(code, st)
+        xPatchRel32(code, st, done, at +% 4u64)
       } else { xPatchRel32(code, st, at, target) }
     }
+    xFpPool(code, st)
   }
   if (st.failed != 0u64 || st.fnFailed != 0u64) { return false }
   irxPublishLeaf(st, ir, sig, leaf)
@@ -3037,7 +3002,7 @@ fun irCompileFnX64(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U6
   if (f != st.curFn || !irBuildFunc(vmBuf, work, st, ir, hasSimd)) { return false }
   irxRefineGlobalWritten(work, ir, leaf)
   irOptimizeFunc(work, st, ir)
-  irxNumericInputs(work, ir)
+  irxNumericOutputs(work, ir)
   if (ir.failed != 0u64 || !irxRegAlloc(work, vmBuf, sig, ir)) { return false }
   irVectorTemps(work, ir, true)
   if (ir.failed != 0u64) { return false }
@@ -3048,10 +3013,17 @@ fun irCompileFnX64(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U6
 
 private fun irxHasLoopOrArith(vm: &Slice<U64>, st: &JitState): Bool {
   if (st.codeLen >= 24u64) { return true }
+  var lastStore = 0u64
+  var stores = 0u64
   for (i in 0u64 until 24u64) {
     if (i >= st.codeLen) { break }
     val pc = st.codeStart +% i
     val op = xInsnW0(vm, pc) & 255u64
+    if (op >= 0x36u64 && op <= 0x39u64) {
+      stores = if (op == lastStore) { stores +% 1u64 } else { 1u64 }
+      if (stores *% ivLaneWidth(op) >= 16u64) { return true }
+      lastStore = op
+    }
     if ((op == 0x10u64 && xInsnW1(vm, pc) == st.curFn) || irBackTarget(vm, pc, op) <= pc) { return true }
   }
   false

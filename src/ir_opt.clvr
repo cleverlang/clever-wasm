@@ -1164,6 +1164,26 @@ private fun irWholeGroups(w: &Slice<U32>, h: U64, copies: U64): Bool {
   false
 }
 
+// Repeated exit tests on a mixed integer-index / FP load chain do
+// not shorten its dependency path. On x86 the load can fold into the
+// arithmetic consumer. Keep an already interleaved loop in the uop
+// cache and let register renaming overlap the independent iterations.
+private fun irIndexedReads(w: &Slice<U32>, h: U64): Bool {
+  var i = irFirst(w, h)
+  var integer = 0u64
+  var fp = 0u64
+  for (k in 0u64 until 128u64) {
+    if (i == IR_NONE) { break }
+    if (irOp(w, i) == IR_STORE) { return false }
+    if (irOp(w, i) == IR_LOAD) {
+      if (irFp(w, i)) { fp = fp +% 1u64 }
+      else { integer = integer +% 1u64 }
+    }
+    i = irNext(w, i)
+  }
+  integer >= 2u64 && fp >= 2u64 && irOp(w, irCondVal(w, h)) == IR_BINOP
+}
+
 private fun irUnrollLoops(w: &mut Slice<U32>, ir: &mut IrState): Bool {
   val original = ir.nBlocks
   var changed = false
@@ -1183,7 +1203,7 @@ private fun irUnrollLoops(w: &mut Slice<U32>, ir: &mut IrState): Bool {
           if (irWholeGroups(w, h, extra +% 1u64)) {
             irCloneTestedBlock(w, ir, h, h)
             if (extra == 3u64) { irCloneTestedBlock(w, ir, h, h) }
-          } else {
+          } else if (!ir.targetX86 || !irIndexedReads(w, h)) {
             val first = ir.nBlocks
             for (k in 0u64 until 3u64) {
               if (k >= extra) { break }
@@ -1652,6 +1672,23 @@ private fun irJumpThread(w: &mut Slice<U32>, ir: &mut IrState, foldJoins: Bool):
   changed
 }
 
+// Call before transferring the terminator from t to b.
+fun irRenamePredecessor(w: &mut Slice<U32>, t: U64, b: U64) {
+  for (k in 0u64 until 2049u64) {
+    if (k >= irSuccCount(w, t)) { break }
+    var p = irFirst(w, irSucc(w, t, k))
+    for (q in 0u64 until IR_MAX_VARS) {
+      if (p == IR_NONE || irOp(w, p) != IR_PHI) { break }
+      for (a in 0u64 until IR_MAX_BLOCKS) {
+        if (a >= irC(w, p)) { break }
+        val x = irArg(w, irImmLo(w, p) +% a)
+        if ((x >> (16u64 & 63u64)) == t) { irSetArg(w, irImmLo(w, p) +% a, irPair(x & IR_NONE, b)) }
+      }
+      p = irNext(w, p)
+    }
+  }
+}
+
 // Append a block to its only predecessor when that predecessor jumps to
 // it unconditionally, so selection sees one straight-line block (shifted
 // operands, flag reuse and pairing never cross a block). Trap blocks stay
@@ -1675,19 +1712,7 @@ private fun irMergeChains(w: &mut Slice<U32>, ir: &mut IrState): Bool {
         irUnlinkInst(w, i)
         irAppendInst(w, b, i)
       }
-      for (k in 0u64 until 2049u64) {
-        if (k >= irSuccCount(w, t)) { break }
-        var p = irFirst(w, irSucc(w, t, k))
-        for (q in 0u64 until IR_MAX_VARS) {
-          if (p == IR_NONE || irOp(w, p) != IR_PHI) { break }
-          for (a in 0u64 until IR_MAX_BLOCKS) {
-            if (a >= irC(w, p)) { break }
-            val x = irArg(w, irImmLo(w, p) +% a)
-            if ((x >> (16u64 & 63u64)) == t) { irSetArg(w, irImmLo(w, p) +% a, irPair(x & IR_NONE, b)) }
-          }
-          p = irNext(w, p)
-        }
-      }
+      irRenamePredecessor(w, t, b)
       jwWrite(w, IRW_BTERM +% b, jwRead(w, IRW_BTERM +% t))
       jwWrite(w, IRW_BSUCC +% b, jwRead(w, IRW_BSUCC +% t))
       irSetTerm(w, t, TERM_JMP, IR_NONE, t, IR_NO_BLK, 0u64)
@@ -2011,13 +2036,13 @@ fun irDominatorGVN(w: &mut Slice<U32>, st: &JitState, ir: &mut IrState) {
 // Split an i32 address into an SSA base and a constant displacement
 // below 2^31. Callers use the displacement only after proving that the
 // i32 add cannot wrap, so base + displacement + memarg offset stays exact.
-private fun irAddrBase(w: &Slice<U32>, a: U64): U64 {
+fun irAddrBase(w: &Slice<U32>, a: U64): U64 {
   if (a < IR_MAX_INSTS && irOp(w, a) == IR_BINOP && irC(w, a) == 0x6Au64 &&
       irOp(w, irB(w, a)) == IR_CONST && irImmLo(w, irB(w, a)) < 0x8000_0000u64) { return irResolve(w, irA(w, a)) }
   a
 }
 
-private inline fun irAddrDelta(w: &Slice<U32>, a: U64): U64 =
+inline fun irAddrDelta(w: &Slice<U32>, a: U64): U64 =
   if (irAddrBase(w, a) != a) { irImmLo(w, irB(w, a)) } else { 0u64 }
 
 // An access that ran proves base + offset + width <= memory size <= 2^32,
@@ -2452,13 +2477,13 @@ fun irCountUses(w: &mut Slice<U32>, ir: &IrState) {
   }
 }
 
-private inline fun irRawMemory(w: &Slice<U32>, i: U64): Bool =
+inline fun irRawMemory(w: &Slice<U32>, i: U64): Bool =
   (irAFlags(w, i) & IRA_DEAD) == 0u64 &&
   ((irOp(w, i) == IR_LOAD && irB(w, i) == 0u64) || (irOp(w, i) == IR_STORE && irImmHi(w, i) == 0u64))
 
 // Unsigned upper bounds derived solely from the producer. Never assume
 // that a trapping high address makes a wrapped low address unreachable.
-private fun irMaxU32(w: &Slice<U32>, v: U64): U64 {
+fun irMaxU32(w: &Slice<U32>, v: U64): U64 {
   val op = irOp(w, v)
   val c = irC(w, v)
   if (op == IR_CONST) { return irImmLo(w, v) }
@@ -3200,6 +3225,11 @@ fun irOptimizeFunc(work: &mut Slice<U32>, st: &JitState, ir: &mut IrState) {
   irDetectLoopsAndLICM(work, st, ir)
   if (ir.failed != 0u64) { return }
   irSLP(work, ir)
+  if (irBlockPacks(work, ir)) {
+    irRepairCFG(work, ir)
+    if (ir.failed == 0u64) { irDetectLoopsAndLICM(work, st, ir) }
+  }
+  if (ir.failed != 0u64) { return }
   val addedBases = irMaterializeMemBases(work, ir, st.nCanon == JIT_NCANON)
   if (ir.failed != 0u64) { return }
   if (addedBases) {
