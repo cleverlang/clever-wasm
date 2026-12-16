@@ -367,7 +367,7 @@ private fun irLoopSize(w: &Slice<U32>, b: U64, guard: Bool): (U64, U64) {
   for (j in 0u64 until IR_MAX_INSTS) {
     if (i == IR_NONE) { break }
     val op = irOp(w, i)
-    if (irIsCall(op) || op == IR_PARAM ||
+    if (irIsCall(op) || op == IR_MAP || op == IR_PARAM ||
         (guard && (irFlags(w, i) & (IR_MEM_WRITE | IR_CALL_FLAG | IR_TRAP)) != 0u64)) {
       return (IR_NONE, IR_NONE)
     }
@@ -529,6 +529,165 @@ private fun irSmallLoopCopies(w: &mut Slice<U32>, ir: &mut IrState, h: U64, orig
   copies *% (n +% branches)
 }
 
+// A stream descriptor packs the destination and up to three source
+// displacements in byte order from low to high. C contains one or two
+// binary opcodes. All lanes share a single SSA address. Restrict the
+// displacement alignment, not the address, for scaled NEON Q loads.
+inline fun irStreamOff(desc: U64, k: U64): U64 = (desc >> ((k *% 16u64) & 63u64)) & IR_NONE
+
+inline fun irStreamLimit(desc: U64, bytes: U64): U64 {
+  val dst = irStreamOff(desc, 0u64)
+  val a = irStreamOff(desc, 1u64)
+  val b = irStreamOff(desc, 2u64)
+  val c = irStreamOff(desc, 3u64)
+  val first = if (dst > a) { dst } else { a }
+  val last = if (b > c) { b } else { c }
+  val largest = if (first > last) { first } else { last }
+  if (bytes < largest) { 0u64 } else if (bytes -% largest > 0x7FFF_FFFFu64) { 0x7FFF_FFFFu64 }
+  else { bytes -% largest }
+}
+
+private inline fun irLaneOp(w: &Slice<U32>, v: U64): Bool {
+  val c = irC(w, v)
+  irOp(w, v) == IR_BINOP && ((c >= 0x6Au64 && c <= 0x6Cu64) || (c >= 0x71u64 && c <= 0x73u64))
+}
+
+private inline fun irLaneLoad(w: &Slice<U32>, v: U64, p: U64): Bool =
+  irOp(w, v) == IR_LOAD && irC(w, v) == 0x28u64 && irA(w, v) == p && irB(w, v) == 0u64 &&
+  irImm(w, v) <= IR_NONE
+
+// Every earlier scalar store must be disjoint from each later lane's
+// load. The condition also covers unaligned byte overlaps.
+inline fun irStreamIndependent(dst: U64, src: U64, width: U64): Bool =
+  src >= dst || src +% width <= dst
+
+// Recognize an induction recurrence while local definitions are explicit.
+// The prefix becomes an ordinary SSA value during renaming. It advances
+// the pointer by whole vectors, leaving at least one original iteration
+// to compute the exact live-outs and the final branch.
+private fun irVectorPrefix(w: &mut Slice<U32>, ir: &mut IrState, h: U64): Bool {
+  if (ir.minBytes == 0u64 || irSucc1(w, h) != h || ir.nInsts >= IR_MAX_INSTS) { return false }
+  val cond = irCondVal(w, h)
+  if (irOp(w, cond) != IR_CMP || irC(w, cond) != 0x49u64) { return false }
+  val next = irA(w, cond)
+  val bound = irB(w, cond)
+  if (irOp(w, next) != IR_BINOP || irC(w, next) != 0x6Au64 ||
+      (irOp(w, bound) != IR_VGET && irOp(w, bound) != IR_CONST)) { return false }
+  val p = irA(w, next)
+  val step = irB(w, next)
+  if (irOp(w, p) != IR_VGET || irOp(w, step) != IR_CONST || irImm(w, step) != 4u64 ||
+      (irOp(w, bound) == IR_VGET && irC(w, bound) == irC(w, p))) { return false }
+  var i = irFirst(w, h)
+  var store = IR_NONE
+  var sets = 0u64
+  var loads = 0u64
+  for (j in 0u64 until 32u64) {
+    if (i == IR_NONE) { break }
+    val op = irOp(w, i)
+    if (op == IR_VSET) {
+      if (irC(w, i) != irC(w, p) || irA(w, i) != next) { return false }
+      sets = sets +% 1u64
+    } else if (op == IR_STORE) {
+      if (store != IR_NONE || irC(w, i) != 0x36u64 || irA(w, i) != p || irImm(w, i) > IR_NONE) { return false }
+      store = i
+    } else if (op == IR_LOAD) {
+      if (!irLaneLoad(w, i, p) || store != IR_NONE) { return false }
+      loads = loads +% 1u64
+    } else if (op != IR_CONST && op != IR_VGET && op != IR_CMP && !irLaneOp(w, i)) { return false }
+    i = irNext(w, i)
+  }
+  if (i != IR_NONE || store == IR_NONE || sets != 1u64 || loads != 2u64) { return false }
+  val bin = irB(w, store)
+  if (!irLaneOp(w, bin)) { return false }
+  val a = irA(w, bin)
+  val b = irB(w, bin)
+  if (a == b || !irLaneLoad(w, a, p) || !irLaneLoad(w, b, p)) { return false }
+  val x = irImm(w, a)
+  val y = irImm(w, b)
+  val z = irImm(w, store)
+  if (((x | y | z) & 15u64) != 0u64 || !irStreamIndependent(z, x, 64u64) ||
+      !irStreamIndependent(z, y, 64u64)) { return false }
+  val desc = irPair(z, x) | (y << 32u64)
+  val vec = irEmit(w, ir, h, IR_MAP, IR_TY_I32, IR_MEM_WRITE | IR_MEM_READ, p, bound, irC(w, bin), desc)
+  if (vec == IR_NONE) { return false }
+  irUnlinkInst(w, vec)
+  irUnlinkInst(w, bound)
+  irInsertBefore(w, h, irNext(w, p), bound)
+  irInsertBefore(w, h, irNext(w, bound), vec)
+  irSetA(w, a, vec)
+  irSetA(w, b, vec)
+  irSetA(w, store, vec)
+  irSetA(w, next, vec)
+  true
+}
+
+// Pack contiguous isomorphic subgraphs only when the complete region
+// is nontrapping. No scalar memory operation can move past an observer.
+private fun irPackLanes(w: &mut Slice<U32>, ir: &IrState, first: U64): Bool {
+  val p = irA(w, first)
+  if (!irLaneLoad(w, first, p) || (irImmLo(w, first) & 15u64) != 0u64) { return false }
+  var i = first
+  var desc = 0u64
+  var ops = 0u64
+  var last = IR_NONE
+  for (lane in 0u64 until 4u64) {
+    val delta = lane *% 4u64
+    if (i == IR_NONE || !irLaneLoad(w, i, p) || irUses(w, i) != 1u64) { return false }
+    var lhs = i
+    val x = irImm(w, i)
+    var bits = (x -% delta) << 16u64
+    var kinds = 0u64
+    i = irNext(w, i)
+    for (k in 0u64 until 2u64) {
+      if (i == IR_NONE) { return false }
+      if (k != 0u64 && irOp(w, i) == IR_STORE) { break }
+      if (!irLaneLoad(w, i, p) || irUses(w, i) != 1u64 || (irImm(w, i) & 15u64) != delta) { return false }
+      bits = bits | ((irImm(w, i) -% delta) << ((32u64 +% k *% 16u64) & 63u64))
+      val rhs = i
+      i = irNext(w, i)
+      if (i == IR_NONE || !irLaneOp(w, i) || irA(w, i) != lhs || irB(w, i) != rhs || irUses(w, i) != 1u64) { return false }
+      kinds = kinds | (irC(w, i) << ((k *% 8u64) & 63u64))
+      lhs = i
+      i = irNext(w, i)
+    }
+    if (i == IR_NONE || irOp(w, i) != IR_STORE || irC(w, i) != 0x36u64 || irA(w, i) != p ||
+        irB(w, i) != lhs || irImm(w, i) > IR_NONE || (irImm(w, i) & 15u64) != delta ||
+        (x & 15u64) != delta) { return false }
+    bits = bits | (irImm(w, i) -% delta)
+    if (lane == 0u64) { desc = bits; ops = kinds }
+    else if (desc != bits || ops != kinds) { return false }
+    last = i
+    i = irNext(w, i)
+  }
+  if (irMaxU32(w, p) +% 16u64 > irStreamLimit(desc, ir.minBytes)) { return false }
+  i = first
+  for (j in 0u64 until 24u64) {
+    if (i == last) { break }
+    val after = irNext(w, i)
+    irReplace(w, i, IR_NONE)
+    i = after
+  }
+  irSetOp(w, last, IR_PACK)
+  irSetFlags(w, last, IR_MEM_WRITE | IR_MEM_READ)
+  irSetB(w, last, IR_NONE)
+  irSetC(w, last, ops)
+  irSetImm(w, last, desc)
+  true
+}
+
+private fun irSLP(w: &mut Slice<U32>, ir: &IrState) {
+  if (ir.minBytes == 0u64) { return }
+  var counted = false
+  for (i in 0u64 until IR_MAX_INSTS) {
+    if (i >= ir.nInsts) { break }
+    if (irOp(w, i) == IR_LOAD && irC(w, i) == 0x28u64 && (irAFlags(w, i) & IRA_DEAD) == 0u64 &&
+        (irImmLo(w, i) & 15u64) == 0u64 && irMaxU32(w, irA(w, i)) < ir.minBytes) {
+      if (!counted) { irCountUses(w, ir); counted = true }
+      irPackLanes(w, ir, i)
+    }
+  }
+}
+
 private fun irUnrollLoops(w: &mut Slice<U32>, ir: &mut IrState): Bool {
   val original = ir.nBlocks
   var changed = false
@@ -537,6 +696,7 @@ private fun irUnrollLoops(w: &mut Slice<U32>, ir: &mut IrState): Bool {
     if (h >= original) { break }
     val zero = irSucc0(w, h) == h
     if (irTermKind(w, h) == TERM_BR_IF && zero != (irSucc1(w, h) == h)) {
+      irVectorPrefix(w, ir, h)
       val (cost, total) = irLoopSize(w, h, false)
       val extra = if (cost <= 28u64 && irUnrollFits(ir, edges, total, 3u64)) { 3u64 } else { 1u64 }
       if (cost <= 88u64 && irUnrollFits(ir, edges, total, extra)) {
@@ -565,9 +725,45 @@ private fun irUnrollLoops(w: &mut Slice<U32>, ir: &mut IrState): Bool {
   changed
 }
 
+// Duplicate a short latch into its two unconditional incoming edges.
+// Neither edge speculates the test. Before renaming each cloned VGET
+// reads the predecessor's outgoing locals and stack.
+private fun irDuplicateLatches(w: &mut Slice<U32>, ir: &mut IrState): Bool {
+  var changed = false
+  for (b in 1u64 until IR_MAX_BLOCKS) {
+    if (b >= ir.nBlocks || ir.failed != 0u64 || ir.nEdges +% 2u64 >= IR_MAX_EDGES) { break }
+    val kind = irTermKind(w, b)
+    if (kind == TERM_BR_IF || kind == TERM_JMP) {
+      val h = if (kind == TERM_BR_IF && irDominates(w, ir, irSucc1(w, b), b)) { irSucc1(w, b) } else { irSucc0(w, b) }
+      val e = irPredHead(w, b)
+      if (h != b && e != IR_NONE && irDominates(w, ir, h, b)) {
+        val f = irNextEdge(w, e)
+        if (f != IR_NONE && irNextEdge(w, f) == IR_NONE) {
+          val p = irPredBlk(w, e)
+          val q = irPredBlk(w, f)
+          if (p != q && p != b && q != b && irTermKind(w, p) == TERM_JMP && irTermKind(w, q) == TERM_JMP &&
+              irSucc0(w, p) == b && irSucc0(w, q) == b && irBlockPos(w, p) == irBlockPos(w, b) &&
+              irBlockPos(w, q) == irBlockPos(w, b)) {
+            val (cost, total) = irLoopSize(w, b, true)
+            if (cost <= 5u64 && total <= 16u64 && ir.nInsts +% total *% 2u64 +% 1024u64 <= IR_MAX_INSTS) {
+              irCloneTestedBlock(w, ir, b, p)
+              irCloneTestedBlock(w, ir, b, q)
+              ir.nEdges = ir.nEdges +% 2u64
+              changed = true
+            }
+          }
+        }
+      }
+    }
+  }
+  changed
+}
+
 fun irExpandLoops(w: &mut Slice<U32>, ir: &mut IrState): Bool {
   val rotated = irRotateLoops(w, ir)
   if (rotated) { irRepairCFG(w, ir) }
+  if (ir.failed != 0u64) { return false }
+  if (irDuplicateLatches(w, ir)) { irRepairCFG(w, ir) }
   if (ir.failed != 0u64) { return false }
   if (irUnrollLoops(w, ir)) { irRepairCFG(w, ir) }
   ir.failed == 0u64
@@ -1056,7 +1252,7 @@ fun irStoreLoadForward(w: &mut Slice<U32>, ir: &IrState) {
       if (i == IR_NONE) { break }
       val next = irNext(w, i)
       val op = irOp(w, i)
-      if (irIsCall(op)) {
+      if (irIsCall(op) || op == IR_MAP || op == IR_PACK) {
         for (k in 0u64 until 16u64) { addr[k & 15u64] = IR_NONE }
       } else if (op == IR_LOAD || op == IR_STORE) {
         val a = irResolve(w, irA(w, i))
@@ -1103,6 +1299,16 @@ private fun irMovable(w: &Slice<U32>, st: &JitState, ir: &IrState, i: U64, pre: 
   if (irHasB(op) && !irOutside(w, ir, irB(w, i), pre)) { return false }
   op != IR_SELECT || irOutside(w, ir, irC(w, i), pre)
 }
+
+// Only raw i32 addresses participate. A materialized base is a native
+// pointer. Its low bits cannot establish safety. Widen before adding the
+// memarg and access width, even for zero-page and full 4 GiB memories.
+inline fun irInBounds(maxAddr: U64, offset: U64, width: U64, minBytes: U64): Bool =
+  maxAddr +% offset +% width <= minBytes
+
+private fun irSafeRead(w: &Slice<U32>, ir: &IrState, i: U64): Bool =
+  irOp(w, i) == IR_LOAD && irB(w, i) == 0u64 &&
+  irInBounds(irMaxU32(w, irA(w, i)), irImmLo(w, i), jitLoadWidth(irC(w, i)), ir.minBytes)
 
 // Union all latches of the same header before walking predecessors.
 // The header is already marked, so the search stops at its entry.
@@ -1202,8 +1408,11 @@ private fun irNaturalLoop(w: &mut Slice<U32>, st: &JitState, ir: &mut IrState, h
         if (i == IR_NONE || hoisted >= maxHoist) { break }
         val next = irNext(w, i)
         val op = irOp(w, i)
-        val read = canRead && (op == IR_LOAD || op == IR_LOAD_OFF) &&
-          irOutside(w, ir, irA(w, i), pre) && (op == IR_LOAD || irOutside(w, ir, irB(w, i), pre))
+        // A load under a guard can execute zero times. Speculate only
+        // when its entire byte interval is valid in every instance.
+        val read = !effect && (op == IR_LOAD || op == IR_LOAD_OFF) &&
+          irOutside(w, ir, irA(w, i), pre) && (op == IR_LOAD || irOutside(w, ir, irB(w, i), pre)) &&
+          (canRead || irSafeRead(w, ir, i))
         if (!read && (irFlags(w, i) & (IR_TRAP | IR_CALL_FLAG | IR_MEM_WRITE)) != 0u64) { canRead = false }
         if (read || irMovable(w, st, ir, i, pre)) {
           val isConst = irOp(w, i) == IR_CONST
@@ -1527,6 +1736,24 @@ private fun irIfConvert(w: &mut Slice<U32>, ir: &mut IrState): Bool {
       val s1 = irSucc1(w, b)
       val cond = irResolve(w, irCondVal(w, b))
       if (s0 != s1 && s0 != b && s1 != b && cond < IR_MAX_INSTS && irOp(w, cond) != IR_CONST) {
+        // Two single-predecessor returns need no join or new phi.
+        // Preserve eager select semantics by moving only pure arms.
+        if (irTermKind(w, s0) == TERM_RET && irTermKind(w, s1) == TERM_RET &&
+            irSucc1(w, s0) == 1u64 && irSucc1(w, s1) == 1u64 &&
+            irSinglePredIs(w, s0, b) && irSinglePredIs(w, s1, b) &&
+            irArmPureCount(w, s0, 2u64) && irArmPureCount(w, s1, 2u64) && ir.nInsts < IR_MAX_INSTS) {
+          val at = irSucc0(w, s0)
+          val no = irResolve(w, irArg(w, at))
+          val yes = irResolve(w, irArg(w, irSucc0(w, s1)))
+          if (irTy(w, yes) == irTy(w, no)) {
+            irMoveBlockInsts(w, s0, b)
+            irMoveBlockInsts(w, s1, b)
+            val sel = irEmit(w, ir, b, IR_SELECT, irTy(w, yes), IR_PURE, yes, no, cond, 0u64)
+            irSetArg(w, at, sel)
+            irSetTerm(w, b, TERM_RET, IR_NONE, at, 1u64, 0u64)
+            changed = true
+          }
+        }
         val tri1 = irTermKind(w, s1) == TERM_JMP && irSucc0(w, s1) == s0 && irSinglePredIs(w, s1, b)
         val tri0 = !tri1 && irTermKind(w, s0) == TERM_JMP && irSucc0(w, s0) == s1 && irSinglePredIs(w, s0, b)
         val dia = !tri1 && !tri0 && irTermKind(w, s0) == TERM_JMP && irTermKind(w, s1) == TERM_JMP &&
@@ -1602,6 +1829,7 @@ fun irOptimizeFunc(work: &mut Slice<U32>, st: &JitState, ir: &mut IrState) {
   if (ir.failed != 0u64) { return }
   irDetectLoopsAndLICM(work, st, ir)
   if (ir.failed != 0u64) { return }
+  irSLP(work, ir)
   val addedBases = irMaterializeMemBases(work, ir, st.nCanon == JIT_NCANON)
   if (ir.failed != 0u64) { return }
   if (addedBases) {

@@ -108,6 +108,104 @@ fun irBackTarget(vm: &Slice<U64>, pc: U64, op: U64): U64 {
   target
 }
 
+// 0 = ordinary calls, 1 = direct recursion, otherwise the associative
+// integer opcode. Every recursive edge must have the same continuation.
+// A second call would observe the virtual frame, so retain normal calls
+// in that case. No reassociation of floating-point operations.
+fun irTailKind(vm: &Slice<U64>, w: &Slice<U32>, st: &JitState): U64 {
+  if (st.hasCalls == 0u64 || st.codeLen > IR_MAX_BC ||
+      st.nLocals +% st.maxDepth +% 2u64 > IR_MAX_VARS) { return 0u64 }
+  var mode = 0u64
+  for (i in 0u64 until IR_MAX_BC) {
+    if (i >= st.codeLen) { break }
+    val pc = st.codeStart +% i
+    val op = jInsnW0(vm, pc) & 255u64
+    if (op == 0x11u64 || op == 0x40u64 || op == 0xF2u64 || op == 0xF3u64) { return 0u64 }
+    if (op == 0x10u64) {
+      if (jInsnW1(vm, pc) != st.curFn || i +% 1u64 >= st.codeLen ||
+          (jwRead(w, JW_INFO +% i +% 1u64) & JI_JOIN) != 0u64) { return 0u64 }
+      val next = jInsnW0(vm, pc +% 1u64) & 255u64
+      val direct = next == 0x0Fu64 || next == 0xF4u64
+      val kind = if (direct) { 1u64 } else { next }
+      val extra = if (direct) { 0u64 } else { 1u64 }
+      if (!direct) {
+        val k = next -% (if (next >= 0x7Cu64) { 0x7Cu64 } else { 0x6Au64 })
+        if (st.nResults != 1u64 || (k != 0u64 && k != 2u64 && (k < 7u64 || k > 9u64)) ||
+            i +% 2u64 >= st.codeLen || (jwRead(w, JW_INFO +% i +% 2u64) & JI_JOIN) != 0u64) { return 0u64 }
+        val ret = jInsnW0(vm, pc +% 2u64) & 255u64
+        if (ret != 0x0Fu64 && ret != 0xF4u64) { return 0u64 }
+      }
+      val info = jwRead(w, JW_INFO +% i)
+      if ((info & (JI_HMASK | JI_REACHED)) != (JI_REACHED | (st.nLocals +% st.nParams +% extra)) ||
+          (mode != 0u64 && mode != kind) ||
+          st.maxH +% JIT_CSTACK_CAP *% (st.nLocals +% extra) > JIT_VSTACK_CAP) { return 0u64 }
+      mode = kind
+    }
+  }
+  mode
+}
+
+private inline fun irAccTy(mode: U64): U64 = if (mode >= 0x7Cu64) { IR_TY_I64 } else { IR_TY_I32 }
+
+private fun irAccFold(w: &mut Slice<U32>, ir: &mut IrState, b: U64, value: U64): U64 {
+  val prev = irEmit(w, ir, b, IR_VGET, IR_TY_VOID, 0u64, IR_NONE, IR_NONE, ir.nVars -% 1u64, 0u64)
+  irEmit(w, ir, b, IR_BINOP, irAccTy(ir.tailKind), IR_PURE, prev, value, ir.tailKind, 0u64)
+}
+
+// The standard rename pass turns these slots into loop-carried phis.
+// Reserve value-stack headroom once at entry, before any side effects.
+// The call depth itself must be checked at the recursive call site.
+private fun irTailInit(w: &mut Slice<U32>, ir: &mut IrState, st: &JitState) {
+  val mode = ir.tailKind
+  val extra = if (mode == 1u64) { 0u64 } else { 1u64 }
+  ir.maxH = st.maxH +% JIT_CSTACK_CAP *% (st.nLocals +% extra)
+  val slot = ir.nVars
+  ir.nVars = slot +% 1u64 +% extra
+  val depth = irEmit(w, ir, 0u64, IR_DEPTH, IR_TY_I32, IR_PURE, IR_NONE, IR_NONE, IR_NONE, 0u64)
+  irEmit(w, ir, 0u64, IR_VSET, IR_TY_VOID, 0u64, depth, IR_NONE, slot, 0u64)
+  if (extra != 0u64) {
+    val k = mode -% (if (mode >= 0x7Cu64) { 0x7Cu64 } else { 0x6Au64 })
+    val ident = if (k == 2u64) { 1u64 } else if (k == 7u64) { irIntMask(mode >= 0x7Cu64) } else { 0u64 }
+    val acc = irEmit(w, ir, 0u64, IR_CONST, irAccTy(mode), IR_PURE, IR_NONE, IR_NONE, IR_NONE, ident)
+    irEmit(w, ir, 0u64, IR_VSET, IR_TY_VOID, 0u64, acc, IR_NONE, slot +% 1u64, 0u64)
+  }
+}
+
+private fun irTailEdge(w: &mut Slice<U32>, ir: &mut IrState, st: &JitState, b: U64,
+                       stack: &Array<U64, 512>, d: U64): Bool {
+  val extra = if (ir.tailKind == 1u64) { 0u64 } else { 1u64 }
+  if (d != st.nParams +% extra) { return false }
+  // All arguments are already SSA values. Rebinding in parallel also
+  // handles permutations. Non-parameter locals start at zero each time.
+  irFlush(w, ir, b, stack, 0u64, extra, st.nParams)
+  for (k in 0u64 until IR_MAX_VARS) {
+    if (k >= st.nLocals) { break }
+    if (k >= st.nParams && st.localW[k & 1023u64] != 0u32) {
+      val zero = irEmit(w, ir, b, IR_CONST, ir.varTy[k & 511u64].toU64(), IR_PURE, IR_NONE, IR_NONE, IR_NONE, 0u64)
+      irEmit(w, ir, b, IR_VSET, IR_TY_VOID, 0u64, zero, IR_NONE, k, 0u64)
+    }
+  }
+  if (extra != 0u64) {
+    val acc = irAccFold(w, ir, b, stack[0])
+    irEmit(w, ir, b, IR_VSET, IR_TY_VOID, 0u64, acc, IR_NONE, ir.nVars -% 1u64, 0u64)
+  }
+  val slot = ir.nVars -% 1u64 -% extra
+  val depth = irEmit(w, ir, b, IR_VGET, IR_TY_VOID, 0u64, IR_NONE, IR_NONE, slot, 0u64)
+  val one = irEmit(w, ir, b, IR_CONST, IR_TY_I32, IR_PURE, IR_NONE, IR_NONE, IR_NONE, 1u64)
+  val cap = irEmit(w, ir, b, IR_CONST, IR_TY_I32, IR_PURE, IR_NONE, IR_NONE, IR_NONE, JIT_CSTACK_CAP)
+  val next = irEmit(w, ir, b, IR_BINOP, IR_TY_I32, IR_PURE, depth, one, 0x6Au64, 0u64)
+  irEmit(w, ir, b, IR_VSET, IR_TY_VOID, 0u64, next, IR_NONE, slot, 0u64)
+  val full = irEmit(w, ir, b, IR_CMP, IR_TY_I32, IR_PURE, depth, cap, 0x4Fu64, 0u64)
+  val trap = irNewBlock(w, ir)
+  if (ir.failed != 0u64) { return false }
+  val head = irBcBlk(w, 0u64)
+  irSetTerm(w, trap, TERM_TRAP, IR_NONE, IR_NO_BLK, IR_NO_BLK, TRAP_CALL_STACK_OVERFLOW.toU64())
+  irSetTerm(w, b, TERM_BR_IF, full, head, trap, 0u64)
+  irAddPred(w, ir, trap, b)
+  irAddPred(w, ir, head, b)
+  ir.failed == 0u64
+}
+
 private fun irDiscover(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut IrState): Bool {
   val canon = irCanon(vm, st.curFn)
   val mask = vmGet(vm, OFF_TYPES +% canon) >> (24u64 & 63u64)
@@ -145,7 +243,7 @@ private fun irDiscover(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &
       if (h < st.nLocals || h > ir.nVars || (i == 0u64 && h != st.nLocals)) { return false }
       val join = (info & JI_JOIN) != 0u64
       // An entry back edge must bypass the parameter/zero definitions.
-      if (i == 0u64 && join) { irNewBlock(w, ir) }
+      if (i == 0u64 && (join || ir.tailKind != 0u64)) { irNewBlock(w, ir) }
       if (start || join) {
         b = irNewBlock(w, ir)
         if (ir.failed != 0u64) { return false }
@@ -337,7 +435,10 @@ private fun irCheckInline(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir
     ir.varTy[(ir.nVars +% base +% k) & 511u64] = 0u8
   }
   ir.nVars = ir.nVars +% peak +% cr
-  ir.inlineBudget = ir.inlineBudget -% len
+  // Straight-line loop helpers share their caller's propagation and
+  // allocation passes. Charge only the surviving work for tiny leaves.
+  val discount = if (small && len <= 48u64 && count == 1u64) { len >> 1u64 } else { 0u64 }
+  ir.inlineBudget = ir.inlineBudget -% len +% discount
   ir.inlined = 1u64
   if (depth +% 1u64 > ir.inlineDepth) { ir.inlineDepth = depth +% 1u64 }
   if (curH +% peak > ir.maxH) { ir.maxH = curH +% peak }
@@ -476,6 +577,7 @@ private fun irLower(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut
       irEmit(w, ir, 0u64, IR_VSET, IR_TY_VOID, 0u64, v, IR_NONE, k, 0u64)
     }
   }
+  if (ir.tailKind != 0u64) { irTailInit(w, ir, st) }
   if (irBcBlk(w, 0u64) != 0u64) { irJump(w, ir, 0u64, irBcBlk(w, 0u64)) }
   // The operand array is reused by each frame. Suspend live prefixes as
   // virtual variables, so even the continuation has only block-local uses.
@@ -539,6 +641,7 @@ private fun irLower(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut
       val top = stack[(d -% 1u64) & 511u64]
       val left = stack[(d -% 2u64) & 511u64]
       var push = IR_NONE
+      val reenter = !resume && op == 0x10u64 && ir.tailKind != 0u64
       if (resume) {
         for (k in 0u64 until IR_MAX_VARS) {
           if (k >= d +% results) { break }
@@ -546,7 +649,14 @@ private fun irLower(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut
           stack[k & 511u64] = irEmit(w, ir, b, IR_VGET, IR_TY_VOID, 0u64, IR_NONE, IR_NONE, v, 0u64)
         }
         d = d +% results
+      } else if (reenter) {
+        nTouched = irFlushLocals(w, ir, b, locVal, locDirty, touched, nTouched)
+        if (!irTailEdge(w, ir, st, b, stack, d)) { return false }
+        cursor = cursor +% (if (ir.tailKind == 1u64) { 1u64 } else { 2u64 })
       } else if (irIsTerm(op)) {
+        if (ir.tailKind > 1u64 && (op == 0x0Fu64 || op == 0xF4u64)) {
+          stack[(d -% 1u64) & 511u64] = irAccFold(w, ir, b, top)
+        }
         nTouched = irFlushLocals(w, ir, b, locVal, locDirty, touched, nTouched)
         irLowerTerm(vm, w, st, ir, stack, b, pc, d, cs, len, map, vb, base, ret, rb)
       } else if (op == 0x10u64 || op == 0x11u64) {
@@ -695,7 +805,7 @@ private fun irLower(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut
         push = irEmit(w, ir, b, if (op <= 0x66u64) { IR_CMP } else { IR_BINOP }, irResultType(op),
                       if (trap) { IR_TRAP } else { IR_PURE }, left, top, op, 0u64)
       }
-      if (cursor != 0u64) {
+      if (cursor != 0u64 && !reenter) {
         if (push != IR_NONE) { stack[d & 511u64] = push; d = d +% 1u64 }
         if (ir.failed != 0u64 || d > IR_MAX_VARS) { return false }
         if (!irIsTerm(op) && (i +% 1u64 >= len || irBcBlk(w, map +% i +% 1u64) == IR_NO_BLK)) { return false }
@@ -871,6 +981,7 @@ private fun irFrontiers(w: &mut Slice<U32>, ir: &IrState): Bool {
     }
     irSetBlockEnd(w, b, count)
   }
+  true
 }
 
 private fun irPlace(w: &mut Slice<U32>, ir: &mut IrState): Bool {
@@ -897,6 +1008,9 @@ private fun irPlace(w: &mut Slice<U32>, ir: &mut IrState): Bool {
       reads[v & 511u64] = i.truncU16()
     }
   }
+  // Recursive depth and accumulator are synthetic locals above the
+  // operand stack. Both remain defined even at an empty-stack join.
+  val tailBase = ir.nVars -% (if (ir.tailKind == 0u64) { 0u64 } else if (ir.tailKind == 1u64) { 1u64 } else { 2u64 })
   for (v in 0u64 until IR_MAX_VARS) {
     if (v >= ir.nVars) { break }
     var tail = 0u64
@@ -949,7 +1063,7 @@ private fun irPlace(w: &mut Slice<U32>, ir: &mut IrState): Bool {
         row = entry >> 12u64
         // A discarded stack suffix is undefined on some incoming edges.
         if (live[b & 4095u64].toU64() == v && placed[b & 4095u64].toU64() != v &&
-            v >= irBlockPos(w, b) && v < irBlockStart(w, b)) {
+            (v >= tailBase || (v >= irBlockPos(w, b) && v < irBlockStart(w, b)))) {
           placed[b & 4095u64] = v.truncU16()
           val at = irReserveArgs(ir, irBlockEnd(w, b))
           val phi = irEmit(w, ir, b, IR_PHI, ir.varTy[v & 511u64].toU64(), 0u64, IR_NONE, IR_NONE, v, at)
@@ -1075,7 +1189,6 @@ private fun irConstrain(w: &mut Slice<U32>, v: U64, ty: U64) {
     val root = irRoot(w, v)
     if (irTy(w, root) == IR_TY_VOID) { irSetTy(w, root, ty) }
   }
-  true
 }
 
 private fun irEquate(w: &mut Slice<U32>, x: U64, y: U64) {
@@ -1176,10 +1289,36 @@ private fun irInfer(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut
   }
 }
 
+// Preserve existing vector coverage during migration. The bytecode map
+// is available until phi placement reuses it for dominance frontiers.
+private fun irVectorCoverage(vm: &Slice<U64>, w: &Slice<U32>, st: &JitState): Bool {
+  var covered = false
+  for (k in 0u64 until IR_MAX_BC) {
+    if (k >= st.codeLen) { break }
+    val pc = st.codeStart +% k
+    val target = irBackTarget(vm, pc, jInsnW0(vm, pc) & 255u64)
+    if (target >= st.codeStart && target <= pc) {
+      val h = irBcBlk(w, target -% st.codeStart)
+      if (h == IR_NO_BLK) { return false }
+      var i = irFirst(w, h)
+      var found = false
+      for (j in 0u64 until 32u64) {
+        if (i == IR_NONE) { break }
+        if (irOp(w, i) == IR_MAP) { found = true; break }
+        i = irNext(w, i)
+      }
+      if (!found) { return false }
+      covered = true
+    }
+  }
+  covered
+}
+
 @noabort(strict)
-fun irBuildFunc(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &JitState, ir: &mut IrState): Bool {
+fun irBuildFunc(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &JitState, ir: &mut IrState, hasSimd: Bool): Bool {
   ir.inlined = 0u64
   ir.inlineDepth = 0u64
+  ir.minBytes = vmGet(vmBuf, HDR_MEM_MIN_PAGES) *% WASM_PAGE_SIZE
   ir.maxH = st.maxH
   ir.inlineBudget = 1156u64
   for (k in 0u64 until 4u64) { ir.globalWritten[k & 3u64] = 0u64 }
@@ -1207,9 +1346,10 @@ fun irBuildFunc(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &JitState, ir: &m
     ir.failed = 1u64
     return false
   }
+  ir.tailKind = irTailKind(vmBuf, work, st)
   ir.nVars = st.nLocals +% st.maxDepth
   if (!irDiscover(vmBuf, work, st, ir) || !irLower(vmBuf, work, st, ir) || !irDominators(work, ir) ||
-      !irExpandLoops(work, ir) || !irPlace(work, ir) || !irRename(work, ir)) {
+      !irExpandLoops(work, ir) || (hasSimd && !irVectorCoverage(vmBuf, work, st)) || !irPlace(work, ir) || !irRename(work, ir)) {
     ir.failed = 1u64
     return false
   }

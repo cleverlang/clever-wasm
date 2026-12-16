@@ -129,12 +129,12 @@ inline fun jitMemPairBase(opc: U64): U64 =
   else { 0u64 }
 
 fun jPairMem(code: &mut Slice<U32>, st: &mut JitState, opc: U64, rt: U64,
-                     addr: U64, scaled: U64, sh: U64): Bool {
+                     addr: U64, scaled: U64, safeStore: Bool): Bool {
   val at = st.pos -% 1u64
   val base = jitMemPairBase(opc)
-  // Pair loads only: a faulting STP needs a 7-instruction 2-branch page guard,
-  // which is strictly slower than two independent STR instructions on Apple Silicon.
-  if (base == 0u64 || (opc & 0x0040_0000u64) == 0u64 || at >= code.len || st.failed != 0u64) { return false }
+  // A faulting STP need not commit exactly the first store. The caller
+  // must prove the pair safe, including both ends, before enabling STP.
+  if (base == 0u64 || (!safeStore && (opc & 0x0040_0000u64) == 0u64) || at >= code.len || st.failed != 0u64) { return false }
   val prev = code[at].toU64()
   if ((prev & 0xFFC0_03E0u64) != (opc | (addr << 5u64))) { return false }
   val first = prev & 31u64
@@ -142,7 +142,7 @@ fun jPairMem(code: &mut Slice<U32>, st: &mut JitState, opc: U64, rt: U64,
   val rev = a > scaled
   val lo = if (rev) { scaled } else { a }
   if (lo > 63u64 || (if (rev) { a } else { scaled }) != lo +% 1u64) { return false }
-  if (first == rt) { return false }
+  if (first == rt && !safeStore) { return false }
   val pair = jitEncPair(base, if (rev) { rt } else { first }, if (rev) { first } else { rt }, addr, lo)
   // Run the normal destination invalidations for Rt2 as well.
   st.pos = at
@@ -186,7 +186,7 @@ private fun jEmitMemOp(code: &mut Slice<U32>, st: &mut JitState, p: U64, off: U6
         val r = JR_S2 -% k
         if (k != 0u64 && (r < 8u64 +% st.inlineRegs || ((st.callerRegMask >> (r & 31u64)) & 1u64) != 0u64)) { break }
         if (st.baseLocal[k] == lx && st.baseHi[k] == hi) {
-          if (st.baseAge[k] +% 1u64 == st.pos && jPairMem(code, st, immOpc, rt, r, lo >> sh, sh)) {
+          if (st.baseAge[k] +% 1u64 == st.pos && jPairMem(code, st, immOpc, rt, r, lo >> sh, false)) {
             st.baseAge[k] = st.pos
             return
           }
@@ -225,7 +225,7 @@ private fun jEmitMemOp(code: &mut Slice<U32>, st: &mut JitState, p: U64, off: U6
           st.baseHi[slot] = 0u64
           st.baseLocal[3] = JNOLOCAL
           jEmit(code, st, jitEncLdStImm(immOpc, first, addr, 0u64))
-          if (jPairMem(code, st, immOpc, rt, addr, 1u64, sh)) {
+          if (jPairMem(code, st, immOpc, rt, addr, 1u64, false)) {
             st.baseAge[slot] = st.pos
             return
           }
