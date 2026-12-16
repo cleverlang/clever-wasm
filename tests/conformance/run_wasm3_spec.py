@@ -356,6 +356,10 @@ def match_val(slots, e):
         return match_float(x, v, 64)
     if t in NULLS or v == "null":
         return x == NULL_REF
+    if t == "funcref":
+        # A script result is the bare `(ref.func)`, any function. wast2json writes it as value "0", which
+        # is not an index: the text format has no way to name an expected function.
+        return x != NULL_REF and x >> 32 not in (GC_TAG, I31_TAG)
     if v is not None:
         return x == int(v) & M64
     if x == NULL_REF:
@@ -637,6 +641,10 @@ def run_wast(path, work, driver, legacy=False):
     defs = {}           # module_definition name -> command
     for cmd in script["commands"]:
         t = cmd["type"]
+        if t == "module" and cmd.get("definition"):
+            t = "module_definition"  # wast2json's spelling: validated, not instantiated
+        if t == "instance":  # wast2json's spelling of `module instance`
+            cmd, t = dict(cmd, module=cmd.get("definition")), "module_instance"
         if t == "module_instance":
             cmd = dict(defs[cmd.get("module")], name=cmd.get("instance"), line=cmd.get("line"))
             t = "module"
@@ -825,6 +833,8 @@ def main():
             lines += ["", "Failing files: " + ", ".join(
                 f"`{f['file']}` ({sum(n for (_, o), n in f['counts'].items() if o == 'fail')})" for f in bad)]
     lines += ["", f"**Gate ({args.gate})**: {'PASS' if gate_ok else 'FAIL'} — 0 failures, 0 unconverted files and 0 interpreter/JIT disagreements required."]
+    if not os.path.exists(WASM_TOOLS):
+        lines.append("wasm-tools was not found: wast2json cannot convert every file. Set $WASM_TOOLS for a complete run.")
     report = "\n".join(lines) + "\n"
     print(report)
     os.makedirs(os.path.dirname(args.json), exist_ok=True)
