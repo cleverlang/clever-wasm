@@ -2,7 +2,7 @@
  *
  * One Module (the compiled kernel, shared and read-only) backs any number of sandboxes.
  * A sandbox is one Linux machine: copy-on-write guest RAM, one vCPU per OS thread, and the
- * devices Linux asks its host for (console, clock, entropy, vsock with a 9P file server).
+ * devices Linux asks its host for (console, clock, entropy, vsock with a 9P file server, network).
  *
  *   code cache   The load and compile results are stored once and mapped afterwards.
  *   snapshots    Linux parks every task, so that the whole machine is in its RAM, and calls
@@ -41,6 +41,7 @@
 #include <sys/statfs.h>
 #endif
 #include "cw_interp.h"
+#include "unkernel_net.h"
 #include "unkernel_smp.h"
 
 #include <dirent.h>
@@ -112,7 +113,7 @@ extern void cw_fiber_trampoline(void);
 enum { WASI_ESUCCESS = 0, WASI_EAGAIN = 6, WASI_EBADF = 8, WASI_EFAULT = 21, WASI_EINVAL = 28, WASI_ENOENT = 44 };
 enum { LINUX_ENOENT = 2, LINUX_EIO = 5, LINUX_EAGAIN = 11, LINUX_EBUSY = 16, LINUX_ENODEV = 19, LINUX_EINVAL = 22, LINUX_EROFS = 30 };
 /* Bits of the pending-interrupt word the kernel exports as wasm_host_irqs. */
-enum { IRQ_CONSOLE = 1, IRQ_INPUT = 5, IRQ_VSOCK = 6, IRQ_SNAPSHOT = 8, IRQ_VIRTIO = 10 };
+enum { IRQ_CONSOLE = 1, IRQ_NET = 2, IRQ_INPUT = 5, IRQ_VSOCK = 6, IRQ_SNAPSHOT = 8, IRQ_VIRTIO = 10 };
 
 #define EXIT_TIMEOUT 124u
 #define EXIT_HOST 255u
@@ -326,6 +327,10 @@ typedef enum {
     IMP_VSOCK_SEND,
     IMP_VSOCK_RX_LEN,
     IMP_VSOCK_RECV,
+    IMP_NET_INIT,
+    IMP_NET_SEND,
+    IMP_NET_RX_LEN,
+    IMP_NET_RECV,
     IMP_BLOCK_INFO,
     IMP_BLOCK_SUBMIT,
     IMP_VIRTIO_INIT,
@@ -405,7 +410,10 @@ static const struct { const char *name; ImpKind kind; } import_table[] = {
     {"unkernel.wasm_driver_input_init", IMP_INPUT_INIT},
     {"unkernel.wasm_driver_input_read", IMP_INPUT_READ},
     {"unkernel.wasm_driver_input_state", IMP_INPUT_STATE},
-    {"unkernel.wasm_driver_net_init", IMP_RET_ENODEV_I64},
+    {"unkernel.wasm_driver_net_init", IMP_NET_INIT},
+    {"unkernel.wasm_driver_net_send", IMP_NET_SEND},
+    {"unkernel.wasm_driver_net_rx_len", IMP_NET_RX_LEN},
+    {"unkernel.wasm_driver_net_recv", IMP_NET_RECV},
     {"unkernel.wasm_driver_camera_init", IMP_RET_ENODEV_I64},
     {"unkernel.wasm_driver_sound_init", IMP_RET_ENODEV_I64},
     {"unkernel.wasm_driver_shm_init", IMP_RET_ENODEV_I32},
@@ -1174,6 +1182,7 @@ typedef struct {
     const Disk *disks;
     uint32_t ndisks;
     uint32_t display_w, display_h; /* 0: no display */
+    int net;              /* 1: the guest can connect out; 2: to this host's loopback too */
     Screen *screen;       /* where to show it; NULL: private memory */
     void (*note)(struct Sandbox *sb, int what, int error); /* the desktop app listens */
     int no_kwemu_jit;
@@ -1206,6 +1215,8 @@ struct Sandbox {
     uint32_t vsock_cid, vsock_rx_max;
     Packet *rx_head, *rx_tail;
     Conn *conns;
+    UsNet *net;
+    UsNetStats net_stats;
     Devices dev;
 
     int snap_state, snap_tries;
@@ -1350,6 +1361,12 @@ static void raise_irq(Sandbox *sb, uint32_t bit) {
 static void wake_cpu0(void *arg) {
     Sandbox *sb = arg;
     if (__atomic_exchange_n(&sb->asleep, 0, __ATOMIC_SEQ_CST)) (void)!write(sb->wake[1], "", 1);
+}
+
+/* Frames wait for the guest; called by the network's thread. */
+static void net_ready(void *arg) {
+    raise_irq(arg, IRQ_NET);
+    wake_cpu0(arg);
 }
 
 /* End the machine: leave the fiber this vCPU runs on for good. */
@@ -3316,6 +3333,23 @@ static uint32_t host_call(void *ud, uint32_t func, const uint64_t *a, uint32_t n
         res[0] = sb->o->interactive && !ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) ? (uint32_t)ws.ws_row << 16 | ws.ws_col : 0;
         break;
     }
+    case IMP_NET_INIT:
+        res[0] = (uint64_t)-(int64_t)LINUX_ENODEV;
+        if (!sb->net || !mem_ok(v, a[0], 6)) break;
+        us_net_mac(mem + (uint32_t)a[0]);
+        res[0] = 0;
+        break;
+    case IMP_NET_SEND:
+        res[0] = a[1];
+        if (sb->net && a[1] <= UINT32_MAX && mem_ok(v, a[0], a[1])) us_net_send(sb->net, mem + a[0], a[1]);
+        break;
+    case IMP_NET_RX_LEN: res[0] = sb->net ? us_net_rx_len(sb->net) : 0; break;
+    case IMP_NET_RECV:
+        res[0] = 0;
+        if (!sb->net) break;
+        if (a[0] && (a[1] > UINT32_MAX || !mem_ok(v, a[0], a[1]))) break;
+        res[0] = us_net_recv(sb->net, a[0] ? mem + a[0] : NULL, a[1]);
+        break;
     case IMP_VSOCK_INIT:
         sb->vsock_cid = (uint32_t)a[0];
         sb->vsock_rx_max = (uint32_t)a[1];
@@ -3707,6 +3741,7 @@ static int sandbox_create(Sandbox *sb, const Module *m, const RunOptions *o, uin
     sb->bus = (UsBus){.cpu0_word = irq_word(sb), .wake_cpu0 = wake_cpu0, .arg = sb};
     if (snap) *irq_word(sb) = 0;
     if (devices_create(sb, snap)) return -1;
+    if (o->net && !(sb->net = us_net_create(o->net > 1, net_ready, sb))) return -1;
     if (snap) {
         if (o->interactive && !o->nmounts) console_out(sb, (const uint8_t *)sb->tail, sb->tail_len);
         advance(sb);
@@ -3727,6 +3762,8 @@ static void sandbox_run(Sandbox *sb) {
 }
 
 static void sandbox_destroy(Sandbox *sb, int report) {
+    us_net_destroy(sb->net, &sb->net_stats); /* first: its thread raises interrupts */
+    sb->net = NULL;
     devices_destroy(sb);
     vsock_close(sb);
     for (uint32_t i = sb->cpu ? sb->ncpus : 0; i-- > 0;) vcpu_destroy(&sb->cpu[i], report && !i);
@@ -3960,6 +3997,8 @@ static void usage(FILE *f, const char *self) {
 "  --mount HOST:GUEST[:ro] share a host directory with the guest (repeatable; rw by default)\n"
 "  --disk FILE[:rw]        attach a disk image, read-only by default (/dev/wda, then wdb, ...;\n"
 "                          an erofs or ext4 image labelled kwroot becomes the root)\n"
+"  --net[=host]            an eth0 that connects out through this host (TCP, UDP, DNS; nobody can\n"
+"                          connect in); with =host, 10.0.2.2 is this host's own 127.0.0.1\n"
 "  --display WxH           a screen of this size: /dev/dri/card0, /dev/fb0, keyboard, mouse\n"
 "  --screenshot FILE       write the screen's last picture as PNG when the machine ends\n"
 "  --mem MIB               guest memory (default 256)\n"
@@ -4254,6 +4293,8 @@ int main(int argc, char **argv) {
         } else if (!strcmp(a, "--display")) {
             if (display_size(value, &o)) { log_err("--display takes a size such as 1280x800, up to 3840x2160"); return 2; }
         }
+        else if (!strcmp(a, "--net")) o.net = 1;
+        else if (!strcmp(a, "--net=host")) o.net = 2;
         else if (!strcmp(a, "--screenshot")) shot = value;
         else if (!strcmp(a, "--append")) append = value;
         else if (!strcmp(a, "--snapshot")) save = value;
@@ -4398,5 +4439,11 @@ int main(int argc, char **argv) {
                 (unsigned long long)forks, peak_rss_mib(), sb.pages / 16, sb.ncpus, code);
     }
     sandbox_destroy(&sb, !quiet);
+    if (o.net && !quiet) {
+        const UsNetStats *n = &sb.net_stats;
+        fprintf(stderr, "  network:        %llu TCP connections, %llu UDP flows, %llu DNS queries; %llu frames out, %llu in, %llu dropped\n",
+                (unsigned long long)n->tcp, (unsigned long long)n->udp, (unsigned long long)n->dns,
+                (unsigned long long)n->tx_frames, (unsigned long long)n->rx_frames, (unsigned long long)n->dropped);
+    }
     return code;
 }

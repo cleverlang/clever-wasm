@@ -60,7 +60,7 @@ clang "${flags[@]}" -std=c23 -c desktop/cleverbox_bridge.c -o "$o/cleverbox_brid
 jit=(out/jit/cw_interp.o out/jit/cw_jit.o out/jit/jit_host.o out/jit/jit_cache.o)
 objs=("$o/cw_gpu.o" "$o/cw_wgsl.o" "$o/metal_shim.o" "$o/cleverbox_bridge.o" "${jit[@]}")
 clang "${flags[@]}" -std=c11 "-DCW_UNK_BUILD_ID=\"$(cat out/jit/unkernel.id)\"" desktop/cleverbox_linux.c "${jit[@]}" \
-  out/jit/unkernel_smp.o out/jit/unkernel_kwemu_jit.o out/jit/fiber_arm64.o -o "$o/cleverbox-linux"
+  out/jit/unkernel_smp.o out/jit/unkernel_net.o out/jit/unkernel_kwemu_jit.o out/jit/fiber_arm64.o -o "$o/cleverbox-linux"
 
 if [[ $what == lib || $what == test ]]; then
   fw=(-framework Foundation -framework Metal -framework QuartzCore)

@@ -32,9 +32,10 @@ case $host in
     echo "$id" >"$o/jit/unkernel.id" # build_cleverbox.sh: the app shares the cache
     "$cc" "${flags[@]}" -Wall -Wextra -Werror "-DCW_UNK_BUILD_ID=\"$id\"" -c jit/unkernel_host.c -o "$o/jit/unkernel_host.o"
     "$cc" "${flags[@]}" -Wall -Wextra -Werror -c jit/unkernel_smp.c -o "$o/jit/unkernel_smp.o"
+    "$cc" "${flags[@]}" -Wall -Wextra -Werror -c jit/unkernel_net.c -o "$o/jit/unkernel_net.o"
     "$cc" "${flags[@]}" -Wall -Wextra -Werror -c jit/unkernel_kwemu_jit.c -o "$o/jit/unkernel_kwemu_jit.o"
     objects=("$o/jit/unkernel_kwemu_jit.o" "$o/jit/cw_interp.o" "$o/jit/cw_jit.o" "$o/jit/jit_host.o"
-             "$o/jit/jit_cache.o" "$o/jit/fiber_arm64.o" "$o/jit/unkernel_smp.o" "$o/jit/unkernel_host.o")
+             "$o/jit/jit_cache.o" "$o/jit/fiber_arm64.o" "$o/jit/unkernel_smp.o" "$o/jit/unkernel_net.o" "$o/jit/unkernel_host.o")
     "$cc" "${flags[@]}" "${objects[@]}" -o "$o/unkernel_host"
     ;;
   Linux/aarch64|Linux/arm64)
@@ -45,8 +46,9 @@ case $host in
     id=$(build_id "$o/jit/cw_interp.c" "$o/jit/cw_jit.c")
     "$cc" "${flags[@]}" -Wall -Wextra -Werror "-DCW_UNK_BUILD_ID=\"$id\"" -c jit/unkernel_host.c -o "$o/jit/unkernel_host.o"
     "$cc" "${flags[@]}" -Wall -Wextra -Werror -c jit/unkernel_smp.c -o "$o/jit/unkernel_smp.o"
+    "$cc" "${flags[@]}" -Wall -Wextra -Werror -c jit/unkernel_net.c -o "$o/jit/unkernel_net.o"
     objects=("$o/jit/cw_interp.o" "$o/jit/cw_jit.o" "$o/jit/jit_host.o" "$o/jit/jit_cache.o"
-             "$o/jit/fiber_arm64.o" "$o/jit/unkernel_smp.o" "$o/jit/unkernel_host.o")
+             "$o/jit/fiber_arm64.o" "$o/jit/unkernel_smp.o" "$o/jit/unkernel_net.o" "$o/jit/unkernel_host.o")
     "$cc" "${flags[@]}" "${objects[@]}" -lm -pthread -Wl,-z,noexecstack -o "$o/unkernel_host"
     ;;
   Linux/x86_64)
@@ -71,12 +73,12 @@ case $host in
       [[ -s $g/$tu.o && ! $g/$tu.c -nt $g/$tu.o ]] || "$cc" "${flags[@]}" "${gen[@]}" -c "$g/$tu.c" -o "$g/$tu.o"
     done
     id=$(build_id "$g/cw_interp.c" "$g/cw_jit_x86_64.c")
-    for tu in jit_host_x86_64 jit_cache_x86_64 unkernel_smp unkernel_host; do
+    for tu in jit_host_x86_64 jit_cache_x86_64 unkernel_smp unkernel_net unkernel_host; do
       "$cc" "${flags[@]}" "-DCW_UNK_BUILD_ID=\"$id\"" -Wall -Wextra -Werror -c "jit/$tu.c" -o "$g/$tu.o"
     done
     "$cc" "${flags[@]}" -c jit/fiber_x86_64.S -o "$g/fiber_x86_64.o"
     objects=("$g/cw_interp.o" "$g/cw_jit_x86_64.o" "$g/jit_host_x86_64.o" "$g/jit_cache_x86_64.o"
-             "$g/fiber_x86_64.o" "$g/unkernel_smp.o" "$g/unkernel_host.o")
+             "$g/fiber_x86_64.o" "$g/unkernel_smp.o" "$g/unkernel_net.o" "$g/unkernel_host.o")
     "$cc" "${flags[@]}" "${objects[@]}" -lm -pthread -Wl,-z,noexecstack -o "$o/unkernel_host"
     ;;
   *) echo "build_unkernel: unsupported host $host (need Darwin/arm64, Linux/aarch64 or Linux/x86_64)" >&2; exit 2 ;;
