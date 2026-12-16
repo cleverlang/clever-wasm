@@ -6,8 +6,8 @@
  *   clever-wasm run [--interp|--jit] [--dir HOST[:GUEST]] [--env K=V] [--invoke FN]
  *                   [--stats] <file.wasm> [--] [args...]
  *
- * Apple Silicon macOS uses the ARM64 JIT (jit/arm64_jit.h + jit/jit_host.c); Linux x86_64 uses
- * the x86_64 JIT (jit/x86_64_jit.h + jit/jit_host_x86_64.c). Both share the verified interpreter,
+ * AArch64 (Apple Silicon macOS, Linux, Android) uses the ARM64 JIT (jit/arm64_jit.h +
+ * jit/jit_host.c); Linux x86_64 uses the x86_64 JIT (jit/x86_64_jit.h + jit/jit_host_x86_64.c). Both share the verified interpreter,
  * which runs everything the JIT does not compile and the whole program under --interp.
  *
  * Exit status: the guest's proc_exit code (low 8 bits, as a POSIX process would see it), 0 when
@@ -18,14 +18,14 @@
 #else
 #define _GNU_SOURCE
 #endif
-#if defined(__aarch64__) && defined(__APPLE__)
+#if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
 #include "arm64_jit.h"
 #define CW_ARCH "arm64"
 #elif defined(__x86_64__)
 #include "x86_64_jit.h"
 #define CW_ARCH "x86_64"
 #else
-#error "clever-wasm: unsupported host (Apple Silicon macOS or x86_64 Linux required)"
+#error "clever-wasm: unsupported host (Apple Silicon macOS, or AArch64 / x86_64 Linux or Android required)"
 #endif
 #include "component_host.h"
 #include "cw_interp.h"
@@ -200,6 +200,7 @@ int main(int argc, char **argv) {
         const char *a = argv[ai];
         if (strcmp(a, "--") == 0) { ai++; break; }
         if (a[0] != '-' || a[1] == 0) { file = a; ai++; break; }
+        if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0) { usage(stdout); return 0; }
         if (strcmp(a, "--jit") == 0) use_jit = 1;
         else if (strcmp(a, "--interp") == 0) use_jit = 0;
         else if (strcmp(a, "--stats") == 0) stats = 1;
@@ -303,8 +304,6 @@ int main(int argc, char **argv) {
     WasiP1 *wasi = wasi_p1_new(&cfg, err, sizeof err);
     if (!wasi) { fprintf(stderr, "clever-wasm: %s\n", err); goto out; }
     if (wasi_p1_link(wasi, wasm, len, err, sizeof err)) { fprintf(stderr, "clever-wasm: link error: %s\n", err); goto out; }
-    uint32_t vrc = clever_wasm_validate(wasm, len);
-    if (vrc) { fprintf(stderr, "clever-wasm: invalid module (status %u)\n", vrc); goto out; }
 
     /* The interpreter's decoded workspace scales with the module: grow it until it fits. */
     uint64_t vm_words = 1ull << 22;
@@ -327,6 +326,13 @@ int main(int argc, char **argv) {
     }
     uint32_t code = 0;
     if (wasi_p1_exited(wasi, &code)) { status = (int)(code & 0xffu); goto out; }
+    /* cw_jit_load validates before anything else; 100+ is the validator's range, of which 145 and
+     * 146 are capacity limits rather than malformed input. */
+    if (rc >= 100u) {
+        fprintf(stderr, rc == 145u || rc == 146u ? "clever-wasm: module exceeds an engine limit (status %u)\n"
+                                                 : "clever-wasm: invalid module (status %u)\n", rc);
+        goto out;
+    }
     if (rc) {
         fprintf(stderr, "clever-wasm: instantiation failed: %s (status %u)\n", trap_name(rc), rc);
         status = rc < 20 || (rc >= 27 && rc <= 30) ? TRAP_EXIT_STATUS : 1;

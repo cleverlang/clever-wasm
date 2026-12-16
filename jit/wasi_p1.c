@@ -859,7 +859,7 @@ static uint64_t now_ns(clockid_t c) {
 }
 
 static int fill_random(uint8_t *p, size_t n) {
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(__ANDROID__) /* Bionic has getrandom() only from API 28 */
     arc4random_buf(p, n);
     return 0;
 #else

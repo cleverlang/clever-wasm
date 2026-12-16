@@ -2,7 +2,8 @@
 # Build the standalone `clever-wasm` runner (WASI Preview 1 modules, WASI Preview 2 components).
 #
 #   tools/build_cli.sh            native build for this host -> out/clever-wasm
-#                                  (Apple Silicon macOS: ARM64 JIT; Linux x86_64: x86_64 JIT)
+#                                  (Apple Silicon macOS, Linux / Android AArch64: ARM64 JIT;
+#                                  Linux x86_64: x86_64 JIT)
 #   tools/build_cli.sh --asan     additionally out/clever-wasm-asan (host C under
 #                                  -fsanitize=address,undefined; verified generated C linked as is)
 #   tools/build_cli.sh --emit-x86 (macOS) regenerate out/jit_x86_64/{cw_jit_x86_64,cw_interp,cw_component}.{c,h}
@@ -10,7 +11,9 @@
 #
 # All host C (jit/wasi_p1.c, jit/wasi_p2.c, jit/component_host.c, jit/clever_wasm_cli.c and the JIT
 # host runtime) is compiled with -Wall -Wextra -Werror. The CleverLang translation units are
-# regenerated with --require-noabort.
+# regenerated with --require-noabort. CLEVER_BIN is only needed where the generated C is missing or
+# stale, so a Linux / Android box can build from C emitted on a Mac. JIT_OUT (default out) keeps one
+# output root per host OS on AArch64; CC and CPU_FLAGS as in tools/build_jit_bin.sh.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -45,39 +48,67 @@ emit_x86_c() {
 if [[ $emit_x86 == 1 ]]; then emit_x86_c; exit 0; fi
 
 case "$(uname -s)/$(uname -m)" in
-  Darwin/arm64)
-    bash tools/build_jit_bin.sh >/dev/null
-    FLAGS=(-std=c11 -O2 -mcpu=native -Iout/jit -Ijit)
-    # Component Model decoder and Canonical ABI: its own verified translation unit
-    g=out/jit/cw_component
-    if [[ ! -s $g.c || ! -s $g.h || -n $(find src -name '*.clvr' -newer $g.c | head -1) ]]; then
-      "$CLEVER_BIN" c src/component_model.clvr --require-noabort -o $g.c
-      "$CLEVER_BIN" header src/component_model.clvr -o $g.h
-    fi
-    [[ -s $g.o && $g.o -nt $g.c ]] || "$CC" "${FLAGS[@]}" "${GEN_WARN[@]}" -c $g.c -o $g.o
-    GEN_OBJS=(out/jit/cw_interp.o out/jit/cw_jit.o $g.o)
+  Darwin/arm64|Linux/aarch64|Linux/arm64)
+    R=${JIT_OUT:-out}
+    GEN=$R/jit
+    JIT_TU=cw_jit
+    INTERP_OPT=-O3
+    mkdir -p "$GEN"
+    for e in cw_interp:api cw_jit:jit_api cw_component:component_model; do
+      g=$GEN/${e%%:*}
+      if [[ -x $CLEVER_BIN && ( ! -s $g.c || ! -s $g.h || -n $(find src -name '*.clvr' -newer "$g.c" 2>/dev/null | head -1) ) ]]; then
+        "$CLEVER_BIN" c "src/${e#*:}.clvr" --require-noabort -o "$g.c"
+        "$CLEVER_BIN" header "src/${e#*:}.clvr" -o "$g.h"
+      fi
+      [[ -s $g.c && -s $g.h ]] || { echo "build_cli: $g.c missing; set CLEVER_BIN" >&2; exit 2; }
+    done
+    read -r -a cpu <<< "${CPU_FLAGS:--mcpu=native}"
     HOST_SRCS=(jit/jit_host.c jit/jit_cache.c)
-    LIBS=()
-    O=out/cli
+    O=$R/cli
+    BIN=$R/clever-wasm
     ;;
   Linux/x86_64)
     OUT=out/jit_x86_64
     [[ -s $OUT/cw_jit_x86_64.c && -s $OUT/cw_interp.c && -s $OUT/cw_jit_x86_64.h && -s $OUT/cw_interp.h &&
        -s $OUT/cw_component.c && -s $OUT/cw_component.h ]] ||
       { echo "build_cli: run 'tools/build_cli.sh --emit-x86' on the CleverLang host first" >&2; exit 2; }
-    FLAGS=(-std=c11 -O2 -march=native "-I$OUT" -Ijit)
-    O=out/cli_x86_64
-    mkdir -p "$O"
-    for g in cw_interp cw_jit_x86_64 cw_component; do  # the verified C is large: rebuild only when it changed
-      [[ -s $O/$g.o && $O/$g.o -nt $OUT/$g.c ]] || "$CC" "${FLAGS[@]}" "${GEN_WARN[@]}" -c "$OUT/$g.c" -o "$O/$g.o"
-    done
-    GEN_OBJS=("$O/cw_interp.o" "$O/cw_jit_x86_64.o" "$O/cw_component.o")
+    GEN=$OUT
+    JIT_TU=cw_jit_x86_64
+    INTERP_OPT=-O2
+    read -r -a cpu <<< "${CPU_FLAGS:--march=native}"
     HOST_SRCS=(jit/jit_host_x86_64.c jit/jit_cache_x86_64.c)
-    LIBS=(-lm -lpthread)
+    O=out/cli_x86_64
+    BIN=out/clever-wasm
     ;;
   *) echo "build_cli: unsupported host $(uname -s)/$(uname -m)" >&2; exit 2 ;;
 esac
 mkdir -p "$O"
+FLAGS=(-std=c11 -O2 "${cpu[@]}" "-I$GEN" -Ijit -ffunction-sections -fdata-sections)
+if [[ $(uname -s) == Darwin ]]; then
+  LIBS=(-Wl,-dead_strip)
+else
+  LIBS=(-Wl,--gc-sections -lm -pthread)
+fi
+
+# The verified C is large: rebuild a unit only when it or these flags changed. The JIT compiler unit is
+# built for size: an eighth of the binary and 0.4 MiB of resident code for 1% of compile time.
+gen_obj() { # $1 = unit, $2 = optimization level
+  [[ -s $O/$1.o && $O/$1.o -nt $GEN/$1.c && $O/$1.o -nt tools/build_cli.sh ]] ||
+    "$CC" "${FLAGS[@]}" "$2" "${GEN_WARN[@]}" -c "$GEN/$1.c" -o "$O/$1.o"
+}
+gen_obj cw_interp "$INTERP_OPT"
+gen_obj "$JIT_TU" -Os
+gen_obj cw_component -O2
+GEN_OBJS=("$O/cw_interp.o" "$O/$JIT_TU.o" "$O/cw_component.o")
+
+# Dynamic linking is a third of a cold start on Linux, and nothing here needs it (no dlopen, no name
+# service): link a static PIE where the C library offers one. CW_STATIC=0 opts out.
+STATIC=()
+if [[ $(uname -s) == Linux && ${CW_STATIC:-1} == 1 ]] && ! "$CC" -dM -E -x c /dev/null | grep -q __ANDROID__ &&
+   echo 'int main(void){return 0;}' | "$CC" -static-pie -x c - -x none -lm -pthread -o "$O/static-probe" 2>/dev/null &&
+   "$O/static-probe"; then
+  STATIC=(-static-pie)
+fi
 
 build() { # $1 = output binary, $2.. = extra flags
   local bin=$1; shift
@@ -88,11 +119,12 @@ build() { # $1 = output binary, $2.. = extra flags
     "$CC" "${FLAGS[@]}" "$@" "${WARN[@]}" -c "$s" -o "$o"
     objs+=("$o")
   done
-  "$CC" "${FLAGS[@]}" "$@" "${objs[@]}" "${GEN_OBJS[@]}" ${LIBS[@]+"${LIBS[@]}"} -o "$bin"
+  "$CC" "${FLAGS[@]}" "$@" "${objs[@]}" "${GEN_OBJS[@]}" ${STATIC[@]+"${STATIC[@]}"} "${LIBS[@]}" -o "$bin"
   echo "build_cli: ok -> $bin"
 }
 
-build out/clever-wasm
+build "$BIN"
 if [[ $asan == 1 ]]; then
-  build out/clever-wasm-asan -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=undefined
+  STATIC=()
+  build "$BIN-asan" -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=undefined
 fi
