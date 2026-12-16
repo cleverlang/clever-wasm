@@ -576,6 +576,28 @@ EXPORT(gfx_error_pos) uint32_t gfx_error_pos(void) { return wgpu_shader_error_po
 
 #ifndef __wasm__
 #include <stdio.h>
+/* Memory shared with the host: uploads and reads by offset, and a buffer that aliases it.
+ * 1 right, 0 wrong, -1 there is none on this transport. */
+static int shared_memory(void) {
+    enum { PAGE = 16384 };
+    uint8_t *m = wgpu_shared_alloc(3 * PAGE);
+    if (!m) return -1;
+    uint32_t d = wgpu_device();
+    uint32_t t = wgpu_texture_create(d, N, N, RGBA8, TEX_COPY_DST | TEX_COPY_SRC), own = wgpu_create_buffer(d, IMAGE, COPY_DST | COPY_SRC);
+    uint32_t alias = wgpu_map_guest_buffer(d, m + 2 * PAGE, PAGE, COPY_DST | COPY_SRC), enc = wgpu_create_encoder(d);
+    for (uint32_t i = 0; i < IMAGE; i++) { m[i] = (uint8_t)(i * 7 + i / 251); m[i + PAGE] = m[i + 2 * PAGE] = 0; }
+    wgpu_texture_write(t, 0, 0, N, N, m, IMAGE, 256);
+    wgpu_copy_texture_to_buffer(enc, t, alias, 0, 256);          /* lands in our memory without a transfer */
+    wgpu_copy_texture_to_buffer(enc, t, own, 0, 256);
+    wgpu_submit(enc);
+    wgpu_wait();
+    wgpu_read_buffer(own, 0, m + PAGE, IMAGE);
+    int ok = !wgpu_last_error();
+    for (uint32_t i = 0; i < IMAGE; i++) ok &= m[i] == (uint8_t)(i * 7 + i / 251) && m[i + PAGE] == m[i] && m[i + 2 * PAGE] == m[i];
+    wgpu_destroy(t); wgpu_destroy(own); wgpu_destroy(alias);
+    return ok;
+}
+
 /* Results: for each case and shader version, the error and the picture. */
 int main(int argc, char **argv) {
     if (argc != 3 || wgpu_connect(argv[1])) { fprintf(stderr, "usage: gfx_test (ring:FILE | unix:PATH) RESULTS\n"); return 2; }
@@ -588,6 +610,8 @@ int main(int argc, char **argv) {
             fwrite(&err, 4, 1, f);
             fwrite(image, 1, sizeof image, f);
         }
+    static const char *const word[] = {"none", "wrong", "right"};
+    printf("gfx_test: shared memory %s\n", word[shared_memory() + 1]);
     int lost = wgpu_connection_lost();
     wgpu_disconnect();
     return fclose(f) || lost;

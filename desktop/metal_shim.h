@@ -81,6 +81,7 @@ typedef struct {
     double gpu_ms;           /* GPU time of the latest submitted encoder */
     uint64_t gpu_errors;
     uint64_t direct_uploads, staged_uploads;   /* writes straight into shared memory, and through a blit */
+    double steady_fps;                         /* mean rate on the glass since frame 100, by the display's own times */
 } MsStats;
 void ms_stats(const MsShim *s, MsStats *out);
 

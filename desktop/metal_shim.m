@@ -14,7 +14,7 @@
 @interface MsPresented : NSObject {
 @public
     os_unfair_lock lock;
-    double times[256];
+    double times[256], hundredth;
     uint64_t count;
     _Atomic uint64_t errors;
     _Atomic uint64_t gpu_ns;
@@ -25,7 +25,7 @@
 - (void)at:(double)t {
     os_unfair_lock_lock(&lock);
     times[count % 256] = t;
-    count++;
+    if (++count == 100) hundredth = t;
     os_unfair_lock_unlock(&lock);
 }
 @end
@@ -800,6 +800,7 @@ void ms_stats(const MsShim *s, MsStats *out) {
     out->fps = now - last > 0.1 ? (double)k : k > 1 && last > first ? (double)(k - 1) / (last - first) : 0;
     out->gpu_ms = (double)atomic_load(&p->gpu_ns) / 1e6;
     out->gpu_errors = atomic_load(&p->errors);
+    out->steady_fps = n > 100 && last > p->hundredth ? (double)(n - 100) / (last - p->hundredth) : 0;
     out->direct_uploads = s->direct_uploads;
     out->staged_uploads = s->staged_uploads;
 }

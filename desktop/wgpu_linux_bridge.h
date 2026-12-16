@@ -90,7 +90,10 @@ int wlb_serve_ring(WlbConn *c, int fd, const volatile int *stop);
 int wlb_listen_unix(const char *path);                         /* listening socket, mode 0600; -1: failed */
 int wlb_create_ring(const char *path);                         /* fresh ring file, mode 0600; -1: failed */
 
-typedef struct { uint64_t frames, bytes_in, bytes_out, presents, arena_transfers; } WlbStats;
+typedef struct {
+    uint64_t frames, bytes_in, bytes_out, presents, arena_transfers;
+    double hundredth, last;         /* host time of two presents, in seconds */
+} WlbStats;
 void wlb_stats(const WlbConn *c, WlbStats *out);
 
 #ifdef __cplusplus
