@@ -2527,6 +2527,45 @@ private fun irxExitEdge(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitSt
   true
 }
 
+// Does a value homed at loc (register, FP register or frame slot) live at ord?
+private fun irxHomeLiveAt(w: &Slice<U32>, ir: &IrState, loc: U64, ord: U64): Bool {
+  val slot = if (loc >= IRX_SLOT && loc < IRX_CTX) { loc -% IRX_SLOT } else { IR_NONE }
+  for (v in 0u64 until IR_MAX_INSTS) {
+    if (v >= ir.nInsts) { break }
+    if ((irAFlags(w, v) & (IRA_DEAD | IRA_FUSED)) == 0u64 && irTy(w, v) != IR_TY_VOID &&
+        irStartOrd(w, v) <= ord && irEndOrd(w, v) >= ord) {
+      if (irxHome(w, v) == loc) { return true }
+      if (slot != IR_NONE && irSpill(w, v) == slot &&
+          (irReg(w, v) == IR_REG_NONE || (irAFlags(w, v) & IRA_CALL_SAVE) != 0u64)) { return true }
+    }
+  }
+  false
+}
+
+// A latch whose back edge needs copies and whose exit falls through can do
+// the copies first and close with one conditional branch, provided no copy
+// destination is live into the exit block and no copy rewrites the flags.
+private fun irxLatchFirst(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState,
+                          b: U64, fall: U64, word: U64): Bool {
+  val s0 = irSucc0(w, b)
+  val s1 = irSucc1(w, b)
+  if ((fall != s0 && fall != s1) || s0 == s1) { return false }
+  val back = if (fall == s0) { s1 } else { s0 }
+  if (irBlockStart(w, back) > irBlockStart(w, b) || irBlockStart(w, fall) <= irBlockEnd(w, b) ||
+      irxEdge(w, st, b, fall) != 0u64) { return false }
+  val n = irxEdge(w, st, b, back)
+  if (n == 0u64 || n > 8u64) { return false }
+  for (k in 0u64 until 8u64) {
+    if (k >= n) { break }
+    val pair = irScratch(w, k)
+    if ((pair >> (16u64 & 63u64)) >= IRX_CONST ||
+        irxHomeLiveAt(w, ir, pair & 32767u64, irBlockStart(w, fall))) { return false }
+  }
+  irxEmitCopyList(code, w, st, n)
+  irxBranch(code, w, st, ir, if (back == s1) { word } else { xjitInvertCond(word) }, JP_LABEL, back)
+  true
+}
+
 private fun irxTerm(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState,
                    b: U64, fall: U64, resSig: U64) {
   val t = irTermKind(w, b)
@@ -2585,6 +2624,7 @@ private fun irxTerm(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState,
       }
     } else { word = irxFlags(code, w, st, c, false) }
     if (irLoopDepth(w, b) != 0u64 && irxExitEdge(code, w, st, b, fall, word)) { return }
+    if (irLoopDepth(w, b) != 0u64 && irxLatchFirst(code, w, st, ir, b, fall, word)) { return }
     if (s1 == fall && irxEdge(w, st, b, s0) == 0u64) {
       irxBranch(code, w, st, ir, xjitInvertCond(word), JP_LABEL, s0)
       irxJumpEdge(code, w, st, ir, b, s1, fall)
