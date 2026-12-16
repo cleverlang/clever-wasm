@@ -633,8 +633,96 @@ private fun jZeroSrc(code: &mut Slice<U32>, st: &mut JitState, p: U64, scratch: 
   jSrc(code, st, p, scratch)
 }
 
+// Exit arm: `c; br_if S; A; local.set x; br L; S:` where A is a pure arm (jArmOk)
+// becomes `c; A; csel x, rA, x, !c; b.!c L` and falls through into S. The arm
+// never writes NZCV, so the condition survives it. x keeps its value on the S
+// path, as it does when the original br_if skips the arm. L must take the stack
+// exactly as it is, so the branch needs no moves.
+private fun jExitArm(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState,
+                     i: U64, pa: U64, isEqz: Bool, is64: Bool, cond0: U64): U64 {
+  if (st.fuseLimit != 0u64 || st.inIfConv != 0u64 || st.inInline != 0u64) { return 0u64 }
+  val bpc = st.codeStart +% i +% 1u64
+  if (((jInsnW0(vmBuf, bpc) >> 8u64) & 0xFFFFu64) != 0u64) { return 0u64 }
+  val s = jTargetIdx(st, jInsnW1(vmBuf, bpc))
+  if (s <= i +% 4u64 || s >= st.codeLen || s > i +% 14u64) { return 0u64 }
+  val jw = jInsnW0(vmBuf, st.codeStart +% s -% 1u64)
+  val jop = jw & 0xFFu64
+  if ((jop != 0x0Cu64 && jop != 0xF0u64) || (jop == 0x0Cu64 && ((jw >> 8u64) & 0xFFFFu64) != 0u64)) { return 0u64 }
+  if ((jInsnW0(vmBuf, st.codeStart +% s -% 2u64) & 0xFFu64) != 0x21u64) { return 0u64 }
+  // The consumed `br L` must not be a join (its label is never bound), and S must
+  // take the stack at the compare's base, since the arm now falls through into it.
+  if ((jwRead(work, JW_INFO +% s -% 1u64) & JI_JOIN) != 0u64) { return 0u64 }
+  if ((jwRead(work, JW_INFO +% s) & JI_HMASK) != pa +% st.nLocals) { return 0u64 }
+  val l = jTargetIdx(st, jInsnW1(vmBuf, st.codeStart +% s -% 1u64))
+  if (l >= st.codeLen) { return 0u64 }
+  val lInf = jwRead(work, JW_INFO +% l)
+  if ((lInf & JI_REACHED) == 0u64 || (lInf & JI_HMASK) != pa +% st.nLocals) { return 0u64 }
+  if (!jArmOk(work, vmBuf, st, i +% 2u64, s -% 1u64, false)) { return 0u64 }
+  val x = jInsnW1(vmBuf, st.codeStart +% s -% 2u64)
+  val hx = jLocalHome(st, x)
+  if (hx >= 31u64) { return 0u64 }
+  st.depth = pa
+  var c = JC_EQ
+  if (isEqz) { val ok = jCmpImm(code, st, pa, 0u64, is64) } else { c = jEmitCmp(code, st, pa, pa +% 1u64, is64, cond0) }
+  val run = jitInvertCond(c)
+  jClearLastSt(st)
+  jEmitArm(code, work, vmBuf, st, i +% 2u64, s -% 2u64, false)
+  jFlushLocal(code, st, x, pa)
+  val ra = jSrc(code, st, pa, JR_S0)
+  jEmit(code, st, jitEncCsel(JO_CSEL, true, hx, ra, hx, run))
+  st.depth = pa
+  jCanon(code, st, pa)
+  jEmitBranch(code, work, st, jitEncBcond(run), JP_LABEL, l)
+  s -% 1u64 -% i
+}
+
+// Switch bit test (the common lowering of a small-range switch):
+//   t >u N; br_if X; i32.const 1; local.get t; shl; i32.const M; and; br_if L; X:
+// with N <= 31 becomes one not-taken branch on the common path:
+//   lsr s, M, t; cmp t, #N; csel s, s, wzr, ls; tst s, #1; b.ne L
+// For t <= N the shift amount is t itself, so bit t of M is the AND result.
+private fun jSwitchBitTest(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState,
+                           i: U64): U64 {
+  val pa = st.depth -% 2u64
+  if (st.depth < 2u64 || st.vk[(pa +% 1u64) & 255u64] != K_CONST || st.vv[(pa +% 1u64) & 255u64] > 31u64 ||
+      st.vk[pa & 255u64] != K_LOCAL) { return 0u64 }
+  val t = st.vv[pa & 255u64]
+  val cs = st.codeStart +% i
+  val b1 = jInsnW0(vmBuf, cs +% 1u64)
+  val b2 = jInsnW0(vmBuf, cs +% 7u64)
+  if (jPeekNext(work, vmBuf, st, i) != 0x0Du64 || ((b1 >> 8u64) & 0xFFFFu64) != 0u64 ||
+      jInsnW1(vmBuf, cs +% 1u64) != cs +% 8u64 ||
+      jPeekNext(work, vmBuf, st, i +% 1u64) != 0x41u64 || jInsnW1(vmBuf, cs +% 2u64) != 1u64 ||
+      jPeekNext(work, vmBuf, st, i +% 2u64) != 0x20u64 || jInsnW1(vmBuf, cs +% 3u64) != t ||
+      jPeekNext(work, vmBuf, st, i +% 3u64) != 0x74u64 ||
+      jPeekNext(work, vmBuf, st, i +% 4u64) != 0x41u64 ||
+      jPeekNext(work, vmBuf, st, i +% 5u64) != 0x71u64 ||
+      jPeekNext(work, vmBuf, st, i +% 6u64) != 0x0Du64 || ((b2 >> 8u64) & 0xFFFFu64) != 0u64) { return 0u64 }
+  val n = st.vv[(pa +% 1u64) & 255u64]
+  val m = jInsnW1(vmBuf, cs +% 5u64) & 0xFFFF_FFFFu64
+  st.depth = pa
+  val rt = jSrc(code, st, pa, JR_S0)
+  val mr = jFindConstReg(st, m)
+  if (mr < 31u64) {
+    jEmit(code, st, jitEncDp2(JO_LSRV, false, JR_S1, mr, rt))
+  } else {
+    jMovImm(code, st, JR_S1, m)
+    jEmit(code, st, jitEncDp2(JO_LSRV, false, JR_S1, JR_S1, rt))
+  }
+  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, rt, n, false))
+  jEmit(code, st, jitEncCsel(JO_CSEL, false, JR_S1, JR_S1, JR_ZR, JC_LS))
+  jEmit(code, st, 0x7200_0000u64 | jLogicalMask(1u64, 32u64) | (JR_S1 << 5u64) | JR_ZR)
+  jCanon(code, st, pa)
+  jEmitBrIfWord(code, work, st, jitEncBcond(JC_NE), 0u64, (b2 >> 24u64) & 0xFFFFu64, jInsnW1(vmBuf, cs +% 7u64))
+  7u64
+}
+
 fun jEmitCompare(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState,
                          i: U64, op: U64): U64 {
+  if (op == 0x4Bu64 && st.fuseLimit == 0u64) {
+    val used = jSwitchBitTest(code, work, vmBuf, st, i)
+    if (used != 0u64) { return used }
+  }
   if (op != 0x45u64 && op != 0x50u64) {
     val used = jCmpChain(code, work, vmBuf, st, i, op)
     if (used != 0u64) { return used }
@@ -695,6 +783,10 @@ fun jEmitCompare(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64
       if (!is64) { jSeedBranchGuard(st, op, nop, ak0, av0, K_CONST, 0u64) }
       return 1u64
     }
+  }
+  if (nop == 0x0Du64) {
+    val used = jExitArm(code, work, vmBuf, st, i, pa, isEqz, is64, cond0)
+    if (used != 0u64) { return used }
   }
   if (nop == 0x0Du64 || nop == 0xF1u64) {
     val npc = st.codeStart +% i +% 1u64
