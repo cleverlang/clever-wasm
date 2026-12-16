@@ -99,15 +99,19 @@ private fun irTrivialPhi(w: &mut Slice<U32>, i: U64) {
 }
 
 // Signed x < 0 || x >= N is unsigned x >= N for nonnegative N.
-// Both comparisons must inspect the same SSA definition.
-private fun irRangeTest(w: &Slice<U32>, lo: U64, hi: U64): Bool {
-  if (irOp(w, lo) != IR_CMP || irOp(w, hi) != IR_CMP || irC(w, lo) != 0x48u64 ||
+// Both comparisons must inspect the same SSA definition. With sign =
+// 0x4E the first test is x >= 0 instead, which selects the upper test
+// where x < 0 selected true.
+private fun irSignTest(w: &Slice<U32>, lo: U64, hi: U64, sign: U64): Bool {
+  if (irOp(w, lo) != IR_CMP || irOp(w, hi) != IR_CMP || irC(w, lo) != sign ||
       irC(w, hi) != 0x4Eu64 || irA(w, lo) != irA(w, hi)) { return false }
   val zero = irB(w, lo)
   val bound = irB(w, hi)
   irOp(w, zero) == IR_CONST && irImm(w, zero) == 0u64 &&
   irMaxU32(w, bound) < 0x8000_0000u64
 }
+
+private inline fun irRangeTest(w: &Slice<U32>, lo: U64, hi: U64): Bool = irSignTest(w, lo, hi, 0x48u64)
 
 // Short-circuit form: the negative arm supplies true, the other arm
 // supplies the upper test. Move only a constant and an integer comparison.
@@ -124,15 +128,24 @@ private fun irRangePhi(w: &mut Slice<U32>, ir: &mut IrState, i: U64) {
   if (irOp(w, hi) != IR_CMP || irOp(w, yes & IR_NONE) != IR_CONST || irImm(w, yes & IR_NONE) != 1u64) { return }
   val t = yes >> (16u64 & 63u64)
   val f = no >> (16u64 & 63u64)
-  if (t == 0u64 || f == 0u64) { return }
-  val e = irPredHead(w, t)
+  if (t == 0u64 || f == 0u64 || t == f) { return }
   val g = irPredHead(w, f)
-  if (e == IR_NONE || g == IR_NONE || irNextEdge(w, e) != IR_NONE || irNextEdge(w, g) != IR_NONE) { return }
-  val p = irPredBlk(w, e)
-  if (p != irPredBlk(w, g) || irTermKind(w, p) != TERM_BR_IF || irSucc1(w, p) != t ||
-      irSucc0(w, p) != f || !irRangeTest(w, irCondVal(w, p), hi)) { return }
-  // Keep the test in the join so a consuming branch can fuse it.
+  if (g == IR_NONE || irNextEdge(w, g) != IR_NONE) { return }
+  val p = irPredBlk(w, g)
   val join = irBlock(w, i)
+  if (irTermKind(w, p) != TERM_BR_IF || irSucc0(w, p) == irSucc1(w, p)) { return }
+  // x < 0 takes the true edge to the constant, x >= 0 the false edge.
+  val onTrue = irSucc0(w, p) == f
+  if (!onTrue && irSucc1(w, p) != f) { return }
+  val other = if (onTrue) { irSucc1(w, p) } else { irSucc0(w, p) }
+  // The constant arm is either its own block or, once threading emptied
+  // it, the branch block's direct edge to the join.
+  val e = irPredHead(w, t)
+  val viaArm = e != IR_NONE && irNextEdge(w, e) == IR_NONE && irPredBlk(w, e) == p && other == t
+  val direct = t == p && other == join
+  if ((!viaArm && !direct) ||
+      !irSignTest(w, irCondVal(w, p), hi, if (onTrue) { 0x48u64 } else { 0x4Eu64 })) { return }
+  // Keep the test in the join so a consuming branch can fuse it.
   var at = irNext(w, i)
   for (k in 0u64 until IR_MAX_VARS) {
     if (at == IR_NONE || irOp(w, at) != IR_PHI) { break }
@@ -365,6 +378,16 @@ private fun irSimplify(w: &mut Slice<U32>, ir: &mut IrState, i: U64) {
     val cond = irResolve(w, c)
     if (a == b) { irReplace(w, i, a) }
     else if (irOp(w, cond) == IR_CONST) { irReplace(w, i, if (irImmLo(w, cond) == 0u64) { b } else { a }) }
+    else if ((irOp(w, a) == IR_CONST && irImm(w, a) == 1u64 && irSignTest(w, cond, b, 0x48u64)) ||
+             (irOp(w, b) == IR_CONST && irImm(w, b) == 1u64 && irSignTest(w, cond, a, 0x4Eu64))) {
+      // x <s 0 ? 1 : x >=s N and x >=s 0 ? x >=s N : 1, if-converted
+      // short circuits, are x >=u N.
+      val hi = if (irOp(w, a) == IR_CMP) { a } else { b }
+      irSetOp(w, i, IR_CMP)
+      irSetA(w, i, irA(w, hi))
+      irSetB(w, i, irB(w, hi))
+      irSetC(w, i, 0x4Fu64)
+    }
     return
   }
   if ((op == IR_BINOP || op == IR_CMP) && irCommutative(c) &&
@@ -373,6 +396,17 @@ private fun irSimplify(w: &mut Slice<U32>, ir: &mut IrState, i: U64) {
     a = b
     b = temp
     jwWrite(w, IRW_AB +% i, irPair(a, b))
+  }
+  if (op == IR_CMP && irOp(w, a) == IR_CONST && irOp(w, b) != IR_CONST &&
+      ((c >= 0x48u64 && c <= 0x4Fu64) || (c >= 0x53u64 && c <= 0x5Au64))) {
+    // An ordered comparison keeps its constant on the right: k < x is x > k.
+    val base = if (c >= 0x51u64) { 0x51u64 } else { 0x46u64 }
+    val temp = a
+    a = b
+    b = temp
+    jwWrite(w, IRW_AB +% i, irPair(a, b))
+    irSetC(w, i, base +% irSwapCmpK(c -% base))
+    return
   }
   if ((op != IR_BINOP && op != IR_CMP && op != IR_UNOP) || !irInteger(c)) { return }
   if (op == IR_UNOP) {
