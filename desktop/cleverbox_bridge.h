@@ -27,6 +27,19 @@
  *   submit(enc i) i     wait() i
  *   surface_acquire(dev i) i     surface_size() i (width << 16 | height)     present(tex i) i
  *   destroy(handle i) i     last_error() i     shader_error_pos() i (line << 16 | column)
+ *
+ *   texture_create(dev i, w i, h i, format i, usage i) i      formats and usages: guest/wgpu.h
+ *   texture_write(tex i, x i, y i, w i, h i, ptr i, len i, bytes_per_row i) i
+ *   sampler_create(dev i, desc i) i
+ *   render_pipeline_create(vs i, name i, len i, fs i, name i, len i, layout i, words i, desc i) i     desc: 48 words
+ *   begin_render_pass(enc i, desc i) i                        desc: 72 words, up to 8 colour targets + depth/stencil
+ *   set_viewport(enc i, x f, y f, w f, h f, z0 f, z1 f) i     set_scissor_rect(enc i, x i, y i, w i, h i) i
+ *   set_blend_constant(enc i, r f, g f, b f, a f) i           set_stencil_reference(enc i, v i) i
+ *   set_index_buffer(enc i, buf i, format i, off I, size I) i
+ *   draw_indexed(enc i, indexes i, instances i, first i, base_vertex i, first_instance i) i
+ *   draw_indirect(enc i, buf i, off I) i     dispatch_indirect(enc i, buf i, off I) i
+ *   copy_buffer_to_texture(enc i, buf i, off I, bytes_per_row i, tex i, x i, y i, w i, h i) i
+ *   copy_texture_to_texture(enc i, from i, x i, y i, to i, x i, y i, w i, h i) i
  * and import module "cleverbox": log(ptr i, len i).
  */
 #ifndef CLEVERBOX_BRIDGE_H
@@ -53,6 +66,8 @@ uint64_t cb_gpu_bytes(const CbGpu *g);
 
 /* Import `name` of module "wgpu" with Wasm signature `sig` ("iI:i"); -1 if unknown or mistyped. */
 int cb_gpu_import(const char *name, size_t len, const char *sig);
+/* Signature of an operation by number, the order of WGPU_OPS in wgpu_linux_bridge.h; NULL: none. */
+const char *cb_gpu_op_signature(int op);
 uint64_t cb_gpu_call(CbGpu *g, int import, uint8_t *mem, uint64_t mem_len, const uint64_t *args);
 
 /* Load and compile `wasm` (copied); unknown imports are refused. NULL and a message on failure.
