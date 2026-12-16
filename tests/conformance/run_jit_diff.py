@@ -1754,6 +1754,50 @@ def adv_byte_swap():
     return wat, calls
 
 
+def adv_block_merge():
+    # Constant-folded branches leave jump chains: the merged block must keep
+    # phi predecessors, loop latches, br_table targets and traps right.
+    wat = """(module (memory 1)
+      (func (export "chain") (param $x i32) (param $n i32) (result i32) (local $i i32) (local $s i32)
+        (block $d (loop $l
+          (br_if $d (i32.ge_u (local.get $i) (local.get $n)))
+          (if (i32.const 1) (then (local.set $s (i32.xor (local.get $s) (i32.shr_u (local.get $x) (i32.const 3))))))
+          (local.set $s (i32.add (local.get $s) (i32.rotr (local.get $x) (i32.const 7))))
+          (if (i32.eqz (i32.const 0)) (then (local.set $x (i32.add (local.get $x) (local.get $i)))))
+          (local.set $s (if (result i32) (i32.and (local.get $i) (i32.const 1))
+                          (then (i32.add (local.get $s) (i32.const 3))) (else (i32.sub (local.get $s) (local.get $x)))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $l)))
+        (local.get $s))
+      (func (export "tab") (param $x i32) (param $n i32) (result i32) (local $i i32) (local $s i32)
+        (block $d (loop $l
+          (br_if $d (i32.ge_u (local.get $i) (local.get $n)))
+          (if (i32.const 1) (then (nop)))
+          (block $c (block $b (block $a
+            (br_table $a $b $c (i32.and (i32.add (local.get $x) (local.get $i)) (i32.const 3))))
+            (local.set $s (i32.add (local.get $s) (i32.const 11))) (br $c))
+            (local.set $s (i32.mul (local.get $s) (i32.const 3))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $l)))
+        (local.get $s))
+      (func (export "trap") (param $p i32) (param $n i32) (result i32) (local $i i32) (local $s i32)
+        (block $d (loop $l
+          (br_if $d (i32.ge_u (local.get $i) (local.get $n)))
+          (if (i32.const 1) (then (local.set $s (i32.add (local.get $s) (i32.load (local.get $p))))))
+          (if (i32.const 1) (then (local.set $s (i32.div_u (local.get $s) (i32.sub (local.get $n) (local.get $i))))))
+          (local.set $p (i32.add (local.get $p) (i32.const 4096)))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $l)))
+        (local.get $s)))"""
+    calls = []
+    for x, n in ((0, 0), (1, 1), (0x12345678, 7), (0xFFFFFFFF, 33), (5, 100)):
+        calls.append(("chain", [x, n], None))
+        calls.append(("tab", [x, n], None))
+    for p, n in ((0, 3), (65536 - 4, 1), (65536 - 4, 2), (60000, 5), (0xFFFFFFF0, 1)):
+        calls.append(("trap", [p, n], None))
+    return wat, calls
+
+
 def adv_arm64_fusion():
     # Shifted compare operands, constant select arms and paired stores.
     # Every body sits in a loop so Tier-2 compiles it.
@@ -2894,7 +2938,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("fastpaths", adv_fastpaths, True), ("arm64_abi", adv_arm64_abi, True),
                              ("ir", adv_ir, True), ("ir_edges", adv_ir_edges, True),
                              ("ir_frames", adv_ir_frames, True), ("ir_pressure", adv_ir_pressure, True),
-                             ("call_pressure", adv_call_pressure, True), ("pinned", adv_pinned, True), ("cold_holes", adv_cold_holes, True), ("bounds_fold", adv_bounds_fold, True), ("byte_swap", adv_byte_swap, True), ("inline_chains", adv_inline_chains, True),("arm64_fusion", adv_arm64_fusion, True),
+                             ("call_pressure", adv_call_pressure, True), ("pinned", adv_pinned, True), ("cold_holes", adv_cold_holes, True), ("bounds_fold", adv_bounds_fold, True), ("byte_swap", adv_byte_swap, True), ("inline_chains", adv_inline_chains, True),("arm64_fusion", adv_arm64_fusion, True), ("block_merge", adv_block_merge, True),
                              ("unique_table", adv_unique_table, True), ("changed_table", adv_changed_table, True),
                              ("ranges", adv_ranges, True), ("vectors", adv_vectors, True), ("flag_shift", adv_flag_shift, True),
                              ("dsp_tail", adv_dsp_tail, True),
