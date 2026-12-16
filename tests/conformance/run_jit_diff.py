@@ -2047,6 +2047,167 @@ def adv_exit_arms():
     return "(module (memory 1) " + data + " " + " ".join(funcs) + ")", calls
 
 
+def adv_ir_selection():
+    """Force the loop path for shift trees, including zero-count XOR near misses."""
+    funcs, calls = [], []
+    for size in (32, 64):
+        ty = f"i{size}"
+        for kind in ("or", "xor"):
+            for count in (0, 7, size + 5, None):
+                name = f"pair_{ty}_{kind}_{count}"
+                k = "local.get 1" if count is None else f"{ty}.const {count}"
+                left = f"local.get 0 {ty}.const {size} {k} {ty}.sub {ty}.shl"
+                right = f"local.get 0 {k} {ty}.shr_u"
+                pair = f"{right} {left}" if kind == "xor" else f"{left} {right}"
+                funcs.append(f"""(func (export "{name}") (param {ty} {ty}) (result {ty})
+                  (local i32) loop
+                    {pair} {ty}.{kind} local.get 1 {ty}.xor local.set 0
+                    local.get 2 i32.const 1 i32.add local.tee 2 i32.const 3 i32.lt_u br_if 0
+                  end local.get 0)""")
+                for x in (0, 1, size - 1, size, size + 1):
+                    calls.append((name, [0xfedcba9876543210, x], "ok"))
+        for op in ("shl", "shr_s", "shr_u", "rotl", "rotr"):
+            for use in ("and", "or", "xor", "add", "sub"):
+                name = f"shift_{ty}_{op}_{use}"
+                inv = f"{ty}.const -1 {ty}.xor" if use in ("and", "or") else ""
+                funcs.append(f"""(func (export "{name}") (param {ty} {ty}) (result {ty})
+                  (local i32) loop
+                    local.get 1 local.get 0 {ty}.const {size+3} {ty}.{op} {inv} {ty}.{use} local.set 0
+                    local.get 2 i32.const 1 i32.add local.tee 2 i32.const 2 i32.lt_u br_if 0
+                  end local.get 0)""")
+                calls.append((name, [0xfedcba9876543210, 0x85967a4b], "ok"))
+    return "(module " + " ".join(funcs) + ")", calls
+
+
+def adv_ir_scaled():
+    """Check both stages of wrap separately from widened memargs."""
+    funcs, calls = [], []
+    for load, store, shift, ty in (("i32.load16_u", "i32.store16", 1, "i32"),
+                                   ("i32.load16_s", "i32.store16", 1, "i32"),
+                                   ("i64.load16_s", "i64.store16", 1, "i64"),
+                                   ("i64.load16_u", "i64.store16", 1, "i64"),
+                                   ("i64.load32_s", "i64.store32", 2, "i64"),
+                                   ("i64.load32_u", "i64.store32", 2, "i64"),
+                                   ("i32.load", "i32.store", 2, "i32"),
+                                   ("i64.load", "i64.store", 3, "i64"),
+                                   ("f32.load", "f32.store", 2, "f32"),
+                                   ("f64.load", "f64.store", 3, "f64")):
+        for mode, idx, base, off in (
+            ("zero", "local.get 0 i32.const 255 i32.and", "i32.const 0", 0),
+            ("mask", "local.get 0 i32.const 255 i32.and", "i32.const 12", 5),
+            ("shr", "local.get 0 i32.const 24 i32.shr_u", "local.get 1 i32.const 255 i32.and", 8),
+            ("byte", "i32.const 0 i32.load8_u", "i32.const 2 i32.load16_u", 0),
+            ("wrap_shift", "local.get 0", "i32.const 0", 0),
+            ("wrap_add", "local.get 0 i32.const 255 i32.and", "local.get 1", 1),
+            ("boundary", "local.get 0 i32.const 255 i32.and", f"i32.const {(1 << 32) - (255 << shift)}", 0),
+            ("memarg", "local.get 0 i32.const 255 i32.and", "i32.const 0", M32)):
+            name = load.replace(".", "_") + "_" + mode
+            addr = f"{base} {idx} i32.const {shift} i32.shl i32.add"
+            funcs.append(f"""(func (export "{name}") (param i32 i32) (result {ty}) (local i32)
+              loop
+                {addr} {ty}.const -123 {store} offset={off}
+                local.get 2 i32.const 1 i32.add local.tee 2 i32.const 2 i32.lt_u br_if 0
+              end {addr} {load} offset={off})""")
+            for x, y in ((1 << (32-shift), 0), (255, -(255 << shift) & M32),
+                         (0xffffffff00000001, (-1 << shift) & M32), (M32, 65535)):
+                calls.append((name, [x, y], None))
+    return '(module (memory 1) (data (i32.const 0) "\\03\\00\\10\\00") ' + " ".join(funcs) + ")", calls
+
+
+def adv_ir_loops():
+    funcs, calls = [], []
+    def add(name, params, locals_, body, vectors):
+        funcs.append(f'(func (export "{name}") (param {params}) (result i32) (local {locals_}) {body})')
+        calls.extend((name, args, expected) for args, expected in vectors)
+
+    add("read_header", "i32 i32", "i32 i32", """
+        loop local.get 3 local.get 0 i32.load i32.add local.set 3
+          local.get 2 i32.const 1 i32.add local.tee 2 local.get 1 i32.lt_u br_if 0
+        end local.get 3""", [([0, 6], "ok"), ([65533, 1], "trap")])
+    add("guarded", "i32 i32", "i32", """
+        block loop local.get 1 i32.eqz br_if 1
+          local.get 0 i32.load local.set 2 local.get 1 i32.const 1 i32.sub local.set 1 br 0
+        end end local.get 2""", [([M32, 0], "ok"), ([M32, 1], "trap"), ([0, 4], "ok")])
+    add("trap_order", "i32 i32", "i32", """
+        loop i32.const 42 local.get 0 i32.div_u drop local.get 1 i32.load drop
+          local.get 2 i32.const 1 i32.add local.tee 2 i32.const 3 i32.lt_u br_if 0
+        end local.get 2""", [([0, M32], 2), ([1, M32], 4)])
+    funcs.append("(func $mutate (param i32) i32.const 0 local.get 0 i32.store)")
+    for mode, update in (("write", "i32.const 0 local.get 1 i32.store"), ("call", "local.get 1 call $mutate")):
+        add(mode, "i32", "i32 i32", f"""
+          loop i32.const 0 i32.load local.get 2 i32.add local.set 2 {update}
+            local.get 1 i32.const 1 i32.add local.tee 1 local.get 0 i32.lt_u br_if 0
+          end local.get 2""", [([n], "ok") for n in (1, 2, 3, 4, 9)])
+    for cmp, init in (("s", 0), ("s", 2147483646), ("u", 2147483646), ("u", M32-1)):
+        add(f"range_{cmp}_{init}", "i32", "i32 i32", f"""
+          i32.const {init} local.set 1
+          block loop local.get 1 local.get 0 i32.ge_{cmp} br_if 1
+            local.get 1 i32.const 0 i32.lt_s if unreachable end
+            local.get 0 i32.const 1 i32.sub local.get 1 i32.lt_s if unreachable end
+            local.get 1 local.get 0 i32.ge_u if unreachable end
+            local.get 1 i32.const 1 i32.add local.set 1
+            local.get 2 i32.const 1 i32.add local.tee 2 i32.const 5 i32.lt_u br_if 0
+          end end local.get 1""", [([n], None) for n in (0, 1, 5, 2147483647, 2147483648, 2147483649, M32)])
+    # The signed comparison alone does not establish a nonnegative phi
+    # if another path bypasses it and increments INT_MAX.
+    add("bypass", "i32 i32", "i32", """
+        loop
+          local.get 2 if
+            local.get 0 local.get 1 i32.lt_s if
+              local.get 0 i32.const 0 i32.lt_s if unreachable end
+            end
+          end
+          local.get 0 i32.const 1 i32.add local.set 0
+          local.get 2 i32.const 1 i32.add local.tee 2 i32.const 2 i32.lt_u br_if 0
+        end local.get 0""", [([2147483647, 1], "trap"), ([0, 10], "ok")])
+    add("unsigned_length", "i32 i32", "i32", """
+        local.get 1 i32.const 65535 i32.and local.set 1
+        block loop
+          local.get 0 local.get 1 i32.ge_u br_if 1
+          local.get 0 i32.const 0 i32.lt_s if unreachable end
+          local.get 0 local.get 1 i32.const 1 i32.sub i32.gt_s if unreachable end
+          local.get 0 i32.const 1 i32.add local.set 0
+          local.get 2 i32.const 1 i32.add local.tee 2 i32.const 4 i32.lt_u br_if 0
+        end end local.get 0""", [([x, y], "ok") for x in (0, 1, M32) for y in (0, 1, 8, M32)])
+    add("diamond", "i32 i32", "i32 i32", """
+        loop local.get 2 i32.const 1 i32.and if
+          local.get 3 local.get 1 i32.xor local.set 3
+        else local.get 3 i32.const 7 i32.add local.set 3 end
+        local.get 2 i32.const 1 i32.add local.tee 2 local.get 0 i32.lt_u br_if 0
+        end local.get 3""", [([n, 41], "ok") for n in range(10)])
+    add("exit_trap", "i32 i32", "i32", """
+        loop local.get 2 local.get 1 i32.eq if unreachable end
+        local.get 2 i32.const 1 i32.add local.tee 2 local.get 0 i32.lt_u br_if 0
+        end local.get 2""", [([n, stop], "trap" if stop < n else "ok")
+                              for n in range(1, 9) for stop in range(9)])
+    funcs.append(f'(func $leaf (param i32) (result i32) (local {"i32 " * 40}) '
+                 'local.get 0 local.get 40 i32.add i32.const 7 i32.xor)')
+    for name, child in (("c", "leaf"), ("b", "c"), ("a", "b")):
+        funcs.append(f"(func ${name} (param i32) (result i32) local.get 0 call ${child} i32.const 3 i32.add)")
+    add("nested", "i32 i32", "i32", """
+        loop local.get 1 call $a local.set 1
+          local.get 2 i32.const 1 i32.add local.tee 2 local.get 0 i32.lt_u br_if 0
+        end local.get 1""", [([n, M32], "ok") for n in (1, 3, 8)])
+    return '(module (memory 1) (data (i32.const 0) "\\03") ' + " ".join(funcs) + ")", calls
+
+
+def adv_ir_arena():
+    # Cross both old limits, then exercise table patches above block 1023.
+    chain = "i32.const 1 i32.add " * 8500
+    joins = "local.get 0 if local.get 1 i32.const 1 i32.add local.set 1 end " * 520
+    return f"""(module
+        (func (export "long") (param i32) (result i32)
+          local.get 0 {chain} local.set 0
+          loop local.get 0 i32.const 1 i32.sub local.tee 0 i32.const 8500 i32.gt_u br_if 0 end local.get 0)
+        (func (export "joins") (param i32) (result i32) (local i32)
+          {joins}
+          block block block local.get 0 br_table 0 1 0 1 0 1 0 1 2 end
+            i32.const 11 local.set 1 end
+            local.get 1 i32.const 7 i32.add local.set 1 end
+          loop local.get 1 i32.const 1 i32.sub local.tee 1 i32.const 530 i32.gt_u br_if 0 end
+          local.get 1))""", [("long", [3], "ok")] + [("joins", [x], "ok") for x in (0, 1, 5, 8, M32)]
+
+
 def suite_adversarial(td, jit_test, tally):
     for name, fn, native in (("memory", adv_memory, True), ("bigmem", adv_bigmem, True), ("div", adv_div, True),
                              ("control", adv_control, True), ("calls", adv_calls, False),
@@ -2060,7 +2221,9 @@ def suite_adversarial(td, jit_test, tally):
                              ("ranges", adv_ranges, True), ("vectors", adv_vectors, True), ("flag_shift", adv_flag_shift, True),
                              ("dsp_tail", adv_dsp_tail, True),
                              ("tail_dup", adv_tail_dup, True), ("switch_bits", adv_switch_bits, True),
-                             ("exit_arms", adv_exit_arms, True)):
+                             ("exit_arms", adv_exit_arms, True),
+                             ("ir_selection", adv_ir_selection, True), ("ir_scaled", adv_ir_scaled, True),
+                             ("ir_loops", adv_ir_loops, True), ("ir_arena", adv_ir_arena, True)):
         wat, calls = fn()
         p = wat2wasm(wat, td, f"adv_{name}")
         tally.add("adversarial", run_batch(jit_test, p, calls, require_native=native,
