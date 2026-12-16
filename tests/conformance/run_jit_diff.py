@@ -3189,6 +3189,38 @@ def adv_ir_positions():
         (name, [arg], "ok") for name in ("positions", "high", "reads") for arg in (0, M32)]
 
 
+def adv_ir_rebuild():
+    # More simultaneous invariants than either register bank can hold.
+    # Rebuilding an address must preserve i32 wrapping, then apply the
+    # memarg displacement without wrapping. Mutable snapshots must survive
+    # a later global.set and stay distinct from the new value.
+    count = 40
+    gs = ['(global $stack (mut i32) (i32.const 128))']
+    for k in range(count):
+        gs += [f'(global $p{k} i32 (i32.const {k * 16 - 48}))',
+               f'(global $f{k} f64 (f64.const {k + 1}.5))']
+    init = ' '.join(f'i32.const {k*16+16} i32.const {k*7+3} i32.store' for k in range(count))
+    ints = ' '.join(f'global.get $p{k} i32.const 64 i32.add i32.load i32.xor '
+                    f'global.get $p{k} i32.add' for k in range(count))
+    fps = ' '.join(f'global.get $f{k} f64.mul global.get $f{count-1-k} f64.add' for k in range(count))
+    main = f"""(func (export "pressure") (param $n i32) (result i32 f64)
+        (local $old i32) (local $acc i32) (local $sum f64)
+        {init}
+        global.get $stack local.set $old
+        local.get $n global.set $stack
+        loop $loop
+          local.get $acc {ints} local.set $acc
+          local.get $sum {fps} local.set $sum
+          local.get $n i32.const 1 i32.sub local.tee $n br_if $loop
+        end
+        local.get $acc local.get $old i32.add global.get $stack i32.xor local.get $sum)
+      (func (export "nowrap") (result i32)
+        loop i32.const 0 br_if 0 end
+        global.get $p0 i32.load offset=64)"""
+    return '(module (memory 1) ' + ' '.join(gs) + main + ')', [
+        ("pressure", [n], "ok") for n in (1, 2, 3, 4)] + [("nowrap", [], 4)]
+
+
 def adv_ir_vectors():
     """Map prefixes, scalar tails, cross-lane aliases and packed integer trees."""
     funcs, calls = [], []
@@ -3561,6 +3593,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("ir_tail", adv_ir_tail, True), ("ir_memory_edges", adv_ir_memory_edges, True),
                              ("ir_loops", adv_ir_loops, True), ("ir_arena", adv_ir_arena, True),
                              ("ir_positions", adv_ir_positions, True),
+                             ("ir_rebuild", adv_ir_rebuild, True),
                              ("frame_restore", adv_frame_restore, True), ("cinc_wrap", adv_cinc_wrap, True),
                              ("const_uses", adv_const_uses, True)):
         wat, calls = fn()

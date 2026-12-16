@@ -475,7 +475,11 @@ private fun irxAllocSlot(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<
 }
 
 private fun irxEvict(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U32, 512>, i: U64) {
-  if (irOp(w, i) == IR_CONST) { irSetReg(w, i, IR_REG_REMAT); return }
+  if (irOp(w, i) == IR_CONST || irStableGlobal(w, ir, i)) {
+    irSetReg(w, i, IR_REG_REMAT)
+    irSetAFlags(w, i, irAFlags(w, i) & (IRA_CALL_SAVE ^ 4095u64))
+    return
+  }
   irSetReg(w, i, IR_REG_NONE)
   if ((irAFlags(w, i) & IRA_CALL_SAVE) != 0u64) {
     // The save slot was reserved for the entire original lifetime.
@@ -603,7 +607,7 @@ private fun irxScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U32, 
     n = keep
     // Values used after a call on a trap path need unconditional preservation.
     if (cross && free == 0u64 && extra != 0u64 && (irAFlags(w, i) & IRA_PINNED) == 0u64 &&
-        irOp(w, i) != IR_CONST && irUses(w, i) >= 2u64) {
+        irOp(w, i) != IR_CONST && !irStableGlobal(w, ir, i) && irUses(w, i) >= 2u64) {
       val endOrd = irEndOrd(w, i)
       val cost = if (endOrd > start +% 1u64) { irCallCostAt(w, endOrd -% 1u64) -% irCallCostAt(w, start) } else { 0u64 }
       if (useW > cost && irxAllocSlot(w, ir, ends, i)) {
@@ -821,7 +825,7 @@ fun irxRegAlloc(work: &mut Slice<U32>, vm: &Slice<U64>, sig: U64, ir: &mut IrSta
     }
   }
   irCoalescePhis(work, ir, IRX_GSAVED, IRX_FSAVED)
-  irSplitSpills(work, ir, IRX_GCALLER, true)
+  irSplitSpills(work, ir, IRX_GCALLER, IRX_FCALLER, true)
   irColdSaves(work, ir, IRX_GCALLER, IRX_FCALLER)
   for (i in 0u64 until IR_MAX_INSTS) {
     if (i >= ir.nInsts) { break }
@@ -896,6 +900,16 @@ private inline fun irxHome(w: &Slice<U32>, i: U64): U64 {
 }
 
 // The copy scheduler may have a live cycle head in r11 or xmm9.
+// Loading a stable global from the context also preserves EFLAGS
+// between the compare and the CMOV/ADC that consumes them.
+private fun irxReloadGlobal(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, i: U64, d: U64) {
+  val off = xVmOff(OFF_GLOBALS +% irImmLo(w, i))
+  if (d >= 32u64) {
+    xVexMemDisp(code, st, false, 1u64, irxVexScalarPp(irWide(w, i)), 0x10u64, d -% 32u64, 0u64, XR_CTX, off)
+  } else if (irWide(w, i)) { xLdCtx(code, st, d, off) }
+  else { xLd32Disp(code, st, d, XR_CTX, off) }
+}
+
 // Only r10 is available for implicit materialization.
 private fun irxMove(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, dst: U64, from: U64, wide: Bool) {
   val held = irxSpillHeld(w, st, from)
@@ -906,7 +920,12 @@ private fun irxMove(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, dst
     val base = if (dst >= IRX_CTX) { XR_CTX } else { XR_RSP }
     val off = (dst -% (if (dst >= IRX_CTX) { IRX_CTX } else { IRX_SLOT })) *% 8u64
     var r = src
-    if (src >= IRX_CONST) { xMovImm(code, st, XR_S0, irImm(w, src -% IRX_CONST) & irIntMask(wide)); r = XR_S0 }
+    if (src >= IRX_CONST) {
+      val i = src -% IRX_CONST
+      if (irOp(w, i) == IR_GGET) { irxReloadGlobal(code, w, st, i, XR_S0) }
+      else { xMovImm(code, st, XR_S0, irImm(w, i) & irIntMask(wide)) }
+      r = XR_S0
+    }
     else if (src >= IRX_SLOT) {
       val b = if (src >= IRX_CTX) { XR_CTX } else { XR_RSP }
       val disp = (src -% (if (src >= IRX_CTX) { IRX_CTX } else { IRX_SLOT })) *% 8u64
@@ -916,6 +935,7 @@ private fun irxMove(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, dst
     if (r >= 32u64) { xVexMemDisp(code, st, false, 1u64, 3u64, 0x11u64, r -% 32u64, 0u64, base, off) }
     else { xSt64(code, st, base, off, r) }
   } else if (src >= IRX_CONST) {
+    if (irOp(w, src -% IRX_CONST) == IR_GGET) { irxReloadGlobal(code, w, st, src -% IRX_CONST, dst); return }
     val bits = irImm(w, src -% IRX_CONST) & irIntMask(wide)
     if (dst >= 32u64) { irxFpConst(code, st, wide, dst -% 32u64, bits) }
     else { xMovImm(code, st, dst, bits) }
@@ -1298,6 +1318,13 @@ private fun irxAddress(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, 
     xMovImm(code, st, XR_S0, ea)
   } else if (off <= 0x7FFF_FFFFu64) {
     return (irxReadG(code, w, st, v, XR_S0), off)
+  } else if (irReg(w, v) == IR_REG_REMAT) {
+    // Unsigned i32 memory indices must be zero-extended before the
+    // pointer-width addition. Split a large offset into signed disp32s.
+    irxReloadGlobal(code, w, st, v, XR_S0)
+    xLeaDisp(code, st, true, XR_S0, XR_S0, 0x7FFF_FFFFu64)
+    xLeaDisp(code, st, true, XR_S0, XR_S0, off -% 0x8000_0000u64)
+    return (XR_S0, 1u64)
   } else {
     xMovImm(code, st, XR_S0, off)
     if (irReg(w, v) < 16u64) { xAluRR(code, st, true, 1u64, XR_S0, irReg(w, v)) }
@@ -1531,7 +1558,7 @@ private fun irxIntBinary(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitS
     // The compare reads its inputs before d is written. Neither a load nor
     // a register move disturbs CF.
     val direct = irxCarry(code, w, st, c)
-    if (irReg(w, x) == IR_REG_REMAT) { xMovImmNoFlags(code, st, d, irImm(w, x) & irIntMask(wide)) }
+    if (irReg(w, x) == IR_REG_REMAT && irOp(w, x) == IR_CONST) { xMovImmNoFlags(code, st, d, irImm(w, x) & irIntMask(wide)) }
     else { irxMove(code, w, st, d, irxHome(w, x), wide) }
     // add: ADC 0 or SBB -1. sub: SBB 0 or ADC -1.
     val adc = (k == 0u64) == direct
@@ -1685,6 +1712,8 @@ private fun irxScalar(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, w
     val (idx, disp) = irxAddress(code, w, st, irA(w, b), irImmLo(w, b))
     if (idx == IR_NONE) { xVexMemDisp(code, st, false, 1u64, pp, op, d, a, XR_MEMBASE, disp) }
     else { xVexMemSib(code, st, false, 1u64, pp, op, d, a, XR_MEMBASE, idx, disp) }
+  } else if (r == IR_REG_REMAT && irOp(w, b) == IR_GGET) {
+    xVexMemDisp(code, st, false, 1u64, pp, op, d, a, XR_CTX, xVmOff(OFF_GLOBALS +% irImmLo(w, b)))
   } else if (r == IR_REG_REMAT) { irxLiteral(code, st, wide, pp, op, d, a, irImm(w, b)) }
   else if (irxInSlot(w, st, b)) { xVexMemDisp(code, st, false, 1u64, pp, op, d, a, XR_RSP, irSpill(w, b) *% 8u64) }
   else if (r == IR_REG_NONE) { xVexRR(code, st, false, 1u64, pp, op, d, a, irxSpillHeld(w, st, IRX_SLOT +% irSpill(w, b)) -% 32u64) }
@@ -2074,9 +2103,9 @@ private fun irxSelect(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, i
       val tmp = irxBorrow(d, yes)
       xVmovGpr(code, st, true, false, tmp, XR_S0)
       // A full constant pool may materialize via r10.
-      if (irReg(w, b) == IR_REG_REMAT) { xPush(code, st, XR_S0) }
+      if (irReg(w, b) == IR_REG_REMAT && irOp(w, b) == IR_CONST) { xPush(code, st, XR_S0) }
       no = irxReadF(code, w, st, b, tmp)
-      if (irReg(w, b) == IR_REG_REMAT) { xPop(code, st, XR_S0) }
+      if (irReg(w, b) == IR_REG_REMAT && irOp(w, b) == IR_CONST) { xPop(code, st, XR_S0) }
     }
     xVexRR(code, st, false, 3u64, 1u64, if (wide) { 0x4Bu64 } else { 0x4Au64 }, d, no, yes)
     xB(code, st, IRX_FP_SCRATCH << 4u64)
@@ -2102,15 +2131,15 @@ private fun irxSelect(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, i
     // MOV of zero must preserve the comparison flags.
     var ra = irReg(w, a)
     var rb = irReg(w, b)
-    if (ra == IR_REG_REMAT) { xMovImmNoFlags(code, st, XR_S0, irImm(w, a) & irIntMask(wide)); ra = XR_S0 }
-    else if (ra == IR_REG_NONE) { ra = irxReadG(code, w, st, a, XR_S0) }
+    if (ra == IR_REG_REMAT && irOp(w, a) == IR_CONST) { xMovImmNoFlags(code, st, XR_S0, irImm(w, a) & irIntMask(wide)); ra = XR_S0 }
+    else if (ra >= 16u64) { ra = irxReadG(code, w, st, a, XR_S0) }
     // A frame-slot arm loads straight into d when d keeps no other arm.
-    if (rb == IR_REG_REMAT) {
+    if (rb == IR_REG_REMAT && irOp(w, b) == IR_CONST) {
       val t = if (d != ra && d < 16u64) { d } else { XR_S1 }
       xMovImmNoFlags(code, st, t, irImm(w, b) & irIntMask(wide))
       rb = t
     }
-    else if (rb == IR_REG_NONE) { rb = irxReadG(code, w, st, b, if (d != ra && d < 16u64) { d } else { XR_S1 }) }
+    else if (rb >= 16u64) { rb = irxReadG(code, w, st, b, if (d != ra && d < 16u64) { d } else { XR_S1 }) }
     if (d == ra) { xCmov(code, st, wide, xjitInvertCond(cc), d, rb) }
     else { xMov64(code, st, d, rb); xCmov(code, st, wide, cc, d, ra) }
   }
@@ -2359,6 +2388,7 @@ private fun irxEmitInst(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64
     return
   }
   val r = irReg(w, i)
+  if (r == IR_REG_REMAT) { return }
   val fp = irFp(w, i)
   val d = if (r < 32u64) { r } else if (fp) { IRX_FP_SCRATCH } else { XR_S1 }
   if (fp && r == IR_REG_NONE) { st.fpPairs = st.fpPairs | 0x200u64 }

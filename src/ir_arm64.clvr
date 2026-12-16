@@ -63,11 +63,61 @@ private fun irPairSpill(code: &mut Slice<U32>, st: &mut JitState, opc: U64, r: U
 // i64.extend_i32_u), so GPR copies of either width use the 64-bit MOV.
 // Apple cores eliminate MOV Xd, Xn at rename. MOV Wd, Wn costs an ALU
 // cycle of latency on every loop-carried phi copy.
+private fun irReadGlobal(code: &mut Slice<U32>, st: &mut JitState, g: U64,
+                         dst: U64, wide: Bool, pinned: Bool) {
+  if (pinned) {
+    if (dst >= 32u64) { jEmit(code, st, jitEncFmovToFp(wide, dst -% 32u64, JR_GLOB0)) }
+    else { jMov(code, st, dst, JR_GLOB0) }
+  } else {
+    val base = if (dst >= 32u64) { if (wide) { 0xFD40_0000u64 } else { 0xBD40_0000u64 } }
+               else if (wide) { JO_LDR_X } else { JO_LDR_W }
+    val shift = if (wide) { 3u64 } else { 2u64 }
+    jEmit(code, st, jitEncLdStImm(base, dst & 31u64, JR_CTX, jVmOff(g) >> (shift & 63u64)))
+  }
+}
+
+private fun irMemOffset(code: &mut Slice<U32>, st: &mut JitState, d: U64, off: U64) {
+  if (jitImm12Ok(off)) { jAddImm(code, st, false, true, d, JR_MEMBASE, off) }
+  else {
+    jMovImm(code, st, d, off)
+    jEmit(code, st, jitEncRRR(JO_ADD_R, true, d, JR_MEMBASE, d, 0u64, 0u64))
+  }
+}
+
+private fun irRebuild(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState,
+                      dst: U64, i: U64, wide: Bool) {
+  val op = irOp(w, i)
+  if (op == IR_CONST) {
+    if (dst < 32u64) { irRematBits(code, st, dst, irImm(w, i)) }
+    else { irEmitFpConst(code, st, wide, dst -% 32u64, irImm(w, i)) }
+    return
+  }
+  if (op == IR_MEM_OFF) { irMemOffset(code, st, dst, irImmLo(w, i)); return }
+  val v = if (op == IR_MEM_BASE) { irA(w, i) } else { i }
+  val add = irOp(w, v) == IR_BINOP
+  val g = irImmLo(w, if (add) { irA(w, v) } else { v })
+  val pinned = g == 0u64 && st.pinGlobal0 != 0u64
+  var base = dst
+  if (pinned && (add || op == IR_MEM_BASE)) { base = JR_GLOB0 }
+  else { irReadGlobal(code, st, OFF_GLOBALS +% g, dst, op == IR_GGET && irWide(w, i), pinned) }
+  if (add) {
+    val n = irImmLo(w, irB(w, v))
+    val flip = !jitImm12Ok(n)
+    jAddImm(code, st, (irBinKind(w, v) == 1u64) != flip, false, dst, base,
+            if (flip) { (0u64 -% n) & 0xFFFF_FFFFu64 } else { n })
+    base = dst
+  }
+  if (op == IR_MEM_BASE) {
+    jEmit(code, st, jitEncAddExt(dst, JR_MEMBASE, base, 2u64, 0u64))
+    if (irImmLo(w, i) != 0u64) { jAddImm(code, st, false, true, dst, dst, irImmLo(w, i)) }
+  }
+}
+
 private fun irMove(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, dst: U64, src: U64, wide: Bool) {
   if (dst == src) { return }
   if (dst >= IRC_SLOT) {
     var r = src
-    if (src >= IRC_CONST) { irRematBits(code, st, JR_S1, irImm(w, src -% IRC_CONST)); r = JR_S1 }
+    if (src >= IRC_CONST) { irRebuild(code, w, st, JR_S1, src -% IRC_CONST, wide); r = JR_S1 }
     else if (src >= IRC_CTX) { jLdrCtx(code, st, JR_S1, JCTX_XARGS +% (src -% IRC_CTX) *% 8u64); r = JR_S1 }
     else if (src >= IRC_SLOT) { jLdrSp(code, st, JR_S1, src -% IRC_SLOT); r = JR_S1 }
     val ctx = dst >= IRC_CTX
@@ -79,9 +129,7 @@ private fun irMove(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, dst
     // A GPR store leaves the exact 64-bit slot contents in r until r changes.
     if (!ctx && r < 32u64) { jRememberSlot(st, slot, r) } else if (!ctx) { jForgetSlot(st, slot) }
   } else if (src >= IRC_CONST) {
-    val bits = irImm(w, src -% IRC_CONST)
-    if (dst < 32u64) { irRematBits(code, st, dst, bits) }
-    else { irEmitFpConst(code, st, wide, dst -% 32u64, bits) }
+    irRebuild(code, w, st, dst, src -% IRC_CONST, wide)
   } else if (src >= IRC_SLOT) {
     val ctx = src >= IRC_CTX
     val slot = if (ctx) { (JCTX_XARGS >> (3u64 & 63u64)) +% src -% IRC_CTX } else { src -% IRC_SLOT }
@@ -167,6 +215,7 @@ private fun irEmitCopyList(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut J
 private fun irReadG(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, i: U64, tmp: U64): U64 {
   val loc = irHome(w, i)
   if (loc < 32u64) { return loc }
+  if (loc >= IRC_CONST && st.pinGlobal0 != 0u64 && irOp(w, i) == IR_GGET && irImmLo(w, i) == 0u64) { return JR_GLOB0 }
   if (loc >= IRC_SLOT && loc < IRC_CTX) {
     // Only allocated registers survive subsequent scratch materialization.
     val cached = jCachedSlot(st, loc -% IRC_SLOT)
@@ -1004,41 +1053,25 @@ private fun irMemProve(st: &mut JitState, a: U64, end: U64) {
 
 private fun irGlobal(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, i: U64, d: U64) {
   val op = irOp(w, i)
-  if (st.pinGlobal0 != 0u64 && op != IR_MEM_SIZE && irImmLo(w, i) == 0u64) {
-    if (op == IR_GSET) {
-      val v = irA(w, i)
-      if (irFp(w, v)) {
-        val r = irReadF(code, w, st, v, 7u64)
-        jEmit(code, st, jitEncFmovFromFp(irWide(w, v), JR_GLOB0, r))
-      } else {
-        val r = irReadG(code, w, st, v, JR_S0)
-        jMov(code, st, JR_GLOB0, r)
-      }
-    } else {
-      val wide = irWide(w, i)
-      if (irFp(w, i)) { jEmit(code, st, jitEncFmovToFp(wide, d, JR_GLOB0)) }
-      else { jMov(code, st, d, JR_GLOB0) }
-    }
+  val pinned = st.pinGlobal0 != 0u64 && op != IR_MEM_SIZE && irImmLo(w, i) == 0u64
+  val g = if (op == IR_MEM_SIZE) { HDR_MEM_PAGES } else { OFF_GLOBALS +% irImmLo(w, i) }
+  if (op != IR_GSET) {
+    irReadGlobal(code, st, g, if (irFp(w, i)) { 32u64 +% d } else { d }, irWide(w, i), pinned)
     return
   }
-  val off = jVmOff(if (op == IR_MEM_SIZE) { HDR_MEM_PAGES } else { OFF_GLOBALS +% irImmLo(w, i) })
-  if (op == IR_GSET) {
-    val v = irA(w, i)
-    if (irFp(w, v)) {
-      val r = irReadF(code, w, st, v, 7u64)
+  val off = jVmOff(g)
+  val v = irA(w, i)
+  if (irFp(w, v)) {
+    val r = irReadF(code, w, st, v, 7u64)
+    if (pinned) { jEmit(code, st, jitEncFmovFromFp(irWide(w, v), JR_GLOB0, r)) }
+    else {
       val shift = if (irWide(w, v)) { 3u64 } else { 2u64 }
       jEmit(code, st, jitEncLdStImm(if (irWide(w, v)) { 0xFD00_0000u64 } else { 0xBD00_0000u64 }, r, JR_CTX,
             off >> (shift & 63u64)))
-    } else {
-      val r = irReadG(code, w, st, v, JR_S0)
-      jStrCtx(code, st, r, off)
     }
   } else {
-    val wide = irWide(w, i)
-    val base = if (irFp(w, i)) { if (wide) { 0xFD40_0000u64 } else { 0xBD40_0000u64 } }
-               else if (wide) { JO_LDR_X } else { JO_LDR_W }
-    val shift = if (wide) { 3u64 } else { 2u64 }
-    jEmit(code, st, jitEncLdStImm(base, d, JR_CTX, off >> (shift & 63u64)))
+    val r = irReadG(code, w, st, v, JR_S0)
+    if (pinned) { jMov(code, st, JR_GLOB0, r) } else { jStrCtx(code, st, r, off) }
   }
 }
 
@@ -1384,6 +1417,7 @@ private fun irEmitInst(code: &mut Slice<U32>, w: &mut Slice<U32>, vm: &Slice<U64
     return
   }
   val r = irReg(w, i)
+  if (r == IR_REG_REMAT) { return }
   val fp = irFp(w, i)
   val d = if (r < 32u64) { r } else if (fp) { 7u64 } else { JR_S2 }
   val c = irC(w, i)
@@ -1410,12 +1444,7 @@ private fun irEmitInst(code: &mut Slice<U32>, w: &mut Slice<U32>, vm: &Slice<U64
     jEmit(code, st, jitEncAddExt(d, JR_MEMBASE, a, 2u64, 0u64))
     if (irImmLo(w, i) != 0u64) { jAddImm(code, st, false, true, d, d, irImmLo(w, i)) }
   } else if (op == IR_MEM_OFF) {
-    val off = irImmLo(w, i)
-    if (jitImm12Ok(off)) { jAddImm(code, st, false, true, d, JR_MEMBASE, off) }
-    else {
-      jMovImm(code, st, d, off)
-      jEmit(code, st, jitEncRRR(JO_ADD_R, true, d, JR_MEMBASE, d, 0u64, 0u64))
-    }
+    irMemOffset(code, st, d, irImmLo(w, i))
   } else if (op == IR_LOAD || op == IR_STORE || op == IR_LOAD_OFF || op == IR_STORE_OFF) { irMemory(code, w, st, ir, i, d) }
   else if (op == IR_DEPTH) { jLdrCtx(code, st, d, JCTX_DEPTH) }
   else if (op == IR_GGET || op == IR_GSET || op == IR_MEM_SIZE) { irGlobal(code, w, st, i, d) }
