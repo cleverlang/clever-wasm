@@ -1,0 +1,357 @@
+package clever_wasm
+
+// Machine-checked laws for the C that `src/aot_c.clvr` emits.
+//
+// The emitted runtime is C text, so each law is stated over a model function that transcribes one
+// C line. The line is quoted above the model as `// C: ...`, and `tests/conformance/test_aot_c.py`
+// (suite `text`) fails when a quoted line is not in the runtime text that is emitted. The other
+// side of every law is the verified interpreter's own helper (`checkMemBounds`, `i32Rotl`,
+// `truncFloatToInt`, ...) or unbounded (U128) arithmetic.
+//
+//   1. checked memory mode: the bounds test is the specification's, and cannot overflow
+//   2. guard-page mode: every access stays inside the reservation, and faults iff out of bounds
+//   3. memory.grow
+//   4. shifts, rotates, sign extension, lane masks
+//   5. 128-bit arithmetic without __int128
+//   6. float -> integer truncation
+//
+// Not proven here: that the C compiler and the operating system (page protection, signal delivery)
+// do what they document, and that the emitter puts the right line in the right place. Those are
+// covered by tests/conformance/test_aot_c.py. Guarded laws are written `!guard || claim`.
+//
+//   $CLEVER_BIN prove src/aot_c_laws.clvr
+//   $CLEVER_BIN laws src/aot_c_laws.clvr --vacuity
+
+const AOT_RESERVE: U64 = 0x2_0001_0000u64
+const AOT_4G: U64 = 0x1_0000_0000u64
+
+// ==== 1. Checked memory mode ====================================================================
+
+// C: uint64_t a_=(uint64_t)(uint32_t)(s)+(o);
+inline fun aotEa(s: U32, o: U32): U64 = s.toU64() +% o.toU64()
+
+// C: return CW_UNLIKELY(w > l || a > l - w);
+inline fun aotOob(l: U64, a: U64, w: U64): Bool = w > l || a > l -% w
+
+// The test is exact over unbounded integers, for any address, width and length.
+law aot_oob_exact(l: U64, a: U64, w: U64):
+  aotOob(l, a, w) == (a.toU128() + w.toU128() > l.toU128())
+  proof by bv
+
+// It is the interpreter's check.
+law aot_checked_access_matches_interpreter(s: U32, o: U32, w: U64, l: U64):
+  aotOob(l, aotEa(s, o), w) == !checkMemBounds(s, o, w, l)
+  proof by bv
+
+// The 33-bit effective address never wraps.
+law aot_ea_no_wrap(s: U32, o: U32):
+  aotEa(s, o).toU128() == s.toU128() + o.toU128() && aotEa(s, o) <= 0x1_FFFF_FFFEu64
+  proof by bv
+
+// C: uint64_t l=(uint64_t)ctx->pages<<CW_PS;
+// C: return ctx->mem ? (l<ctx->mem_len?l:ctx->mem_len) : 0;
+inline fun aotLen(pages: U32, memLen: U64): U64 = {
+  val l = pages.toU64() << 16u64
+  if (l < memLen) { l } else { memLen }
+}
+
+// The length never exceeds the host's buffer nor the pages the module has.
+law aot_len_within_buffer(pages: U32, memLen: U64):
+  aotLen(pages, memLen) <= memLen && aotLen(pages, memLen).toU128() <= pages.toU128() * 65536u128
+  proof by bv
+
+// ==== 2. Guard-page mode ========================================================================
+
+// C: #define CW_RESERVE ((8ULL<<30)+(1ULL<<16))
+law aot_reserve_value(x: U64):
+  AOT_RESERVE == (8u64 << 30u64) + (1u64 << 16u64) && (x >= AOT_RESERVE || x < 0x2_0001_0000u64)
+  proof by bv
+
+// The last byte of any access of up to 16 bytes (v128) lies inside the reservation, so an
+// unchecked access can never reach memory that does not belong to this instance.
+law aot_guard_access_inside_reservation(s: U32, o: U32, w: U64):
+  w > 16u64 || aotEa(s, o) +% w <= AOT_RESERVE
+  proof by bv
+
+// With `pages` pages accessible and the rest of the reservation PROT_NONE, an access touches an
+// inaccessible byte exactly when the specification says it is out of bounds.
+law aot_guard_faults_iff_oob(s: U32, o: U32, w: U64, pages: U32):
+  !(w >= 1u64 && w <= 16u64 && pages <= 65536u32) ||
+    (aotEa(s, o) +% (w -% 1u64) >= (pages.toU64() << 16u64)) == !checkMemBounds(s, o, w, pages.toU64() << 16u64)
+  proof by bv
+
+// Host addresses: adding the effective address to the base does not wrap, for any base the
+// kernel can return for the reservation.
+law aot_guard_host_address_no_wrap(base: U64, s: U32, o: U32, w: U64):
+  !(w <= 16u64 && base <= 0xFFFF_FFFF_FFFF_FFFFu64 -% AOT_RESERVE) ||
+    (base +% aotEa(s, o) >= base && base +% aotEa(s, o) +% w <= base +% AOT_RESERVE)
+  proof by bv
+
+// C: if(a-(uintptr_t)ctx->guard<CW_RESERVE)k=4;
+// The signal handler claims a fault as a Wasm memory trap iff the address is in the reservation;
+// every other fault address is left to the host.
+law aot_guard_handler_classifies_exactly(a: U64, base: U64):
+  base > 0xFFFF_FFFF_FFFF_FFFFu64 -% AOT_RESERVE ||
+    (a -% base < AOT_RESERVE) == (a >= base && a < base +% AOT_RESERVE)
+  proof by bv
+
+// ==== 3. memory.grow ============================================================================
+
+// C: uint64_t pages=(uint64_t)old+n;
+// C: if((pages<<CW_PS)>4294967296ull || pages>ctx->max_pages || (pages<<CW_PS)>ctx->mem_len || (n&&!mem))return UINT32_MAX;
+inline fun aotGrowFails(old: U32, n: U32, maxPages: U32, memLen: U64): Bool = {
+  val pages = old.toU64() +% n.toU64()
+  (pages << 16u64) > 4294967296u64 || pages > maxPages.toU64() || (pages << 16u64) > memLen
+}
+
+law aot_grow_exact(old: U32, n: U32, maxPages: U32, memLen: U64):
+  aotGrowFails(old, n, maxPages, memLen) ==
+    !(old.toU128() + n.toU128() <= 65536u128 && old.toU128() + n.toU128() <= maxPages.toU128() &&
+      (old.toU128() + n.toU128()) * 65536u128 <= memLen.toU128())
+  proof by bv
+
+// When it succeeds, the bytes made accessible start at the old end and stay below 4 GiB, inside
+// the reservation and inside the host's buffer; the new page count fits the 32-bit field.
+law aot_grow_range_safe(old: U32, n: U32, maxPages: U32, memLen: U64):
+  aotGrowFails(old, n, maxPages, memLen) ||
+    ((old.toU64() << 16u64) +% (n.toU64() << 16u64) == ((old.toU64() +% n.toU64()) << 16u64) &&
+     (old.toU64() << 16u64) +% (n.toU64() << 16u64) <= memLen &&
+     (old.toU64() << 16u64) +% (n.toU64() << 16u64) <= AOT_4G &&
+     (old +% n).toU64() == old.toU64() +% n.toU64())
+  proof by bv
+
+// ==== 4. Shifts, rotates, sign extension, lane masks ============================================
+
+// C: return (a<<(b&31))|(a>>((-b)&31));
+inline fun aotRotl32(a: U32, b: U32): U32 = (a << (b & 31u32)) | (a >> ((0u32 -% b) & 31u32))
+
+// C: return (a<<(b&63))|(a>>((-b)&63));
+inline fun aotRotl64(a: U64, b: U64): U64 = (a << (b & 63u64)) | (a >> ((0u64 -% b) & 63u64))
+
+law aot_rotl32_matches_interpreter(a: U32, b: U32):
+  aotRotl32(a, b) == i32Rotl(a, b)
+  proof by bv
+
+law aot_rotl64_matches_interpreter(a: U64, b: U64):
+  aotRotl64(a, b) == i64Rotl(a, b)
+  proof by bv
+
+// C: return cw_rl32(a,-b);
+law aot_rotr32_matches_interpreter(a: U32, b: U32):
+  aotRotl32(a, 0u32 -% b) == i32Rotr(a, b)
+  proof by bv
+
+// C: return cw_rl64(a,-b);
+law aot_rotr64_matches_interpreter(a: U64, b: U64):
+  aotRotl64(a, 0u64 -% b) == i64Rotr(a, b)
+  proof by bv
+
+// Masked shift counts are always below the width (no undefined behaviour in C) and equal the
+// specification's count modulo the width.
+law aot_shift_count_defined(b: U64):
+  (b & 31u64) < 32u64 && (b & 63u64) < 64u64 && (b & 31u64) == b % 32u64 && (b & 63u64) == b % 64u64
+  proof by bv
+
+// C: uint64_t sign=1ULL<<(bits-1);
+// C: return ((v & (sign*2-1)) ^ sign) - sign;
+inline fun aotSx(v: U64, sign: U64): U64 = ((v & (sign *% 2u64 -% 1u64)) ^ sign) -% sign
+
+law aot_sign_extend_matches_interpreter(v: U64):
+  aotSx(v, 0x80u64) == i64Extend8S(v) && aotSx(v, 0x8000u64) == i64Extend16S(v) && aotSx(v, 0x8000_0000u64) == i64Extend32S(v)
+  proof by bv
+
+// C: CW_SI uint64_t cw_v100(cw_v a){cw_v x=(a>>7)&0x0101010101010101ULL;return ((x[0]*0x0102040810204080ULL)>>56)|((x[1]*0x0102040810204080ULL)>>56<<8);}
+// i8x16.bitmask without a movemask instruction: the product gathers the eight sign bits in order.
+law aot_bitmask8_gathers_sign_bits(a: U64):
+  ((((a >> 7u64) & 0x0101_0101_0101_0101u64) *% 0x0102_0408_1020_4080u64) >> 56u64) ==
+    (((a >> 7u64) & 1u64) | (((a >> 15u64) & 1u64) << 1u64) | (((a >> 23u64) & 1u64) << 2u64) | (((a >> 31u64) & 1u64) << 3u64) |
+     (((a >> 39u64) & 1u64) << 4u64) | (((a >> 47u64) & 1u64) << 5u64) | (((a >> 55u64) & 1u64) << 6u64) | ((a >> 63u64) << 7u64))
+  proof by bv
+
+// C: CW_SI uint64_t cw_v132(cw_v a){cw_v x=(a>>15)&0x0001000100010001ULL;return (((x[0]*0x0001000200040008ULL)>>48)&15)|((((x[1]*0x0001000200040008ULL)>>48)&15)<<4);}
+law aot_bitmask16_gathers_sign_bits(a: U64):
+  (((((a >> 15u64) & 0x0001_0001_0001_0001u64) *% 0x0001_0002_0004_0008u64) >> 48u64) & 15u64) ==
+    (((a >> 15u64) & 1u64) | (((a >> 31u64) & 1u64) << 1u64) | (((a >> 47u64) & 1u64) << 2u64) | ((a >> 63u64) << 3u64))
+  proof by bv
+
+// C: CW_V2F(123,cw_b,(a|b)-((a^b)>>1)) CW_V2F(155,cw_h,(a|b)-((a^b)>>1))
+// avgr_u: the rounded-up average without a wider intermediate.
+law aot_avgr_exact(a: U16, b: U16):
+  ((a | b) -% ((a ^ b) >> 1u16)).toU64() == (a.toU64() +% b.toU64() +% 1u64) >> 1u64
+  proof by bv
+
+// ==== 5. 128-bit arithmetic without __int128 ====================================================
+
+inline fun aotU128(lo: U64, hi: U64): U128 = lo.toU128() | (hi.toU128() << 64u128)
+
+// C: #define CW_WA(a,b,c,d) do{uint64_t r_=(a)+(c);b=(b)+(d)+(r_<(a));a=r_;}while(0)
+law aot_wide_add_exact(a: U64, b: U64, c: U64, d: U64):
+  aotU128(a +% c, b +% d +% (if (a +% c < a) { 1u64 } else { 0u64 })) == aotU128(a, b) +% aotU128(c, d)
+  proof by bv
+
+// C: #define CW_WS(a,b,c,d) do{uint64_t r_=(a)-(c);b=(b)-(d)-((a)<(c));a=r_;}while(0)
+law aot_wide_sub_exact(a: U64, b: U64, c: U64, d: U64):
+  aotU128(a -% c, b -% d -% (if (a < c) { 1u64 } else { 0u64 })) == aotU128(a, b) -% aotU128(c, d)
+  proof by bv
+
+// C: uint64_t al=(uint32_t)a,ah=a>>32,bl=(uint32_t)b,bh=b>>32,m=ah*bl+((al*bl)>>32),t=al*bh+(uint32_t)m;
+// C: return ah*bh+(m>>32)+(t>>32);
+// None of the sums of 32-bit limb products overflows 64 bits. (The exactness of the whole product
+// is the Lean law below; a 64x64 multiplier is out of reach for SAT).
+law aot_mulhu_limb_sums_fit(p: U64, q: U64, r: U64):
+  !(p <= 0xFFFF_FFFE_0000_0001u64 && q <= 0xFFFF_FFFE_0000_0001u64 && r <= 0xFFFF_FFFE_0000_0001u64) ||
+    (q.toU128() + (p.toU128() >> 32u128) <= 0xFFFF_FFFF_FFFF_FFFFu128 &&
+     r.toU128() + ((q +% (p >> 32u64)) & 0xFFFF_FFFFu64).toU128() <= 0xFFFF_FFFF_FFFF_FFFFu128)
+  proof by bv
+
+inline fun aotMulhu(a: U64, b: U64): U64 = {
+  val al = a & 0xFFFF_FFFFu64
+  val ah = a >> 32u64
+  val bl = b & 0xFFFF_FFFFu64
+  val bh = b >> 32u64
+  val m = ah *% bl +% ((al *% bl) >> 32u64)
+  val t = al *% bh +% (m & 0xFFFF_FFFFu64)
+  ah *% bh +% (m >> 32u64) +% (t >> 32u64)
+}
+
+law aot_mulhu_exact(a: U64, b: U64):
+  aotMulhu(a, b) == i64MulWideUHi(a, b)
+  proof by lean:
+    intro a b
+    have ha := a.toNat_lt
+    have hb := b.toNat_lt
+    have key : ∀ x y : Nat, x < 18446744073709551616 → y < 18446744073709551616 →
+        x * y / 18446744073709551616 =
+          x / 4294967296 * (y / 4294967296)
+          + (x / 4294967296 * (y % 4294967296) + x % 4294967296 * (y % 4294967296) / 4294967296) / 4294967296
+          + (x % 4294967296 * (y / 4294967296)
+             + (x / 4294967296 * (y % 4294967296) + x % 4294967296 * (y % 4294967296) / 4294967296) % 4294967296) / 4294967296 := by
+      intro x y hx hy
+      have ex : x = 4294967296 * (x / 4294967296) + x % 4294967296 := by omega
+      have ey : y = 4294967296 * (y / 4294967296) + y % 4294967296 := by omega
+      have e : x * y = 18446744073709551616 * (x / 4294967296 * (y / 4294967296))
+          + 4294967296 * (x / 4294967296 * (y % 4294967296)) + 4294967296 * (x % 4294967296 * (y / 4294967296))
+          + x % 4294967296 * (y % 4294967296) := by
+        conv => lhs; rw [ex, ey]
+        generalize x / 4294967296 = p
+        generalize x % 4294967296 = q
+        generalize y / 4294967296 = r
+        generalize y % 4294967296 = s
+        simp only [Nat.mul_add, Nat.add_mul]
+        have h1 : 4294967296 * p * (4294967296 * r) = 18446744073709551616 * (p * r) := by
+          rw [Nat.mul_mul_mul_comm]
+        have h2 : 4294967296 * p * s = 4294967296 * (p * s) := Nat.mul_assoc _ _ _
+        have h3 : q * (4294967296 * r) = 4294967296 * (q * r) := Nat.mul_left_comm _ _ _
+        omega
+      rw [e]
+      generalize x / 4294967296 * (y / 4294967296) = p
+      generalize x / 4294967296 * (y % 4294967296) = q
+      generalize x % 4294967296 * (y / 4294967296) = r
+      generalize x % 4294967296 * (y % 4294967296) = s
+      omega
+    have bd : ∀ p q : Nat, p ≤ 4294967295 → q ≤ 4294967295 → p * q ≤ 18446744065119617025 := by
+      intro p q hp hq
+      exact Nat.mul_le_mul hp hq
+    have k := key a.toNat b.toNat ha hb
+    have b1 := bd (a.toNat / 4294967296) (b.toNat / 4294967296) (by omega) (by omega)
+    have b2 := bd (a.toNat / 4294967296) (b.toNat % 4294967296) (by omega) (by omega)
+    have b3 := bd (a.toNat % 4294967296) (b.toNat / 4294967296) (by omega) (by omega)
+    have b4 := bd (a.toNat % 4294967296) (b.toNat % 4294967296) (by omega) (by omega)
+    have l32 : ∀ z : UInt64, (z &&& 4294967295).toNat = z.toNat % 4294967296 := by
+      intro z
+      rw [UInt64.toNat_and]
+      exact Nat.and_two_pow_sub_one_eq_mod z.toNat 32
+    have h32 : ∀ z : UInt64, (z >>> 32).toNat = z.toNat / 4294967296 := by
+      intro z
+      rw [UInt64.toNat_shiftRight]
+      simp [Nat.shiftRight_eq_div_pow]
+    have rhs : («clever_wasm::i64MulWideUHi» a b).toNat = a.toNat * b.toNat / 18446744073709551616 := by
+      have hp : a.toNat * b.toNat ≤ 18446744073709551615 * 18446744073709551615 := Nat.mul_le_mul (by omega) (by omega)
+      unfold «clever_wasm::i64MulWideUHi»
+      simp [Nat.shiftRight_eq_div_pow]
+      omega
+    rw [beq_iff_eq]
+    apply UInt64.toNat_inj.mp
+    rw [rhs, k]
+    unfold aotMulhu
+    simp only [UInt64.toNat_add, UInt64.toNat_mul, l32, h32]
+    generalize a.toNat / 4294967296 * (b.toNat / 4294967296) = p at *
+    generalize a.toNat / 4294967296 * (b.toNat % 4294967296) = q at *
+    generalize a.toNat % 4294967296 * (b.toNat / 4294967296) = r at *
+    generalize a.toNat % 4294967296 * (b.toNat % 4294967296) = s at *
+    omega
+
+// ==== 6. Float -> integer truncation ============================================================
+
+// cw_trunc_f_to_i for one (source, target, signedness), split into magnitude, limit and result so
+// that every part is a plain word expression (the bv prover does not unfold tuples).
+inline fun aotTrB(raw: U64, f64: Bool): U64 = if (f64) { raw } else { raw & 0xFFFF_FFFFu64 }
+inline fun aotTrSign(f64: Bool): U64 = if (f64) { 0x8000_0000_0000_0000u64 } else { 0x8000_0000u64 }
+inline fun aotTrM(f64: Bool): U64 = if (f64) { 52u64 } else { 23u64 }
+inline fun aotTrBias(f64: Bool): U64 = if (f64) { 1023u64 } else { 127u64 }
+inline fun aotTrMag(raw: U64, f64: Bool): U64 = aotTrB(raw, f64) & (aotTrSign(f64) -% 1u64)
+inline fun aotTrNeg(raw: U64, f64: Bool): Bool = (aotTrB(raw, f64) & aotTrSign(f64)) != 0u64
+inline fun aotTrMask(i64: Bool): U64 = if (i64) { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0xFFFF_FFFFu64 }
+inline fun aotTrK(raw: U64, f64: Bool): U64 = (aotTrMag(raw, f64) >> aotTrM(f64)) -% aotTrBias(f64)
+
+// C: if(e<bias)return 0;
+inline fun aotTrSmall(raw: U64, f64: Bool): Bool = (aotTrMag(raw, f64) >> aotTrM(f64)) < aotTrBias(f64)
+
+// C: uint64_t limit=kind&1?(neg?0:mask):(mask>>1)+neg;
+// C: if(mag>((uint64_t)(2*bias+1)<<m))limit=0;
+inline fun aotTrLimit(raw: U64, f64: Bool, i64: Bool, uns: Bool): U64 =
+  if (aotTrMag(raw, f64) > ((2u64 *% aotTrBias(f64) +% 1u64) << aotTrM(f64))) { 0u64 }
+  else if (uns) { if (aotTrNeg(raw, f64)) { 0u64 } else { aotTrMask(i64) } }
+  else { (aotTrMask(i64) >> 1u64) +% (if (aotTrNeg(raw, f64)) { 1u64 } else { 0u64 }) }
+
+// C: uint64_t mant=(1ULL<<m)|(mag&((1ULL<<m)-1));
+// C: uint64_t n=k>=m?mant<<(k-m):mant>>(m-k);
+inline fun aotTrN(raw: U64, f64: Bool): U64 {
+  val m = aotTrM(f64)
+  val k = aotTrK(raw, f64)
+  val mant = (1u64 << m) | (aotTrMag(raw, f64) & ((1u64 << m) -% 1u64))
+  if (k >= m) { mant << ((k -% m) & 63u64) } else { mant >> ((m -% k) & 63u64) }
+}
+
+inline fun aotTrFits(raw: U64, f64: Bool, i64: Bool, uns: Bool): Bool =
+  aotTrK(raw, f64) < 64u64 && aotTrN(raw, f64) <= aotTrLimit(raw, f64, i64, uns)
+
+// C: if(n<=limit)return (neg?0-n:n)&mask;
+// C: return (neg?0-limit:limit)&mask;
+inline fun aotTrVal(raw: U64, f64: Bool, i64: Bool, uns: Bool): U64 {
+  val x = if (aotTrFits(raw, f64, i64, uns)) { aotTrN(raw, f64) } else { aotTrLimit(raw, f64, i64, uns) }
+  if (aotTrSmall(raw, f64)) { 0u64 } else { (if (aotTrNeg(raw, f64)) { 0u64 -% x } else { x }) & aotTrMask(i64) }
+}
+
+// C: if(!sat)CW_TRAP(3);
+inline fun aotTrTraps(raw: U64, f64: Bool, i64: Bool, uns: Bool): Bool =
+  !aotTrSmall(raw, f64) && !aotTrFits(raw, f64, i64, uns)
+
+// Expression-form copy of the interpreter's `truncFloatToInt` (src/float_ops.clvr), over the
+// expression-form magnitudes of src/formal_fortress_laws.clvr.
+inline fun itMag(raw: U64, f64: Bool): U64 = if (f64) { ffF64TruncMag(raw) } else { ffF32TruncMag(raw.truncU32()) }
+inline fun itOv64(raw: U64, f64: Bool): Bool =
+  if (f64) { ((raw >> 52u64) & 0x7FFu64) >= 1087u64 } else { ((raw >> 23u64) & 0xFFu64) >= 191u64 }
+inline fun itNeg(raw: U64, f64: Bool): Bool = if (f64) { (raw >> 63u64) != 0u64 } else { ((raw >> 31u64) & 1u64) != 0u64 }
+inline fun itNan(raw: U64, f64: Bool): Bool = if (f64) { f64IsNaN(raw) } else { f32IsNaN(raw.truncU32()) }
+inline fun itMax(neg: Bool, i64: Bool, uns: Bool): U64 =
+  if (uns) { if (neg) { 0u64 } else if (i64) { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0xFFFF_FFFFu64 } }
+  else if (i64) { if (neg) { 0x8000_0000_0000_0000u64 } else { 0x7FFF_FFFF_FFFF_FFFFu64 } }
+  else if (neg) { 0x8000_0000u64 } else { 0x7FFF_FFFFu64 }
+inline fun itTraps(raw: U64, f64: Bool, i64: Bool, uns: Bool): Bool =
+  itNan(raw, f64) || itOv64(raw, f64) || itMag(raw, f64) > itMax(itNeg(raw, f64), i64, uns)
+inline fun itVal(raw: U64, f64: Bool, i64: Bool, uns: Bool): U64 {
+  val x = if (itTraps(raw, f64, i64, uns)) { itMax(itNeg(raw, f64), i64, uns) } else { itMag(raw, f64) }
+  if (itNan(raw, f64)) { 0u64 } else if (!itNeg(raw, f64)) { x }
+  else if (i64) { 0u64 -% x } else { (0u64 -% x) & 0xFFFF_FFFFu64 }
+}
+
+// For every bit pattern (NaNs, infinities, denormals, every boundary) the trapping form traps
+// exactly when the interpreter does, and the result (saturated when it does not fit) is the same.
+law aot_trunc_f32_matches_interpreter(raw: U64, i64: Bool, uns: Bool):
+  aotTrTraps(raw, false, i64, uns) == itTraps(raw, false, i64, uns) && aotTrVal(raw, false, i64, uns) == itVal(raw, false, i64, uns)
+  proof by bv
+
+law aot_trunc_f64_matches_interpreter(raw: U64, i64: Bool, uns: Bool):
+  aotTrTraps(raw, true, i64, uns) == itTraps(raw, true, i64, uns) && aotTrVal(raw, true, i64, uns) == itVal(raw, true, i64, uns)
+  proof by bv
