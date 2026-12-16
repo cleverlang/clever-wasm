@@ -336,13 +336,12 @@ final class SmokeTest {
         // a program that opens /dev/fb0 appears in the viewport
         await type("exec 3<>/dev/fb0; i=0; while [ $i -lt 480 ]; do printf \"$(printf '\\\\%03o\\\\%03o\\\\%03o\\\\000' $((i / 2)) $((255 - i / 2)) 160)%.0s\" $(seq 640); i=$((i + 1)); done >&3")
         await wait("framebuffer mode", 5) { v.source == .framebuffer }
-        try? await Task.sleep(nanoseconds: 4_000_000_000)
+        await wait("framebuffer pixels", 30) { m.shared.map { ($0 + framebufferOffset + 640 * 4 * 479).load(as: UInt32.self) != 0 } ?? false }   // last row drawn
+        try? await Task.sleep(nanoseconds: 1_500_000_000)
         await shot("framebuffer")
         let fbFps = await MainActor.run { v.fps }, fbVisible = await visible()
         if hidden == 0 && mean < 30 { failed.append("demo frame rate") }
         if fbVisible && fbFps < 30 { failed.append("framebuffer frame rate") }
-        let lit = await MainActor.run { m.shared.map { ($0 + framebufferOffset + 640 * 4 * 479).load(as: UInt32.self) != 0 } ?? false }
-        if !lit { failed.append("framebuffer pixels") }
         await type("exec 3>&-")
         await wait("framebuffer released", 5) { v.source == .demo }
         await MainActor.run {

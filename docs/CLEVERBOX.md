@@ -259,14 +259,14 @@ to 15, so the times are on the high side.
 
 | What | Result |
 | --- | --- |
-| WebGPU demo in the app, 1164×1440 pixels | 118.6 and 118.9 frames/s averaged over 10 s in two runs; readings 120 |
+| WebGPU demo in the app, 1164×1440 pixels | 117.6 to 121.6 frames/s averaged over 10 s in six runs with the window visible throughout; usual reading 120 |
 | `/dev/fb0` in the app | 120 frames/s |
 | Demo offscreen at 1280×720, no display sync | 1,595 frames/s |
 | Demo guest | 3/3 functions native, JIT 0.3 to 0.7 ms |
-| Linux boot to prompt, kernel already compiled | 35 ms from `test_linux.py`; 36 to 56 ms in the app |
+| Linux boot to prompt, kernel already compiled | 35 ms from `test_linux.py`; 36 to 63 ms in the app |
 | Kernel compilation, once per launch | 1.8 to 2.7 s, 15,849/15,849 functions native, 15.4 MiB of code |
 | Snapshot | first 1.3 ms; then median 0.22 ms, maximum 0.77 ms (40 rounds) |
-| Restore | median 0.20 ms, maximum 0.43 ms (40 rounds); 0.47 to 0.78 ms in the app |
+| Restore | median 0.20 ms, maximum 0.43 ms (40 rounds); 0.47 to 0.81 ms in the app |
 | Linux helper, resident | 54 to 62 MiB once booted |
 | Proofs | 22/22, 0 vacuous, 33 s |
 | WebGPU tests on the GPU | 6,537/6,537 |
