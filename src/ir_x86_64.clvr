@@ -90,6 +90,29 @@ private inline fun irxFlagsSet(w: &mut Slice<U32>, st: &JitState, i: U64) {
 private inline fun irxFlagsHold(w: &Slice<U32>, st: &JitState, v: U64): Bool =
   jwRead(w, IRX_FLAGS_VAL) == v && jwRead(w, IRX_FLAGS_POS) == st.pos && irReg(w, v) < 16u64
 
+// The stack slot a spilled result was last stored to, the register that
+// still holds it, and the code position right after that store. A read of
+// the slot emitted at the same position takes the register: nothing in
+// between can have changed either, and every block label clears the record.
+const IRX_SPILL_LOC: U64 = IRW_UNDO +% IR_MAX_BLOCKS *% 2u64 +% 3u64
+const IRX_SPILL_REG: U64 = IRW_UNDO +% IR_MAX_BLOCKS *% 2u64 +% 4u64
+const IRX_SPILL_POS: U64 = IRW_UNDO +% IR_MAX_BLOCKS *% 2u64 +% 5u64
+
+private inline fun irxSpillSet(w: &mut Slice<U32>, st: &JitState, loc: U64, reg: U64) {
+  jwWrite(w, IRX_SPILL_LOC, loc)
+  jwWrite(w, IRX_SPILL_REG, reg)
+  jwWrite(w, IRX_SPILL_POS, st.pos)
+}
+
+private inline fun irxSpillHeld(w: &Slice<U32>, st: &JitState, loc: U64): U64 =
+  if (loc >= IRX_SLOT && loc < IRX_CTX && jwRead(w, IRX_SPILL_LOC) == loc && jwRead(w, IRX_SPILL_POS) == st.pos) {
+    jwRead(w, IRX_SPILL_REG)
+  } else { IR_NONE }
+
+// A spilled operand an instruction must read from its stack slot.
+private inline fun irxInSlot(w: &Slice<U32>, st: &JitState, v: U64): Bool =
+  irReg(w, v) == IR_REG_NONE && irxSpillHeld(w, st, IRX_SLOT +% irSpill(w, v)) == IR_NONE
+
 private inline fun irxShiftConst(w: &Slice<U32>, b: U64, v: U64, wide: Bool): Bool {
   if (!irxSingle(w, b, v) || irFused(w, v) || irOp(w, v) != IR_BINOP || irFp(w, v) || irWide(w, v) != wide) {
     return false
@@ -964,7 +987,9 @@ private inline fun irxHome(w: &Slice<U32>, i: U64): U64 {
 
 // The copy scheduler may have a live cycle head in r11 or xmm9.
 // Only r10 is available for implicit materialization.
-private fun irxMove(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, dst: U64, src: U64, wide: Bool) {
+private fun irxMove(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, dst: U64, from: U64, wide: Bool) {
+  val held = irxSpillHeld(w, st, from)
+  val src = if (held != IR_NONE) { held } else { from }
   if (dst == src) { return }
   if (dst == 32u64 +% IRX_FP_SCRATCH) { st.fpPairs = st.fpPairs | 0x200u64 }
   if (dst >= IRX_SLOT) {
@@ -1558,7 +1583,7 @@ private fun irxCarry(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, c:
   val rhs = if (swap) { irA(w, c) } else { irB(w, c) }
   val rl = irxReadG(code, w, st, lhs, XR_S0)
   if (irOp(w, rhs) == IR_CONST && (!wide || xjitDisp32Fits(irImm(w, rhs)))) { xAluRI(code, st, wide, 7u64, rl, irImm(w, rhs)) }
-  else if (irReg(w, rhs) == IR_REG_NONE) { xCmpRM(code, st, wide, rl, XR_RSP, irSpill(w, rhs) *% 8u64) }
+  else if (irxInSlot(w, st, rhs)) { xCmpRM(code, st, wide, rl, XR_RSP, irSpill(w, rhs) *% 8u64) }
   else {
     val rr = irxReadG(code, w, st, rhs, XR_S1)
     xAluRR(code, st, wide, 0x39u64, rl, rr)
@@ -1706,7 +1731,7 @@ private fun irxIntBinary(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitS
     }
     return
   }
-  if (irReg(w, b) == IR_REG_NONE) {
+  if (irxInSlot(w, st, b) || (irReg(w, b) == IR_REG_NONE && irxSpillHeld(w, st, IRX_SLOT +% irSpill(w, b)) == d)) {
     irxMovG(code, st, wide, d, ra)
     if (k == 2u64) { irxImulRMDisp(code, st, wide, d, XR_RSP, irSpill(w, b) *% 8u64) }
     else { xAluRMDisp(code, st, wide, inst +% 2u64, d, XR_RSP, irSpill(w, b) *% 8u64); irxFlagsSet(w, st, i) }
@@ -1751,7 +1776,8 @@ private fun irxScalar(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, w
     if (idx == IR_NONE) { xVexMemDisp(code, st, false, 1u64, pp, op, d, a, XR_MEMBASE, disp) }
     else { xVexMemSib(code, st, false, 1u64, pp, op, d, a, XR_MEMBASE, idx, disp) }
   } else if (r == IR_REG_REMAT) { irxLiteral(code, st, wide, pp, op, d, a, irImm(w, b)) }
-  else if (r == IR_REG_NONE) { xVexMemDisp(code, st, false, 1u64, pp, op, d, a, XR_RSP, irSpill(w, b) *% 8u64) }
+  else if (irxInSlot(w, st, b)) { xVexMemDisp(code, st, false, 1u64, pp, op, d, a, XR_RSP, irSpill(w, b) *% 8u64) }
+  else if (r == IR_REG_NONE) { xVexRR(code, st, false, 1u64, pp, op, d, a, irxSpillHeld(w, st, IRX_SLOT +% irSpill(w, b)) -% 32u64) }
   else { xVexRR(code, st, false, 1u64, pp, op, d, a, r) }
 }
 
@@ -2065,7 +2091,7 @@ private fun irxCompare(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, 
       }
       xAluRI(code, st, wide, 7u64, lhs, imm)
     }
-  } else if (!test && irReg(w, b) == IR_REG_NONE) {
+  } else if (!test && irxInSlot(w, st, b)) {
     xCmpRM(code, st, wide, lhs, XR_RSP, irSpill(w, b) *% 8u64)
   } else {
     val rhs = irxReadG(code, w, st, b, XR_S1)
@@ -2437,7 +2463,9 @@ private fun irxEmitInst(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64
   else if (op == IR_COPY) { irxMove(code, w, st, irxHome(w, i), irxHome(w, irA(w, i)), irWide(w, i)); return }
   else { st.fnFailed = 1u64; return }
   if (r == IR_REG_NONE && irTy(w, i) != IR_TY_VOID) {
-    irxMove(code, w, st, irxHome(w, i), if (fp) { 32u64 +% d } else { d }, irWide(w, i))
+    val src = if (fp) { 32u64 +% d } else { d }
+    irxMove(code, w, st, irxHome(w, i), src, irWide(w, i))
+    irxSpillSet(w, st, irxHome(w, i), src)
   }
 }
 
@@ -2804,6 +2832,7 @@ fun irxEmit(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st:
   val resSig = sig >> 8u64
   jwWrite(work, IRX_EDGE_COUNT, 0u64)
   jwWrite(work, IRX_FLAGS_VAL, IR_NONE)
+  jwWrite(work, IRX_SPILL_LOC, IR_NONE)
   irxPrologue(code, work, st, ir, sig)
   for (idx in 0u64 until IR_MAX_BLOCKS) {
     if (idx >= ir.nBlocks || st.fnFailed != 0u64 || st.failed != 0u64) { break }
@@ -2812,8 +2841,9 @@ fun irxEmit(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st:
     // Start every loop header on a 16-byte fetch boundary.
     if (irLoopHeader(work, b) == b) { irxAlign16(code, st) }
     irSetBlockPos(work, b, st.pos)
-    // Other edges reach the label with their own flags.
+    // Other edges reach the label with their own flags and registers.
     jwWrite(work, IRX_FLAGS_VAL, IR_NONE)
+    jwWrite(work, IRX_SPILL_LOC, IR_NONE)
     var i = irFirst(work, b)
     for (j in 0u64 until IR_MAX_INSTS) {
       if (i == IR_NONE || st.fnFailed != 0u64 || st.failed != 0u64) { break }
