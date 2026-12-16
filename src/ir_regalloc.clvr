@@ -482,14 +482,14 @@ private fun irColdInput(w: &Slice<U32>, b: U64, v: U64): Bool =
 
 // Enumerate the same reads during allocation and preservation. The
 // terminator is represented by IR_NONE. Phi operands are edge reads.
-private inline fun irColdCount(w: &Slice<U32>, b: U64, i: U64): U64 {
+private inline fun irOperandCount(w: &Slice<U32>, b: U64, i: U64): U64 {
   if (i == IR_NONE) { return if (irTermKind(w, b) == TERM_RET) { irSucc1(w, b) } else { 0u64 } }
   val op = irOp(w, i)
   if (op == IR_PHI || (irAFlags(w, i) & IRA_CARRY_CSET) != 0u64) { return 0u64 }
   if (irHasArgs(op)) { 3u64 +% irC(w, i) } else { 3u64 }
 }
 
-private inline fun irColdRef(w: &Slice<U32>, b: U64, i: U64, k: U64): U64 {
+private inline fun irOperand(w: &Slice<U32>, b: U64, i: U64, k: U64): U64 {
   if (i == IR_NONE) { return irArg(w, irSucc0(w, b) +% k) }
   val op = irOp(w, i)
   if (k == 0u64) { return if (irHasA(op)) { irA(w, i) } else { IR_NONE } }
@@ -504,10 +504,10 @@ fun irColdLiveRegs(w: &Slice<U32>, b: U64, fp: Bool): U64 {
   var mask = 0u64
   var i = irFirst(w, b)
   for (n in 0u64 until 65u64) {
-    val count = irColdCount(w, b, i)
+    val count = irOperandCount(w, b, i)
     for (k in 0u64 until JIT_MAX_PARAMS +% 3u64) {
       if (k >= count) { break }
-      val v = irColdRef(w, b, i, k)
+      val v = irOperand(w, b, i, k)
       if (irColdInput(w, b, v) && irFp(w, v) == fp && irReg(w, v) < 32u64) {
         mask = mask | (1u64 << (irReg(w, v) & 63u64))
       }
@@ -521,10 +521,10 @@ fun irColdLiveRegs(w: &Slice<U32>, b: U64, fp: Bool): U64 {
 fun irColdLiveSlot(w: &Slice<U32>, b: U64, s: U64): Bool {
   var i = irFirst(w, b)
   for (n in 0u64 until 65u64) {
-    val count = irColdCount(w, b, i)
+    val count = irOperandCount(w, b, i)
     for (k in 0u64 until JIT_MAX_PARAMS +% 3u64) {
       if (k >= count) { break }
-      val v = irColdRef(w, b, i, k)
+      val v = irOperand(w, b, i, k)
       if (irColdInput(w, b, v) && irReg(w, v) == IR_REG_NONE && irSpill(w, v) == s) { return true }
     }
     if (i == IR_NONE) { break }
@@ -859,11 +859,11 @@ private fun irColdBlockSaves(w: &mut Slice<U32>, b: U64, caller: U64): U64 {
   var live = 0u64
   var i = irFirst(w, b)
   for (n in 0u64 until IR_MAX_INSTS +% 1u64) {
-    val count = irColdCount(w, b, i)
+    val count = irOperandCount(w, b, i)
     val at = if (i == IR_NONE) { irBlockEnd(w, b) } else if (irFused(w, i)) { irEndOrd(w, i) } else { irOrd(w, i) }
     for (k in 0u64 until JIT_MAX_PARAMS +% 3u64) {
       if (k >= count) { break }
-      val v = irColdRef(w, b, i, k)
+      val v = irOperand(w, b, i, k)
       if (irColdInput(w, b, v) && irReg(w, v) < 32u64) {
         val r = irReg(w, v) +% (if (irFp(w, v)) { 32u64 } else { 0u64 })
         live = live | (1u64 << (r & 63u64))
@@ -1202,6 +1202,40 @@ private fun irMarkConstUses(w: &mut Slice<U32>, ir: &IrState) {
   }
 }
 
+private inline fun irSpanCost(span: U64, calls: Bool): U64 =
+  if (!calls) { span +% 1u64 } else if (span >= 32u64) { 40u64 } else { span +% 8u64 }
+
+// Do not load the weight, depth and interval columns of every live
+// value when a register is still free. Only price an actual conflict.
+private fun irSpillCandidate(w: &Slice<U32>, active: &Array<U16, 32>, n: U64, pool: U64, i: U64, calls: Bool): U64 {
+  var victim = IR_NONE
+  val start = irStartOrd(w, i)
+  val useW = jwRead(w, IRW_GVN +% i)
+  // Sum loop-weighted reads and the write of a loop-carried phi.
+  // After a register bank has turned over, raw interval length mainly
+  // measures unrelated control flow, especially for a switch dispatch.
+  var minDepth = if (calls) { 0u64 } else { irUseDepth(w, i) }
+  var bestW = useW +% (if (irOp(w, i) == IR_PHI) { irMemWeight(irUseDepth(w, i)) } else { 0u64 })
+  var bestL = irSpanCost(irEndOrd(w, i) -% start, calls)
+  for (j in 0u64 until 32u64) {
+    if (j >= n) { break }
+    val v = active[j & 31u64].toU64()
+    val bit = 1u64 << (irReg(w, v) & 63u64)
+    val end = irEndOrd(w, v)
+    val depth = irUseDepth(w, v)
+    val vw = jwRead(w, IRW_GVN +% v) +% (if (irOp(w, v) == IR_PHI) { irMemWeight(depth) } else { 0u64 })
+    val vl = irSpanCost(end -% irStartOrd(w, v), calls)
+    val rank = if (calls) { 0u64 } else { depth }
+    if ((pool & bit) != 0u64 && (rank < minDepth || (rank == minDepth && vw *% bestL < bestW *% vl))) {
+      minDepth = rank
+      victim = j
+      bestW = vw
+      bestL = vl
+    }
+  }
+  victim
+}
+
 private fun irScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U32, 512>, fp: Bool, pinGlobal0: U64, callClobber: U64) {
   val caller = if (fp) { IR_FCALLER } else { IR_GCALLER }
   val gSaved = (if (pinGlobal0 != 0u64) { IR_GSAVED & 0xFBFF_FFFFu64 } else { IR_GSAVED }) | 0x2000_0000u64
@@ -1209,6 +1243,7 @@ private fun irScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U32, 5
   val saveCaller = if (fp) { IR_FSAVE_CALLER } else { IR_GSAVE_CALLER }
   val safeCaller = saveCaller & (callClobber ^ 0xFFFF_FFFFu64)
   val clobCaller = saveCaller & callClobber
+  val calls = !fp && irCallCostAt(w, ir.nTotalOrd) != 0u64
   // Stable counting sort. Counts become insertion cursors, then bucket ends.
   for (k in 0u64 until IRS_SORT) {
     if (k > ir.nTotalOrd) { break }
@@ -1263,17 +1298,8 @@ private fun irScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U32, 5
     var free = pool
     var extra = clobCaller & (coldRegs ^ 0xFFFF_FFFFu64)
     var keep = 0u64
-    var victim = IR_NONE
-    val useW = jwRead(w, IRW_GVN +% i)
     val alias = irSafeAlias(w, i)
     val start = irStartOrd(w, i)
-    // Protect inner-loop values first. Within one depth, compare the
-    // weighted traffic saved per occupied ordinal, including the write
-    // of a loop-carried phi. Compare whole lifetimes because evicting a
-    // value here changes its home retroactively at the definition.
-    var minDepth = irUseDepth(w, i)
-    var bestW = useW +% (if (irOp(w, i) == IR_PHI) { irMemWeight(minDepth) } else { 0u64 })
-    var bestL = irEndOrd(w, i) -% start +% 1u64
     for (j in 0u64 until 32u64) {
       if (j >= n) { break }
       val v = active[j & 31u64].toU64()
@@ -1283,15 +1309,6 @@ private fun irScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U32, 5
         extra = extra & (bit ^ 0xFFFF_FFFFu64)
         free = free & (bit ^ 0xFFFF_FFFFu64)
         active[keep & 31u64] = v.truncU16()
-        val depth = irUseDepth(w, v)
-        val vw = jwRead(w, IRW_GVN +% v) +% (if (irOp(w, v) == IR_PHI) { irMemWeight(depth) } else { 0u64 })
-        val vl = end -% irStartOrd(w, v) +% 1u64
-        if ((pool & bit) != 0u64 && (depth < minDepth || (depth == minDepth && vw *% bestL < bestW *% vl))) {
-          victim = keep
-          minDepth = depth
-          bestW = vw
-          bestL = vl
-        }
         keep = keep +% 1u64
       }
     }
@@ -1301,7 +1318,7 @@ private fun irScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U32, 5
       val endOrd = irEndOrd(w, i)
       val cost = if (endOrd > start +% 1u64) { irCallCostAt(w, endOrd -% 1u64) -% irCallCostAt(w, start) } else { 0u64 }
       val minUses = if (cost <= 2u64) { 2u64 } else { 3u64 }
-      if (irUses(w, i) >= minUses && useW > cost +% 2u64 && irAllocSlot(w, ir, ends, i)) {
+      if (irUses(w, i) >= minUses && jwRead(w, IRW_GVN +% i) > cost +% 2u64 && irAllocSlot(w, ir, ends, i)) {
         free = extra
         irSetAFlags(w, i, af | IRA_CALL_SAVE)
       }
@@ -1316,12 +1333,15 @@ private fun irScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U32, 5
       irSetReg(w, i, r)
       active[n & 31u64] = i.truncU16()
       n = n +% 1u64
-    } else if (victim != IR_NONE) {
-      val v = active[victim & 31u64].toU64()
-      irSetReg(w, i, irReg(w, v))
-      irEvict(w, ir, ends, v)
-      active[victim & 31u64] = i.truncU16()
-    } else { irEvict(w, ir, ends, i) }
+    } else {
+      val victim = irSpillCandidate(w, active, n, pool, i, calls)
+      if (victim != IR_NONE) {
+        val v = active[victim & 31u64].toU64()
+        irSetReg(w, i, irReg(w, v))
+        irEvict(w, ir, ends, v)
+        active[victim & 31u64] = i.truncU16()
+      } else { irEvict(w, ir, ends, i) }
+    }
   }
 }
 
@@ -1603,24 +1623,241 @@ private fun irReloadReach(w: &Slice<U32>, ir: &IrState, h: U64): U64 {
   last
 }
 
-private fun irSplitBank(w: &mut Slice<U32>, ir: &mut IrState, pool: U64, stackAlu: Bool, fp: Bool) {
-  for (k in 0u64 until IRS_SORT) {
-    if (k > ir.nTotalOrd) { break }
-    irSetScratch(w, k, 0u64)
+// Record reads of every physical register, plus a sparse list of actual
+// uses of each spill. The predecessor of an edge copy owns its reads.
+// PATCH is idle until emission. A full list just leaves linear scan intact.
+private inline fun irNoteRead(w: &mut Slice<U32>, v: U64, b: U64, at: U64, fp: Bool, n: U64): U64 {
+  if (v >= IR_MAX_INSTS || irFp(w, v) != fp || irTy(w, v) == IR_TY_VOID || irFused(w, v)) { return n }
+  val r = irReg(w, v)
+  if (r < 32u64) {
+    jwWrite(w, IRW_UNDO +% at, jwRead(w, IRW_UNDO +% at) | (1u64 << (r & 63u64)))
+  } else if (r == IR_REG_NONE) {
+    if (n >= IR_MAX_PATCHES) { return IR_NONE }
+    irSetPatchWord(w, n *% 2u64, at)
+    irSetPatchWord(w, n *% 2u64 +% 1u64, b | (irScratch(w, IRS_SORT +% v) << IR_BLOCK_BITS))
+    irSetScratch(w, IRS_SORT +% v, n +% 1u64)
+    return n +% 1u64
   }
-  // Occupancy includes both endpoints, even when the allocator allowed
-  // the defining instruction to overwrite a dying operand.
+  n
+}
+
+private fun irRegUses(w: &mut Slice<U32>, ir: &IrState, fp: Bool): U64 {
+  for (at in 0u64 until IRS_SORT) {
+    if (at > ir.nTotalOrd) { break }
+    irSetScratch(w, at, 0u64)
+    jwWrite(w, IRW_UNDO +% at, 0u64)
+  }
   for (v in 0u64 until IR_MAX_INSTS) {
     if (v >= ir.nInsts) { break }
-    val r = irReg(w, v)
-    if (r < 32u64 && irFp(w, v) == fp) {
-      val start = irStartOrd(w, v)
-      val end = irEndOrd(w, v)
+    irSetScratch(w, IRS_SORT +% v, 0u64)
+  }
+  var n = 0u64
+  var count = 0u64
+  for (idx in 0u64 until IR_MAX_BLOCKS) {
+    if (idx >= ir.nBlocks) { break }
+    val b = irBcBlk(w, idx)
+    if (b == IR_NO_BLK) { break }
+    count = count +% 1u64
+    irSetBlockPos(w, b, 0u64)
+    val end = irBlockEnd(w, b)
+    n = irNoteRead(w, irCondVal(w, b), b, end, fp, n)
+    var i = irFirst(w, b)
+    for (j in 0u64 until IR_MAX_INSTS +% 1u64) {
+      val at = if (i == IR_NONE) { end } else if (irFused(w, i)) { irEndOrd(w, i) } else { irOrd(w, i) }
+      if (at < irBlockStart(w, b) || at > end) { return 0u64 }
+      val fields = irOperandCount(w, b, i)
+      for (k in 0u64 until JIT_MAX_PARAMS +% 3u64) {
+        if (k >= fields) { break }
+        n = irNoteRead(w, irOperand(w, b, i, k), b, at, fp, n)
+      }
+      if (i == IR_NONE) { break }
+      if (irOp(w, i) == IR_PHI) {
+        for (k in 0u64 until IR_MAX_BLOCKS) {
+          if (k >= irC(w, i)) { break }
+          val arg = irArg(w, irImmLo(w, i) +% k)
+          val p = arg >> 16u64
+          if ((irBFlags(w, p) & 4u64) != 0u64) { n = irNoteRead(w, arg & IR_NONE, p, irBlockEnd(w, p), fp, n) }
+        }
+      }
+      val r = irReg(w, i)
+      if (r < 32u64 && irFp(w, i) == fp) {
+        val start = irStartOrd(w, i)
+        irSetScratch(w, start, irScratch(w, start) | (1u64 << (r & 63u64)))
+      }
+      i = irNext(w, i)
+    }
+  }
+  if (n == 0u64 || n > IR_MAX_PATCHES) { 0u64 } else { count }
+}
+
+// Backward may-liveness over the allocated registers. Overwrite the
+// definition masks with inclusive occupancy only after a fixed point.
+// Both the source and destination of an in-place update are reserved.
+private fun irRegOccupancy(w: &mut Slice<U32>, count: U64): Bool {
+  var finalPass = false
+  for (pass in 0u64 until 9u64) {
+    var changed = false
+    for (idx in 0u64 until IR_MAX_BLOCKS) {
+      if (idx >= count) { break }
+      val b = irBcBlk(w, count -% 1u64 -% idx)
+      var live = 0u64
+      for (k in 0u64 until 2049u64) {
+        if (k >= irSuccCount(w, b)) { break }
+        live = live | irBlockPos(w, irSucc(w, b, k))
+      }
+      val start = irBlockStart(w, b)
+      val end = irBlockEnd(w, b)
       for (j in 0u64 until IRS_SORT) {
-        if (start +% j > end) { break }
-        irSetScratch(w, start +% j, irScratch(w, start +% j) | (1u64 << (r & 63u64)))
+        if (end -% j < start) { break }
+        val at = end -% j
+        val defs = irScratch(w, at)
+        val reads = jwRead(w, IRW_UNDO +% at)
+        if (finalPass) { irSetScratch(w, at, live | defs | reads) }
+        live = (live & (defs ^ 0xFFFF_FFFFu64)) | reads
+      }
+      if (irBlockPos(w, b) != live) {
+        irSetBlockPos(w, b, live)
+        changed = true
       }
     }
+    if (finalPass) { return true }
+    finalPass = !changed
+  }
+  false
+}
+
+// Find each live segment by walking from uses to the unique definition.
+// UNDO now holds the latest live ordinal per block and a queue. Extending
+// a visited block never requires visiting its predecessors a second time.
+private inline fun irAddSegment(w: &mut Slice<U32>, b: U64, end: U64, n: U64): U64 {
+  val prev = jwRead(w, IRW_UNDO +% b)
+  if (end > prev) { jwWrite(w, IRW_UNDO +% b, end) }
+  if (prev != 0u64) { return n }
+  jwWrite(w, IRW_UNDO +% IR_MAX_BLOCKS +% n, b)
+  n +% 1u64
+}
+
+private fun irRecoverHome(w: &mut Slice<U32>, v: U64, caller: U64, pool: U64, budget: U64): U64 {
+  var link = irScratch(w, IRS_SORT +% v)
+  val def = irBlock(w, v)
+  var n = 0u64
+  var cost = 0u64
+  for (j in 0u64 until IR_MAX_PATCHES) {
+    if (link == 0u64) { break }
+    val idx = (link -% 1u64) *% 2u64
+    val item = irPatchWord(w, idx +% 1u64)
+    n = irAddSegment(w, item & IR_BLOCK_MASK, irPatchWord(w, idx), n)
+    link = item >> IR_BLOCK_BITS
+    cost = cost +% 1u64
+  }
+  var free = pool
+  for (head in 0u64 until IR_MAX_BLOCKS) {
+    if (head >= n) { break }
+    val b = jwRead(w, IRW_UNDO +% IR_MAX_BLOCKS +% head)
+    if (b != def) {
+      var e = irPredHead(w, b)
+      for (k in 0u64 until IR_MAX_BLOCKS) {
+        if (e == IR_NONE) { break }
+        val p = irPredBlk(w, e)
+        if ((irBFlags(w, p) & 4u64) != 0u64) { n = irAddSegment(w, p, irBlockEnd(w, p), n) }
+        cost = cost +% 1u64
+        e = irNextEdge(w, e)
+      }
+    }
+    if (cost >= budget) { return 0u64 }
+  }
+  if (jwRead(w, IRW_UNDO +% def) == 0u64) { return 0u64 }
+  for (head in 0u64 until IR_MAX_BLOCKS) {
+    if (head >= n || free == 0u64) { break }
+    val b = jwRead(w, IRW_UNDO +% IR_MAX_BLOCKS +% head)
+    val lo = if (b == def) { irStartOrd(w, v) } else { irBlockStart(w, b) }
+    val hi = jwRead(w, IRW_UNDO +% b)
+    if (hi < lo) { return 0u64 }
+    for (j in 0u64 until IRS_SORT) {
+      if (lo +% j > hi || free == 0u64) { break }
+      free = free & (irScratch(w, lo +% j) ^ 0xFFFF_FFFFu64)
+      cost = cost +% 1u64
+    }
+    if (cost >= budget) { return 0u64 }
+  }
+  var bit = 0u64
+  if (free != 0u64) {
+    var r = irHint(w, v, free)
+    if (r == IR_REG_NONE) { r = i64Ctz(if ((free & caller) != 0u64) { free & caller } else { free }) }
+    irSetReg(w, v, r)
+    bit = 1u64 << (r & 63u64)
+  }
+  for (head in 0u64 until IR_MAX_BLOCKS) {
+    if (head >= n) { break }
+    val b = jwRead(w, IRW_UNDO +% IR_MAX_BLOCKS +% head)
+    val hi = jwRead(w, IRW_UNDO +% b)
+    jwWrite(w, IRW_UNDO +% b, 0u64)
+    if (bit != 0u64) {
+      val lo = if (b == def) { irStartOrd(w, v) } else { irBlockStart(w, b) }
+      for (j in 0u64 until IRS_SORT) {
+        if (lo +% j > hi) { break }
+        irSetScratch(w, lo +% j, irScratch(w, lo +% j) | bit)
+      }
+    }
+  }
+  budget -% cost
+}
+
+// A sibling branch may call out or use every register without ever
+// interfering with a value on this path. Recover whole homes before
+// splitting the remaining spills. The work budget bounds graph walks
+// even with many overlapping intervals and irreducible control flow.
+private fun irRecoverSpills(w: &mut Slice<U32>, ir: &IrState, fp: Bool, caller: U64, saved: U64): Bool {
+  if (saved == 0u64 || ir.nBlocks < 2u64 || ir.nInsts > IR_EXPAND_LIMIT || irCallCostAt(w, ir.nTotalOrd) == 0u64) { return false }
+  val count = irRegUses(w, ir, fp)
+  if (count == 0u64 || !irRegOccupancy(w, count)) { return false }
+  for (b in 0u64 until IR_MAX_BLOCKS) {
+    if (b >= ir.nBlocks) { break }
+    jwWrite(w, IRW_UNDO +% b, 0u64)
+  }
+  for (i in 0u64 until IR_MAX_INSTS) {
+    if (i >= ir.nInsts) { break }
+    if ((irFlags(w, i) & IR_CALL_FLAG) != 0u64 && (irAFlags(w, i) & IRA_DEAD) == 0u64) {
+      val at = irOrd(w, i)
+      irSetScratch(w, at, irScratch(w, at) | caller)
+    }
+  }
+  var budget = 32u64 *% (ir.nTotalOrd +% ir.nEdges +% ir.nArgs)
+  for (v in 0u64 until IR_MAX_INSTS) {
+    if (v >= ir.nInsts || budget == 0u64) { break }
+    if (irScratch(w, IRS_SORT +% v) != 0u64 && irSpill(w, v) < ir.nSpills) {
+      budget = irRecoverHome(w, v, caller, caller | saved, budget)
+    }
+  }
+  true
+}
+
+private fun irSplitBank(w: &mut Slice<U32>, ir: &mut IrState, pool: U64, stackAlu: Bool, fp: Bool, saved: U64) {
+  val precise = irRecoverSpills(w, ir, fp, pool, saved)
+  if (!precise) {
+    for (k in 0u64 until IRS_SORT) {
+      if (k > ir.nTotalOrd) { break }
+      irSetScratch(w, k, 0u64)
+    }
+    // Occupancy includes both endpoints, even when the allocator allowed
+    // the defining instruction to overwrite a dying operand.
+    for (v in 0u64 until IR_MAX_INSTS) {
+      if (v >= ir.nInsts) { break }
+      val r = irReg(w, v)
+      if (r < 32u64 && irFp(w, v) == fp) {
+        val start = irStartOrd(w, v)
+        val end = irEndOrd(w, v)
+        for (j in 0u64 until IRS_SORT) {
+          if (start +% j > end) { break }
+          irSetScratch(w, start +% j, irScratch(w, start +% j) | (1u64 << (r & 63u64)))
+        }
+      }
+    }
+  }
+  // A failed attempt may also have borrowed UNDO for the read masks.
+  for (v in 0u64 until IR_MAX_INSTS) {
+    if (v >= ir.nInsts) { break }
+    if (irReg(w, v) == IR_REG_NONE) { jwWrite(w, IRW_UNDO +% v, IR_NONE) }
   }
   for (idx in 0u64 until IR_MAX_BLOCKS) {
     if (idx >= ir.nBlocks) { break }
@@ -1642,7 +1879,7 @@ private fun irSplitBank(w: &mut Slice<U32>, ir: &mut IrState, pool: U64, stackAl
   }
 }
 
-fun irSplitSpills(w: &mut Slice<U32>, ir: &mut IrState, gp: U64, fp: U64, stackAlu: Bool) {
+fun irSplitSpills(w: &mut Slice<U32>, ir: &mut IrState, gp: U64, fp: U64, stackAlu: Bool, saved: U64) {
   if (ir.nSpills == 0u64 || ir.failed != 0u64) { return }
   var banks = 0u64
   for (v in 0u64 until IR_MAX_INSTS) {
@@ -1650,7 +1887,6 @@ fun irSplitSpills(w: &mut Slice<U32>, ir: &mut IrState, gp: U64, fp: U64, stackA
     if (irReg(w, v) == IR_REG_NONE && irTy(w, v) != IR_TY_VOID &&
         (irAFlags(w, v) & (IRA_DEAD | IRA_FUSED)) == 0u64) {
       banks = banks | (if (irFp(w, v)) { 2u64 } else { 1u64 })
-      jwWrite(w, IRW_UNDO +% v, IR_NONE)
     }
   }
   if (banks == 0u64) { return }
@@ -1659,8 +1895,8 @@ fun irSplitSpills(w: &mut Slice<U32>, ir: &mut IrState, gp: U64, fp: U64, stackA
     val reach = if (irLoopHeader(w, h) == h) { irReloadReach(w, ir, h) } else { 0u64 }
     jwWrite(w, IRW_UNDO +% IR_MAX_INSTS +% h, reach)
   }
-  if ((banks & 1u64) != 0u64) { irSplitBank(w, ir, gp, stackAlu, false) }
-  if ((banks & 2u64) != 0u64) { irSplitBank(w, ir, fp, stackAlu, true) }
+  if ((banks & 1u64) != 0u64) { irSplitBank(w, ir, gp, stackAlu, false, saved) }
+  if ((banks & 2u64) != 0u64) { irSplitBank(w, ir, fp, stackAlu, true, 0u64) }
 }
 
 @noabort(strict)
@@ -1684,7 +1920,7 @@ fun irRegAlloc(work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &JitState, ir: &mu
     }
   }
   irCoalescePhis(work, ir, (if (st.pinGlobal0 != 0u64) { IR_GSAVED & 0xFBFF_FFFFu64 } else { IR_GSAVED }) | 0x2000_0000u64, IR_FSAVED)
-  irSplitSpills(work, ir, IR_GCALLER, IR_FCALLER, false)
+  irSplitSpills(work, ir, IR_GCALLER, IR_FCALLER, false, if (st.pinGlobal0 != 0u64) { IR_GSAVED & 0xFBFF_FFFFu64 } else { IR_GSAVED })
   irColdSaves(work, ir, IR_GCALLER, IR_FCALLER)
   for (i in 0u64 until IR_MAX_INSTS) {
     if (i >= ir.nInsts) { break }

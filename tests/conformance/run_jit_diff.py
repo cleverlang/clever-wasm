@@ -1532,6 +1532,48 @@ def adv_pinned():
     return wat, calls
 
 
+def adv_live_segments():
+    # At dispatch all values are live. On each edge a different subset
+    # dies before a call, follows a backedge, or feeds parallel phi copies.
+    # Both call results and memory expose a lost or prematurely reused home.
+    count = 28
+    locals_ = " ".join(f"(local $v{i} i64)" for i in range(count))
+    init = "\n".join(f"local.get $seed i64.const {2*i+3} i64.mul i64.const {i} i64.add local.set $v{i}"
+                     for i in range(count))
+    arms = []
+    for case in range(4):
+        indices = [(case + j*5) % count for j in range(count)]
+        body = []
+        for j, i in enumerate(indices):
+            if j == 7 + 2*case:
+                body.append(f"local.get $v{i} local.get $v{indices[-1]} local.get $pick "
+                            f"call_indirect (type $mix) local.set $v{i} local.set $v{indices[-1]}")
+            body.append(f"local.get $v{i} local.get $v{indices[j-1]} i64.xor "
+                        f"i64.const {j+1} i64.rotl local.set $v{i}")
+        arms.append("end\n" + "\n".join(body) + "\nbr $join")
+    stores = "\n".join(f"i32.const {i*8} local.get $v{i} i64.store" for i in range(count))
+    wat = f"""(module (memory 1)
+      (type $mix (func (param i64 i64) (result i64 i64)))
+      (table 2 funcref) (elem (i32.const 0) $add $sub)
+      (func $add (type $mix) local.get 0 local.get 1 i64.add local.get 1)
+      (func $sub (type $mix) local.get 1 local.get 0 local.get 1 i64.sub)
+      (func (export "dispatch") (param $seed i64) (param $n i32) (param $pick i32) (result i64 i64)
+        {locals_}
+        {init}
+        loop $again
+          block $join block $d block $c block $b block $a
+            local.get $n i32.const 3 i32.and br_table $a $b $c $d
+            {" ".join(arms)}
+          end
+          local.get $n i32.const 1 i32.sub local.tee $n br_if $again
+        end
+        {stores}
+        local.get $v0 local.get $v27))"""
+    return wat, [("dispatch", [seed, n, pick], "ok" if pick < 2 else "trap")
+                 for seed in (0, 0x123456789ABCDEF0, M64) for n in (1, 2, 3, 4, 19)
+                 for pick in (0, 1, 2)]
+
+
 def adv_cold_holes():
     # Cold panic blocks read hot loop values. Their homes may be reused
     # between the entering branch and the block. The panic helpers write
@@ -3604,7 +3646,8 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("ir", adv_ir, True), ("ir_edges", adv_ir_edges, True),
                              ("ir_frames", adv_ir_frames, True), ("ir_pressure", adv_ir_pressure, True),
                              ("call_pressure", adv_call_pressure, True), ("pinned", adv_pinned, True), ("cold_holes", adv_cold_holes, True),
-                             ("cold_calls", adv_cold_calls, True), ("bounds_fold", adv_bounds_fold, True), ("byte_swap", adv_byte_swap, True), ("mul_halves", adv_mul_halves, True), ("inline_chains", adv_inline_chains, True),("arm64_fusion", adv_arm64_fusion, True), ("block_merge", adv_block_merge, True), ("bool_thread", adv_bool_thread, True), ("bool_fold", adv_bool_fold, True), ("call_save_recolor", adv_call_save_recolor, True),("eqz_cmp", adv_eqz_cmp, True),
+                             ("cold_calls", adv_cold_calls, True), ("live_segments", adv_live_segments, True),
+                             ("bounds_fold", adv_bounds_fold, True), ("byte_swap", adv_byte_swap, True), ("mul_halves", adv_mul_halves, True), ("inline_chains", adv_inline_chains, True),("arm64_fusion", adv_arm64_fusion, True), ("block_merge", adv_block_merge, True), ("bool_thread", adv_bool_thread, True), ("bool_fold", adv_bool_fold, True), ("call_save_recolor", adv_call_save_recolor, True),("eqz_cmp", adv_eqz_cmp, True),
                              ("unique_table", adv_unique_table, True), ("changed_table", adv_changed_table, True),
                              ("ranges", adv_ranges, True), ("vectors", adv_vectors, True), ("flag_shift", adv_flag_shift, True),
                              ("dsp_tail", adv_dsp_tail, True),
