@@ -3431,6 +3431,39 @@ def adv_frame_restore():
     return "(module (memory 1) " + "\n".join(funcs) + ")", calls
 
 
+def adv_cinc_wrap():
+    # x + cond -> CINC, x - cond -> SBC/CSETM+ADD where x is a fused
+    # i32.wrap_i64 of a 64-bit value with live high bits, as in multiword
+    # carry chains: carry' = wrap(p >> 32) + (carry >u lo_sum).
+    funcs = []
+    calls = []
+    conds = {"gtu": "local.get $c local.get $s i32.gt_u", "ltu": "local.get $s local.get $c i32.lt_u",
+             "eqz": "local.get $s i32.eqz", "eqz64": "local.get $p i64.eqz", "lts": "local.get $c local.get $s i32.lt_s"}
+    for name, cond in conds.items():
+        for op in ("add", "sub"):
+            for swap in ((False, True) if op == "add" else (False,)):
+                hi = "local.get $p i64.const 32 i64.shr_u i32.wrap_i64"
+                lo = "local.get $p i32.wrap_i64"
+                expr = f"{cond} {hi} i32.{op}" if swap else f"{hi} {cond} i32.{op}"
+                fname = f"{name}_{op}{'_sw' if swap else ''}"
+                funcs.append(f"""(func (export "{fname}") (param $n i32) (param $x i64) (param $c i32) (result i32)
+                  (local $p i64) (local $s i32)
+                  (loop $l
+                    local.get $x local.get $n i64.extend_i32_u i64.mul local.get $x i64.add local.set $p
+                    local.get $c {lo} i32.add local.set $s
+                    i32.const 64 local.get $s i32.store
+                    {expr} local.set $c
+                    local.get $c local.get $s i32.xor local.set $c
+                    local.get $x i64.const 1 i64.rotl local.set $x
+                    local.get $n i32.const 1 i32.sub local.tee $n br_if $l)
+                  local.get $c)""")
+                for n in (1, 3, 17):
+                    for x in (0, 1, 0xFFFFFFFF, 0xFFFFFFFF00000001, M64, 0x8000000080000000, 0x123456789ABCDEF0):
+                        for c in (0, 1, M32):
+                            calls.append((fname, [n, x, c], "ok"))
+    return "(module (memory 1) " + "\n".join(funcs) + ")", calls
+
+
 def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
     for name, fn, native in (("memory", adv_memory, True), ("bigmem", adv_bigmem, True), ("div", adv_div, True),
                              ("control", adv_control, True), ("calls", adv_calls, False),
@@ -3451,7 +3484,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("ir_tail", adv_ir_tail, True), ("ir_memory_edges", adv_ir_memory_edges, True),
                              ("ir_loops", adv_ir_loops, True), ("ir_arena", adv_ir_arena, True),
                              ("ir_vloop", adv_ir_vloop, True),
-                             ("frame_restore", adv_frame_restore, True)):
+                             ("frame_restore", adv_frame_restore, True), ("cinc_wrap", adv_cinc_wrap, True)):
         wat, calls = fn()
         p = wat2wasm(wat, td, f"adv_{name}")
         tally.add("adversarial", run_batch(jit_test, p, calls, require_native=native,
