@@ -226,7 +226,9 @@ static void fp_types(const uint8_t *wasm, size_t len, uint32_t *types) {
 }
 
 int cw_jit_image_build(CwJitImage *img, const uint8_t *wasm, size_t len, const uint64_t *vm, uint64_t vm_words) {
-    size_t bytes = CW_JIT_DEFAULT_CODE_BYTES;
+    /* Match the ARM64 reservation for large modules. Untouched pages
+       stay nonresident and the unused suffix is unmapped below. */
+    size_t bytes = len >= (1u << 20) ? (1u << 27) : CW_JIT_DEFAULT_CODE_BYTES;
     void *map = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (map == MAP_FAILED) {
         img->status = 22u;
