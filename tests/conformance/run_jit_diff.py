@@ -4602,6 +4602,424 @@ def adv_const_uses():
     return "(module " + "\n".join(funcs) + ")", calls
 
 
+def adv_dispatch_data():
+    """Membership, constant data of every width, and real jump tables with sharing."""
+    funcs, calls = [], []
+    for j, keys in enumerate(((0, 7, 53, 63), (97, 98, 99, 100), (10, 13, 32, 51),
+                              (M32-63, M32-12, M32), (2, 4, 66, 70), (0, 32, 64))):
+        tests = [f"local.get 0 i32.const {x} i32.eq" for x in keys]
+        tree = tests[0] + "".join(f" {test} i32.or" for test in tests[1:])
+        short = " ".join(test + " br_if 0" for test in tests)
+        cases = sorted({0, 1, 63, 64, 65, M32, 1 << 31} |
+                       {(k+d) & M32 for k in keys for d in (-64, -1, 0, 1, 64, 128)})
+        for mode, code in (("or", tree), ("if", f"block {short} i32.const 0 return end i32.const 1"),
+                           ("br", f"block {tree} br_if 0 i32.const 0 return end i32.const 1")):
+            name = f"set_{mode}_{j}"
+            funcs.append(f'(func (export "{name}") (param i32) (result i32) {code})')
+            calls.extend((name, [x], 0) for x in cases)
+    funcs.append('''(func (export "side") (param i32 i32) (result i32)
+        block local.get 0 i32.const 1 i32.eq br_if 0
+          local.get 1 i32.load drop
+          local.get 0 i32.const 5 i32.eq br_if 0
+          local.get 0 i32.const 11 i32.eq br_if 0
+          i32.const -1 return end i32.const 9)''')
+    calls.extend(("side", [x, 65535], "ok" if x == 1 else "trap") for x in (0, 1, 5, 11))
+    for j, (ty, values) in enumerate((
+            ("i32", [0, 255, 21, 64, 7, 128, 3]),
+            ("i32", [256, 65535, 21, 4096, 0, 1, 9]),
+            ("i32", [1 << 31, 255, 65536, M32, 7, 0, 901]),
+            ("i64", [1 << 48, M64, 0, 44, M32+1, 7, 1 << 63]),
+            ("f32", ["-0", "1", "-4", "nan:0x1234", "7.75", "inf", "-inf"]),
+            ("f64", ["-0", "1", "-4", "nan:0x1234", "7.75", "inf", "-inf"]),
+            ("i32", list(range(33))))):
+        for join in (False, True):
+            name = f"lookup_{j}_{int(join)}"
+            n = len(values) - 1
+            labels = " ".join(str(k if k % 4 != 3 else k-2) for k in range(n)) + f" {n}"
+            body = f"block " * len(values) + f"local.get 0 br_table {labels} "
+            for v in values:
+                body += f"end {ty}.const {v} " + ("br $out " if join else "return ")
+            if join:
+                body = f"block $out (result {ty}) {body} end"
+                if ty.startswith("i"):
+                    body += f" {ty}.const 29 {ty}.xor"
+            funcs.append(f'(func (export "{name}") (param i32) (result {ty}) {body})')
+            calls.extend((name, [x], 0) for x in [*range(n+2), 1 << 31, M32])
+    # Signed halfword offsets in both slots of each packed table word.
+    for n in (7, 8, 33, 64, 127):
+        labels = " ".join(str((k*5) % 7) for k in range(n)) + " 7"
+        for bounded in (False, True):
+            name = f"jump_{n}_{int(bounded)}"
+            key = "local.get 0" + (f" i32.const {n-1} i32.and" if bounded else "")
+            body = "block " * 8 + f"{key} br_table {labels} "
+            body += " ".join(f"end local.get 1 i32.const {k+2} i32.rotl return" for k in range(8))
+            funcs.append(f'(func (export "{name}") (param i32 i32) (result i32) {body})')
+            calls.extend((name, [x, 0x783529f4], 0) for x in [*range(n+1), n+32, M32])
+    return "(module (memory 1) " + " ".join(funcs) + ")", calls
+
+
+def adv_simd_crypto():
+    """Test both operand orders, arbitrary lane bits, and producers with another user."""
+    funcs, calls = [], []
+    a, b, c = ["local.get 0 v128.load offset=" + str(16*i) for i in range(3)]
+    for j, inner in enumerate((f"{b} {c} v128.xor", f"{b} {c} v128.andnot",
+                               f"{b} i32.const 1 i64x2.shl {b} i32.const 63 i64x2.shr_u v128.or",
+                               f"{b} i32.const 2 i64x2.shl {b} i32.const 62 i64x2.shr_u v128.or",
+                               f"{b} local.tee 1 i32.const 1 i64x2.shl local.get 1 i32.const 63 i64x2.shr_u v128.or",
+                               f"{a} {b} v128.xor local.tee 1 {c} v128.xor local.get 1 v128.xor")):
+        for side in (0, 1):
+            name = f"crypto_{j}_{side}"
+            operands = f"{inner} {a}" if side else f"{a} {inner}"
+            funcs.append(f'''(func (export "{name}") (param i32) (local v128)
+                i32.const 1024 {operands} v128.xor v128.store)''')
+            calls.extend((name, [p], "ok" if p+([48, 48, 32, 32, 32, 48][j]) <= 65536 else "trap")
+                         for p in (0, 1, 2, 7, 16, 33, 111, 65500, M32))
+    funcs.append(f'''(func (export "reuse") (param i32) (local v128)
+        i32.const 1024 {a} {b} {c} v128.andnot local.tee 1 v128.xor v128.store
+        i32.const 1040 local.get 1 v128.store)''')
+    calls.extend(("reuse", [x], 0) for x in (0, 8, 17, 29, 66))
+    data = "".join("\\%02x" % ((i * 19 + i*i * 23 + (i >> 2)) & 255) for i in range(192))
+    return f'(module (memory 1) (data (i32.const 0) "{data}") ' + " ".join(funcs) + ")", calls
+
+
+def _data(n, mul=37, add=11, sq=0):
+    return "".join("\\%02x" % ((i * mul + i * i * sq + add) & 255) for i in range(n))
+
+
+def adv_unswitch():
+    """Loop-invariant tests in a loop header, with either arm empty, arms that write the tested
+    local (no unswitching), a latch that writes it, traps in an arm and nested loops."""
+    funcs, calls = [], []
+    shapes = {
+        # name: (header test, then-arm, else-arm, latch extra)
+        "both": ("local.get 2", "local.get 4 local.get 3 i32.load8_u i32.add local.set 4",
+                 "local.get 4 local.get 3 i32.load8_u i32.const 3 i32.mul i32.xor local.set 4", ""),
+        "then": ("local.get 2 i32.const 1 i32.and", "local.get 4 local.get 3 i32.load8_u i32.add local.set 4", "", ""),
+        "else": ("local.get 2 i32.const 3 i32.eq", "", "local.get 4 local.get 3 i32.load16_u i32.sub local.set 4", ""),
+        "store": ("local.get 2 i32.eqz", "local.get 3 i32.const 4096 i32.add local.get 4 i32.store8",
+                  "local.get 4 local.get 3 i32.load8_s i32.add local.set 4", ""),
+        "writes": ("local.get 2", "local.get 2 i32.const 1 i32.sub local.set 2 local.get 4 i32.const 5 i32.add local.set 4",
+                   "local.get 4 i32.const 7 i32.mul local.set 4", ""),
+        "latch": ("local.get 2 i32.const 2 i32.and", "local.get 4 i32.const 1 i32.add local.set 4",
+                  "local.get 4 i32.const 9 i32.xor local.set 4", "local.get 2 local.get 4 i32.xor local.set 2"),
+        "select": ("local.get 2 local.get 5 local.get 2 i32.const 4 i32.gt_u select",
+                   "local.get 4 local.get 3 i32.load i32.add local.set 4",
+                   "local.get 4 local.get 3 i32.load8_u i32.add local.set 4", ""),
+    }
+    for name, (test, yes, no, latch) in shapes.items():
+        arms = f"{test} if {yes} else {no} end" if no else f"{test} if {yes} end"
+        funcs.append(f'''(func (export "unswitch_{name}") (param i32 i32 i32) (result i32) (local i32 i32 i32)
+          local.get 0 local.set 3 local.get 2 i32.const 17 i32.add local.set 5
+          loop $l
+            {arms}
+            {latch}
+            local.get 3 i32.const 1 i32.add local.tee 3 local.get 1 i32.lt_u br_if $l
+          end local.get 4 i32.const 4096 i32.load i32.add)''')
+        for start, end in ((0, 1), (0, 9), (3, 40), (65530, 65536), (65533, 65540), (100, 50)):
+            for mode in (0, 1, 2, 3, 7, 0xFFFFFFFF):
+                calls.append((f"unswitch_{name}", [start, end, mode], None))
+    funcs.append('''(func (export "unswitch_nested") (param i32 i32 i32) (result i32) (local i32 i32 i32)
+      loop $o
+        i32.const 0 local.set 3
+        loop $l
+          (if (local.get 2) (then (local.set 4 (i32.add (local.get 4) (local.get 3))))
+                            (else (local.set 4 (i32.xor (local.get 4) (local.get 5)))))
+          local.get 3 i32.const 1 i32.add local.tee 3 local.get 1 i32.lt_u br_if $l
+        end
+        local.get 2 i32.const 1 i32.shr_u local.set 2
+        local.get 5 i32.const 1 i32.add local.tee 5 local.get 0 i32.lt_u br_if $o
+      end local.get 4)''')
+    for outer, inner, mode in ((1, 1, 0), (3, 5, 6), (4, 9, 1), (8, 3, 0xFF)):
+        calls.append(("unswitch_nested", [outer, inner, mode], None))
+    data = '(data (i32.const 0) "' + _data(256) + '") (data (i32.const 65400) "' + _data(136, 13, 5) + '")'
+    return "(module (memory 1) " + data + " " + " ".join(funcs) + ")", calls
+
+
+def adv_multi_acc():
+    """Integer reductions split across 2 or 4 accumulators: every associative operation in both
+    widths, up and down counters with every exit test, trips around the unroll guard, wrap of the
+    counter, traps in any copy, and bodies where the accumulator escapes (not split)."""
+    funcs, calls = [], []
+    ops = [("i32", o) for o in ("add", "mul", "and", "or", "xor")] + [("i64", o) for o in ("add", "mul", "and", "or", "xor")]
+    init = {"add": 5, "mul": 3, "and": -1, "or": 0x10, "xor": 0x55}
+    loads = {"i32": ("i32.load", 4), "i64": ("i64.load", 8)}
+    for ty, op in ops:
+        load, width = loads[ty]
+        name = f"acc_{ty}_{op}"
+        # Up counter, lt_u exit; data read at base + i * width; extra copy-free side load.
+        funcs.append(f'''(func (export "{name}_up") (param i32 i32 i32) (result {ty}) (local {ty})
+          {ty}.const {init[op]} local.set 3
+          loop $l
+            local.get 3 local.get 0 local.get 2 i32.const {width.bit_length() - 1} i32.shl i32.add {load} {ty}.{op} local.set 3
+            local.get 2 i32.const 1 i32.add local.tee 2 local.get 1 i32.lt_u br_if $l
+          end local.get 3)''')
+        for base in (0, 3, 65536 - 16 * width, 65536 - 5 * width):
+            for start, end in ((0, 0), (0, 1), (0, 3), (0, 4), (0, 5), (0, 8), (0, 9), (2, 13), (7, 17), (5, 3)):
+                calls.append((f"{name}_up", [base, end, start], None))
+        # Down counter driven by br_if on the value itself (eqz exit), pointer advanced by 8.
+        funcs.append(f'''(func (export "{name}_down") (param i32 i32) (result {ty}) (local {ty})
+          {ty}.const {init[op]} local.set 2
+          loop $l
+            local.get 0 {ty}.load8_u local.get 2 {ty}.{op} local.set 2
+            local.get 0 i32.const 3 i32.add local.set 0
+            local.get 1 i32.const 1 i32.sub local.tee 1 br_if $l
+          end local.get 2)''')
+        for base in (0, 11, 65536 - 30):
+            for n in (1, 2, 4, 5, 8, 9, 10, 13):
+                calls.append((f"{name}_down", [base, n], None))
+    # Exit tests: gt_u down counter with step 2, ne up counter with step 3 that wraps, le_u.
+    for cmp, step, kind in (("gt_u", -2, "down"), ("ne", 3, "up"), ("le_u", 1, "up"), ("ge_u", -1, "down"), ("ne", -1, "down")):
+        name = f"acc_exit_{cmp}_{kind}_{abs(step)}"
+        funcs.append(f'''(func (export "{name}") (param i32 i32) (result i32) (local i32)
+          loop $l
+            local.get 2 local.get 0 i32.const 255 i32.and i32.load8_u i32.add local.set 2
+            local.get 0 i32.const {step} i32.add local.tee 0 local.get 1 i32.{cmp} br_if $l
+          end local.get 2 local.get 0 i32.const 16 i32.shl i32.xor)''')
+        for start, end in ((0, 0), (0, 12), (1, 12), (3, 30), (40, 10), (41, 10), (0xFFFFFFF0, 8),
+                           (0xFFFFFFFE, 2), (0xFFFFFFFA, 0xFFFFFFFF), (2, 0xFFFFFFF4), (9, 9)):
+            x, trips = start, 0
+            while trips < 4096:  # skip exits that need about 2^32 iterations
+                x, trips = (x + step) & M32, trips + 1
+                if not {"gt_u": x > end, "ne": x != end, "le_u": x <= end, "ge_u": x >= end}[cmp]:
+                    break
+            if trips < 4096:
+                calls.append((name, [start, end], None))
+    # The accumulator escapes: stored, read twice, tested by the exit, or used by another local.
+    for name, body in (
+            ("stored", "local.get 2 local.get 0 i32.load8_u i32.add local.set 2 local.get 0 i32.const 4096 i32.add local.get 2 i32.store"),
+            ("twice", "local.get 2 local.get 2 i32.const 1 i32.shl local.get 0 i32.load8_u i32.add i32.add local.set 2"),
+            ("other", "local.get 2 local.get 0 i32.load8_u i32.add local.set 2 local.get 3 local.get 2 i32.xor local.set 3"),
+            ("prefix", "local.get 0 i32.load8_u local.get 2 i32.add local.set 2 local.get 2 i32.const 1 i32.and local.get 3 i32.add local.set 3"),
+            ("trap", "local.get 2 i32.const 1000 local.get 0 i32.load8_u i32.const 7 i32.sub i32.div_u i32.add local.set 2"),
+            ("global", "local.get 2 local.get 0 i32.load8_u i32.add local.set 2 global.get 0 i32.const 1 i32.add global.set 0"),
+            ("mixed", "local.get 2 local.get 0 i32.load8_u i32.add local.set 2 local.get 3 local.get 0 i32.load8_u i32.mul local.set 3")):
+        funcs.append(f'''(func (export "acc_{name}") (param i32 i32) (result i32) (local i32 i32)
+          i32.const 1 local.set 3
+          loop $l
+            {body}
+            local.get 0 i32.const 1 i32.add local.tee 0 local.get 1 i32.lt_u br_if $l
+          end local.get 2 local.get 3 i32.const 8 i32.shl i32.xor global.get 0 i32.xor)''')
+        for start, end in ((0, 1), (0, 9), (2, 40), (65530, 65536), (65531, 65540)):
+            calls.append((f"acc_{name}", [start, end], None))
+    data = '(data (i32.const 0) "' + _data(512, 29, 3, 7) + '") (data (i32.const 65280) "' + _data(256, 41, 9, 5) + '")'
+    return "(module (memory 1) (global (mut i32) (i32.const 0)) " + data + " " + " ".join(funcs) + ")", calls
+
+
+def adv_host_iv():
+    """Native pointer induction variables: every access width, shifts 0..3, invariant bases,
+    biases and memarg offsets, all exit tests, bounds that reach 2^32, and traps in the last
+    iteration so that partial stores (post-indexed or paired) are compared too."""
+    funcs, calls = [], []
+    widths = (("i32.load8_u", "i32.store8", "i32", 0), ("i32.load16_s", "i32.store16", "i32", 1),
+              ("i32.load", "i32.store", "i32", 2), ("i64.load", "i64.store", "i64", 3),
+              ("f32.load", "f32.store", "f32", 2), ("f64.load", "f64.store", "f64", 3))
+    for load, store, ty, s in widths:
+        for cmp in ("lt_u", "le_u", "ne"):
+            for bias in (0, 1):
+                name = f"iv_{load.replace('.', '_')}_{cmp}_{bias}"
+                addr = f"local.get 3 i32.const {bias} i32.add i32.const {s} i32.shl local.get 0 i32.add" if s else \
+                       f"local.get 0 local.get 3 i32.const {bias} i32.add i32.add"
+                funcs.append(f'''(func (export "{name}") (param i32 i32 i32 i32) (result i32) (local {ty})
+                  loop $l
+                    {addr} local.get 1 i32.add
+                    {addr} {load} offset=8 local.get 4 {ty}.{'add' if ty[0] == 'i' else 'sub'} local.tee 4
+                    {store} offset=16
+                    local.get 3 i32.const 1 i32.add local.tee 3 local.get 2 i32.{cmp} br_if $l
+                  end local.get 3)''')
+                for base, delta, end, start in ((0, 4096, 12, 0), (5, 4096, 31, 3), (64, 128, 64, 0), (0, 0, 9, 9),
+                                                (65536 - 160, 32, 18, 0), (65536 - 96 - (8 << s), 0, 600, 0),
+                                                (0, 1, 0xFFFFFFFF, 0xFFFFFFF0), (1, 2, 40, 39)):
+                    if cmp == "ne" and start >= end:
+                        continue
+                    calls.append((name, [base, delta, end, start], None))
+    # Pairs of adjacent loads and stores through one pointer, and a step of two elements.
+    for ty, w in (("i32", 4), ("i64", 8), ("f32", 4), ("f64", 8)):
+        for step in (1, 2):
+            name = f"pair_{ty}_{step}"
+            funcs.append(f'''(func (export "{name}") (param i32 i32 i32) (result i32) (local i32 {ty} {ty})
+              loop $l
+                local.get 3 i32.const {w.bit_length() - 1} i32.shl local.get 0 i32.add {ty}.load local.set 4
+                local.get 3 i32.const {w.bit_length() - 1} i32.shl local.get 0 i32.add {ty}.load offset={w} local.set 5
+                local.get 3 i32.const {w.bit_length() - 1} i32.shl local.get 1 i32.add local.get 5 {ty}.store
+                local.get 3 i32.const {w.bit_length() - 1} i32.shl local.get 1 i32.add local.get 4 {ty}.store offset={w}
+                local.get 3 i32.const {2 * step} i32.add local.tee 3 local.get 2 i32.lt_u br_if $l
+              end local.get 3)''')
+            for src, dst, end in ((0, 4096, 16), (3, 4099, 33), (0, 8, 64), (8, 0, 64), (65536 - 64, 4096, 8),
+                                  (4096, 65536 - 56, 8), (0, 65536 - 8 * w, 16), (100, 200, 1)):
+                calls.append((name, [src, dst, end], None))
+    # Down counters and steps the transformation refuses still run exactly.
+    funcs.append('''(func (export "iv_down") (param i32 i32) (result i32) (local i32)
+      loop $l
+        local.get 0 i32.const 2 i32.shl local.get 0 i32.const 2 i32.shl i32.load offset=4 i32.const 1 i32.add i32.store offset=4096
+        local.get 0 i32.const 1 i32.sub local.tee 0 local.get 1 i32.gt_u br_if $l
+      end local.get 0)''')
+    for start, end in ((10, 0), (16383, 16370), (3, 5), (16384, 16380)):
+        calls.append(("iv_down", [start, end], None))
+    data = '(data (i32.const 0) "' + _data(1024, 23, 7, 11) + '") (data (i32.const 65024) "' + _data(512, 17, 3, 1) + '")'
+    return "(module (memory 1) " + data + " " + " ".join(funcs) + ")", calls
+
+
+def adv_dominating_access():
+    """A load hoisted out of a loop on the strength of an earlier access through the same address:
+    narrower, equal and wider earlier accesses, conditional loads that must not trap, and stores
+    in the loop that may or may not overlap the hoisted address."""
+    funcs, calls = [], []
+    for first, inner, off in (("i32.load", "i32.load", 0), ("i32.load8_u", "i32.load", 0), ("i64.load", "i32.load", 4),
+                              ("i32.load16_u", "i32.load16_u", 2), ("i32.load", "i32.load", 8)):
+        name = f"dom_{first.replace('.', '_')}_{inner.replace('.', '_')}_{off}"
+        funcs.append(f'''(func (export "{name}") (param i32 i32 i32) (result i32) (local i32 i32)
+          local.get 0 {first} {'i32.wrap_i64' if first.startswith('i64') else ''} local.set 4
+          loop $l
+            (if (i32.and (local.get 3) (local.get 2))
+              (then (local.set 4 (i32.add (local.get 4) ({inner} offset={off} (local.get 0))))))
+            (i32.store8 offset=4096 (local.get 3) (local.get 4))
+            local.get 3 i32.const 1 i32.add local.tee 3 local.get 1 i32.lt_u br_if $l
+          end local.get 4)''')
+        for p in (0, 3, 4096, 4100, 65528, 65532, 65534, 65535):
+            for mask in (0, 1, 3):
+                calls.append((name, [p, 6, mask], None))
+    data = '(data (i32.const 0) "' + _data(64, 59, 1, 3) + '") (data (i32.const 65472) "' + _data(64, 7, 13) + '")'
+    return "(module (memory 1) " + data + " " + " ".join(funcs) + ")", calls
+
+
+def adv_flag_reuse():
+    """Branches whose zero test is folded into the flags of the preceding add or sub, and compares
+    scheduled next to their select across constant materializations."""
+    funcs, calls = [], []
+    for ty in ("i32", "i64"):
+        for op in ("add", "sub"):
+            for form in ("value", "eqz", "ne0", "eq0"):
+                test = {"value": "", "eqz": f"{ty}.eqz", "ne0": f"{ty}.const 0 {ty}.ne", "eq0": f"{ty}.const 0 {ty}.eq"}[form]
+                if ty == "i64" and form == "value":
+                    test = f"{ty}.const 0 {ty}.ne"
+                name = f"flag_{ty}_{op}_{form}"
+                funcs.append(f'''(func (export "{name}") (param {ty} {ty} i32) (result {ty}) (local {ty})
+                  block $out
+                  loop $l
+                    local.get 0 local.get 1 {ty}.{op} local.tee 3 {test}
+                    if local.get 0 {ty}.const 1 {ty}.add local.set 0 end
+                    local.get 0 {ty}.const 3 {ty}.add local.set 0
+                    local.get 0 local.get 1 {ty}.{op} {test} br_if $out
+                    local.get 2 i32.const 1 i32.sub local.tee 2 br_if $l
+                  end end local.get 3)''')
+                for a, b in ((0, 0), (1, 1), (5, 2), (0, 0xFFFFFFFF), (0x80000000, 0x80000000), (7, 0xFFFFFFF9), (2, 5)):
+                    if ty == "i64":
+                        a, b = a | (a << 32), b | ((b ^ 1) << 32)
+                    calls.append((name, [a, b, 4], None))
+    for k, (x, y) in enumerate(((0x12345, 0x6789A), (0, 1), (-1, 0x7FFF0000), (0xABCDEF01, 0x10000))):
+        funcs.append(f'''(func (export "csel_{k}") (param i32 i32) (result i32)
+          (select (i32.const {x}) (i32.const {y}) (i32.lt_s (local.get 0) (local.get 1))))''')
+        funcs.append(f'''(func (export "csel_wide_{k}") (param i64 i64) (result i64)
+          (select (i64.const {x * 0x100000001}) (i64.const {y}) (i64.ge_u (local.get 0) (local.get 1))))''')
+        for a, b in ((0, 0), (1, 2), (2, 1), (0x80000000, 1), (0xFFFFFFFF, 0)):
+            calls.append((f"csel_{k}", [a, b], None))
+            calls.append((f"csel_wide_{k}", [a << 20, b << 31], None))
+    return "(module " + " ".join(funcs) + ")", calls
+
+
+def adv_host_iv_bounded():
+    """Native pointer loops the static proof accepts: constant or masked origins and ends, an
+    invariant masked base, unrolled bodies (a chain of increments) and large bodies, every exit
+    test, and ends past the memory so the trap and the partial stores before it are compared."""
+    funcs, calls = [], []
+    shapes = (("i32.load", "i32.store", 2), ("i64.load", "i64.store", 3), ("i32.load16_u", "i32.store16", 1),
+              ("i32.load8_u", "i32.store8", 0), ("f64.load", "f64.store", 3))
+    for load, store, s in shapes:
+        ty = load.split(".")[0]
+        acc = f"local.get 4 {ty}.const 3 {ty}.mul" if ty[0] == "i" else f"local.get 4 {ty}.const 0.5 {ty}.mul"
+        for big in (False, True):
+            for cmp in ("lt_u", "le_u", "ne"):
+                for step in (1, 2):
+                    name = f"ivb_{load.replace('.', '_')}_{cmp}_{step}_{int(big)}"
+                    addr = f"local.get 1 local.get 2 i32.const {s} i32.shl i32.add"
+                    extra = ""
+                    if big:  # too large for the small-loop unroller
+                        extra = " ".join(f"{addr} {load} offset={24 + 8 * k} local.get 4 {ty}.add local.set 4" for k in range(6))
+                        extra += f" {addr} local.get 4 {store} offset=4096"
+                    funcs.append(f'''(func (export "{name}") (param i32 i32 i32 i32) (result i32) (local {ty})
+                      local.get 1 i32.const 4095 i32.and local.set 1
+                      local.get 0 i32.const 0xFFFF i32.and local.set 2
+                      local.get 3 i32.const 0x1FFFF i32.and local.set 3
+                      loop $l
+                        {addr} {acc} {addr} {load} offset=8 {ty}.add local.tee 4 {store} offset=16
+                        {extra}
+                        local.get 2 i32.const {step} i32.add local.tee 2 local.get 3 i32.{cmp} br_if $l
+                      end local.get 2)''')
+                    limit = 65536 >> s
+                    for start, mask, base, end in ((0, 0, 0, 64), (0, 0, 7, 16), (3, 0, 0, 101), (0, 0, 0, limit - 8),
+                                                   (limit - 48, 0, 0, limit + 8), (0, 0, 4000, limit - 1000),
+                                                   (5, 0, 1, 9), (0x10007, 0, 0, 0x2001F), (0, 0, 0, 1), (9, 0, 3, 4)):
+                        trips, x, end = 0, start & 0xFFFF, end & 0x1FFFF
+                        while trips < 20000:
+                            x, trips = (x + step) & M32, trips + 1
+                            if not {"lt_u": x < end, "le_u": x <= end, "ne": x != end}[cmp]:
+                                break
+                        if trips < 20000:
+                            calls.append((name, [start, base, mask, end], None))
+    # Constant trips: the unroller emits one block per group of copies and no exit in between.
+    for load, store, s in shapes:
+        ty = load.split(".")[0]
+        limit = 65536 >> s
+        for cmp in ("lt_u", "le_u", "ne"):
+            for start, end, step in ((0, 64, 1), (3, 1003, 2), (limit - 64, limit, 1), (limit - 60, limit + 4, 4), (0, 6, 3)):
+                name = f"ivc_{load.replace('.', '_')}_{cmp}_{start}_{end}_{step}"
+                addr = f"local.get 0 local.get 1 i32.const {s} i32.shl i32.add"
+                funcs.append(f'''(func (export "{name}") (param i32) (result i32) (local i32 {ty})
+                  local.get 0 i32.const 4095 i32.and local.set 0
+                  i32.const {start} local.set 1
+                  loop $l
+                    {addr} {addr} {load} offset=4 local.get 2 {ty}.{"mul" if ty[0] == "i" else "add"} {ty}.const 7 {ty}.add local.tee 2 {store} offset=8192
+                    local.get 1 i32.const {step} i32.add local.tee 1 i32.const {end} i32.{cmp} br_if $l
+                  end local.get 1)''')
+                for base in (0, 4, 4095, 65535):
+                    calls.append((name, [base], None))
+    # Bodies too large to unroll: the final access folds the pointer update (post-index at
+    # offset 0, pre-index at offset == stride, and pairs), also when that access traps.
+    mix = " ".join(f"(local.set 2 (i32.xor (i32.rotl (local.get 2) (i32.const {k + 1})) (i32.load offset={4096 + 4 * k} (local.get 3))))"
+                   for k in range(14))
+    for load, store, s in shapes + (("f32.load", "f32.store", 2),):
+        ty = load.split(".")[0]
+        w = 1 << s
+        limit = 65536 >> s
+        conv = {"i32": "(local.get 2)", "i64": "(i64.extend_i32_u (local.get 2))",
+                "f32": "(f32.convert_i32_u (local.get 2))", "f64": "(f64.convert_i32_u (local.get 2))"}[ty]
+        for form in ("post", "pre", "pair", "load"):
+            last = {"post": f"({store} (local.get 3) {conv})",
+                    "pre": f"({store} offset={w} (local.get 3) {conv})",
+                    "pair": f"({store} offset=8192 (local.get 3) {conv}) ({store} offset={8192 + w} (local.get 3) {conv})",
+                    "load": f"(local.set 2 (i32.add (local.get 2) ({ty}.ne ({load} offset={w} (local.get 3)) {conv})))"}[form]
+            for start, end in ((0, 200), (0, 201), (limit - 300, limit - 1), (limit - 40, limit + 3), (limit - 41, limit + 3)):
+                name = f"ivw_{load.replace('.', '_')}_{form}_{start}_{end}"
+                funcs.append(f'''(func (export "{name}") (param i32) (result i32) (local i32 i32 i32)
+                  i32.const {start} local.set 1 local.get 0 local.set 2
+                  (loop $l
+                    (local.set 3 (i32.shl (local.get 1) (i32.const {s})))
+                    {mix}
+                    {last}
+                    (br_if $l (i32.lt_u (local.tee 1 (i32.add (local.get 1) (i32.const 1))) (i32.const {end}))))
+                  local.get 2)''')
+                calls.extend((name, [x], None) for x in (0, 0x9E3779B9))
+    # Not unrolled at all: the pointer update folds into a post-indexed final access.
+    for load, store, s in shapes:
+        ty = load.split(".")[0]
+        limit = 65536 >> s
+        conv = {"i32": "(local.get 2)", "i64": "(i64.extend_i32_u (local.get 2))", "f64": "(f64.convert_i32_u (local.get 2))"}[ty]
+        body = " ".join(f"(local.set 2 (i32.xor (i32.rotl (local.get 2) (i32.const {k + 1})) "
+                        f"(i32.load offset={4096 + 4 * k} (i32.shl (local.get 1) (i32.const {s})))))" for k in range(14))
+        for start, end in ((0, 1000), (limit - 900, limit), (limit - 900, limit + 1)):
+            name = f"ivp_{load.replace('.', '_')}_{start}_{end}"
+            funcs.append(f'''(func (export "{name}") (param i32) (result i32) (local i32 i32)
+              i32.const {start} local.set 1 local.get 0 local.set 2
+              (loop $l
+                {body}
+                ({store} (i32.shl (local.get 1) (i32.const {s})) {conv})
+                (br_if $l (i32.lt_u (local.tee 1 (i32.add (local.get 1) (i32.const 1))) (i32.const {end}))))
+              local.get 2)''')
+            calls.extend((name, [x], None) for x in (0, 0x9E3779B9))
+    data = '(data (i32.const 0) "' + "".join("\\%02x" % ((i * 53 + 17) & 255) for i in range(2048)) + '")'
+    return "(module (memory 1) " + data + " " + " ".join(funcs) + ")", calls
+
+
 def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
     for name, fn, native in (("memory", adv_memory, True), ("arm_streams", adv_arm_streams, True),
                              ("numeric_params", adv_numeric_params, True), ("arm_control", adv_arm_control, True),
@@ -4650,7 +5068,11 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("ir_rebuild", adv_ir_rebuild, True),
                              ("ir_long_edges", adv_ir_long_edges, True),
                              ("frame_restore", adv_frame_restore, True), ("cinc_wrap", adv_cinc_wrap, True),
-                             ("const_uses", adv_const_uses, True)):
+                             ("const_uses", adv_const_uses, True),
+                             ("dispatch_data", adv_dispatch_data, True), ("simd_crypto", adv_simd_crypto, True),
+                             ("unswitch", adv_unswitch, True), ("multi_acc", adv_multi_acc, True),
+                             ("host_iv", adv_host_iv, True), ("host_iv_bounded", adv_host_iv_bounded, True), ("dominating_access", adv_dominating_access, True),
+                             ("flag_reuse", adv_flag_reuse, True)):
         wat, calls = fn()
         p = wat2wasm(wat, td, f"adv_{name}")
         tally.add("adversarial", run_batch(jit_test, p, calls, require_native=native,
