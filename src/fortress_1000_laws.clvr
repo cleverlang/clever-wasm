@@ -236,7 +236,7 @@ law af_fp_home_exact(h: U64):
 
 // FP homes, GP homes (0..31) and the two sentinel homes are pairwise disjoint.
 law af_fp_home_disjoint_from_gp_and_sentinels(h: U64):
-  !jFpHome(h) || (h >= 32u64 && h != LH_MEM.toU64() && h != LH_NONE.toU64())
+  jFpHome(h) == (h >= 32u64 && h < 64u64 && h != LH_MEM.toU64() && h != LH_NONE.toU64())
   proof by bv
 
 // Per-function signature summaries are ten words each, disjoint and inside the work buffer layout.
@@ -263,13 +263,16 @@ law an_map_op_zero_iff_unsupported(op: U64):
   proof by bv
 
 law an_map_op_injective(a: U64, b: U64):
-  jitMapOp(a) == 0u64 || a == b || jitMapOp(a) != jitMapOp(b)
+  (jitMapOp(a) == jitMapOp(b)) == (a == b || (jitMapOp(a) == 0u64 && jitMapOp(b) == 0u64))
   proof by bv
 
 // Every base is a Q = 1 vector data-processing word with empty register fields.
 law an_map_op_is_full_vector(op: U64):
-  jitMapOp(op) == 0u64 || (hkWord(jitMapOp(op)) && hkBit(jitMapOp(op), 30u64) && !hkBit(jitMapOp(op), 31u64) &&
-    hkBits(jitMapOp(op), 24u64, 5u64) == 14u64 && (jitMapOp(op) & 0x3FFu64) == 0u64)
+  {
+    val base = jitMapOp(op)
+    (base != 0u64) == (hkWord(base) && hkBit(base, 30u64) && !hkBit(base, 31u64) &&
+      hkBits(base, 24u64, 5u64) == 14u64 && (base & 0x3FFu64) == 0u64)
+  }
   proof by bv
 
 // f32x4 forms have sz = 0 and the f64x2 form of the same operation is that word with bit 22 set.
@@ -278,9 +281,16 @@ law an_map_op_f64_is_f32_plus_sz(k: U64):
   proof by bv
 
 law an_vec3_injective(op: U64, d: U64, n: U64, m: U64, d2: U64, n2: U64, m2: U64):
-  jitMapOp(op) == 0u64 || op == 0x91u64 || op == 0x9Fu64 ||
-    (jitEncVec3(jitMapOp(op), d, n, m) == jitEncVec3(jitMapOp(op), d2, n2, m2)) ==
-      ((d & 31u64) == (d2 & 31u64) && (n & 31u64) == (n2 & 31u64) && (m & 31u64) == (m2 & 31u64))
+  {
+    // Binary instructions have an empty Rm field. For a unary opcode,
+    // account for each bit already fixed by the instruction template.
+    val base = jitMapOp(op)
+    val fixed = hkBits(base, 16u64, 5u64)
+    (fixed == 0u64 || op == 0x91u64 || op == 0x9Fu64) &&
+      ((jitEncVec3(base, d, n, m) == jitEncVec3(base, d2, n2, m2)) ==
+       ((d & 31u64) == (d2 & 31u64) && (n & 31u64) == (n2 & 31u64) &&
+         ((m & 31u64) | fixed) == ((m2 & 31u64) | fixed)))
+  }
   proof by bv
 
 law an_vector_words_never_branches(op: U64, wide: Bool, load: Bool, d: U64, n: U64, m: U64, lane: U64):
@@ -744,8 +754,9 @@ law ai_scaled_offset_round_trip(k: U64, t: U64, n: U64, q: U64):
 
 // No load can be decoded as a store and vice versa.
 law ai_loads_never_stores(k: U64, j: U64, t: U64, n: U64, m: U64, t2: U64, n2: U64, m2: U64):
-  k >= 12u64 || j >= 7u64 ||
-    jitEncLdStReg(jitLoadOpc(lmLoadOp(k)), t, n, m) != jitEncLdStReg(jitStoreOpc(lmStoreOp(j)), t2, n2, m2)
+  (k & 15u64) >= 12u64 || (j & 7u64) >= 7u64 ||
+    jitEncLdStReg(jitLoadOpc(lmLoadOp(k & 15u64)), t, n, m) !=
+    jitEncLdStReg(jitStoreOpc(lmStoreOp(j & 7u64)), t2, n2, m2)
   proof by bv
 
 // No load, store or pair word of any Wasm memory opcode is a PC-relative branch.
@@ -1603,7 +1614,12 @@ law wv_fuel_charges_add(fuel: U64, a: U32, b: U32):
 
 // Limits: raising the minimum or lowering the maximum never turns invalid limits valid.
 law wv_memory_limits_monotone(lo: U32, lo2: U32, hi: U32):
-  lo2 > lo || !checkMemLimits(true, lo, hi) || checkMemLimits(true, lo2, hi)
+  {
+    // Both minima are admissible exactly when the greater one is.
+    val greater = if (lo > lo2) { lo } else { lo2 }
+    (checkMemLimits(true, lo, hi) && checkMemLimits(true, lo2, hi)) ==
+      checkMemLimits(true, greater, hi)
+  }
   proof by bv
 
 // Table limits: a table without a maximum accepts every minimum; with one, exactly min <= max.
@@ -2377,9 +2393,19 @@ law wc_discriminant_fits(n: U32, i: U32):
 
 // ==== 15. WebGPU state and WGSL front end (src/webgpu_*.clvr) ===================================
 
-// Vertex formats: 1..4 components of 4 bytes for float32, uint32 and sint32, nothing else.
+// The three 32-bit kinds support one to four components. Packed
+// unorm8x4, float16x2 and float16x4 also occupy whole words.
 law wp_vertex_format_bytes(f: U32):
-  gpuFormatBytes(f) <= 16u32 && (gpuFormatBytes(f) & 3u32) == 0u32 && (gpuFormatBytes(f) == 0u32 || (f >= 17u32 && f <= 36u32))
+  {
+    val bytes = gpuFormatBytes(f)
+    val regular = (f >= 17u32 && f <= 20u32) || (f >= 25u32 && f <= 28u32) ||
+                  (f >= 33u32 && f <= 36u32)
+    val packed = f == 44u32 || f == 50u32 || f == 52u32
+    bytes <= 16u32 && (bytes & 3u32) == 0u32 &&
+      ((bytes != 0u32) == (regular || packed)) &&
+      (!regular || bytes == (f & 7u32) *% 4u32) &&
+      (!packed || bytes == (if (f == 52u32) { 8u32 } else { 4u32 }))
+  }
   proof by bv
 
 // Range checks compose: a binding inside a buffer and an access inside the binding is inside the buffer.
@@ -2407,9 +2433,16 @@ law wp_wgsl_concretize(t: U32):
     wgIsInt(wgConcrete1(t)) == wgIsInt(t) && wgIsFloat(wgConcrete1(t)) == wgIsFloat(t)
   proof by bv
 
-// WGSL lexer: digits and identifier starts are disjoint, so a token's first byte decides its class.
+// UTF-8 bytes are candidates for identifiers. Decimal digits remain
+// disjoint from both ASCII and non-ASCII identifier starts.
 law wp_wgsl_lexer_classes(b: U32):
-  !(wgIsDigit(b) && wgIsAlpha(b)) && (!(wgIsDigit(b) || wgIsAlpha(b)) || (b >= 48u32 && b <= 122u32))
+  {
+    val digit = wgIsDigit(b)
+    val start = wgIsAlpha(b)
+    val letter = (b | 32u32) -% 97u32 < 26u32
+    !(digit && start) && (digit == (b -% 48u32 < 10u32)) &&
+      (start == (letter || b == 95u32 || b >= 128u32))
+  }
   proof by bv
 
 // Struct member layout: rounding up is idempotent, and monotone in the offset.
