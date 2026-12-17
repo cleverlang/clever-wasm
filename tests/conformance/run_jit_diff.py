@@ -5020,6 +5020,213 @@ def adv_host_iv_bounded():
     return "(module (memory 1) " + data + " " + " ".join(funcs) + ")", calls
 
 
+def adv_f64_lanes():
+    """Two-lane f64 loops (FSQRT.2D / FDIV.2D / FMUL.2D on ARM64, VSQRTPD / VDIVPD on x86_64) over NaN
+    payloads (quiet, signalling, negative), +-0, +-inf, subnormals and negative square roots;
+    a * b + a must not contract to a fused multiply-add. The output overlaps an input exactly, one
+    lane ahead or behind, or not at all, so the runtime overlap check picks either loop."""
+    import struct as _st
+    rng = random.Random(0xF64)
+    specials = [0x7FF8000000000000, 0x7FF0000000000001, 0xFFF8000000000123, 0x7FF4000000000000,
+                0x0000000000000000, 0x8000000000000000, 0x7FF0000000000000, 0xFFF0000000000000,
+                0x0000000000000001, 0x000FFFFFFFFFFFFF, 0x8000000000000001, 0x0010000000000000,
+                0xBFF0000000000000, 0x3FF0000000000000, 0x7FEFFFFFFFFFFFFF, 0x4000000000000000,
+                0x3CB0000000000000, 0xC010000000000000, 0x0008000000000000, 0x3FE0000000000000]
+    vals = specials + [rng.getrandbits(64) for _ in range(44)]
+    rng.shuffle(vals)
+    raw = "".join(f"\\{b:02x}" for v in vals for b in _st.pack("<Q", v))
+    other = vals[::-1]
+    raw2 = "".join(f"\\{b:02x}" for v in other for b in _st.pack("<Q", v))
+    def loop(name, body):
+        # A byte offset k steps by 8 up to 8n, as compilers emit it.
+        return f"""(func (export "{name}") (param $o i32) (param $a i32) (param $b i32) (param $n i32) (local $x i32) (local $lim i32)
+          (block $out
+            (br_if $out (i32.le_s (local.get $n) (i32.const 0)))
+            (local.set $lim (i32.shl (local.get $n) (i32.const 3)))
+            (loop $top
+              (f64.store (i32.add (local.get $o) (local.get $x)) {body})
+              (local.set $x (i32.add (local.get $x) (i32.const 8)))
+              (br_if $top (i32.ne (local.get $x) (local.get $lim))))))"""
+    A = "(f64.load (i32.add (local.get $a) (local.get $x)))"
+    B = "(f64.load (i32.add (local.get $b) (local.get $x)))"
+    funcs = [loop("f_sqrt", f"(f64.sqrt {A})"), loop("f_div", f"(f64.div {A} {B})"),
+             loop("f_sqrt_div", f"(f64.div (f64.sqrt {A}) {B})"), loop("f_mul_add", f"(f64.add (f64.mul {A} {B}) {A})"),
+             loop("f_div_sqrt", f"(f64.sqrt (f64.div {A} {B}))")]
+    calls = []
+    for name in ("f_sqrt", "f_div", "f_sqrt_div", "f_mul_add", "f_div_sqrt"):
+        for a, b in ((4096, 8192), (4100, 8192), (4096, 4096), (4104, 8200)):
+            for o in (12288, a, a + 8, a - 8, b, b + 8, 12292):
+                for n in (0, 1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 31, 32, 33, 63, 64):
+                    calls.append((name, [o, a, b, n], None))
+    mod = f"""(module (memory 1) (data (i32.const 4096) "{raw}") (data (i32.const 8192) "{raw2}") {" ".join(funcs)})"""
+    return mod, calls
+
+
+def adv_bytevec():
+    """Byte scan and compare loops with a NEON prefix (src/ir_bytevec.clvr): every bound form,
+    single / multiple / range / table / runtime (atom) byte sets, signed and i64 loads, load offsets,
+    base + index addressing, written temporaries, two-stream compares with overlapping streams;
+    starts at every alignment, the leaving byte at every lane of the first blocks, scans that run
+    into the end of the 64 KiB page (exact trap), across memory.grow, and wrapping pointers."""
+    rng = random.Random(0xB17E)
+    letters = "".join(chr(97 + rng.randrange(26)) for _ in range(4096))
+    noise = "".join(f"\\{rng.randrange(256):02x}" for _ in range(4096))
+    tail = "".join(chr(97 + rng.randrange(26)) for _ in range(1024))
+    preds = {
+        # (predicate on the byte in local $t, load opcode, needs $c)
+        "hash": ("(i32.eq (local.get $t) (i32.const 35))", "i32.load8_u", False),
+        "two": ("(i32.or (i32.eq (local.get $t) (i32.const 44)) (i32.eq (local.get $t) (i32.const 59)))", "i32.load8_u", False),
+        "four": ("(i32.or (i32.or (i32.eq (local.get $t) (i32.const 34)) (i32.eq (local.get $t) (i32.const 92)))"
+                 " (i32.or (i32.eq (local.get $t) (i32.const 10)) (i32.eq (local.get $t) (i32.const 0))))", "i32.load8_u", False),
+        "nondigit": ("(i32.ge_u (i32.sub (local.get $t) (i32.const 48)) (i32.const 10))", "i32.load8_u", False),
+        "high": ("(i32.lt_s (local.get $t) (i32.const 0))", "i32.load8_s", False),
+        "ctl": ("(i32.or (i32.lt_u (local.get $t) (i32.const 32)) (i32.or (i32.eq (local.get $t) (i32.const 34)) (i32.eq (local.get $t) (i32.const 92))))",
+                "i32.load8_u", False),
+        "table": ("(i32.and (i32.shr_u (i32.const 0x2C001A40) (i32.and (local.get $t) (i32.const 31)))"
+                  " (i32.ge_u (local.get $t) (i32.const 0x60)))", "i32.load8_u", False),
+        "notalnum": ("(i32.eqz (i32.or (i32.lt_u (i32.sub (local.get $t) (i32.const 48)) (i32.const 10))"
+                     " (i32.lt_u (i32.sub (i32.or (local.get $t) (i32.const 32)) (i32.const 97)) (i32.const 26))))", "i32.load8_u", False),
+        "atom": ("(i32.eq (local.get $t) (local.get $c))", "i32.load8_u", True),
+        "atom_s": ("(i32.eq (local.get $t) (local.get $c))", "i32.load8_s", True),
+        "atom2": ("(i32.or (i32.eq (local.get $t) (local.get $c)) (i32.eq (local.get $t) (i32.const 10)))", "i32.load8_u", True),
+        "natom": ("(i32.and (i32.ne (local.get $t) (local.get $c)) (i32.ne (local.get $t) (i32.const 97)))", "i32.load8_u", True),
+    }
+    bounds = {"ne": "i32.ne", "ltu": "i32.lt_u", "lts": "i32.lt_s", "leu": "i32.le_u", "les": "i32.le_s"}
+    funcs, calls = [], []
+    def scan(name, pred, load, bound, offset=0):
+        # p moves, end is invariant; the guard mirrors the bound.
+        guard = {"ne": "i32.eq", "ltu": "i32.ge_u", "lts": "i32.ge_s", "leu": "i32.gt_u", "les": "i32.gt_s"}[bound]
+        funcs.append(f"""(func ${name} (param $p i32) (param $end i32) (param $c i32) (result i32) (local $t i32)
+          (block $out
+            (br_if $out ({guard} (local.get $p) (local.get $end)))
+            (loop $top
+              (local.set $t ({load} offset={offset} (local.get $p)))
+              (br_if $out {pred})
+              (local.set $p (i32.add (local.get $p) (i32.const 1)))
+              (br_if $top ({bounds[bound]} (local.get $p) (local.get $end)))))
+          (local.get $p))
+        (func (export "{name}") (param i32 i32 i32 i32 i32) (result i32)
+          (i32.store8 (local.get 2) (local.get 3))
+          (call ${name} (local.get 0) (local.get 1) (local.get 4)))""")
+    for pn, (pred, load, _) in preds.items():
+        for bn in bounds:
+            scan(f"bv_{pn}_{bn}", pred, load, bn)
+    scan("bv_hash_off", preds["hash"][0], "i32.load8_u", "ltu", offset=7)
+    # base + index, index bound; i64 loads; an i32 index that counts to a signed limit.
+    funcs.append("""(func $bv_index (param $b i32) (param $n i32) (param $c i32) (result i32) (local $i i32) (local $t i32)
+      (block $out
+        (br_if $out (i32.ge_s (local.get $i) (local.get $n)))
+        (loop $top
+          (local.set $t (i32.load8_u offset=3 (i32.add (local.get $b) (local.get $i))))
+          (br_if $out (i32.eq (local.get $t) (local.get $c)))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $top (i32.lt_s (local.get $i) (local.get $n)))))
+      (local.get $i))
+    (func (export "bv_index") (param i32 i32 i32 i32 i32) (result i32)
+      (i32.store8 (local.get 2) (local.get 3))
+      (call $bv_index (local.get 0) (local.get 1) (local.get 4)))
+    (func $bv_i64 (param $p i32) (param $end i32) (param $c i64) (result i32)
+      (block $out
+        (br_if $out (i32.ge_u (local.get $p) (local.get $end)))
+        (loop $top
+          (br_if $out (i64.eq (i64.load8_s (local.get $p)) (local.get $c)))
+          (local.set $p (i32.add (local.get $p) (i32.const 1)))
+          (br_if $top (i32.lt_u (local.get $p) (local.get $end)))))
+      (local.get $p))
+    (func (export "bv_i64") (param i32 i32 i32 i32 i64) (result i32)
+      (i32.store8 (local.get 2) (local.get 3))
+      (call $bv_i64 (local.get 0) (local.get 1) (local.get 4)))
+    (func $bv_match (param $a i32) (param $b i32) (param $n i32) (result i32) (local $i i32)
+      (block $out
+        (br_if $out (i32.eqz (local.get $n)))
+        (loop $top
+          (br_if $out (i32.ne (i32.load8_u (i32.add (local.get $a) (local.get $i)))
+                              (i32.load8_u offset=1 (i32.add (local.get $b) (local.get $i)))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $top (i32.lt_u (local.get $i) (local.get $n)))))
+      (local.get $i))
+    (func (export "bv_match") (param i32 i32 i32 i32 i32) (result i32)
+      (i32.store8 (local.get 3) (i32.xor (i32.load8_u (local.get 3)) (local.get 4)))
+      (call $bv_match (local.get 0) (local.get 1) (local.get 2)))
+    (func $bv_match_ptr (param $a i32) (param $b i32) (param $end i32) (result i32)
+      (block $out
+        (br_if $out (i32.ge_u (local.get $a) (local.get $end)))
+        (loop $top
+          (br_if $out (i32.ne (i32.load8_u (local.get $a)) (i32.load8_u (local.get $b))))
+          (local.set $a (i32.add (local.get $a) (i32.const 1)))
+          (local.set $b (i32.add (local.get $b) (i32.const 1)))
+          (br_if $top (i32.lt_u (local.get $a) (local.get $end)))))
+      (i32.add (local.get $a) (i32.mul (local.get $b) (i32.const 3))))
+    (func (export "bv_match_ptr") (param i32 i32 i32 i32 i32) (result i32)
+      (memory.copy (local.get 1) (local.get 0) (i32.and (i32.sub (local.get 2) (local.get 0)) (i32.const 1023)))
+      (i32.store8 (local.get 3) (i32.xor (i32.load8_u (local.get 3)) (local.get 4)))
+      (call $bv_match_ptr (local.get 0) (local.get 1) (local.get 2)))
+    (func (export "bv_grow") (param i32 i32 i32 i32 i32) (result i32)
+      (drop (memory.grow (i32.const 1)))
+      (i32.store8 (local.get 2) (local.get 3))
+      (call $bv_hash_ltu (local.get 0) (local.get 1) (local.get 4)))""")
+    PAGE = 65536
+    starts = [1024 + k for k in (0, 1, 2, 3, 7, 8, 15, 16, 17, 31)] + [8192 + k for k in (0, 5, 13)] + \
+             [PAGE - 1024 + k for k in (0, 3)]
+    lens = [0, 1, 2, 15, 16, 17, 18, 31, 32, 33, 34, 47, 48, 49, 50, 64, 65, 100, 257, 1000, 3000]
+    def place(p, n):
+        ks = [0, 1, 7, 14, 15, 16, 17, 18, 30, 31, 32, 33, 34, 47, 48, 49, 63, 64, 65, n - 1, n, n + 1]
+        return [k for k in ks if 0 <= k <= max(n, 0) + 1]
+    delim = {"hash": 35, "two": 59, "four": 92, "nondigit": 120, "high": 0xC3, "ctl": 31, "table": 0x66,
+             "notalnum": 45, "atom": 0x7E, "atom_s": 0xF0, "atom2": 0x7E, "natom": 0x41}
+    cval = {"atom": 0x7E, "atom_s": M32 - 15, "atom2": 0x7E, "natom": 0x61}
+    for pn in preds:
+        for bn in bounds:
+            name = f"bv_{pn}_{bn}"
+            for p in rng.sample(starts, 5):
+                for n in rng.sample(lens, 7):
+                    end = p + n - (1 if bn in ("leu", "les") else 0)
+                    for k in rng.sample(place(p, n), min(4, len(place(p, n)))):
+                        at = min(p + k, PAGE - 1)
+                        calls.append((name, [p, end & M32, at, delim[pn], cval.get(pn, 0)], None))
+            # Runs into the page end (the scalar loop traps on the first byte past it), exact ends,
+            # wrapping pointers and empty or reversed ranges.
+            for p, end in ((PAGE - 40, PAGE + 40), (PAGE - 17, PAGE), (PAGE - 16, PAGE), (PAGE - 33, PAGE - 1),
+                           (PAGE - 300, PAGE + 300), (M32 - 20, 12), (M32 - 3, M32), (500, 400), (PAGE, PAGE + 5)):
+                calls.append((name, [p, end, PAGE - 64, 0x41, cval.get(pn, 0)], None))
+    # The leaving byte at every lane: after one scalar iteration (n = 30) the first block starts at
+    # byte 1, after the long peel (n = 200) at byte 32, so bytes 0..66 cover every lane of the first
+    # blocks of both, from an aligned and an unaligned start.
+    for pn in ("hash", "table"):
+        for bn in bounds:
+            for p in (1024, 1031):
+                for n in (30, 200):
+                    end = p + n - (1 if bn in ("leu", "les") else 0)
+                    for k in range(min(n, 67)):
+                        calls.append((f"bv_{pn}_{bn}", [p, end, p + k, delim[pn], cval.get(pn, 0)], None))
+    for c in (0x7E, 0x61, 0x161, M32, 0):
+        for p, n in ((1024, 100), (1031, 3000), (8192, 2000), (PAGE - 200, 300), (100, M32), (2000, (1 << 31) + 5)):
+            for k in (0, 15, 16, 40, 200):
+                calls.append(("bv_index", [p, n, min(p + k + 3, PAGE - 1), 0x7E, c], None))
+    for c in (0x23, (1 << 64) - 61, 0x1_0000_0023, (1 << 64) - 1):
+        for p, n in ((1024, 64), (8195, 1000), (PAGE - 50, 100)):
+            for k in (0, 1, 16, 33, 900):
+                calls.append(("bv_i64", [p, p + n, min(p + k, PAGE - 1), 0xC3, c], None))
+    for a, b in ((1024, 1024), (1024, 1025), (1025, 1024), (1024, 1040), (8192, 1024), (1030, 2051), (PAGE - 300, 1024)):
+        for n in (0, 1, 15, 16, 17, 18, 32, 33, 48, 100, 400, 1000):
+            for d in (0, 1, 15, 16, 17, 31, 40, n - 1, n + 5):
+                calls.append(("bv_match", [a, b, n, min(a + max(d, 0), PAGE - 1), 1], None))
+    for a, b in ((1024, 1040), (1031, 2050)):
+        for n in (30, 200):
+            for d in range(min(n, 67)):
+                calls.append(("bv_match", [a, b, n, a + d, 1], None))
+    for a, b in ((1024, 3000), (1100, 1101), (1101, 1100), (1024, 1024), (8192, 9000), (PAGE - 100, 2000)):
+        for n in (0, 1, 16, 17, 18, 33, 64, 200, 900):
+            for d in (0, 1, 16, 17, 32, n + 3):
+                calls.append(("bv_match_ptr", [a, b, a + n, min(b + d, PAGE - 1), 4], None))
+    for p, end, at in ((PAGE - 32, PAGE + 64, PAGE + 40), (PAGE - 32, PAGE + 64, PAGE + 64), (PAGE + 5, 2 * PAGE + 9, 2 * PAGE - 2)):
+        calls.append(("bv_grow", [p, end, at, 35, 0], None))
+    mod = f"""(module (memory 1 2)
+      (data (i32.const 1024) "{letters}") (data (i32.const 8192) "{noise}") (data (i32.const {PAGE - 1024}) "{tail}")
+      {" ".join(funcs)})"""
+    return mod, calls
+
+
 def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
     for name, fn, native in (("memory", adv_memory, True), ("arm_streams", adv_arm_streams, True),
                              ("numeric_params", adv_numeric_params, True), ("arm_control", adv_arm_control, True),
@@ -5072,7 +5279,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("dispatch_data", adv_dispatch_data, True), ("simd_crypto", adv_simd_crypto, True),
                              ("unswitch", adv_unswitch, True), ("multi_acc", adv_multi_acc, True),
                              ("host_iv", adv_host_iv, True), ("host_iv_bounded", adv_host_iv_bounded, True), ("dominating_access", adv_dominating_access, True),
-                             ("flag_reuse", adv_flag_reuse, True)):
+                             ("flag_reuse", adv_flag_reuse, True), ("bytevec", adv_bytevec, True), ("f64_lanes", adv_f64_lanes, True)):
         wat, calls = fn()
         p = wat2wasm(wat, td, f"adv_{name}")
         tally.add("adversarial", run_batch(jit_test, p, calls, require_native=native,
