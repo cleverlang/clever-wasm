@@ -1,0 +1,285 @@
+package clever_wasm
+
+// Scalar replacement of Wasm shadow-frame fields. A frame address is
+// derived from one global.get 0 by constant i32 additions/subtractions.
+// Keep the actual SSA address as the key. Folding an i32 addition into
+// the non-wrapping memarg would be unsound across the 4 GiB boundary.
+private fun irShadowRoot(w: &Slice<U32>, v: U64): U64 {
+  var x = v
+  for (k in 0u64 until 6u64) {
+    if (x >= IR_MAX_INSTS) { break }
+    if (irOp(w, x) == IR_GGET && irImmLo(w, x) == 0u64) { return x }
+    if (irOp(w, x) != IR_BINOP || (irC(w, x) != 0x6Au64 && irC(w, x) != 0x6Bu64) ||
+        irOp(w, irB(w, x)) != IR_CONST) { break }
+    x = irA(w, x)
+  }
+  IR_NONE
+}
+
+// Only admit address uses, comparisons, stack-pointer updates and
+// constant offsets. A derived pointer escaping via a phi, call, stored
+// value or return disqualifies the entire frame. Never infer no-alias
+// from non-escape alone, since a guest can also forge the address.
+private fun irShadowPrivate(w: &Slice<U32>, ir: &IrState, root: U64): Bool {
+  for (i in 0u64 until IR_EXPAND_LIMIT) {
+    if (i >= ir.nInsts) { break }
+    val op = irOp(w, i)
+    if ((irAFlags(w, i) & IRA_DEAD) == 0u64 && op != IR_CMP && op != IR_LOAD &&
+        (op != IR_GSET || irImmLo(w, i) != 0u64)) {
+      if (irHasA(op) && op != IR_STORE && irShadowRoot(w, irA(w, i)) == root &&
+          irShadowRoot(w, i) != root) { return false }
+      if (irHasB(op) && irShadowRoot(w, irB(w, i)) == root) { return false }
+      if (irHasC(op) && irShadowRoot(w, irC(w, i)) == root) { return false }
+      if (irHasArgs(op)) {
+        for (k in 0u64 until IR_MAX_BLOCKS) {
+          if (k >= irC(w, i)) { break }
+          if (irShadowRoot(w, irArg(w, irImmLo(w, i) +% k) & IR_NONE) == root) { return false }
+        }
+      }
+    }
+  }
+  for (b in 0u64 until IR_MAX_BLOCKS) {
+    if (b >= ir.nBlocks) { break }
+    if (irTermKind(w, b) == TERM_RET) {
+      for (k in 0u64 until JIT_MAX_ARGS) {
+        if (k >= irSucc1(w, b)) { break }
+        if (irShadowRoot(w, irArg(w, irSucc0(w, b) +% k)) == root) { return false }
+      }
+    }
+  }
+  true
+}
+
+const SH_PASS: U64 = IR_NONE +% 1u64
+const SH_LIVE: U64 = IR_MAX_BLOCKS
+const SH_QUEUE: U64 = IR_MAX_BLOCKS *% 2u64
+const SH_ORDER: U64 = IR_MAX_BLOCKS *% 3u64
+
+// The transfer for a single slot is either identity, a kill, or a
+// concrete SSA value. A successful read also establishes the slot and
+// proves it in bounds. Re-executing the address definition is a kill.
+private fun irShadowDef(w: &Slice<U32>, i: U64, addr: U64, off: U64, op: U64): U64 {
+  if (i == addr) { return IR_NONE }
+  val kind = irOp(w, i)
+  if (kind == IR_LOAD) {
+    if (irA(w, i) == addr && irImmLo(w, i) == off && irC(w, i) == op && irB(w, i) == 0u64) { return i }
+  } else if (kind == IR_STORE) {
+    if (irA(w, i) != addr) { return IR_NONE }
+    val x = irImmLo(w, i)
+    val c = irC(w, i)
+    if (x == off && c == op +% 14u64) { return irB(w, i) }
+    if (!irOffsetsDisjoint(x, x +% jitStoreWidth(c), off, off +% jitLoadWidth(op))) { return IR_NONE }
+  } else if (kind != IR_GSET && (irIsCall(kind) || kind == IR_RUN || kind == IR_MAP || kind == IR_PACK ||
+             (irFlags(w, i) & (IR_MEM_WRITE | IR_CALL_FLAG)) != 0u64)) { return IR_NONE }
+  SH_PASS
+}
+
+// A store in a single-block loop can move to the unique exit when
+// entry already proved the slot in bounds and no observer or trap can
+// intervene. Keep the last value in guest memory even after SP restore.
+private fun irShadowSink(w: &mut Slice<U32>, b: U64, store: U64) {
+  if (irTermKind(w, b) != TERM_BR_IF || (irSucc0(w, b) == b) == (irSucc1(w, b) == b)) { return }
+  val exit = if (irSucc0(w, b) == b) { irSucc1(w, b) } else { irSucc0(w, b) }
+  val e = irPredHead(w, exit)
+  if (e == IR_NONE || irNextEdge(w, e) != IR_NONE || irPredBlk(w, e) != b) { return }
+  var i = irFirst(w, b)
+  for (j in 0u64 until IR_MAX_INSTS) {
+    if (i == IR_NONE) { break }
+    if (i != store && (irIsCall(irOp(w, i)) || (irFlags(w, i) & (IR_MEM_READ | IR_MEM_WRITE | IR_CALL_FLAG | IR_TRAP)) != 0u64)) { return }
+    i = irNext(w, i)
+  }
+  i = irFirst(w, exit)
+  for (j in 0u64 until IR_MAX_VARS) {
+    if (i == IR_NONE || irOp(w, i) != IR_PHI) { break }
+    i = irNext(w, i)
+  }
+  irUnlinkInst(w, store)
+  irInsertBefore(w, exit, i, store)
+}
+
+private fun irShadowSlot(w: &mut Slice<U32>, ir: &mut IrState, addr: U64, off: U64, op: U64) {
+  var unknown = 0u64
+  var reachable = 0u64
+  var reads = false
+  for (b in 0u64 until IR_MAX_BLOCKS) {
+    if (b >= ir.nBlocks) { break }
+    var def = if (b == 0u64 || !irDominates(w, ir, irBlock(w, addr), b)) { IR_NONE } else { SH_PASS }
+    var live = 0u64
+    var i = irFirst(w, b)
+    for (j in 0u64 until IR_MAX_INSTS) {
+      if (i == IR_NONE) { break }
+      val next = irShadowDef(w, i, addr, off, op)
+      if (next == i && irOp(w, i) == IR_LOAD) {
+        reads = true
+        if (def == SH_PASS) { live = 1u64 }
+      }
+      if (next != SH_PASS) { def = next }
+      i = irNext(w, i)
+    }
+    irSetScratch(w, b, def)
+    irSetScratch(w, SH_LIVE +% b, live)
+    if (def == IR_NONE) {
+      irSetScratch(w, SH_QUEUE +% unknown, b)
+      unknown = unknown +% 1u64
+    }
+    if (irIdom(w, b) != IR_NO_BLK) {
+      irSetScratch(w, SH_ORDER +% (jwRead(w, IRW_DOMSPAN +% b) & IR_NONE), b)
+      reachable = reachable +% 1u64
+    }
+  }
+  if (!reads) { return }
+  // Propagate unavailable values to a fixed point, including backedges.
+  // A concrete definition stops the propagation. Each block enters the
+  // queue at most once, even with duplicate br_table successors.
+  for (head in 0u64 until IR_MAX_BLOCKS) {
+    if (head >= unknown) { break }
+    val b = irScratch(w, SH_QUEUE +% head)
+    for (k in 0u64 until 2049u64) {
+      if (k >= irSuccCount(w, b)) { break }
+      val s = irSucc(w, b, k)
+      irSetScratch(w, SH_LIVE +% s, 0u64)
+      if (irScratch(w, s) == SH_PASS) {
+        irSetScratch(w, s, IR_NONE)
+        irSetScratch(w, SH_QUEUE +% unknown, s)
+        unknown = unknown +% 1u64
+      }
+    }
+  }
+  // Prune merge phis by walking backwards from exposed loads.
+  var tail = 0u64
+  for (b in 0u64 until IR_MAX_BLOCKS) {
+    if (b >= ir.nBlocks) { break }
+    if (irScratch(w, SH_LIVE +% b) != 0u64) {
+      irSetScratch(w, SH_QUEUE +% tail, b)
+      tail = tail +% 1u64
+    }
+  }
+  if (tail == 0u64) { return }
+  for (head in 0u64 until IR_MAX_BLOCKS) {
+    if (head >= tail) { break }
+    val b = irScratch(w, SH_QUEUE +% head)
+    var e = irPredHead(w, b)
+    for (k in 0u64 until IR_MAX_BLOCKS) {
+      if (e == IR_NONE) { break }
+      val p = irPredBlk(w, e)
+      if (irScratch(w, p) == SH_PASS && irScratch(w, SH_LIVE +% p) == 0u64) {
+        irSetScratch(w, SH_LIVE +% p, 1u64)
+        irSetScratch(w, SH_QUEUE +% tail, p)
+        tail = tail +% 1u64
+      }
+      e = irNextEdge(w, e)
+    }
+  }
+  if (ir.nInsts +% tail > IR_EXPAND_LIMIT || ir.nArgs +% ir.nEdges > IR_MAX_ARGS) { return }
+  val old = ir.nInsts
+  // Dominator preorder resolves all single-predecessor edges. Leave
+  // inputs to joins unfilled until every backedge has an outgoing value.
+  for (rank in 0u64 until IR_MAX_BLOCKS) {
+    if (rank >= reachable) { break }
+    val b = irScratch(w, SH_ORDER +% rank)
+    if (irScratch(w, SH_LIVE +% b) != 0u64) {
+      val first = irPredHead(w, b)
+      if (first == IR_NONE) { ir.failed = 1u64; return }
+      var value = irScratch(w, irPredBlk(w, first))
+      if (irNextEdge(w, first) != IR_NONE) {
+        var e = first
+        var n = 0u64
+        for (k in 0u64 until IR_MAX_BLOCKS) {
+          if (e == IR_NONE) { break }
+          n = n +% 1u64
+          e = irNextEdge(w, e)
+        }
+        val at = irReserveArgs(ir, n)
+        value = irEmit(w, ir, b, IR_PHI, op -% 0x27u64, 0u64, IR_NONE, IR_NONE, n, at)
+        if (ir.failed != 0u64) { return }
+        irUnlinkInst(w, value)
+        irInsertBefore(w, b, irFirst(w, b), value)
+      }
+      if (value >= IR_MAX_INSTS) { ir.failed = 1u64; return }
+      if (irScratch(w, b) == SH_PASS) { irSetScratch(w, b, value) }
+      irSetScratch(w, SH_LIVE +% b, value +% 1u64)
+    }
+  }
+  for (j in 0u64 until IR_MAX_BLOCKS) {
+    val phi = old +% j
+    if (phi >= ir.nInsts) { break }
+    var e = irPredHead(w, irBlock(w, phi))
+    for (k in 0u64 until IR_MAX_BLOCKS) {
+      if (e == IR_NONE) { break }
+      val p = irPredBlk(w, e)
+      val v = irScratch(w, p)
+      if (v >= IR_MAX_INSTS) { ir.failed = 1u64; return }
+      irSetArg(w, irImmLo(w, phi) +% k, irPair(v, p))
+      e = irNextEdge(w, e)
+    }
+  }
+  for (rank in 0u64 until IR_MAX_BLOCKS) {
+    if (rank >= reachable) { break }
+    val b = irScratch(w, SH_ORDER +% rank)
+    val incoming = irScratch(w, SH_LIVE +% b)
+    var value = if (incoming == 0u64) { IR_NONE } else { incoming -% 1u64 }
+    var last = IR_NONE
+    var i = irFirst(w, b)
+    for (j in 0u64 until IR_MAX_INSTS) {
+      if (i == IR_NONE) { break }
+      val after = irNext(w, i)
+      val def = irShadowDef(w, i, addr, off, op)
+      if (def == i && irOp(w, i) == IR_LOAD && value != IR_NONE) {
+        irReplace(w, i, value)
+      } else if (def < IR_MAX_INSTS && irOp(w, i) == IR_STORE) {
+        if (last != IR_NONE) {
+          irSetAFlags(w, last, irAFlags(w, last) | IRA_DEAD)
+          irUnlinkInst(w, last)
+        }
+        value = def
+        last = i
+      } else {
+        if (def != SH_PASS) { value = def }
+        if (irIsCall(irOp(w, i)) || (irFlags(w, i) & (IR_MEM_READ | IR_MEM_WRITE | IR_TRAP | IR_CALL_FLAG)) != 0u64) { last = IR_NONE }
+      }
+      i = after
+    }
+    if (last != IR_NONE && incoming != 0u64) { irShadowSink(w, b, last) }
+  }
+  irFlatten(w, ir)
+}
+
+fun irPromoteShadow(w: &mut Slice<U32>, ir: &mut IrState) {
+  if (ir.vectorHead > IR_NONE || ir.nBlocks < 2u64 || ir.nInsts > IR_EXPAND_LIMIT ||
+      ir.nVars +% 8u64 > IR_MAX_VARS) { return }
+  // Cap the number of data-flow walks independently of the size of the
+  // frame. Local-only fields are handled by ordinary store forwarding.
+  var slots: Array<U64, 8> = [IR_NONE; 8]
+  var n = 0u64
+  var lastRoot = IR_NONE
+  var usable = false
+  var scans = 0u64
+  for (i in 0u64 until IR_EXPAND_LIMIT) {
+    if (i >= ir.nInsts || n == 8u64) { break }
+    if (irOp(w, i) == IR_STORE && irC(w, i) >= 0x36u64 && irC(w, i) <= 0x39u64 &&
+        (irAFlags(w, i) & IRA_DEAD) == 0u64) {
+      val addr = irA(w, i)
+      val root = irShadowRoot(w, addr)
+      if (root != IR_NONE && root != lastRoot) {
+        if (scans == 4u64) { break }
+        scans = scans +% 1u64
+        usable = irShadowPrivate(w, ir, root)
+        lastRoot = root
+      }
+      if (root != IR_NONE && usable) {
+        var unique = true
+        for (k in 0u64 until 8u64) {
+          if (k >= n) { break }
+          val s = slots[k & 7u64]
+          if (irA(w, s) == addr && irImmLo(w, s) == irImmLo(w, i) && irC(w, s) == irC(w, i)) { unique = false; break }
+        }
+        if (unique) { slots[n & 7u64] = i; n = n +% 1u64 }
+      }
+    }
+  }
+  for (k in 0u64 until 8u64) {
+    if (k >= n || ir.failed != 0u64) { break }
+    val s = slots[k & 7u64]
+    irShadowSlot(w, ir, irA(w, s), irImmLo(w, s), irC(w, s) -% 14u64)
+  }
+}

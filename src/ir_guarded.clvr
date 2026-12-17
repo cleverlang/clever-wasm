@@ -1,0 +1,246 @@
+package clever_wasm
+
+// Version small loops while edges still carry virtual locals. The
+// ordinary SSA builder will form the live-out phis for both versions.
+private inline fun igStable(w: &Slice<U32>, v: U64, writes: &Array<U64, 8>): Bool {
+  val op = irOp(w, v)
+  val slot = irC(w, v)
+  op == IR_CONST || op == IR_GGET ||
+    (op == IR_VGET && (writes[(slot >> 6u64) & 7u64] & (1u64 << (slot & 63u64))) == 0u64)
+}
+
+private fun igGet(w: &mut Slice<U32>, ir: &mut IrState, b: U64, v: U64): U64 =
+  irEmit(w, ir, b, irOp(w, v), IR_TY_I32, irFlags(w, v), IR_NONE, IR_NONE, irC(w, v), irImm(w, v))
+
+private fun igWide(w: &mut Slice<U32>, ir: &mut IrState, b: U64, x: U64): U64 =
+  irEmit(w, ir, b, IR_UNOP, IR_TY_I64, IR_PURE, x, IR_NONE, 0xADu64, 0u64)
+
+private fun igInt(w: &mut Slice<U32>, ir: &mut IrState, b: U64, x: U64, wide: Bool): U64 =
+  irEmit(w, ir, b, IR_CONST, if (wide) { IR_TY_I64 } else { IR_TY_I32 }, IR_PURE, IR_NONE, IR_NONE, 0u64, x)
+
+private fun igOp(w: &mut Slice<U32>, ir: &mut IrState, b: U64, x: U64, y: U64, op: U64): U64 {
+  val cmp = op < 0x6Au64
+  irEmit(w, ir, b, if (cmp) { IR_CMP } else { IR_BINOP },
+         if (op >= 0x7Cu64) { IR_TY_I64 } else { IR_TY_I32 }, IR_PURE, x, y, op, 0u64)
+}
+
+// Store bases range from lo to hi inclusive. For read offsets [r,s)
+// and write offsets [a,b), the invariant base p can alias precisely
+// inside [lo+a-s+1, hi+b-r). Use one unsigned distance comparison.
+// Subtracting a larger origin wraps to the top of u64, above any span
+// expressible by a memory32 access. Only the difference may wrap.
+inline fun irGuardDistance(p: U64, lo: U64, readEnd: U64, writeStart: U64): U64 =
+  p -% lo +% (readEnd -% writeStart -% 1u64)
+inline fun irGuardSpan(lo: U64, hi: U64, readSize: U64, writeSize: U64): U64 =
+  hi -% lo +% (readSize +% writeSize -% 1u64)
+
+private fun igCheck(w: &mut Slice<U32>, ir: &mut IrState, h: U64, read: U64, base: U64, index: U64,
+                    end: U64, shift: U64, stride: U64, ne: Bool, r: U64, s: U64, a: U64, z: U64): U64 {
+  val raw = igGet(w, ir, h, read)
+  val p = igWide(w, ir, h, raw)
+  var lo = IR_NONE
+  var hi = IR_NONE
+  var valid = IR_NONE
+  if (index != IR_NONE) {
+    val x = igGet(w, ir, h, index)
+    val y = igGet(w, ir, h, end)
+    valid = igOp(w, ir, h, x, y, 0x49u64)
+    if (stride > 1u64) {
+      if (ne) {
+        // NE only stops at the exact endpoint. Guard divisibility
+        // before using that endpoint as a bound.
+        val diff = igOp(w, ir, h, y, x, 0x6Bu64)
+        val mask = igInt(w, ir, h, stride -% 1u64, false)
+        val rem = igOp(w, ir, h, diff, mask, 0x71u64)
+        val zero = igInt(w, ir, h, 0u64, false)
+        val aligned = igOp(w, ir, h, rem, zero, 0x46u64)
+        valid = igOp(w, ir, h, valid, aligned, 0x71u64)
+      } else {
+        // LT_U can overshoot by stride-1 on its last update.
+        val cap = igInt(w, ir, h, 0x1_0000_0000u64 -% stride, false)
+        val fits = igOp(w, ir, h, y, cap, 0x4Du64)
+        valid = igOp(w, ir, h, valid, fits, 0x71u64)
+      }
+    }
+    lo = igWide(w, ir, h, x)
+    val one = igInt(w, ir, h, 1u64, false)
+    val last = igOp(w, ir, h, y, one, 0x6Bu64)
+    hi = igWide(w, ir, h, last)
+    if (shift != 0u64) {
+      val sh = igInt(w, ir, h, shift, true)
+      lo = igOp(w, ir, h, lo, sh, 0x86u64)
+      hi = igOp(w, ir, h, hi, sh, 0x86u64)
+    }
+  }
+  if (base != IR_NONE) {
+    val ptr = igGet(w, ir, h, base)
+    val origin = igWide(w, ir, h, ptr)
+    if (index == IR_NONE) { lo = origin; hi = origin }
+    else {
+      lo = igOp(w, ir, h, lo, origin, 0x7Cu64)
+      hi = igOp(w, ir, h, hi, origin, 0x7Cu64)
+    }
+  }
+  if (index != IR_NONE && (shift != 0u64 || base != IR_NONE)) {
+    val cap = igInt(w, ir, h, 0xFFFF_FFFFu64, true)
+    val fits = igOp(w, ir, h, hi, cap, 0x58u64)
+    valid = igOp(w, ir, h, valid, fits, 0x71u64)
+  }
+  val bias = igInt(w, ir, h, irGuardDistance(0u64, 0u64, s, a), true)
+  val size = igInt(w, ir, h, irGuardSpan(0u64, 0u64, s -% r, z -% a), true)
+  val displaced = igOp(w, ir, h, p, lo, 0x7Du64)
+  val delta = igOp(w, ir, h, displaced, bias, 0x7Cu64)
+  var span = size
+  if (hi != lo) {
+    val width = igOp(w, ir, h, hi, lo, 0x7Du64)
+    span = igOp(w, ir, h, width, size, 0x7Cu64)
+  }
+  val apart = igOp(w, ir, h, delta, span, 0x5Au64)
+  if (valid == IR_NONE) { apart } else { igOp(w, ir, h, valid, apart, 0x71u64) }
+}
+
+private fun igScale(w: &Slice<U32>, v: U64, idx: U64): U64 {
+  if (v == idx) { return 0u64 }
+  if (irOp(w, v) == IR_BINOP && irC(w, v) == 0x74u64 && irA(w, v) == idx &&
+      irOp(w, irB(w, v)) == IR_CONST && irImmLo(w, irB(w, v)) <= 4u64) { return irImmLo(w, irB(w, v)) }
+  IR_NONE
+}
+
+fun irGuardedLoop(w: &mut Slice<U32>, ir: &mut IrState, h: U64, edges: U64): Bool {
+  if (h == 0u64 || ir.vectorHead > IR_NONE || ir.tailKind != 0u64 || ir.nVars +% 4u64 > IR_MAX_VARS ||
+      ir.nInsts +% 160u64 > IR_EXPAND_LIMIT || ir.nBlocks +% 8u64 > IR_MAX_BLOCKS || edges +% 12u64 > IR_MAX_EDGES) { return false }
+  var writes = [0u64; 8]
+  var dst = IR_NONE
+  var a = 0xFFFF_FFFFu64
+  var z = 0u64
+  var i = irFirst(w, h)
+  for (k in 0u64 until 80u64) {
+    if (i == IR_NONE) { break }
+    val op = irOp(w, i)
+    if (op == IR_VSET) {
+      val v = irC(w, i)
+      val word = (v >> 6u64) & 7u64
+      writes[word] = writes[word] | (1u64 << (v & 63u64))
+    } else if (op == IR_STORE) {
+      if (dst != IR_NONE && dst != irA(w, i)) { return false }
+      dst = irA(w, i)
+      val off = irImmLo(w, i)
+      val last = off +% jitStoreWidth(irC(w, i))
+      if (off < a) { a = off }
+      if (last > z) { z = last }
+    } else if (op != IR_LOAD && op != IR_CONST && op != IR_VGET && op != IR_GGET && op != IR_UNOP &&
+               op != IR_BINOP && op != IR_CMP && op != IR_SELECT) { return false }
+    i = irNext(w, i)
+  }
+  if (i != IR_NONE || dst == IR_NONE) { return false }
+  var base = dst
+  var index = IR_NONE
+  var shift = 0u64
+  var end = IR_NONE
+  var stride = 0u64
+  var ne = false
+  val back = irSucc1(w, h) == h
+  val cond = irCondVal(w, h)
+  if (!igStable(w, dst, writes)) {
+    if (irOp(w, cond) != IR_CMP) { return false }
+    val cmp = irC(w, cond)
+    ne = cmp == (if (back) { 0x47u64 } else { 0x46u64 })
+    if (!ne && cmp != (if (back) { 0x49u64 } else { 0x4Fu64 })) { return false }
+    val next = irA(w, cond)
+    end = irB(w, cond)
+    if (!igStable(w, end, writes) || irOp(w, next) != IR_BINOP || irC(w, next) != 0x6Au64 ||
+        irOp(w, irB(w, next)) != IR_CONST) { return false }
+    index = irA(w, next)
+    stride = irImmLo(w, irB(w, next))
+    if (irOp(w, index) != IR_VGET || stride == 0u64 || stride >= 0x8000_0000u64 ||
+        (ne && (stride & (stride -% 1u64)) != 0u64)) { return false }
+    base = IR_NONE
+    var scaled = dst
+    if (irOp(w, dst) == IR_BINOP && irC(w, dst) == 0x6Au64) {
+      base = irA(w, dst)
+      scaled = irB(w, dst)
+      if (!igStable(w, base, writes)) { base = irB(w, dst); scaled = irA(w, dst) }
+      if (!igStable(w, base, writes)) { return false }
+    }
+    shift = igScale(w, scaled, index)
+    if (shift == IR_NONE) { return false }
+    var sets = 0u64
+    i = irFirst(w, h)
+    for (k in 0u64 until 80u64) {
+      if (i == IR_NONE) { break }
+      if (irOp(w, i) == IR_VSET && irC(w, i) == irC(w, index)) {
+        if (irA(w, i) != next) { return false }
+        sets = sets +% 1u64
+      }
+      i = irNext(w, i)
+    }
+    if (sets != 1u64) { return false }
+  }
+  // The first iteration is mandatory. Move only its read-only prefix,
+  // in load order. Earlier stores, calls and trapping arithmetic stop it.
+  var read = IR_NONE
+  var slots = [IR_NONE; 4]
+  var n = 0u64
+  var r = 0xFFFF_FFFFu64
+  var s = 0u64
+  i = irFirst(w, h)
+  for (k in 0u64 until 80u64) {
+    if (i == IR_NONE || n == 4u64) { break }
+    if (irOp(w, i) == IR_LOAD) {
+      val addr = irA(w, i)
+      if (irB(w, i) != 0u64 || !igStable(w, addr, writes) || addr == dst ||
+          (read != IR_NONE && addr != read)) { break }
+      read = addr
+      val off = irImmLo(w, i)
+      val last = off +% jitLoadWidth(irC(w, i))
+      if (off < r) { r = off }
+      if (last > s) { s = last }
+      slots[n & 3u64] = i
+      n = n +% 1u64
+    } else if ((irFlags(w, i) & (IR_TRAP | IR_MEM_WRITE | IR_CALL_FLAG)) != 0u64) { break }
+    i = irNext(w, i)
+  }
+  if (n == 0u64) { return false }
+  val exit = if (back) { irSucc0(w, h) } else { irSucc1(w, h) }
+  val slow = irNewBlock(w, ir)
+  val pre = irNewBlock(w, ir)
+  val fast = irNewBlock(w, ir)
+  for (b in slow until fast +% 1u64) {
+    irSetBlockStart(w, b, irBlockStart(w, h))
+    irSetBlockPos(w, b, irBlockPos(w, h))
+  }
+  i = irFirst(w, h)
+  for (k in 0u64 until 80u64) {
+    if (i == IR_NONE) { break }
+    val after = irNext(w, i)
+    irUnlinkInst(w, i)
+    irAppendInst(w, slow, i)
+    i = after
+  }
+  irSetTerm(w, slow, TERM_BR_IF, cond, if (back) { exit } else { slow }, if (back) { slow } else { exit }, 0u64)
+  val guard = igCheck(w, ir, h, read, base, index, end, shift, stride, ne, r, s, a, z)
+  irSetTerm(w, h, TERM_BR_IF, guard, slow, pre, 0u64)
+  irCloneTestedBlock(w, ir, slow, fast)
+  if (back) { irSetSucc1(w, fast, fast) } else { irSetSucc0(w, fast, fast) }
+  val p = igGet(w, ir, pre, read)
+  for (k in 0u64 until 4u64) {
+    if (k >= n) { break }
+    val old = slots[k & 3u64]
+    val copy = irScratch(w, old)
+    val v = ir.nVars
+    ir.nVars = v +% 1u64
+    ir.varTy[v & 511u64] = irTy(w, old).truncU8()
+    val val0 = irEmit(w, ir, pre, IR_LOAD, irTy(w, old), IR_MEM_READ | IR_TRAP, p, 0u64, irC(w, old), irImm(w, old))
+    irEmit(w, ir, pre, IR_VSET, IR_TY_VOID, 0u64, val0, IR_NONE, v, 0u64)
+    irSetOp(w, copy, IR_VGET)
+    irSetFlags(w, copy, 0u64)
+    irSetA(w, copy, IR_NONE)
+    irSetB(w, copy, IR_NONE)
+    irSetC(w, copy, v)
+    irSetImm(w, copy, 0u64)
+  }
+  irSetTerm(w, pre, TERM_JMP, IR_NONE, fast, IR_NO_BLK, 0u64)
+  // Hoisting an invariant read can expose a vectorizable stream.
+  irVectorLoop(w, ir, fast, IR_NONE, true)
+  true
+}

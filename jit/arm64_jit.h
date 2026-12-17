@@ -27,7 +27,7 @@ extern "C" {
 #define CW_JIT_MAX_FUNCS 32768u
 #define CW_JIT_META_WORDS (8u + 2u * CW_JIT_MAX_FUNCS)
 #define CW_JIT_TYPE_BASE 2293760u /* JW_WORDS in src/arm64_enc.clvr */
-#define CW_JIT_WORK_WORDS (CW_JIT_TYPE_BASE + 1536u + CW_JIT_MAX_FUNCS * 10u + 4096u)
+#define CW_JIT_WORK_WORDS (CW_JIT_TYPE_BASE + 2560u + CW_JIT_MAX_FUNCS * 10u + 4096u)
 #define CW_JIT_DEFAULT_VM_WORDS 1048576u
 #define CW_JIT_DEFAULT_MEM_BYTES (4u * 1024u * 1024u)
 #define CW_JIT_DEFAULT_CODE_WORDS (1u << 22) /* 16 MiB default (scales to 128 MiB for >=1 MiB modules) */
@@ -92,7 +92,7 @@ typedef struct CwJitImage {
     size_t code_bytes;
     uint32_t meta[CW_JIT_META_WORDS];
     uint8_t fp_results[CW_JIT_MAX_FUNCS];
-    uint32_t fp_params[CW_JIT_MAX_FUNCS];
+    uint64_t fp_params[CW_JIT_MAX_FUNCS];
     uint64_t narrow[512]; /* i32/f32 slots by canonical type */
     uint32_t status;      /* WASM_OK or the compile error */
     uint64_t hash;
@@ -142,7 +142,8 @@ int cw_jit_native(const CwJit *j, uint32_t func);
  * reload, recompilation or free. Signatures outside the native limits use the interpreter. */
 typedef struct {
     uint64_t i32_mask;
-    uint32_t func, nparams, nresults, native, fp_results, fp_params;
+    uint32_t func, nparams, nresults, native, fp_results;
+    uint64_t fp_params;
     void *entry; /* NULL when there is no callable JIT entry */
 } CwJitFn;
 

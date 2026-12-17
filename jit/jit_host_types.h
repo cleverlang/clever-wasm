@@ -14,7 +14,7 @@ static int read_uleb(const uint8_t **p, const uint8_t *end, uint32_t *out) {
     return 0;
 }
 
-static void fp_types(const uint8_t *wasm, size_t len, uint32_t *types, uint64_t *narrow, int packed) {
+static void fp_types(const uint8_t *wasm, size_t len, uint32_t *types, uint64_t *narrow) {
     if (len < 8) return;
     const uint8_t *p = wasm + 8, *end = wasm + len;
     while (p < end) {
@@ -44,19 +44,17 @@ static void fp_types(const uint8_t *wasm, size_t len, uint32_t *types, uint64_t 
                     if (!part && (p[k] == 0x7f || p[k] == 0x7d)) mask |= bit;
                     slot += slots;
                 }
-                if (packed && slot > 8) small = 0;
                 p += n;
             }
             narrow[i] = mask;
             if (!small) continue;
-            if (packed) {
-                types[i] = (uint32_t)(fp[0] | (fp[1] << 8) | (wide[0] << 16) | (wide[1] << 24));
-            } else {
-                /* Slots 32..63 travel as raw bits via the integer ABI. */
-                types[i] = (uint32_t)fp[0];
-                types[512 + i] = (uint32_t)wide[0];
-                types[1024 + i] = (uint32_t)(fp[1] | (wide[1] << 8));
-            }
+            /* Keep the two banks independent even for a late FP argument.
+             * The two JITs consume the same five columns as jTypeMask. */
+            types[i] = (uint32_t)fp[0];
+            types[512 + i] = (uint32_t)wide[0];
+            types[1024 + i] = (uint32_t)(fp[1] | (wide[1] << 8));
+            types[1536 + i] = (uint32_t)(fp[0] >> 32);
+            types[2048 + i] = (uint32_t)(wide[0] >> 32);
         }
         return;
     }

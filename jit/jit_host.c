@@ -299,7 +299,7 @@ int cw_jit_image_build(CwJitImage *img, const uint8_t *wasm, size_t len, const u
         img->status = 22u;
         return -1;
     }
-    fp_types(wasm, len, work + CW_JIT_TYPE_BASE, img->narrow, 0);
+    fp_types(wasm, len, work + CW_JIT_TYPE_BASE, img->narrow);
     code_write_begin();
     uint32_t rc = clever_wasm_jit_compile(wasm, len, vm, vm_words, (uint32_t *)map, words, img->meta,
                                           CW_JIT_META_WORDS, work, CW_JIT_WORK_WORDS);
@@ -307,7 +307,8 @@ int cw_jit_image_build(CwJitImage *img, const uint8_t *wasm, size_t len, const u
     if (!rc) {
         for (uint32_t f = 0; f < img->meta[CW_META_NFUNCS] && f < CW_JIT_MAX_FUNCS; ++f) {
             unsigned canon = vm[OFF_FUNCS + 2 * f + 1] & 511u;
-            uint32_t sig = work[CW_JIT_TYPE_BASE + canon];
+            uint64_t sig = work[CW_JIT_TYPE_BASE + canon] |
+                           ((uint64_t)work[CW_JIT_TYPE_BASE + 1536 + canon] << 32);
             img->fp_results[f] = work[CW_JIT_TYPE_BASE + 1024 + canon] & 255u;
             img->fp_params[f] = sig;
         }
@@ -675,11 +676,11 @@ static inline void collect_results(uint64_t *dst, CwJitCtx *ctx, uint32_t nr, ui
         dst[k] = (fp >> k) & 1 ? ctx->reserved[27 + k] : ctx->results[k];
 }
 
-static inline void pack_args(CwJitCtx *ctx, const uint64_t *args, uint32_t np, uint32_t params) {
+static inline void pack_args(CwJitCtx *ctx, const uint64_t *args, uint32_t np, uint64_t params) {
     if (!params && np <= 8) { copy_values(ctx->args, args, np); return; }
     unsigned gp = 0, fp = 0, extra = 0;
     for (unsigned k = 0; k < np; ++k) {
-        unsigned floating = k < 32 && ((params >> k) & 1u);
+        unsigned floating = k < CW_JIT_MAX_PARAMS && ((params >> k) & 1u);
         if (floating && fp < 8) ctx->reserved[27 + fp++] = args[k];
         else if (!floating && gp < 8) ctx->args[gp++] = args[k];
         else ctx->xargs[extra++] = args[k];
@@ -687,7 +688,7 @@ static inline void pack_args(CwJitCtx *ctx, const uint64_t *args, uint32_t np, u
 }
 
 static __attribute__((noinline)) uint32_t nested_call(CwJit *j, void *entry, const uint64_t *args,
-                                                      uint32_t np, uint64_t *results, uint32_t nr, uint32_t fp, uint32_t params) {
+                                                      uint32_t np, uint64_t *results, uint32_t nr, uint32_t fp, uint64_t params) {
     CwTrapFrame prev = cw_tls_trap;
     CwJitCtx *ctx = j->ctx;
     CwJitCtx saved = *ctx;
@@ -703,7 +704,7 @@ static __attribute__((noinline)) uint32_t nested_call(CwJit *j, void *entry, con
     memcpy(ctx->args, saved.args, sizeof ctx->args);
     memcpy(ctx->results, saved.results, sizeof ctx->results);
     memcpy(ctx->xargs, saved.xargs, sizeof ctx->xargs);
-    /* Restore FP parameters, depth and value-stack base, retaining growth. */
+    /* Restore the enclosing call’s reserved context, retaining growth. */
     memcpy(ctx->reserved + 1, saved.reserved + 1, 34 * sizeof(uint64_t));
     if (!rc) copy_values(results, out, nr);
     return rc;
@@ -716,7 +717,7 @@ static inline int canonical(const uint64_t *args, uint32_t np, uint64_t mask) {
 }
 
 static inline uint32_t enter(CwJit *j, void *entry, const uint64_t *args, uint32_t np,
-                             uint64_t *results, uint32_t nr, uint32_t *nresults, uint32_t fp, uint32_t params) {
+                             uint64_t *results, uint32_t nr, uint32_t *nresults, uint32_t fp, uint64_t params) {
     CwJitCtx *ctx = j->ctx;
     const CwJitImage *img = j->image;
     CwTrapFrame *t = &cw_tls_trap;

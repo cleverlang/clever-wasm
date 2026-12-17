@@ -19,25 +19,17 @@ private fun irxUniqueTarget(work: &Slice<U32>, canon: U64): U64 {
 }
 
 private fun irxAbi(sig: U64, k: U64, result: Bool): U64 {
-  val fp = xFpCount(sig, k)
-  if (k < 8u64 && jFpBit(sig, k)) { return 32u64 +% fp }
-  if (k -% fp < XJIT_NCANON) { return xjitOpReg(k -% fp) }
+  val fp = jFpCount(sig, k)
+  if (jFpBit(sig, k)) {
+    if (fp < 8u64) { return 32u64 +% fp }
+  } else if (k -% fp < XJIT_NCANON) { return xjitOpReg(k -% fp) }
   val off = if (result) { JCTX_RESULTS +% k *% 8u64 } else { xArgOff(k) }
   IRX_CTX +% (off >> 3u64)
 }
 
-private fun irxCallSig(w: &Slice<U32>, vm: &Slice<U64>, i: U64): U64 {
+private fun irxCallType(w: &Slice<U32>, vm: &Slice<U64>, i: U64): U64 {
   val target = irImmHi(w, i) & IR_NONE
-  if (irOp(w, i) == IR_CALL_IND) {
-    val entry = irxUniqueTarget(w, target)
-    if (entry == 0u64) {
-      val results = (irImmHi(w, i) >> 16u64) & 15u64
-      if (jwRead(w, X_FROZEN) == 0u64 || target >= 512u64 || irC(w, i) > 8u64 || results > 8u64) { return 0u64 }
-      return jwRead(w, JW_WORDS +% target)
-    }
-    return xSignature(w, vm, entry & IR_NONE)
-  }
-  xSignature(w, vm, target)
+  if (irOp(w, i) == IR_CALL_IND) { target } else { jCanonType(vm, target) }
 }
 
 private inline fun irxComm(k: U64): Bool = k == 0u64 || k == 2u64 || (k >= 7u64 && k <= 9u64)
@@ -441,7 +433,7 @@ private fun irxHint(w: &Slice<U32>, i: U64, free: U64, vm: &Slice<U64>, sig: U64
   if (op == IR_CALL || op == IR_CALL_IND || op == IR_CALL_RES) {
     val call = if (op == IR_CALL_RES) { irA(w, i) } else { i }
     val k = if (op == IR_CALL_RES) { irC(w, i) } else { 0u64 }
-    r = irxAbi(irxCallSig(w, vm, call) >> 8u64, k, true)
+    r = irxAbi(jResultMask(w, irxCallType(w, vm, call)) & 255u64, k, true)
   }
   if (r < IRX_SLOT && (r >= 32u64) == irFp(w, i) && jFpBit(free, r & 15u64)) { return r & 15u64 }
   if (!irFp(w, i) && (op == IR_BINOP || op == IR_UNOP)) {
@@ -548,9 +540,16 @@ private fun irxPassesThrough(w: &Slice<U32>, p: U64, h: U64): Bool {
   through && feeds == irUses(w, p)
 }
 
+// Leaves may borrow the limit after the check. Tail-accumulator loops
+// still need the incoming depth when initializing the loop-carried phi.
+private fun irxSaved(ir: &IrState): U64 =
+  if (ir.hasCalls != 0u64) { IRX_GSAVED & 0xDFDFu64 }
+  else if (ir.tailKind != 0u64) { IRX_GSAVED & 0xFFDFu64 }
+  else { IRX_GSAVED }
+
 private fun irxScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U32, 512>, fp: Bool, vm: &Slice<U64>, sig: U64) {
   val caller = if (fp) { IRX_FCALLER } else { IRX_GCALLER }
-  val saved = if (fp) { IRX_FSAVED } else { IRX_GSAVED }
+  val saved = if (fp) { IRX_FSAVED } else { irxSaved(ir) }
   var implicit = 0u64
   // Stable counting sort. Counts become insertion cursors, then bucket ends.
   for (k in 0u64 until IRS_SORT) {
@@ -859,8 +858,8 @@ fun irxRegAlloc(work: &mut Slice<U32>, vm: &Slice<U64>, sig: U64, ir: &mut IrSta
       irxConditionalLatch(work, ir, b, irSucc1(work, b))
     }
   }
-  irCoalescePhis(work, ir, IRX_GSAVED, IRX_FSAVED)
-  if (!ir.explicitSimd) { irSplitSpills(work, ir, IRX_GCALLER, IRX_FCALLER, true, IRX_GSAVED) }
+  irCoalescePhis(work, ir, irxSaved(ir), IRX_FSAVED)
+  if (!ir.explicitSimd) { irSplitSpills(work, ir, IRX_GCALLER, IRX_FCALLER, true, irxSaved(ir)) }
   var fixed = 0u64
   for (i in 0u64 until IR_MAX_INSTS) {
     if (i >= ir.nInsts) { break }
@@ -2501,9 +2500,10 @@ private fun irxSelect(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, i
 }
 
 private fun irxAdjust(code: &mut Slice<U8>, st: &mut JitState, frames: U64, depth: U64, inc: Bool) {
-  val ext = if (inc) { 0u64 } else { 5u64 }
-  if (frames != 0u64) { xAluMI(code, st, true, ext, XR_CTX, XCTX_DEPTH, frames) }
-  if (depth != 0u64) { xAluMI(code, st, true, ext, XR_CTX, XCTX_VFP, depth) }
+  val step = jStackExtra(frames, depth)
+  if (step != 0u64) {
+    xLeaDisp(code, st, false, XR_BUDGET, XR_BUDGET, if (inc) { step } else { 0u64 -% step })
+  }
 }
 
 private fun irxIndirect(code: &mut Slice<U8>, work: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, canon: U64) {
@@ -2549,7 +2549,8 @@ private fun irxIndirect(code: &mut Slice<U8>, work: &mut Slice<U32>, st: &mut Ji
   if (irxUniqueTarget(work, canon) != 0u64) { return }
   // The function table contains eight-byte executable jump slots.
   val leaSite = xLeaRip(code, st, XR_S1)
-  xPatchRel32(code, st, leaSite, st.functab)
+  val typed = jwRead(work, X_TYPED_TABLE)
+  xPatchRel32(code, st, leaSite, if (typed == 0u64) { st.functab } else { typed })
   xLeaSib(code, st, true, XR_S0, XR_S1, XR_S0, 3u64, 0u64)
 }
 
@@ -2573,21 +2574,29 @@ private fun irxGuardLeaves(w: &Slice<U32>, st: &mut JitState, ir: &mut IrState) 
   st.skipDepthUpdate = 0u64
   st.guardChildren = 0u64
   st.fastDelta = 0u64
+  st.stackCharge = if (ir.regionEnd != 0u64) { jStackCharge(1u64, st.maxH) } else { 0u64 }
   if (ir.regionEnd != 0u64 || ir.hasCalls == 0u64) { return }
   var real = false
   for (i in 0u64 until IR_MAX_INSTS) {
     if (i >= ir.nInsts) { break }
     if ((irAFlags(w, i) & IRA_DEAD) == 0u64 && irIsCall(irOp(w, i))) {
       val fact = irxLeafFact(w, st, ir, i)
-      if (fact == 0u64) { real = true }
-      else {
+      if (fact == 0u64) {
+        val op = irOp(w, i)
+        if (op == IR_CALL || op == IR_CALL_IND) {
+          real = true
+          val info = irImmHi(w, i)
+          val charge = jStackCharge(1u64 +% (info >> 30u64), st.nLocals +% ((info >> 20u64) & 1023u64))
+          if (charge > st.stackCharge) { st.stackCharge = charge }
+        }
+      } else {
         st.guardChildren = 1u64
         if (ir.inlineDepth == 0u64) { ir.inlineDepth = 1u64 }
         if ((fact & IR_NONE) > ir.maxH) { ir.maxH = fact & IR_NONE }
       }
     }
   }
-  if (!real && st.guardChildren != 0u64) { st.skipDepthUpdate = 1u64 }
+  if (!real) { st.skipDepthUpdate = 1u64 }
 }
 
 private fun irxCall(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState, ir: &mut IrState, i: U64) {
@@ -2598,7 +2607,9 @@ private fun irxCall(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64>, s
   val results = (info >> (16u64 & 63u64)) & 15u64
   val indirect = irOp(w, i) == IR_CALL_IND
   val entry = if (indirect) { irxUniqueTarget(w, target) } else { 0u64 }
-  val sig = irxCallSig(w, vm, i)
+  val canon = irxCallType(w, vm, i)
+  val sig = jTypeMask(w, canon, false)
+  val resSig = jResultMask(w, canon) & 255u64
   var miss = 0u64
   if (entry != 0u64) {
     val idx = irxReadG(code, w, st, irA(w, i), XR_S1)
@@ -2628,8 +2639,8 @@ private fun irxCall(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64>, s
     val site = xCallRel(code, st)
     val to = st.funcEntry[callee & 32767u64]
     if (to != 0u64 && callee != st.curFn) {
-      xPatchRel32(code, st, site, if (sig == 0u64) { to } else { jwRead(w, JW_SLOW +% callee) })
-    } else { xCallPatch(w, st, site, if (sig == 0u64) { callee } else { callee | 32768u64 }) }
+      xPatchRel32(code, st, site, jwRead(w, JW_SLOW +% callee))
+    } else { xCallPatch(w, st, site, callee | 32768u64) }
   }
   if (fact == 0u64) { irxAdjust(code, st, frames, depth, false) }
   if (entry != 0u64) {
@@ -2645,7 +2656,7 @@ private fun irxCall(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64>, s
     if (k >= results) { break }
     val v = i +% k
     if ((irAFlags(w, v) & IRA_DEAD) == 0u64) {
-      n = irxCopy(w, n, irxHome(w, v), irxAbi(sig >> 8u64, k, true), irWide(w, v))
+      n = irxCopy(w, n, irxHome(w, v), irxAbi(resSig, k, true), irWide(w, v))
     }
   }
   irxEmitCopyList(code, w, st, n)
@@ -2738,7 +2749,7 @@ private fun irxSaveRestoreCallerRegs(code: &mut Slice<U8>, w: &Slice<U32>, st: &
 // the other operands directly from memory, including on AVX-512F hosts.
 private fun irxVector(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, ir: &IrState, i: U64, d: U64) {
   val loop = irOp(w, i) == IR_MAP
-  val full = loop && jwRead(w, JW_WORDS +% 512u64) == 1u64
+  val full = loop && jwRead(w, JW_TYPES_END) == 1u64
   val bytes = if (full) { 64u64 } else if (loop) { 32u64 } else { 16u64 }
   val desc = irImm(w, i)
   val v = IRX_FP_SCRATCH
@@ -2798,8 +2809,9 @@ private fun irxEmitInst(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64
       val f = irImmHi(w, i) & IR_NONE
       if (f < 2048u64 && leaf[f & 2047u64] != 0u64) {
         mask = leaf[f & 2047u64]
-        val sig = xSignature(w, vm, f)
-        for (k in 0u64 until 8u64) {
+        val sig = jParamFp(w, vm, f)
+        val resSig = jResSig(w, vm, f) & 255u64
+        for (k in 0u64 until JIT_MAX_PARAMS) {
           if (k >= irC(w, i)) { break }
           val loc = irxAbi(sig, k, false)
           if (loc < IRX_SLOT) {
@@ -2810,7 +2822,7 @@ private fun irxEmitInst(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64
         val results = (irImmHi(w, i) >> (16u64 & 63u64)) & 15u64
         for (k in 0u64 until 8u64) {
           if (k >= results) { break }
-          val loc = irxAbi(sig >> 8u64, k, true)
+          val loc = irxAbi(resSig, k, true)
           if (loc < IRX_SLOT) {
             val bit = if (loc >= 32u64) { loc -% 16u64 } else { loc }
             mask = mask | (1u64 << (bit & 63u64))
@@ -2881,7 +2893,18 @@ private fun irxEmitInst(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64
       xSt64(code, st, XR_RSP, off, v)
     }
   }
-  else if (op == IR_DEPTH) { xLdCtx(code, st, d, XCTX_DEPTH) }
+  else if (op == IR_DEPTH) { xReadDepth(code, st, d) }
+  else if (op == IR_TABLE_GET || op == IR_TABLE_SET) {
+    val idx = irxReadG(code, w, st, irA(w, i), XR_S0)
+    if (c == 0u64) { xMov32(code, st, XR_S0, idx) } else { xMov64(code, st, XR_S0, idx) }
+    xCmpRM(code, st, true, XR_S0, XR_CTX, xVmOff(HDR_TABLE_LEN))
+    irxBranch(code, w, st, ir, XC_AE, JP_TRAP, TRAP_TABLE_OOB.toU64())
+    val read = op == IR_TABLE_GET
+    val valueReg = if (read) { d } else { irxReadG(code, w, st, irB(w, i), XR_S1) }
+    xRex(code, st, true, valueReg, XR_S0, XR_CTX, false)
+    xB(code, st, if (read) { 0x8Bu64 } else { 0x89u64 })
+    xMemSib(code, st, valueReg, XR_CTX, XR_S0, 3u64, xVmOff(OFF_TABLE))
+  }
   else if (op == IR_GGET || op == IR_GSET || op == IR_MEM_SIZE) { irxGlobal(code, w, st, i, d) }
   else if (op == IR_RUN) { ivAvx(code, w, st, i, d) }
   else if (op == IR_FOLD) { irxMove(code, w, st, irxHome(w, i), ivResult(w, i), irWide(w, i)); return }
@@ -3204,6 +3227,10 @@ private fun irxFrame(code: &mut Slice<U8>, st: &mut JitState, ir: &IrState, rest
   val slots = (if (ir.regionEnd == 0u64) { ir.nSpills } else { IR_FRAME_BASE +% st.maxH }) *% 8u64
   val pushes = i64Popcnt(ir.usedCalleeGpr)
   var bytes = slots +% i64Popcnt(mask) *% 16u64
+  // The child sees one additional pushed return address.
+  val floor = (st.stackCharge +% 15u64) & 0xFFFF_FFF0u64
+  val fixed = (1u64 +% pushes) *% 8u64
+  if (bytes +% fixed < floor) { bytes = floor -% fixed }
   if ((ir.hasCalls != 0u64 || bytes != 0u64) && ((bytes +% pushes *% 8u64) & 15u64) == 0u64) {
     bytes = bytes +% 8u64
   }
@@ -3224,13 +3251,22 @@ private fun irxFrame(code: &mut Slice<U8>, st: &mut JitState, ir: &IrState, rest
   if (ir.hasCalls != 0u64 && st.skipDepthUpdate == 0u64) { irxAdjust(code, st, 1u64, st.nLocals, !restore) }
 }
 
-private fun irxPrologue(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, sig: U64) {
-  val start = st.pos
-  xAluMI(code, st, true, 7u64, XR_CTX, XCTX_DEPTH, JIT_CSTACK_CAP -% ir.inlineDepth)
+private fun irxExactGuard(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState) {
+  xReadDepth(code, st, XR_S0)
+  xAluRI(code, st, false, 7u64, XR_S0, JIT_CSTACK_CAP -% ir.inlineDepth)
   if (ir.inlined != 0u64 || st.guardChildren != 0u64) { irxBranch(code, w, st, ir, XC_A, JP_FALLBACK, 0u64) }
   else { irxBranch(code, w, st, ir, XC_A, JP_TRAP, 6u64) }
-  xAluMI(code, st, true, 7u64, XR_CTX, XCTX_VFP, JIT_VSTACK_CAP -% ir.maxH)
+  xReadHeight(code, st, XR_S0)
+  xAluRI(code, st, false, 7u64, XR_S0, JIT_VSTACK_CAP -% ir.maxH)
   irxBranch(code, w, st, ir, XC_A, JP_FALLBACK, 0u64)
+}
+
+private fun irxPrologue(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, sig: U64) {
+  val start = st.pos
+  if (jStackSafe(ir.maxH, ir.inlineDepth)) {
+    xAluRR(code, st, true, 0x39u64, XR_RSP, XR_LIMIT)
+    irxBranch(code, w, st, ir, XC_B, JP_FALLBACK, 2u64)
+  } else { irxExactGuard(code, w, st, ir) }
   st.fastDelta = st.pos -% start
   irxFrame(code, st, ir, false)
   for (pass in 0u64 until 2u64) {
@@ -3252,15 +3288,13 @@ private fun irxPrologue(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitSt
 
 // The common interpreter fallback reloads all six canonical GPRs and
 // preserves r9 and xmm4..15. Include the typed wrapper in the contract.
-private fun irxPublishLeaf(st: &JitState, ir: &IrState, sig: U64, leaf: &mut Array<U64, 2048>) {
+private fun irxPublishLeaf(st: &JitState, ir: &IrState, sig: U64, resSig: U64, leaf: &mut Array<U64, 2048>) {
   if (ir.hasCalls != 0u64 || st.curFn >= 2048u64) { return }
   var fp = ir.usedCallerFpr | st.fpPairs | 0xFu64
-  for (k in 0u64 until 8u64) {
-    if ((k < st.nParams && jFpBit(sig, k)) || (k < st.nResults && jFpBit(sig, k +% 8u64))) {
-      if (jFpBit(sig, k)) { fp = fp | (1u64 << (xFpCount(sig, k) & 63u64)) }
-      if (jFpBit(sig, k +% 8u64)) { fp = fp | (1u64 << (xFpCount(sig >> 8u64, k) & 63u64)) }
-    }
-  }
+  val params = i64Popcnt(sig)
+  val results = i64Popcnt(resSig)
+  val count = if (params > results) { params } else { results }
+  fp = fp | (if (count >= 8u64) { 255u64 } else { (1u64 << (count & 63u64)) -% 1u64 })
   var gw = ir.globalWritten[0] & 0x7FFF_FFFFu64
   if ((ir.globalWritten[0] >> 31u64) != 0u64 || ir.globalWritten[1] != 0u64 ||
       ir.globalWritten[2] != 0u64 || ir.globalWritten[3] != 0u64) { gw = gw | 0x8000_0000u64 }
@@ -3303,13 +3337,13 @@ fun irxEmit(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st:
   st.litN = 0u64
   st.litUses = 0u64
   if (ir.explicitSimd) {
-    st.qAvx512 = jwRead(work, JW_WORDS +% 513u64)
+    st.qAvx512 = jwRead(work, JW_TYPES_END +% 1u64)
     st.qSpare = ir.nSpills -% 2u64
     st.fpPairs = 0x1Fu64
   }
   ir.nPatches = 0u64
   for (tc in 0u64 until 16u64) { st.trapOff[tc & 15u64] = 0u64 }
-  val resSig = sig >> 8u64
+  val resSig = jResSig(work, vmBuf, st.curFn) & 255u64
   jwWrite(work, IRX_EDGE_COUNT, 0u64)
   jwWrite(work, IRX_FLAGS_VAL, IR_NONE)
   jwWrite(work, IRX_SPILL_LOC, IR_NONE)
@@ -3318,6 +3352,7 @@ fun irxEmit(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st:
     irSetBlockPos(work, b, 0xFFFF_FFFFu64)
   }
   irxGuardLeaves(work, st, ir)
+  val entry = st.pos
   if (ir.regionStart == 0u64) { irxPrologue(code, work, st, ir, sig) }
   val ranges = irxRangeTypes(work, ir)
   if (ir.regionEnd == 0u64 && ranges != 0u64) { irxRangeInit(code, st, ranges) }
@@ -3366,7 +3401,13 @@ fun irxEmit(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st:
     }
     if (ir.regionStart == 0u64) {
       st.fbOff = st.pos
-      xTypedFallback(code, st, sig)
+      xTypedFallback(code, st, sig, jParamF64(work, vmBuf, st.curFn), jResSig(work, vmBuf, st.curFn), st.commonFb)
+    }
+    val cold = st.pos
+    if (ir.regionStart == 0u64 && jStackSafe(ir.maxH, ir.inlineDepth)) {
+      irxExactGuard(code, work, st, ir)
+      val rejoin = xJmpRel(code, st)
+      xPatchRel32(code, st, rejoin, entry +% st.fastDelta)
     }
     for (tc in 1u64 until 16u64) {
       if (jFpBit(st.trapUsed, tc)) {
@@ -3384,7 +3425,8 @@ fun irxEmit(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st:
       val t = jitPatchTarget(kt)
       val target = if (kind == JP_LABEL) { irBlockPos(work, t) }
                    else if (kind == JP_TRAP) { st.trapOff[t & 15u64] }
-                   else if (kind == JP_EPI) { st.epiOff } else { st.fbOff }
+                   else if (kind == JP_EPI) { st.epiOff }
+                   else if (kind == JP_FALLBACK && t == 2u64) { cold } else { st.fbOff }
       if (kind == JP_TAB32) {
         val table = at -% (t >> IR_BLOCK_BITS) *% 4u64
         xPatchU32(code, st, at, irBlockPos(work, t & IR_BLOCK_MASK) -% table)
@@ -3404,7 +3446,7 @@ fun irxEmit(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st:
       st.curFn < 2048u64 && st.fastDelta > 0u64 && st.fastDelta < IR_NONE) {
     jwWrite(work, X_LEAF_GUARD +% st.curFn, (st.fastDelta << 16u64) | ir.maxH)
   }
-  irxPublishLeaf(st, ir, sig, leaf)
+  irxPublishLeaf(st, ir, sig, resSig, leaf)
   true
 }
 
@@ -3487,7 +3529,7 @@ fun irxCompileBody(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U6
     xB(code, st, 0xCCu64)
   }
   val entry = st.pos
-  xCanonicalEntry(code, st, sig)
+  xCanonicalEntry(code, st, sig, jParamF64(work, vmBuf, f), jResSig(work, vmBuf, f))
   jwWrite(work, JW_SLOW +% f, st.pos)
   if (irCompileFnX64(code, work, vmBuf, st, leaf, f, sig)) {
     st.funcEntry[f & 32767u64] = entry
@@ -3513,7 +3555,7 @@ private fun irxRegions(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64>
       irxNumericOutputs(w, ir)
       ir.hasCalls = 1u64
       if (!irxRegAlloc(w, vm, sig, ir) || ir.nSpills > IR_FRAME_BASE) { return false }
-      ir.usedCalleeGpr = IRX_GSAVED
+      ir.usedCalleeGpr = irxSaved(ir)
       ir.maxCalleeFpr = IRX_FSAVED
       if (!irxEmit(code, w, vm, st, ir, leaf, sig)) { return false }
       lo = ir.regionEnd

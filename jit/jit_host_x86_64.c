@@ -199,7 +199,7 @@ int cw_jit_image_build(CwJitImage *img, const uint8_t *wasm, size_t len, const u
         return -1;
     }
     nohugepage(work, work_bytes);
-    fp_types(wasm, len, work + CW_JIT_TYPE_BASE, img->narrow, 1);
+    fp_types(wasm, len, work + CW_JIT_TYPE_BASE, img->narrow);
     work[CW_JIT_AVX512] = __builtin_cpu_supports("avx512f") && !getenv("CW_JIT_NO_AVX512");
     work[CW_JIT_AVX512VL] = work[CW_JIT_AVX512] && __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512bw") &&
                             __builtin_cpu_supports("avx512dq") && !getenv("CW_JIT_NO_AVX512VL");

@@ -1,0 +1,224 @@
+package clever_wasm
+
+// The native stack is a sufficient test. A physical miss always rechecks
+// the two independent logical budgets before choosing a trap or fallback.
+law ir_stack_charge_conservative(d0: U8, v: U16, slots: U16, pushes: U8):
+  {
+    val d = 1u64 +% (d0.toU64() & 3u64)
+    val values = v.toU64()
+    val floor = (jStackCharge(d, values) +% 15u64) & 0xFFFF_FFF0u64
+    val fixed = (1u64 +% pushes.toU64()) *% 8u64
+    val bytes = slots.toU64() *% 8u64
+    val frame = fixed +% (if (bytes +% fixed < floor) { floor -% fixed } else { bytes })
+    frame >= values && frame >= d *% 16u64 && frame >= fixed +% bytes && (floor & 15u64) == 0u64
+  }
+  proof by bv
+
+law ir_stack_fast_implies_both(entry0: U64, used0: U16, depth0: U16, base0: U16, peak0: U16, nested0: U8):
+  {
+    val entry = entry0 | 0x1_0000u64
+    val bytes = used0.toU64() & 16383u64
+    val floor = entry -% J_STACK_FAST
+    val sp = entry -% bytes
+    val depth = depth0.toU64() & 1023u64
+    val base = base0.toU64() & 16383u64
+    val peak = peak0.toU64() & 8191u64
+    val nested = nested0.toU64()
+    val charged = bytes >= depth *% 16u64 && bytes >= base
+    val fast = sp >= floor && jStackSafe(peak, nested)
+    (sp >= floor) == (bytes <= J_STACK_FAST) &&
+      (!charged || !fast || (depth +% nested <= JIT_CSTACK_CAP && base +% peak <= JIT_VSTACK_CAP))
+  }
+  proof by bv
+
+law ir_stack_exact_budget(depth0: U16, height0: U16, extra0: U8, values0: U16):
+  {
+    val depth = depth0.toU64() & 2047u64
+    val height = height0.toU64()
+    val frames = extra0.toU64()
+    val values = values0.toU64()
+    val budget = jStackExtra(depth, height)
+    val delta = jStackExtra(frames, values)
+    val pushed = (budget +% delta) & 0xFFFF_FFFFu64
+    (pushed & J_STACK_DEPTH_MASK) == depth +% frames &&
+      (pushed >> J_STACK_SHIFT) == height +% values &&
+      pushed -% delta == budget
+  }
+  proof by bv
+
+law ir_stack_exact_cold_check(d: U16, h: U16, peak0: U16, inline0: U8):
+  {
+    val peak = if (peak0.toU64() <= JIT_VSTACK_CAP) { peak0.toU64() } else { JIT_VSTACK_CAP }
+    val depth = d.toU64()
+    val height = h.toU64()
+    val nested = inline0.toU64()
+    (height > JIT_VSTACK_CAP -% peak) == (height +% peak > JIT_VSTACK_CAP) &&
+      (depth >= JIT_CSTACK_CAP +% 1u64 -% nested) == (depth +% nested > JIT_CSTACK_CAP)
+  }
+  proof by bv
+
+law ir_sp_guard_encoding(r: U8):
+  {
+    val x = r.toU64() & 31u64
+    val cmp = jitEncCmpSp(x)
+    (cmp & 0xFFE0_FFFFu64) == 0xEB20_63FFu64 &&
+      ((cmp >> 16u64) & 31u64) == x &&
+      ((cmp >> 5u64) & 31u64) == JR_SP && (cmp & 31u64) == JR_ZR &&
+      (IR_GSAVED & 0xDDFF_FFFFu64 & ((1u64 << JR_BUDGET) | (1u64 << JR_LIMIT))) == 0u64 &&
+      (IRX_GSAVED & 0xDFDFu64 & ((1u64 << XR_BUDGET) | (1u64 << XR_LIMIT))) == 0u64
+  }
+  proof by bv
+
+// A callee summary must cover both the leaf and its ABI parallel moves.
+// Show that saving only those live bits preserves all live caller values,
+// including when no trustworthy summary was available.
+law ir_leaf_clobber_safety(live: U32, before: U32, after0: U32, leaf: U32, moves: U32, known: Bool):
+  {
+    val changed = leaf | moves
+    val mask = if (known) { changed } else { 0xFFFF_FFFFu32 }
+    val save = live & mask
+    val after = (after0 & changed) | (before & ~changed)
+    val restored = (before & save) | (after & ~save)
+    (restored & live) == (before & live) && (save & ~live) == 0u32
+  }
+  proof by bv
+
+law ir_abi_mask_columns(t0: U16, k0: U8, lo: U32, hi: U32):
+  {
+    val t = t0.toU64() & 511u64
+    val k = k0.toU64() & 63u64
+    val bits = lo.toU64() | (hi.toU64() << 32u64)
+    val word = if (k < 32u64) { lo.toU64() } else { hi.toU64() }
+    jFpBit(bits, k) == jFpBit(word, k & 31u64) &&
+      JW_WORDS +% 2048u64 +% t < JW_TYPES_END &&
+      JW_TYPES_END == JW_SUMMARY && JW_SUMMARY +% JIT_MAX_FUNCS *% 10u64 == JW_COLD
+  }
+  proof by bv
+
+// The current bank position is the number of preceding arguments in
+// that class. Overflow slots form a single dense stream on ARM64.
+law ir_abi_register_and_overflow(k0: U8, fp0: U8, floating: Bool):
+  {
+    val k = k0.toU64() & 63u64
+    val f = fp0.toU64() & 63u64
+    val fp = if (f < k) { f } else { k }
+    val gp = k -% fp
+    val bank = if (floating) { fp } else { gp }
+    val other = k -% bank
+    val loc = if (bank < 8u64) { bank } else { bank +% (if (other > 8u64) { other -% 8u64 } else { 0u64 }) }
+    val excess = (if (gp > 8u64) { gp -% 8u64 } else { 0u64 }) +% (if (fp > 8u64) { fp -% 8u64 } else { 0u64 })
+    loc <= k && (loc < 8u64) == (bank < 8u64) && (loc < 8u64 || loc -% 8u64 == excess) &&
+      (gp >= XJIT_NCANON || (xjitOpReg(gp) != XR_LIMIT && xjitOpReg(gp) != XR_BUDGET))
+  }
+  proof by bv
+
+// A successful full-width slot access survives any disjoint subword
+// write. Offsets are added after zero extension, even above UINT32_MAX.
+law ir_shadow_store_disjoint(addr: U32, off: U32, write: U32, wide: Bool, width0: U8, i0: U8, j0: U8):
+  {
+    val width = 1u64 << (width0.toU64() & 3u64)
+    val size = if (wide) { 8u64 } else { 4u64 }
+    val i = i0.toU64() & (width -% 1u64)
+    val j = j0.toU64() & (size -% 1u64)
+    val a = off.toU64()
+    val b = write.toU64()
+    !irOffsetsDisjoint(a, a +% size, b, b +% width) ||
+      addr.toU64() +% a +% j != addr.toU64() +% b +% i
+  }
+  proof by bv
+
+law ir_shadow_merge_and_kill(pred: Bool, a: U64, b: U64, av: Bool, bv0: Bool, bytes: U64):
+  {
+    val incoming = if (pred) { if (av) { a } else { bytes } } else { if (bv0) { b } else { bytes } }
+    val phi = if (pred) { a } else { b }
+    val read = if (av && bv0) { phi } else { incoming }
+    read == incoming && SH_PASS > IR_NONE && SH_ORDER +% IR_MAX_BLOCKS <= IRS_SORT
+  }
+  proof by bv
+
+// Unsigned modular distance tests a non-wrapping half-open interval
+// with one comparison, even when the position precedes the lower end.
+law ir_guarded_unsigned_interval(x0: U64, lo0: U64, width0: U64):
+  {
+    val x = x0 & 0xF_FFFF_FFFFu64
+    val lo = lo0 & 0xF_FFFF_FFFFu64
+    val width = width0 & 0xF_FFFF_FFFFu64
+    (x -% lo >= width) == (x < lo || x >= lo +% width)
+  }
+  proof by bv
+
+// The guard folds offset terms into constants. Reassociate over the
+// entire ring, including negative displacements, without signed casts.
+law ir_guarded_bias(p: U64, lo: U64, r: U64, a: U64, size: U64):
+  irGuardDistance(p, lo, r +% size, a) == (p +% r) -% (lo +% a) +% size -% 1u64
+  proof by lean:
+    intro p lo r a size
+    delta «clever_wasm::irGuardDistance»
+    simp only [beq_iff_eq, UInt64.sub_eq_add_neg, UInt64.neg_add]
+    ac_rfl
+
+// An overlapping byte fixes p+r-(lo+a) to at+j-i, where at is
+// the write displacement and i,j are byte positions in the two hulls.
+// The interval test compares that position plus the unread suffix to
+// the full span. These two identities also cover a wrapped subtraction.
+law ir_guarded_byte_distance(at0: U64, i: U64, j: U64, read: U64):
+  irGuardDistance(at0 +% j -% i, 0u64, read, 0u64) == (at0 +% j) +% (read -% 1u64 -% i)
+  proof by lean:
+    intro at0 i j read
+    delta «clever_wasm::irGuardDistance»
+    simp only [beq_iff_eq, UInt64.sub_zero, UInt64.sub_eq_add_neg]
+    ac_rfl
+
+law ir_guarded_hull_distance(end: U64, read: U64, write: U64):
+  irGuardSpan(0u64, end, read, write) == (end +% write) +% (read -% 1u64)
+  proof by lean:
+    intro end0 read write
+    delta «clever_wasm::irGuardSpan»
+    simp only [beq_iff_eq, UInt64.sub_zero, UInt64.sub_eq_add_neg]
+    ac_rfl
+
+// Apply twice. First at <= end and j < write give at+j < end+write.
+// Then add the read suffix to the left and read-1 to the right. A
+// memory32 hull (two u32 terms and a width) always fits in 35 bits.
+law ir_guarded_span_sound(x0: U64, y0: U64, a0: U64, b0: U64):
+  {
+    val x = x0 & 0x7_FFFF_FFFFu64
+    val y = y0 & 0x7_FFFF_FFFFu64
+    val a = a0 & 0x7_FFFF_FFFFu64
+    val b = b0 & 0x7_FFFF_FFFFu64
+    x > y || a >= b || x +% a < y +% b
+  }
+  proof by bv
+
+law ir_guarded_read_suffix(read: U64, i: U64):
+  i >= read || read -% 1u64 -% i <= read -% 1u64
+  proof by bv
+
+// The bounds check precedes the indexed VM load/store. Even for a
+// table64, every valid slot of table zero has a lossless UXTW index.
+law ir_abi_table_zero_index(i: U64, n: U16, wide: Bool):
+  {
+    val length = if (n.toU64() > VM_TABLE_CAP.toU64()) { VM_TABLE_CAP.toU64() } else { n.toU64() }
+    val idx = if (wide) { i } else { i & 0xFFFF_FFFFu64 }
+    idx >= length || (idx == (i & 0xFFFF_FFFFu64) &&
+      jVmOff(OFF_TABLE) +% idx *% 8u64 == jVmOff(OFF_TABLE +% idx) &&
+      jVmOff(OFF_TABLE +% idx) < jVmOff(OFF_TABLE +% VM_TABLE_CAP.toU64()))
+  }
+  proof by bv
+
+law ir_guarded_index_nowrap(iv: U32, end: U32, step0: U32):
+  {
+    val step = (step0.toU64() & 0x7FFF_FFFFu64) +% 1u64
+    iv >= end || end.toU64() > 0x1_0000_0000u64 -% step ||
+      iv.toU64() +% step < 0x1_0000_0000u64
+  }
+  proof by bv
+
+law ir_guarded_ne_reaches(diff: U32, log0: U8):
+  {
+    val step = 1u64 << (log0.toU64() & 31u64)
+    val d = diff.toU64()
+    d == 0u64 || (d & (step -% 1u64)) != 0u64 ||
+      (step <= d && ((d -% step) & (step -% 1u64)) == 0u64)
+  }
+  proof by bv

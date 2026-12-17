@@ -236,7 +236,8 @@ def adv_wide_params():
     # Exercise both register banks, the overflow area and slot 32 at direct,
     # indirect and host boundaries. Every slot influences the result in order.
     signatures = [(9, ("f64",)), (32, ("i64", "f32", "f64")),
-                  (33, ("i32",)), (48, ("i64",)), (64, ("f64", "i64", "i32", "f32"))]
+                  (33, ("i32",)), (48, ("i64",)), (63, ("i32",) * 55 + ("f64", "f32") * 4),
+                  (61, ("f64",) * 55 + ("i64",) * 6), (64, ("f64", "i64", "i32", "f32"))]
     types, funcs, entries, calls = [], [], [], []
     for index, (n, pattern) in enumerate(signatures):
         tys = [pattern[k % len(pattern)] for k in range(n)]
@@ -4204,6 +4205,151 @@ def adv_guarded_recursion():
     return "(module (memory 1) " + " ".join(funcs) + ")", calls
 
 
+def adv_shadow_frame():
+    """Per-field SSA joins, partial alias kills, escape and trap visibility."""
+    funcs, calls = [], []
+    for ty, size in (("i32", 4), ("i64", 8)):
+        for name, before, after in (
+            ("slot", "", ""),
+            ("partial", "local.get 3 i32.const 213 i32.store8", ""),
+            ("escaping", "local.get 4 call $escape", ""),
+            ("fault", "", "local.get 3 i32.const 17 i32.store"),
+            ("safe", "local.get 4 i32.const 7 i32.store offset=24", ""),
+            ("twice", "", f"local.get 4 local.get 1 {ty}.store offset=5"),
+        ):
+            label = name + ty
+            funcs.append(f'''(func (export "{label}") (param i32 {ty} i32 i32) (result {ty}) (local i32)
+              global.get 0 i32.const 32 i32.sub local.tee 4 global.set 0
+              local.get 0 if
+                local.get 4 local.get 1 {ty}.store offset=5
+              else
+                local.get 4 local.get 1 {ty}.const 123 {ty}.xor {ty}.store offset=5
+              end
+              loop
+                {before}
+                local.get 4 local.get 4 {ty}.load offset=5 {ty}.const 3 {ty}.mul
+                local.get 1 {ty}.add {ty}.store offset=5
+                {after}
+                local.get 2 i32.const 1 i32.sub local.tee 2 br_if 0
+              end
+              local.get 4 {ty}.load offset=5
+              local.get 4 i32.const 32 i32.add global.set 0)''')
+            for flag in (0, 1):
+                for alias in (64, 1028, 1029, 1029+size-1, 1029+size, 65534, M32):
+                    calls.append((label, [flag, 0x87654321, 1 + flag * 16, alias], None))
+    return ('''(module (memory 1) (global (mut i32) (i32.const 1056))
+             (func $escape (param i32) i32.const 0 local.get 0 i32.store
+               local.get 0 i32.const 19 i32.store8 offset=7) ''' + " ".join(funcs) + ")"), calls
+
+
+def adv_invariant_ranges():
+    """Boundary bytes, skipped entries, scaled wrap and the original fault order."""
+    funcs, calls = [], []
+    for cmp, step in (("lt_u", 1), ("lt_u", 4), ("ne", 4)):
+        for scale in (0, 2):
+            name = f"range_{cmp}_{step}_{scale}"
+            target = "local.get 0" if not scale else "local.get 3 local.get 0 i32.const 2 i32.shl i32.add"
+            funcs.append(f'''(func (export "{name}") (param i32 i32 i32 i32)
+                (local $sum i32)
+                local.get 1 if
+                loop
+                  {target}
+                  local.get 2 i32.load offset=3
+                  local.get 2 i32.load16_u offset=10 i32.xor
+                  local.get $sum i32.add i32.const 1 i32.add local.tee $sum
+                  i32.store offset=5
+                  local.get 0 i32.const {step} i32.add local.tee 0
+                  local.get 1 i32.{cmp} br_if 0
+                end end)''')
+            for first, end, base in ((16, 80, 8), (16, 20, 8), (16, 0, 8),
+                                     (65528, 65532, 0), (16, 80, M32-67),
+                                     (M32-3, M32, 16), (0x40000001, 0x40000011, 0)):
+                if cmp == "ne" and ((first-end) & (step-1)):
+                    continue
+                lo = (base + (first << scale)) & M32 if scale else first
+                hi = (lo + ((end-first-step) << scale)) & M32
+                for p in (0, 512, lo-7, lo-6, lo-2, lo+2, hi+5, hi+6, 65525, M32):
+                    calls.append((name, [first, end, p & M32, base], None))
+    funcs.append('''(func (export "fixed") (param i32 i32 i32)
+        loop local.get 0 local.get 1 i64.load offset=5
+          i64.const 7 i64.add i64.store offset=3
+          local.get 2 i32.const 1 i32.sub local.tee 2 br_if 0 end)''')
+    calls += [("fixed", [40, p, 7], None) for p in (0, 30, 31, 38, 45, 46, 65523, 65524, M32)]
+    return "(module (memory 1) " + " ".join(funcs) + ")", calls
+
+
+def adv_dynamic_abi():
+    """Mutable dispatch with late FP arguments, mixed results and register cycles."""
+    types = (["i64"] * 36 + ["f64", "f32"] * 5 + ["i32"] * 8)
+    params = " ".join(types)
+    args = " ".join(f"local.get {k}" for k in range(len(types)))
+    locals_ = "(local " + "i32 " * 68 + ")"
+    wat = f"""(module
+      (type $t (func (param {params}) (result f64 i64 f32 i32 f64 i64 f32 i32)))
+      (table 2 funcref) (elem (i32.const 0) $a $b)
+      (func $a (type $t) {locals_}
+        local.get 36 local.get 4 local.get 37 local.get 46
+        local.get 44 local.get 33 local.get 43 local.get 53)
+      (func $b (type $t) {locals_}
+        local.get 42 local.get 5 local.get 45 local.get 47
+        local.get 38 local.get 34 local.get 39 local.get 52)
+      (func (export "slot") (param i32) (result i32)
+        local.get 0 ref.null func table.set 0
+        local.get 0 table.get 0 ref.is_null)
+      (func (export "peek") (param i32) (result i32)
+        local.get 0 table.get 0 ref.is_null)
+      (func (export "swap") (type $t)
+        i32.const 0 ref.func $b table.set 0
+        {args} i32.const 0 call_indirect (type $t)))"""
+    edges = [(name, [i], 0 if i < 2 else 11) for name in ("peek", "slot")
+             for i in (0, 1, 2, 65535, M32)]
+    return wat, edges + [("swap", [((i+seed) * 0x94d049bb133111eb) % (1 << int(t[1:]))
+                           for i, t in enumerate(types)], "ok") for seed in range(9)]
+
+
+def adv_stack_abi():
+    """Forward calls, cycles, live values in both banks and cold mixed returns."""
+    # Keep the child and grandchild as distinct native activations.
+    locals_ = "(local " + "i32 " * 65 + ")"
+    # The high-water mark forces checked interpreter entry near the
+    # value limit even when this arm is skipped and the call can return.
+    deep = "i64.const 23 " * 148 + "drop " * 148
+    wat = f"""(module
+      (type $t (func (param i32 i64 f32 f64) (result i32 i64 f32 f64)))
+      (memory 1) (table 1 funcref) (elem (i32.const 0) $grandchild)
+      (global $g (mut i64) (i64.const 0))
+      (func $root (export "root") (param i32 i64 i32) (result i64)
+        (local {"i32 " * 17})
+        local.get 0 if (result i64)
+          local.get 0 i32.const 1 i32.sub local.get 1 local.get 2 call $root
+          local.get 0 i64.extend_i32_u i64.xor
+        else
+          local.get 1 global.set $g
+          global.get $g local.get 1 f64.convert_i64_s
+          local.get 2 local.get 1 f32.const -0.75 f64.const 2.25 call $child
+          f64.mul f64.const -1.25 f64.add i64.reinterpret_f64
+          i64.xor global.get $g i64.xor
+        end)
+      (func $child (param i32 i64 f32 f64) (result f64) (local $sum f64) {locals_}
+        local.get 1 i64.const 7 i64.rotl
+        local.get 3 local.get 1 f64.convert_i64_s f64.add
+        local.get 0 local.get 1 local.get 2 local.get 3 i32.const 0 call_indirect (type $t)
+        local.set $sum f64.promote_f32 local.get $sum f64.add
+        local.set $sum f64.convert_i64_s local.get $sum f64.add
+        local.set $sum f64.convert_i32_u local.get $sum f64.add f64.add
+        local.set $sum f64.convert_i64_s local.get $sum f64.add)
+      (func $grandchild (type $t) {locals_}
+        i32.const 8 local.get 1 i64.store
+        local.get 0 if {deep} end
+        local.get 1 i64.const 19 i64.add global.set $g
+        i32.const 37 local.get 1 i64.const 123 i64.xor
+        local.get 2 f32.neg local.get 3 f64.sqrt))"""
+    calls = [("root", [n, s, take], None)
+             for n in (0, 1, 5, 790, *range(800, 822))
+             for s in (7, 0xCAFE1234, 0xFFFFFFFFFFFFFFFA) for take in (0, 1)]
+    return wat, calls
+
+
 def adv_leaf_guard():
     """A deep caller may take or skip the leaf, with live operands below its argument."""
     funcs, calls = [], []
@@ -4485,13 +4631,15 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("dot_stores", adv_dot_stores, True), ("vector_exit", adv_vector_exit, True),
                              ("index_limits", adv_index_limits, True),
                              ("ir_vectors", adv_ir_vectors, True), ("ir_regions", adv_ir_regions, True),
-                             ("wide_params", adv_wide_params, True),
+                             ("wide_params", adv_wide_params, True), ("dynamic_abi", adv_dynamic_abi, True),
+                             ("shadow_frame", adv_shadow_frame, True),
+                             ("invariant_ranges", adv_invariant_ranges, True),
                              ("wide_import", adv_wide_import, True),
                              ("ir_frame_pressure", adv_ir_frame_pressure, True),
                              ("ir_groups", adv_ir_groups, True), ("ir_nan_bits", adv_ir_nan_bits, True),
                              ("fp_paths", adv_fp_paths, True),
                              ("guarded_recursion", adv_guarded_recursion, True),
-                             ("leaf_guard", adv_leaf_guard, True),
+                             ("leaf_guard", adv_leaf_guard, True), ("stack_abi", adv_stack_abi, True),
                              ("ir_tail", adv_ir_tail, True), ("ir_memory_edges", adv_ir_memory_edges, True),
                              ("copy_direction", adv_copy_direction, True),
                              ("stride_guards", adv_stride_guards, True),

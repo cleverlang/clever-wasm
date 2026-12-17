@@ -1091,14 +1091,6 @@ private fun irGlobal(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, i
   }
 }
 
-private fun irAdjustOperands(code: &mut Slice<U32>, st: &mut JitState, p: U64, inc: Bool) {
-  if (p != 0u64) {
-    jLdrCtx(code, st, JR_S1, JCTX_VFP)
-    jAddImm(code, st, !inc, true, JR_S1, JR_S1, p)
-    jStrCtx(code, st, JR_S1, JCTX_VFP)
-  }
-}
-
 // The index is a parallel-copy destination in x16. No live argument
 // depends on the scratch registers by the time the four checks execute.
 private fun irIndirectChecks(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState) {
@@ -1286,21 +1278,17 @@ private fun armRecursiveSlow(code: &mut Slice<U32>, st: &mut JitState, ir: &IrSt
   jEmit(code, st, jitEncBcond(JC_NE))
   jPatchAt(code, st, st.pos -% 1u64, st.trapOff[6])
   jMov(code, st, JR_S2, JR_S0)
-  jLdrDepth(code, st)
-  jAddImm(code, st, true, true, JR_SP, JR_SP, 32u64)
-  jEmit(code, st, jitEncPair(JO_STP_X, JR_S0, JR_S1, JR_SP, 0u64))
-  jEmit(code, st, jitEncPair(JO_STP_X, 29u64, JR_LR, JR_SP, 2u64))
+  jAddImm(code, st, true, true, JR_SP, JR_SP, 16u64)
+  jEmit(code, st, jitEncPair(JO_STP_X, JR_BUDGET, JR_LR, JR_SP, 0u64))
   jMovImm(code, st, JR_S1, ARM_DEPTH_BIAS | ((ARM_STACK_BIAS +% ir.maxH) << 16u64))
   jEmit(code, st, jitEncRRR(JO_SUB_R, false, JR_S2, JR_S2, JR_S1, 0u64, 0u64))
   jEmit(code, st, jitEncBitfield(JO_UBFM, false, JR_S0, JR_S2, 0u64, 15u64))
   jEmit(code, st, jitEncBitfield(JO_UBFM, false, JR_S1, JR_S2, 16u64, 31u64))
-  jEmit(code, st, jitEncPair(JO_STP_X, JR_S0, JR_S1, JR_CTX, JCTX_DEPTH >> 3u64))
+  jEmit(code, st, jitEncRRR(JO_ORR_R, false, JR_BUDGET, JR_S0, JR_S1, 0u64, J_STACK_SHIFT))
   jEmit(code, st, JO_BL)
   jPatchAt(code, st, st.pos -% 1u64, st.fbOff)
-  jEmit(code, st, jitEncPair(JO_LDP_X, JR_S0, JR_S1, JR_SP, 0u64))
-  jEmit(code, st, jitEncPair(JO_LDP_X, 29u64, JR_LR, JR_SP, 2u64))
-  jAddImm(code, st, false, true, JR_SP, JR_SP, 32u64)
-  jEmit(code, st, jitEncPair(JO_STP_X, JR_S0, JR_S1, JR_CTX, JCTX_DEPTH >> 3u64))
+  jEmit(code, st, jitEncPair(JO_LDP_X, JR_BUDGET, JR_LR, JR_SP, 0u64))
+  jAddImm(code, st, false, true, JR_SP, JR_SP, 16u64)
   jEmit(code, st, JO_RET)
 }
 
@@ -1313,8 +1301,8 @@ private fun irCall(code: &mut Slice<U32>, w: &mut Slice<U32>, vm: &Slice<U64>, s
   val indirect = irOp(w, i) == IR_CALL_IND
   val devirt = if (indirect) { jCallTarget(st, 0x11u64, target) } else { target }
   val isDirect = !indirect || devirt < st.nFuncs
-  val paramSig = if (indirect) { jwRead(w, JW_WORDS +% (target & 511u64)) } else { jParamFp(w, vm, target) }
-  val resSig = if (indirect) { jwRead(w, JW_WORDS +% 1024u64 +% (target & 511u64)) } else { jResSig(w, vm, target) }
+  val paramSig = if (indirect) { jTypeMask(w, target, false) } else { jParamFp(w, vm, target) }
+  val resSig = if (indirect) { jResultMask(w, target) } else { jResSig(w, vm, target) }
   var n = 0u64
   for (k in 0u64 until JIT_MAX_PARAMS) {
     if (k >= irC(w, i)) { break }
@@ -1345,13 +1333,8 @@ private fun irCall(code: &mut Slice<U32>, w: &mut Slice<U32>, vm: &Slice<U64>, s
     if (armReturnSelf(w, i, results)) { return }
   } else {
     val fast = ir.regionEnd == 0u64 && isDirect && frames == 0u64 && devirt < st.nFuncs && jwRead(w, jSummary(devirt) +% 9u64) != 0u64
-    // A residual call must observe the logical depth of all inlined parents.
-    if (frames != 0u64) {
-      jLdrCtx(code, st, JR_S2, JCTX_DEPTH)
-      jAddImm(code, st, false, true, JR_S2, JR_S2, frames)
-      jStrCtx(code, st, JR_S2, JCTX_DEPTH)
-    }
-    if (!fast) { irAdjustOperands(code, st, depth, true) }
+    // This edge also accounts for the inlined parents, if any.
+    if (!fast) { jStepStack(code, st, frames, depth, true) }
     if (!isDirect) { jEmit(code, st, jitEncBlr(JR_S0)) }
     else {
       // Only unresolved forward edges need module relocation storage.
@@ -1361,12 +1344,7 @@ private fun irCall(code: &mut Slice<U32>, w: &mut Slice<U32>, vm: &Slice<U64>, s
       if (to != 0u64 && devirt != st.curFn) { jPatchAt(code, st, st.pos -% 1u64, to +% delta) }
       else { jCallPatch(w, st, if (fast) { devirt | 0x8000_0000u64 } else { devirt }) }
     }
-    if (!fast) { irAdjustOperands(code, st, depth, false) }
-    if (frames != 0u64) {
-      jLdrCtx(code, st, JR_S2, JCTX_DEPTH)
-      jAddImm(code, st, true, true, JR_S2, JR_S2, frames)
-      jStrCtx(code, st, JR_S2, JCTX_DEPTH)
-    }
+    if (!fast) { jStepStack(code, st, frames, depth, false) }
   }
   n = 0u64
   for (k in 0u64 until JIT_MAX_ARGS) {
@@ -1591,7 +1569,21 @@ private fun irEmitInst(code: &mut Slice<U32>, w: &mut Slice<U32>, vm: &Slice<U64
     val r0 = if (f) { irReadF(code, w, st, a, 7u64) } else { irReadG(code, w, st, a, JR_S0) }
     jEmit(code, st, jitEncLdStImm(if (f) { 0xFD00_0000u64 } else { JO_STR_X }, r0, JR_SP, IR_FRAME_BASE +% c))
   }
-  else if (op == IR_DEPTH) { jLdrCtx(code, st, d, JCTX_DEPTH) }
+  else if (op == IR_DEPTH) {
+    jEmit(code, st, jitEncBitfield(JO_UBFM, false, d, JR_BUDGET, 0u64, J_STACK_SHIFT -% 1u64))
+  }
+  else if (op == IR_TABLE_GET || op == IR_TABLE_SET) {
+    // Compare the live length before computing an address. A table32
+    // index ignores high bits, including after a raw host boundary.
+    val idx = irReadG(code, w, st, irA(w, i), JR_S0)
+    jLdrCtx(code, st, JR_S1, jVmOff(HDR_TABLE_LEN))
+    jEmit(code, st, jitEncRRR(JO_SUBS_R, c != 0u64, JR_ZR, idx, JR_S1, 0u64, 0u64))
+    irBranch(code, w, st, ir, jitEncBcond(JC_HS), JP_TRAP, TRAP_TABLE_OOB.toU64())
+    jEmit(code, st, jitEncAddExt(JR_S0, JR_CTX, idx, 2u64, 3u64))
+    val read = op == IR_TABLE_GET
+    val valueReg = if (read) { d } else { irReadG(code, w, st, irB(w, i), JR_S1) }
+    jEmit(code, st, jitEncLdStImm(if (read) { JO_LDR_X } else { JO_STR_X }, valueReg, JR_S0, JCTX_VMWORDS +% OFF_TABLE))
+  }
   else if (op == IR_GGET || op == IR_GSET || op == IR_MEM_SIZE) { irGlobal(code, w, st, i, d) }
   else if (op == IR_RUN) { ivNeon(code, w, st, i, d) }
   else if (op == IR_FOLD) { irMove(code, w, st, irHome(w, i), ivResult(w, i), irWide(w, i)); return }
@@ -1913,17 +1905,31 @@ private fun irTerm(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState,
   nStubs
 }
 
-private fun irPrologue(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, paramSig: U64) {
-  val start = st.pos
+// A conservative miss checks both independent Wasm limits before
+// allocating the frame. A large native spill area cannot cause a trap.
+private fun armExactGuard(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState) {
   jLdrDepth(code, st)
   val limit = if (ir.inlined != 0u64) { JIT_CSTACK_CAP +% 1u64 -% ir.inlineDepth } else { JIT_CSTACK_CAP }
   jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_S0, limit, false))
   if (st.guardChildren != 0u64) {
     irBranch(code, w, st, ir, jitEncBcond(JC_HS), JP_FALLBACK, 0u64)
   } else { irBranch(code, w, st, ir, jitEncBcond(JC_HI), JP_TRAP, 6u64) }
-  jAddImm(code, st, false, true, JR_S2, JR_S1, ir.maxH)
+  if (ir.maxH < 4096u64 || (ir.maxH & 4095u64) == 0u64) {
+    jAddImm(code, st, false, true, JR_S2, JR_S1, ir.maxH)
+  } else {
+    jMovImm(code, st, JR_S2, ir.maxH)
+    jEmit(code, st, jitEncRRR(JO_ADD_R, true, JR_S2, JR_S1, JR_S2, 0u64, 0u64))
+  }
   jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_S2, JIT_VSTACK_CAP >> (12u64 & 63u64), true))
   irBranch(code, w, st, ir, jitEncBcond(JC_HI), JP_FALLBACK, 0u64)
+}
+
+private fun irPrologue(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, paramSig: U64) {
+  val start = st.pos
+  if (irScratch(w, ARM_REC_REG) == 0u64 && jStackSafe(ir.maxH, ir.inlineDepth)) {
+    jEmit(code, st, jitEncCmpSp(JR_LIMIT))
+    irBranch(code, w, st, ir, jitEncBcond(JC_LO), JP_FALLBACK, 2u64)
+  } else { armExactGuard(code, w, st, ir) }
   if (ir.inlined == 0u64 && ir.tailKind == 0u64) { st.fastDelta = st.pos -% start }
   // The fast entry is a label as well.
   jClearSlots(st)
@@ -1942,7 +1948,7 @@ private fun irPrologue(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitSt
     irSetScratch(w, ARM_REC_BODY, st.pos)
     jMov(code, st, rec, JR_S0)
   }
-  if (ir.hasCalls != 0u64 && st.skipDepthUpdate == 0u64) { jUpdateDepth(code, st, st.nLocals, true) }
+  if (ir.hasCalls != 0u64 && st.skipDepthUpdate == 0u64) { jStepStack(code, st, 1u64, st.nLocals, true) }
   for (pass in 0u64 until 2u64) {
     var n = 0u64
     var i = irFirst(w, 0u64)
@@ -1989,9 +1995,10 @@ private fun irEmitPass(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Sli
   st.hasCalls = ir.hasCalls
   st.leaf = if (ir.hasCalls == 0u64) { 1u64 } else { 0u64 }
   // Pre-scan residual calls to guard fast-entry leaf callees in the prologue
-  // and elide JCTX_DEPTH updates when every call is a top-level fast leaf.
+  // and omit budget updates when every child has a checked fast entry.
   var hasFast = false
   var realDepth = ir.regionEnd != 0u64
+  st.stackCharge = if (realDepth) { jStackCharge(1u64, st.maxH) } else { 0u64 }
   if (ir.hasCalls != 0u64 && ir.regionEnd == 0u64) {
     for (idx in 0u64 until IR_MAX_BLOCKS) {
       if (idx >= ir.nBlocks) { break }
@@ -2012,8 +2019,12 @@ private fun irEmitPass(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Sli
             hasFast = true
             val need = st.nLocals +% depth +% (fast & 65535u64)
             if (need > ir.maxH) { ir.maxH = need }
-          } else { realDepth = true }
-        } else if (op == IR_MEM_GROW || irBulk(op)) { realDepth = true }
+          } else {
+            realDepth = true
+            val charge = jStackCharge(1u64 +% frames, st.nLocals +% depth)
+            if (charge > st.stackCharge) { st.stackCharge = charge }
+          }
+        }
         i = irNext(work, i)
       }
     }
@@ -2025,6 +2036,7 @@ private fun irEmitPass(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Sli
   if (rec != 0u64) {
     st.savedRegs = st.savedRegs | (1u64 << (rec & 63u64))
     st.skipDepthUpdate = 1u64
+    st.stackCharge = 0u64
   }
   val paramSig = jParamFp(work, vmBuf, st.curFn)
   val resSig = jResSig(work, vmBuf, st.curFn)
@@ -2081,10 +2093,19 @@ private fun irEmitPass(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Sli
   }
   if (st.failed == 0u64 && st.fnFailed == 0u64) {
     jClearSlots(st)
+    // The last hot block can fall straight into the epilogue. Emit
+    // the cold recheck after it, reserving its trap label here.
+    val cold = ir.regionStart == 0u64 && rec == 0u64 && jStackSafe(ir.maxH, ir.inlineDepth)
+    if (cold && st.guardChildren == 0u64) { st.trapUsed = st.trapUsed | 64u64 }
     jEmitTail(code, work, vmBuf, st, ir.regionStart == 0u64)
     if (st.litN != 0u64) { vaPool(code, st) }
-    val recSlow = st.pos
+    val coldEntry = st.pos
     if (rec != 0u64) { armRecursiveSlow(code, st, ir) }
+    if (cold) {
+      armExactGuard(code, work, st, ir)
+      jEmit(code, st, JO_B)
+      jPatchAt(code, st, st.pos -% 1u64, startPos +% 2u64)
+    }
     for (k in 0u64 until IR_MAX_PATCHES) {
       if (k >= ir.nPatches || st.failed != 0u64 || st.fnFailed != 0u64) { break }
       val at = irPatchWord(work, k *% 2u64)
@@ -2093,7 +2114,7 @@ private fun irEmitPass(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Sli
       val t = jitPatchTarget(kt)
       val target = if (kind == JP_LABEL) { irBlockPos(work, t) }
                    else if (kind == JP_TRAP) { st.trapOff[t & 15u64] }
-                   else if (kind == JP_EPI) { st.epiOff } else if (t == 1u64) { recSlow } else { st.fbOff }
+                   else if (kind == JP_EPI) { st.epiOff } else if (t == 1u64 || t == 2u64) { coldEntry } else { st.fbOff }
       if (kind == JP_TAB32) {
         val table = at -% (t >> IR_BLOCK_BITS)
         jwWrite(code, at, (irBlockPos(work, t & IR_BLOCK_MASK) -% table) *% 4u64)

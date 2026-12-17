@@ -109,38 +109,24 @@ inline fun xArgOff(k: U64): U64 =
   if (k < JIT_MAX_ARGS) { JCTX_ARGS +% (k *% 8u64) }
   else { JCTX_XARGS +% ((k -% JIT_MAX_ARGS) *% 8u64) }
 
-// Up to eight float parameter and result classifications and their type
-// widths share a U32. Imports and wider signatures use the integer ABI.
-fun xSignature(work: &Slice<U32>, vmBuf: &Slice<U64>, f: U64): U64 {
-  if (f < vmGet(vmBuf, HDR_NUM_IMPORTED_FUNCS)) { return 0u64 }
-  val fw = vmGet(vmBuf, OFF_FUNCS +% f *% 2u64 +% 1u64)
-  if (((fw >> 16u64) & 65535u64) > 8u64 || (fw >> 48u64) > 8u64) { return 0u64 }
-  jwRead(work, JW_WORDS +% (fw & 511u64))
-}
-
-fun xFpCount(sig: U64, n: U64): U64 {
-  var count = 0u64
-  for (k in 0u64 until 8u64) {
-    if (k >= n) { break }
-    if (jFpBit(sig, k)) { count = count +% 1u64 }
-  }
-  count
-}
-
-// Compact GPRs in ascending order, expand in descending order. Context
-// overflow slots retain the original Wasm index in both conventions.
-private fun xConvertAbi(code: &mut Slice<U8>, st: &mut JitState, n: U64, sig: U64, results: Bool, pack: Bool) {
-  if ((sig & 255u64) == 0u64) { return }
-  for (i in 0u64 until 8u64) {
+// Host entry and interpreter calls carry raw Wasm slots. Internal
+// callers independently fill six GPRs and eight XMM registers. Remaining
+// arguments keep their original slot number, including slots above 31.
+// Compact GPRs in ascending order and expand them in descending order.
+private fun xConvertAbi(code: &mut Slice<U8>, st: &mut JitState, n: U64, sig: U64,
+                        widths: U64, results: Bool, pack: Bool) {
+  if (sig == 0u64) { return }
+  for (i in 0u64 until JIT_MAX_PARAMS) {
     if (i >= n) { break }
     val k = if (pack) { i } else { n -% 1u64 -% i }
-    val fp = xFpCount(sig, k)
+    val fp = jFpCount(sig, k)
     val gp = k -% fp
-    val off = (if (results) { JCTX_RESULTS } else { JCTX_ARGS }) +% k *% 8u64
-    val r = if (k < XJIT_NCANON) { xjitOpReg(k) } else { XR_S0 }
-    if (gp < XJIT_NCANON || jFpBit(sig, k)) {
+    val floating = jFpBit(sig, k)
+    if (if (floating) { fp < 8u64 } else { gp < XJIT_NCANON }) {
+      val off = if (results) { JCTX_RESULTS +% k *% 8u64 } else { xArgOff(k) }
+      val r = if (k < XJIT_NCANON) { xjitOpReg(k) } else { XR_S0 }
       if (pack && k >= XJIT_NCANON) { xLdCtx(code, st, r, off) }
-      if (jFpBit(sig, k)) { xVmovGpr(code, st, jFpBit(sig, k +% 16u64), pack, fp, r) }
+      if (floating) { xVmovGpr(code, st, jFpBit(widths, k), pack, fp, r) }
       else if (pack) { xMov64(code, st, xjitOpReg(gp), r) }
       else { xMov64(code, st, r, xjitOpReg(gp)) }
       if (!pack && k >= XJIT_NCANON) { xStCtx(code, st, off, r) }
@@ -148,33 +134,34 @@ private fun xConvertAbi(code: &mut Slice<U8>, st: &mut JitState, n: U64, sig: U6
   }
 }
 
-// Host/indirect entry. Parameter-only shims fall through. A result shim
-// needs a return address so it can expand the packed results for its caller.
-fun xCanonicalEntry(code: &mut Slice<U8>, st: &mut JitState, sig: U64) {
-  xConvertAbi(code, st, st.nParams, sig, false, true)
-  if ((sig & 0xFF00u64) != 0u64) {
+// Only host entry needs the canonical shim. Calls including table
+// dispatch land directly at the typed label following this adapter.
+fun xCanonicalEntry(code: &mut Slice<U8>, st: &mut JitState, sig: U64, widths: U64, res: U64) {
+  xConvertAbi(code, st, st.nParams, sig, widths, false, true)
+  if ((res & 255u64) != 0u64) {
     xAluRI(code, st, true, 5u64, XR_RSP, 8u64)
     val site = xCallRel(code, st)
     xAluRI(code, st, true, 0u64, XR_RSP, 8u64)
-    xConvertAbi(code, st, st.nResults, sig >> 8u64, true, false)
+    xConvertAbi(code, st, st.nResults, res & 255u64, res >> 8u64, true, false)
     xRet(code, st)
     xPatchRel32(code, st, site, st.pos)
   }
 }
 
-fun xTypedFallback(code: &mut Slice<U8>, st: &mut JitState, sig: U64) {
-  xConvertAbi(code, st, st.nParams, sig, false, false)
-  xMovImm(code, st, XR_S1, st.curFn)
-  if ((sig & 0xFF00u64) != 0u64) {
+// Convert in the reverse direction at a host import or interpreter edge.
+fun xTypedFallback(code: &mut Slice<U8>, st: &mut JitState, sig: U64, widths: U64, res: U64, target: U64) {
+  xConvertAbi(code, st, st.nParams, sig, widths, false, false)
+  if (target == st.commonFb) { xMovImm(code, st, XR_S1, st.curFn) }
+  if ((res & 255u64) != 0u64) {
     xAluRI(code, st, true, 5u64, XR_RSP, 8u64)
     val site = xCallRel(code, st)
-    xPatchRel32(code, st, site, st.commonFb)
+    xPatchRel32(code, st, site, target)
     xAluRI(code, st, true, 0u64, XR_RSP, 8u64)
-    xConvertAbi(code, st, st.nResults, sig >> 8u64, true, true)
+    xConvertAbi(code, st, st.nResults, res & 255u64, res >> 8u64, true, true)
     xRet(code, st)
   } else {
     val site = xJmpRel(code, st)
-    xPatchRel32(code, st, site, st.commonFb)
+    xPatchRel32(code, st, site, target)
   }
 }
 
@@ -203,6 +190,20 @@ private fun xEmitFallbackStub(code: &mut Slice<U8>, st: &mut JitState, f: U64) {
   xHardPatchRel32(code, st, site, st.commonFb)
 }
 
+// Both budget registers survive the system ABI and the native imports.
+const XR_BUDGET: U64 = XR_RBP
+const XR_LIMIT: U64 = XR_R13
+
+fun xReadHeight(code: &mut Slice<U8>, st: &mut JitState, r: U64) {
+  xMov32(code, st, r, XR_BUDGET)
+  xShiftImm(code, st, false, 5u64, r, J_STACK_SHIFT)
+}
+
+fun xReadDepth(code: &mut Slice<U8>, st: &mut JitState, r: U64) {
+  xMov32(code, st, r, XR_BUDGET)
+  xAluRI(code, st, false, 4u64, r, J_STACK_DEPTH_MASK)
+}
+
 // A call pushes the return PC. Round the argument buffer to an odd
 // number of words to restore SysV alignment before entering the host.
 inline fun xImportFrame(np: U64): U64 =
@@ -212,9 +213,11 @@ inline fun xImportFrame(np: U64): U64 =
 // interpreter stacks. On the ordinary path marshal directly to the SysV ABI.
 private fun xEmitImport(code: &mut Slice<U8>, work: &Slice<U32>, st: &mut JitState, f: U64, np: U64, nr: U64) {
   val height = if (np > nr) { np } else { nr }
-  xAluMI(code, st, true, 7u64, XR_CTX, XCTX_DEPTH, JIT_CSTACK_CAP)
+  xReadDepth(code, st, XR_S0)
+  xAluRI(code, st, false, 7u64, XR_S0, JIT_CSTACK_CAP)
   val deep = xJccRel(code, st, XC_A)
-  xAluMI(code, st, true, 7u64, XR_CTX, XCTX_VFP, JIT_VSTACK_CAP -% height)
+  xReadHeight(code, st, XR_S0)
+  xAluRI(code, st, false, 7u64, XR_S0, JIT_VSTACK_CAP -% height)
   val full = xJccRel(code, st, XC_A)
   xAluMI(code, st, true, 7u64, XR_CTX, 496u64, 0u64)
   val missing = xJccRel(code, st, XC_E)
@@ -266,6 +269,8 @@ private fun xCompileFunction(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf:
   val startPos = st.pos
   val startCalls = st.nCallPatches
   st.curFn = f
+  val params = jParamFp(work, vmBuf, f)
+  val res = jResSig(work, vmBuf, f)
   if (f < vmGet(vmBuf, HDR_NUM_IMPORTED_FUNCS)) {
     if (wave == 0u64) { return }
     val sig = vmGet(vmBuf, OFF_FUNCS +% (f *% 2u64) +% 1u64)
@@ -275,6 +280,13 @@ private fun xCompileFunction(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf:
       st.funcEntry[f & 32767u64] = startPos
       st.funcNative[f & 32767u64] = 1u8
       xEmitImport(code, work, st, f, np, nr)
+      jwWrite(work, JW_SLOW +% f, startPos)
+      if ((params | res) != 0u64) {
+        st.nParams = np
+        st.nResults = nr
+        jwWrite(work, JW_SLOW +% f, st.pos)
+        xTypedFallback(code, st, params, jParamF64(work, vmBuf, f), res, startPos)
+      }
       return
     }
   }
@@ -283,17 +295,19 @@ private fun xCompileFunction(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf:
   if (st.funcNative[f & 32767u64] != 0u8) { return }
   if (jitAnalyze(vmBuf, work, st, f)) {
     if (wave == 0u64 && st.leaf == 0u64) { return }
-    val directSig = xSignature(work, vmBuf, f)
-    if (irxCompileBody(code, work, vmBuf, st, leafClobber, f, directSig, startPos, startCalls)) { return }
+    if (irxCompileBody(code, work, vmBuf, st, leafClobber, f, params, startPos, startCalls)) { return }
   }
   if (st.failed == 0u64 && wave != 0u64) {
-    val sig = xSignature(work, vmBuf, f)
+    jwWrite(work, JW_SLOW +% f, st.pos)
     st.funcEntry[f & 32767u64] = st.pos
     st.funcNative[f & 32767u64] = 0u8
     xEmitFallbackStub(code, st, f)
-    if (sig != 0u64) {
+    if ((params | res) != 0u64) {
+      val fw = vmGet(vmBuf, OFF_FUNCS +% f *% 2u64 +% 1u64)
+      st.nParams = (fw >> 16u64) & IR_NONE
+      st.nResults = fw >> 48u64
       jwWrite(work, JW_SLOW +% f, st.pos)
-      xTypedFallback(code, st, sig)
+      xTypedFallback(code, st, params, jParamF64(work, vmBuf, f), res, st.commonFb)
     }
   }
 }
@@ -327,8 +341,8 @@ private fun xEmitPreamble(code: &mut Slice<U8>, st: &mut JitState): U64 {
   xMov64(code, st, XR_CTX, XR_RDI)
   xStCtx(code, st, JCTX_ENTRY_SP, XR_RSP)
   xLdCtx(code, st, XR_MEMBASE, JCTX_MEM)
-  xMovMI64(code, st, XR_CTX, XCTX_DEPTH, 0u64)
-  xMovMI64(code, st, XR_CTX, XCTX_VFP, 0u64)
+  xMovImm(code, st, XR_BUDGET, 0u64)
+  xLeaDisp(code, st, true, XR_LIMIT, XR_RSP, 0u64 -% J_STACK_FAST)
   xTestRR(code, st, false, XR_RCX, XR_RCX)
   val wideIO = xJccRel(code, st, XC_NE)
   xMov64(code, st, XR_RAX, XR_RDX)
@@ -370,8 +384,8 @@ private fun xEmitPreamble(code: &mut Slice<U8>, st: &mut JitState): U64 {
   }
   // h_call(uint32_t f /* edi */, uint64_t fp /* rsi */, uint64_t depth /* rdx */, CwJitCtx *ctx /* rcx */)
   xMov32(code, st, XR_RDI, XR_S1)
-  xLdCtx(code, st, XR_RSI, XCTX_VFP)
-  xLdCtx(code, st, XR_RDX, XCTX_DEPTH)
+  xReadHeight(code, st, XR_RSI)
+  xReadDepth(code, st, XR_RDX)
   xMov64(code, st, XR_RCX, XR_CTX)
   xCallMem(code, st, XR_CTX, JCTX_H_CALL)
   xTestRR(code, st, false, XR_RAX, XR_RAX)
@@ -400,6 +414,7 @@ private fun xEmitPreamble(code: &mut Slice<U8>, st: &mut JitState): U64 {
 const X_UNIQUE: U64 = JW_SLOW +% JIT_MAX_FUNCS
 const X_MOD_FP: U64 = X_UNIQUE +% 512u64
 const X_FROZEN: U64 = X_MOD_FP +% 1u64
+const X_TYPED_TABLE: U64 = X_MOD_FP +% 2u64
 const X_LEAF_GUARD: U64 = JW_REGION -% 2048u64
 
 private fun xModuleFacts(vm: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState) {
@@ -429,7 +444,7 @@ private fun xModuleFacts(vm: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitSta
     val w = xInsnW0(vm, pc)
     val op = w & 255u64
     val ty = (w >> 8u64) & 255u64
-    if (op == 0x11u64) { indirect = true }
+    if (op == 0x11u64 || op == OP_CALL_TABLE.toU64()) { indirect = true }
     if (op == OP_CALL_TABLE.toU64() || op == 0x26u64 ||
         (op == OP_BULK.toU64() && ty >= 12u64)) { immutable = false }
     if ((op >= 0x20u64 && op <= 0x22u64 && (ty == 0x7Cu64 || ty == 0x7Du64)) ||
@@ -437,9 +452,21 @@ private fun xModuleFacts(vm: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitSta
         op == 0x43u64 || op == 0x44u64 || (op >= 0x5Bu64 && op <= 0x66u64) ||
         (op >= 0x8Bu64 && op <= 0xBFu64 && op != 0xA7u64 && op != 0xACu64 && op != 0xADu64) ||
         (op >= 0xF5u64 && op <= 0xFCu64) || op == OP_SIMD.toU64()) { fp = true }
-    if (fp && !immutable) { break }
+    if (fp && !immutable && indirect) { break }
   }
   jwWrite(work, X_MOD_FP, if (fp) { 1u64 } else { 0u64 })
+  // A mutable table cannot embed code or type entries. Only allocate
+  // a second set of dispatch slots if an indirect call needs FP banks.
+  jwWrite(work, X_TYPED_TABLE, 0u64)
+  if (indirect) {
+    for (f in 0u64 until JIT_MAX_FUNCS) {
+      if (f >= st.nFuncs) { break }
+      if ((jParamFp(work, vm, f) | jResSig(work, vm, f)) != 0u64) {
+        jwWrite(work, X_TYPED_TABLE, 1u64)
+        break
+      }
+    }
+  }
   for (t in 0u64 until 512u64) { jwWrite(work, X_UNIQUE +% t, 0u64) }
   if (!immutable || st.mutableTable != 0u64) { return }
   // Keep sparse tables on the ordinary dynamic path. An immutable
@@ -463,10 +490,21 @@ private fun xModuleFacts(vm: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitSta
 
 // Each immutable slot contains JMP rel32, one padding byte and the
 // canonical signature index. The all-ones tag denotes a null element.
-// Keep the canonical function dispatch table for host calls and for
-// any lookup whose target can change while this code is executing.
+// The host always uses the canonical function table. Mutable Wasm
+// tables look up the current function index before dispatching.
 private fun xFixedTable(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState) {
-  if (jwRead(w, X_FROZEN) == 0u64) { return }
+  if (jwRead(w, X_FROZEN) == 0u64) {
+    if (jwRead(w, X_TYPED_TABLE) != 0u64) {
+      jwWrite(w, X_TYPED_TABLE, st.pos)
+      for (f in 0u64 until JIT_MAX_FUNCS) {
+        if (f >= st.nFuncs) { break }
+        xJmpRel(code, st)
+        xB(code, st, 0xCCu64); xB(code, st, 0xCCu64); xB(code, st, 0xCCu64)
+      }
+    }
+    return
+  }
+  jwWrite(w, X_TYPED_TABLE, 0u64)
   jwWrite(w, X_FROZEN, st.pos)
   for (k in 0u64 until VM_TABLE_CAP.toU64()) {
     if (k >= st.tableLim) { break }
@@ -486,7 +524,7 @@ private fun xLinkFixed(code: &mut Slice<U8>, w: &Slice<U32>, vm: &Slice<U64>, st
     if (k >= st.tableLim) { break }
     val f = vmGet(vm, OFF_TABLE +% k)
     if (f < st.nFuncs) {
-      val entry = if (xSignature(w, vm, f) == 0u64) { st.funcEntry[f & 32767u64] } else { jwRead(w, JW_SLOW +% f) }
+      val entry = jwRead(w, JW_SLOW +% f)
       xHardPatchRel32(code, st, start +% k *% 8u64 +% 1u64, entry)
     }
   }
@@ -533,18 +571,21 @@ fun xjitCompileModule(vmBuf: &Slice<U64>, code: &mut Slice<U8>, meta: &mut Slice
   }
   xLinkFixed(code, work, vmBuf, st)
   var nNative = 0u64
+  val typed = jwRead(work, X_TYPED_TABLE)
   for (f in 0u64 until JIT_MAX_FUNCS) {
     if (f >= nFuncs) { break }
     xHardPatchRel32(code, st, st.functab +% (f *% 8u64) +% 1u64, st.funcEntry[f & 32767u64])
+    if (typed != 0u64) {
+      xHardPatchRel32(code, st, typed +% f *% 8u64 +% 1u64, jwRead(work, JW_SLOW +% f))
+    }
     val fw1 = vmGet(vmBuf, OFF_FUNCS +% (f *% 2u64) +% 1u64)
     val native = st.funcNative[f & 32767u64].toU64() & 1u64
     nNative = nNative +% native
     jwWrite(meta, 8u64 +% f, st.funcEntry[f & 32767u64])
     // Bits 1 and 2 identify FP results and parameters. Bit 3 requests MXCSR handling.
-    val types = jwRead(work, JW_WORDS +% (fw1 & 511u64))
     val flags = jitFuncFlags(vmBuf, fw1, native) |
-      (if ((types & 0xFF00u64) != 0u64) { 2u64 } else { 0u64 }) |
-      (if ((types & 255u64) != 0u64) { 4u64 } else { 0u64 }) |
+      (if (jResultMask(work, fw1) != 0u64) { 2u64 } else { 0u64 }) |
+      (if (jTypeMask(work, fw1, false) != 0u64) { 4u64 } else { 0u64 }) |
       (if (jwRead(work, X_MOD_FP) != 0u64 || vmGet(vmBuf, HDR_NUM_IMPORTED_FUNCS) != 0u64) { 8u64 } else { 0u64 })
     jwWrite(meta, 8u64 +% JIT_MAX_FUNCS +% f, flags)
   }
