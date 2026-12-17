@@ -2578,6 +2578,40 @@ private fun irxIndirect(code: &mut Slice<U8>, work: &mut Slice<U32>, st: &mut Ji
   xLeaSib(code, st, true, XR_S0, XR_S1, XR_S0, 3u64, 0u64)
 }
 
+// A direct call to an already compiled leaf can share its caller's
+// checks. The height includes every operand below the arguments. Only
+// entries without inlined or virtual recursive frames publish a guard.
+private fun irxLeafFact(w: &Slice<U32>, st: &JitState, ir: &IrState, i: U64): U64 {
+  val info = irImmHi(w, i)
+  val f = info & IR_NONE
+  if (ir.regionEnd != 0u64 || irOp(w, i) != IR_CALL || f >= 2048u64 || f >= st.nFuncs ||
+      f == st.curFn || (info >> 30u64) != 0u64) { return 0u64 }
+  val fact = jwRead(w, X_LEAF_GUARD +% f)
+  val need = st.nLocals +% ((info >> 20u64) & 1023u64) +% (fact & IR_NONE)
+  if (fact == 0u64 || need > JIT_VSTACK_CAP) { 0u64 } else { (fact & 0xFFFF_0000u64) | need }
+}
+
+private fun irxGuardLeaves(w: &Slice<U32>, st: &mut JitState, ir: &mut IrState) {
+  st.skipDepthUpdate = 0u64
+  st.guardChildren = 0u64
+  st.fastDelta = 0u64
+  if (ir.regionEnd != 0u64 || ir.hasCalls == 0u64) { return }
+  var real = false
+  for (i in 0u64 until IR_MAX_INSTS) {
+    if (i >= ir.nInsts) { break }
+    if ((irAFlags(w, i) & IRA_DEAD) == 0u64 && irIsCall(irOp(w, i))) {
+      val fact = irxLeafFact(w, st, ir, i)
+      if (fact == 0u64) { real = true }
+      else {
+        st.guardChildren = 1u64
+        if (ir.inlineDepth == 0u64) { ir.inlineDepth = 1u64 }
+        if ((fact & IR_NONE) > ir.maxH) { ir.maxH = fact & IR_NONE }
+      }
+    }
+  }
+  if (!real && st.guardChildren != 0u64) { st.skipDepthUpdate = 1u64 }
+}
+
 private fun irxCall(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState, ir: &mut IrState, i: U64) {
   val info = irImmHi(w, i)
   val target = info & IR_NONE
@@ -2603,8 +2637,12 @@ private fun irxCall(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64>, s
   // cycles use xmm9 so even a GPR permutation preserves the selector.
   if (indirect && entry == 0u64) { n = irxCopy(w, n, XR_S1, irxHome(w, irA(w, i)), false) }
   irxEmitCopyList(code, w, st, n)
-  irxAdjust(code, st, frames, depth, true)
-  if (indirect && entry == 0u64) {
+  val fact = irxLeafFact(w, st, ir, i)
+  if (fact == 0u64) { irxAdjust(code, st, frames, depth, true) }
+  if (fact != 0u64) {
+    val site = xCallRel(code, st)
+    xPatchRel32(code, st, site, jwRead(w, JW_SLOW +% target) +% (fact >> 16u64))
+  } else if (indirect && entry == 0u64) {
     irxIndirect(code, w, st, ir, target)
     xCallReg(code, st, XR_S0)
   } else {
@@ -2615,7 +2653,7 @@ private fun irxCall(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64>, s
       xPatchRel32(code, st, site, if (sig == 0u64) { to } else { jwRead(w, JW_SLOW +% callee) })
     } else { xCallPatch(w, st, site, if (sig == 0u64) { callee } else { callee | 32768u64 }) }
   }
-  irxAdjust(code, st, frames, depth, false)
+  if (fact == 0u64) { irxAdjust(code, st, frames, depth, false) }
   if (entry != 0u64) {
     val done = xJmpRel(code, st)
     xPatchRel32(code, st, miss, st.pos)
@@ -3205,15 +3243,17 @@ private fun irxFrame(code: &mut Slice<U8>, st: &mut JitState, ir: &IrState, rest
     if (bytes != 0u64) { xAluRI(code, st, true, 5u64, XR_RSP, bytes) }
     xSaveXmm(code, st, false, mask, slots)
   }
-  if (ir.hasCalls != 0u64) { irxAdjust(code, st, 1u64, st.nLocals, !restore) }
+  if (ir.hasCalls != 0u64 && st.skipDepthUpdate == 0u64) { irxAdjust(code, st, 1u64, st.nLocals, !restore) }
 }
 
 private fun irxPrologue(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, sig: U64) {
+  val start = st.pos
   xAluMI(code, st, true, 7u64, XR_CTX, XCTX_DEPTH, JIT_CSTACK_CAP -% ir.inlineDepth)
-  if (ir.inlined != 0u64) { irxBranch(code, w, st, ir, XC_A, JP_FALLBACK, 0u64) }
+  if (ir.inlined != 0u64 || st.guardChildren != 0u64) { irxBranch(code, w, st, ir, XC_A, JP_FALLBACK, 0u64) }
   else { irxBranch(code, w, st, ir, XC_A, JP_TRAP, 6u64) }
   xAluMI(code, st, true, 7u64, XR_CTX, XCTX_VFP, JIT_VSTACK_CAP -% ir.maxH)
   irxBranch(code, w, st, ir, XC_A, JP_FALLBACK, 0u64)
+  st.fastDelta = st.pos -% start
   irxFrame(code, st, ir, false)
   for (pass in 0u64 until 2u64) {
     var n = 0u64
@@ -3299,6 +3339,7 @@ fun irxEmit(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st:
     if (b >= ir.nBlocks) { break }
     irSetBlockPos(work, b, 0xFFFF_FFFFu64)
   }
+  irxGuardLeaves(work, st, ir)
   if (ir.regionStart == 0u64) { irxPrologue(code, work, st, ir, sig) }
   val ranges = irxRangeTypes(work, ir)
   if (ir.regionEnd == 0u64 && ranges != 0u64) { irxRangeInit(code, st, ranges) }
@@ -3381,6 +3422,10 @@ fun irxEmit(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st:
     if (st.litN != 0u64) { vxPool(code, st) }
   }
   if (st.failed != 0u64 || st.fnFailed != 0u64) { return false }
+  if (ir.regionEnd == 0u64 && ir.hasCalls == 0u64 && ir.inlined == 0u64 && ir.tailKind == 0u64 &&
+      st.curFn < 2048u64 && st.fastDelta > 0u64 && st.fastDelta < IR_NONE) {
+    jwWrite(work, X_LEAF_GUARD +% st.curFn, (st.fastDelta << 16u64) | ir.maxH)
+  }
   irxPublishLeaf(st, ir, sig, leaf)
   true
 }

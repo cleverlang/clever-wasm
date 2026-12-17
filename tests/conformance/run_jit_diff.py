@@ -4131,6 +4131,32 @@ def adv_guarded_recursion():
     return "(module (memory 1) " + " ".join(funcs) + ")", calls
 
 
+def adv_leaf_guard():
+    """A deep caller may take or skip the leaf, with live operands below its argument."""
+    funcs, calls = [], []
+    for tag, width in (("depth", 0), ("values", 18)):
+        # A loop with a store rules out the ordinary straight-line inliner.
+        funcs.append(f"""(func ${tag}_child (param i32) (result i32)
+          (local {"i32 " * 80})
+          loop
+            i32.const 4 local.get 0 i32.store
+            local.get 0 i32.const 1 i32.sub local.tee 0 br_if 0
+          end local.get 80)""")
+        pad = ("(local " + "i32 " * width + ")") if width else ""
+        funcs.append(f"""(func ${tag} (export "{tag}") (param i32 i32) (result i32) {pad}
+          local.get 0 if (result i32)
+            local.get 0 i32.const 1 i32.sub local.get 1 call ${tag} i32.const 1 i32.add
+          else
+            i32.const 0 i32.const 255 i32.store
+            local.get 1 if (result i32)
+              i32.const 7 i32.const 2 call ${tag}_child i32.add
+            else i32.const 33 end
+          end)""")
+        for n in (1, 814, 815, 816, 817, 818, 819, 820, 1021, 1022, 1023, 1024, 1025):
+            calls.extend((tag, [n, take], None) for take in (0, 1))
+    return "(module (memory 1) " + " ".join(funcs) + ")", calls
+
+
 def adv_ir_tail():
     """Parallel parameters, local resets, stack traps and modular accumulators."""
     funcs = ['''(func $swap (export "swap") (param i32 i32 i32) (result i32) (local i32)
@@ -4389,6 +4415,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("ir_groups", adv_ir_groups, True), ("ir_nan_bits", adv_ir_nan_bits, True),
                              ("fp_paths", adv_fp_paths, True),
                              ("guarded_recursion", adv_guarded_recursion, True),
+                             ("leaf_guard", adv_leaf_guard, True),
                              ("ir_tail", adv_ir_tail, True), ("ir_memory_edges", adv_ir_memory_edges, True),
                              ("copy_direction", adv_copy_direction, True),
                              ("stride_guards", adv_stride_guards, True),
