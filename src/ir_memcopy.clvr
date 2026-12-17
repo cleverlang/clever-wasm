@@ -1,0 +1,1614 @@
+package clever_wasm
+
+// Track T1: byte fill and byte copy loops, and inline memory.copy /
+// memory.fill, for ARM64 (NEON) and x86_64 (AVX2).
+//
+// Loops. A candidate is a single-block loop before SSA (after rotation
+// and latch duplication), whose block only reads and writes local slots,
+// computes i32 sums and compares, and either
+//   fill: stores one invariant value, with one width, at addresses that
+//         tile [p + lo, p + lo + S) exactly in every iteration while the
+//         induction slot p moves by +S or -S (Binaryen's memset lowering,
+//         libc memset bodies), except single ascending 4- or 8-byte
+//         stores, which irVectorLoop fills, or
+//   copy: loads one byte and stores it, both addresses moving by +1, -1
+//         or by a runtime step slot that the prefix checks is +1 or -1
+//         (Binaryen's memmove lowering, LZ match copies).
+// Every written slot is an induction slot advanced by a constant (or the
+// runtime step). The latch compares one induction expression X with an
+// invariant Y. From X0 and Y the preheader computes M, a number of
+// iterations that all continue the loop (M <= trip count - 1). A prefix
+// (IR_RUN tagged IM_FMT) then performs R <= M iterations at once and
+// returns R; every induction slot moves by R steps and the original loop
+// runs the remaining iterations, so it decides every exit, every trap
+// and every live-out itself.
+//
+// The prefix only acts when every byte it touches lies inside linear
+// memory (64-bit end compares against the live memory size), so it
+// never traps and never writes a byte the scalar iterations would not.
+// Fills write the periodic pattern of the iterations, head and tail
+// stores overlap only with bytes of the same pattern phase. Copies are
+// exact for every overlap distance:
+//   - disjoint ranges: any order (head + tail overlap stores),
+//   - ascending with dst <= src, or dst >= src + 16: 16-byte chunks,
+//     each loaded before it is stored, ascending,
+//   - descending, mirrored,
+//   - ascending with 1 <= dst - src <= 15 (LZ match copy): the result
+//     is src[k mod d] for every k; one TBL builds that 16-byte pattern
+//     and stores step by the largest multiple of d that fits in 16,
+//   - descending with -15 <= dst - src <= -1: no prefix (R = 0).
+// Shared memories and multi-region graphs are left alone.
+
+const IM_FMT: U64 = 128u64
+const IM_FILL: U64 = 1u64
+const IM_COPY: U64 = 2u64
+const IM_UP: U64 = 0u64
+const IM_DOWN: U64 = 1u64
+const IM_RUNTIME: U64 = 2u64
+// Plan words after the common IR_RUN header (IV_HEADER).
+const IM_WORD_KIND: U64 = 9u64
+const IM_WORD_STRIDE: U64 = 10u64
+const IM_WORD_DIMM: U64 = 11u64
+const IM_WORD_SIMM: U64 = 12u64
+const IM_PLAN_WORDS: U64 = 13u64
+// Coefficient -1 on a symbol's invariant slot (slots < 512, so
+// slot | IM_NEG < IR_NONE).
+const IM_NEG: U64 = 0x1000u64
+// The prefix is entered only when the loop runs at least this many
+// iterations beyond the ones the scalar loop keeps. 8 and 16 measured
+// level on Zen 5.
+const IM_MIN_ITERS: U64 = 4u64
+// Fills of a descending loop up to this many bytes keep the loop's
+// descending order; larger ones are written ascending. Measured on M5
+// (docs/TIER_A_T1_MEMCOPY.md): both orders store at the same rate, but
+// they leave different cache and store-buffer state for the code that
+// follows. Small regions are touched again where the scalar loop ended
+// (regex-lite: ascending was 37% slower), large ones are consumed from
+// their start (snappy, brotli, lz4: descending was up to 42% slower).
+const IM_SMALL_FILL: U64 = 4095u64
+
+// Symbols, relative to the slot values at the start of an iteration.
+// kind 1: inv + inv2 + iv + off (mod 2^32), each slot optional; the
+// invariant terms carry coefficient +1 or -1 (IM_NEG), iv coefficient 1.
+// kind 2: the byte a load reads. kind 3: a comparison (a, b, op).
+// kind 4: an opaque invariant (i64 constant or i64 slot), fill values only.
+data ImLoop(
+  val h: U64, val exit: U64, val backTrue: Bool,
+  val inst: Array<U64, 64>, val kind: Array<U64, 64>,
+  val inv: Array<U64, 64>, val inv2: Array<U64, 64>, val iv: Array<U64, 64>, val off: Array<U64, 64>,
+  val ivSlot: Array<U64, 4>, val ivStep: Array<U64, 4>, val ivRt: Array<U64, 4>,
+  val ivDone: Array<Bool, 4>, val cur: Array<U64, 4>, val nIv: U64,
+  val nStores: U64, val store: Array<U64, 16>, val load: U64,
+  val kindOf: U64
+)
+
+private fun imInit(): ImLoop =
+  ImLoop(0u64, 0u64, false,
+         [IR_NONE; 64], [0u64; 64], [IR_NONE; 64], [IR_NONE; 64], [IR_NONE; 64], [0u64; 64],
+         [IR_NONE; 4], [0u64; 4], [IR_NONE; 4], [false; 4], [0u64; 4], 0u64,
+         0u64, [0u64; 16], 0u64, 0u64)
+
+private inline fun imIvIndex(lp: &ImLoop, s: U64): U64 {
+  for (k in 0u64 until 4u64) {
+    if (k >= lp.nIv) { break }
+    if (lp.ivSlot[k] == s) { return k }
+  }
+  IR_NONE
+}
+
+// Local index of an operand defined earlier in the block, 0 if none.
+private inline fun imLocal(w: &Slice<U32>, lp: &ImLoop, x: U64, mark: U64, k: U64): U64 {
+  if (x >= IR_MAX_INSTS) { return 0u64 }
+  val s = irScratch(w, x)
+  if ((s & 0xFFFF_FF00u64) != mark) { return 0u64 }
+  val j = s & 255u64
+  if (j == 0u64 || j >= k || j >= 64u64 || lp.inst[j & 63u64] != x) { 0u64 } else { j }
+}
+
+// Sum (or difference, sub) of two linear symbols, or false when the
+// result would hold more than two invariant terms or two induction terms
+// (a difference may not subtract an induction slot).
+private fun imAdd(lp: &mut ImLoop, k: U64, a: U64, b: U64, sub: Bool): Bool {
+  val x = a & 63u64
+  val y = b & 63u64
+  if (lp.kind[x] != 1u64 || lp.kind[y] != 1u64) { return false }
+  if (lp.iv[x] != IR_NONE && lp.iv[y] != IR_NONE) { return false }
+  if (sub && lp.iv[y] != IR_NONE) { return false }
+  var t = [IR_NONE; 4]
+  var n = 0u64
+  for (q in 0u64 until 4u64) {
+    val v0 = if (q == 0u64) { lp.inv[x] } else if (q == 1u64) { lp.inv2[x] } else if (q == 2u64) { lp.inv[y] } else { lp.inv2[y] }
+    if (v0 != IR_NONE) {
+      t[n & 3u64] = if (sub && q >= 2u64) { v0 ^ IM_NEG } else { v0 }
+      n = n +% 1u64
+    }
+  }
+  if (n > 2u64) { return false }
+  val j = k & 63u64
+  lp.kind[j] = 1u64
+  // Canonical order, so equal sums compare equal.
+  val lo = if (t[1] < t[0]) { t[1] } else { t[0] }
+  val hi = if (t[1] < t[0]) { t[0] } else { t[1] }
+  lp.inv[j] = lo
+  lp.inv2[j] = hi
+  lp.iv[j] = if (lp.iv[x] != IR_NONE) { lp.iv[x] } else { lp.iv[y] }
+  lp.off[j] = (if (sub) { lp.off[x] -% lp.off[y] } else { lp.off[x] +% lp.off[y] }) & 0xFFFF_FFFFu64
+  true
+}
+
+inline fun imStoreWidth(op: U64): U64 =
+  if (op == 0x3Au64 || op == 0x3Cu64) { 1u64 } else if (op == 0x3Bu64 || op == 0x3Du64) { 2u64 }
+  else if (op == 0x36u64 || op == 0x3Eu64) { 4u64 } else if (op == 0x37u64) { 8u64 } else { 0u64 }
+
+inline fun imStoreWide(op: U64): Bool = op == 0x37u64 || op == 0x3Cu64 || op == 0x3Du64 || op == 0x3Eu64
+
+inline fun imByteLoad(op: U64): Bool = op == 0x2Cu64 || op == 0x2Du64 || op == 0x30u64 || op == 0x31u64
+
+// log2 of a power of two up to 2^31, else IR_NONE.
+inline fun imLog2(x: U64): U64 =
+  if (x == 0u64 || x > 0x8000_0000u64 || (x & (x -% 1u64)) != 0u64) { IR_NONE } else { i64Ctz(x) }
+
+// Number the block's instructions and give each a symbol.
+private fun imScan(w: &mut Slice<U32>, ir: &IrState, lp: &mut ImLoop): Bool {
+  val h = lp.h
+  val mark = 0x5A5A_0000u64 | ((h & 255u64) << 8u64)
+  // Pass 1: written slots are the induction candidates.
+  var i = irFirst(w, h)
+  for (k in 1u64 until 64u64) {
+    if (i == IR_NONE) { break }
+    if (irOp(w, i) == IR_VSET) {
+      val s = irC(w, i)
+      if (s >= 512u64 || imIvIndex(lp, s) != IR_NONE || lp.nIv >= 4u64 ||
+          ir.varTy[s & 1023u64].toU64() != IR_TY_I32) { return false }
+      lp.ivSlot[lp.nIv & 3u64] = s
+      lp.nIv = lp.nIv +% 1u64
+    }
+    i = irNext(w, i)
+  }
+  if (i != IR_NONE || lp.nIv == 0u64) { return false }
+  // Index 0 is the constant zero (the implicit operand of a raw branch).
+  lp.kind[0] = 1u64
+  lp.off[0] = 0u64
+  i = irFirst(w, h)
+  for (k in 1u64 until 64u64) {
+    if (i == IR_NONE) { break }
+    irSetScratch(w, i, mark | k)
+    lp.inst[k] = i
+    val op = irOp(w, i)
+    val ty = irTy(w, i)
+    val c = irC(w, i)
+    if (op == IR_CONST) {
+      if (ty == IR_TY_I32) { lp.kind[k] = 1u64; lp.off[k] = irImm(w, i) & 0xFFFF_FFFFu64 }
+      else if (ty == IR_TY_I64) { lp.kind[k] = 4u64 }
+      else { return false }
+    } else if (op == IR_VGET) {
+      if (c >= 512u64) { return false }
+      val j = imIvIndex(lp, c)
+      if (j != IR_NONE) {
+        val prev = lp.cur[j & 3u64]
+        if (prev != 0u64) {
+          val p = prev & 63u64
+          lp.kind[k] = lp.kind[p]
+          lp.inv[k] = lp.inv[p]
+          lp.inv2[k] = lp.inv2[p]
+          lp.iv[k] = lp.iv[p]
+          lp.off[k] = lp.off[p]
+        } else {
+          if (ty != IR_TY_I32) { return false }
+          lp.kind[k] = 1u64
+          lp.iv[k] = c
+        }
+      } else if (ty == IR_TY_I32 && ir.varTy[c & 1023u64].toU64() == IR_TY_I32) {
+        lp.kind[k] = 1u64
+        lp.inv[k] = c
+      } else if (ty == IR_TY_I64 && ir.varTy[c & 1023u64].toU64() == IR_TY_I64) {
+        lp.kind[k] = 4u64
+      } else { return false }
+    } else if (op == IR_BINOP) {
+      if (ty != IR_TY_I32 || (irFlags(w, i) & IR_TRAP) != 0u64) { return false }
+      val a = imLocal(w, lp, irA(w, i), mark, k)
+      val b = imLocal(w, lp, irB(w, i), mark, k)
+      if (a == 0u64 || b == 0u64) { return false }
+      if (c == 0x6Au64 || c == 0x6Bu64) {
+        if (!imAdd(lp, k, a, b, c == 0x6Bu64)) { return false }
+      } else { return false }
+    } else if (op == IR_VSET) {
+      val a = imLocal(w, lp, irA(w, i), mark, k)
+      val j = imIvIndex(lp, c) & 3u64
+      if (a == 0u64 || lp.kind[a & 63u64] != 1u64 || lp.ivDone[j] || lp.iv[a & 63u64] != c) { return false }
+      val x = a & 63u64
+      if (lp.inv[x] == IR_NONE) {
+        lp.ivStep[j] = lp.off[x]
+      } else {
+        // A runtime step slot: s = s + r, with r invariant.
+        if (lp.off[x] != 0u64 || lp.inv2[x] != IR_NONE || (lp.inv[x] & IM_NEG) != 0u64 ||
+            imIvIndex(lp, lp.inv[x]) != IR_NONE) { return false }
+        lp.ivRt[j] = lp.inv[x]
+      }
+      lp.ivDone[j] = true
+      lp.cur[j] = a
+    } else if (op == IR_LOAD) {
+      val a = imLocal(w, lp, irA(w, i), mark, k)
+      if (!imByteLoad(c) || irB(w, i) != 0u64 || a == 0u64 || lp.load != 0u64 ||
+          lp.kind[a & 63u64] != 1u64 || lp.iv[a & 63u64] == IR_NONE || irImm(w, i) > 0xFFFF_FFFFu64 ||
+          irTy(w, irA(w, i)) != IR_TY_I32) { return false }
+      lp.kind[k] = 2u64
+      lp.load = k
+    } else if (op == IR_STORE) {
+      val a = imLocal(w, lp, irA(w, i), mark, k)
+      val b = imLocal(w, lp, irB(w, i), mark, k)
+      if (imStoreWidth(c) == 0u64 || a == 0u64 || b == 0u64 || lp.nStores >= 16u64 ||
+          lp.kind[a & 63u64] != 1u64 || lp.iv[a & 63u64] == IR_NONE || irImm(w, i) > 0xFFFF_FFFFu64 ||
+          irTy(w, irA(w, i)) != IR_TY_I32) { return false }
+      lp.store[lp.nStores & 15u64] = k
+      lp.nStores = lp.nStores +% 1u64
+    } else if (op == IR_CMP) {
+      val a = imLocal(w, lp, irA(w, i), mark, k)
+      val b = imLocal(w, lp, irB(w, i), mark, k)
+      if (a == 0u64 || b == 0u64 || irTy(w, irA(w, i)) != IR_TY_I32 || c < 0x46u64 || c > 0x4Fu64) { return false }
+      lp.kind[k] = 3u64
+      lp.inv[k] = a
+      lp.iv[k] = b
+      lp.off[k] = c
+    } else if (op == IR_UNOP) {
+      val a = imLocal(w, lp, irA(w, i), mark, k)
+      if (c != 0x45u64 || a == 0u64 || irTy(w, irA(w, i)) != IR_TY_I32) { return false }
+      lp.kind[k] = 3u64
+      lp.inv[k] = a
+      lp.iv[k] = 0u64
+      lp.off[k] = 0x46u64
+    } else { return false }
+    i = irNext(w, i)
+  }
+  if (i != IR_NONE) { return false }
+  for (j in 0u64 until 4u64) {
+    if (j >= lp.nIv) { break }
+    if (!lp.ivDone[j]) { return false }
+    val r = lp.ivRt[j]
+    if (r != IR_NONE && ir.varTy[r & 1023u64].toU64() != IR_TY_I32) { return false }
+  }
+  true
+}
+
+// The stores: fill (no load) or one byte copy.
+private fun imShape(w: &Slice<U32>, lp: &mut ImLoop): Bool {
+  if (lp.nStores == 0u64) { return false }
+  val s0 = lp.store[0] & 63u64
+  val i0 = lp.inst[s0]
+  val addr0 = irScratch(w, irA(w, i0)) & 63u64
+  if (lp.load != 0u64) {
+    if (lp.nStores != 1u64 || irC(w, i0) != 0x3Au64 && irC(w, i0) != 0x3Cu64) { return false }
+    val v = irScratch(w, irB(w, i0)) & 63u64
+    if (v != lp.load) { return false }
+    val li = lp.inst[lp.load & 63u64]
+    val la = irScratch(w, irA(w, li)) & 63u64
+    val js = imIvIndex(lp, lp.iv[addr0]) & 3u64
+    val jl = imIvIndex(lp, lp.iv[la]) & 3u64
+    // Both streams move together: +1, -1 or the same runtime step.
+    if (lp.ivRt[js] != lp.ivRt[jl] || lp.ivStep[js] != lp.ivStep[jl]) { return false }
+    if (lp.ivRt[js] == IR_NONE && lp.ivStep[js] != 1u64 && lp.ivStep[js] != 0xFFFF_FFFFu64) { return false }
+    lp.kindOf = IM_COPY
+    return true
+  }
+  // Fill: one value, one width, one base and induction slot, one memarg.
+  val val0 = irScratch(w, irB(w, i0)) & 63u64
+  val width = imStoreWidth(irC(w, i0))
+  if (width == 0u64) { return false }
+  val j = imIvIndex(lp, lp.iv[addr0]) & 3u64
+  if (lp.ivRt[j] != IR_NONE) { return false }
+  val step = lp.ivStep[j]
+  val stride = if ((step & 0x8000_0000u64) != 0u64) { (0u64 -% step) & 0xFFFF_FFFFu64 } else { step }
+  if (stride == 0u64 || stride > 128u64 || stride != lp.nStores *% width) { return false }
+  // irVectorLoop already fills these, on AVX-512 with a masked tail.
+  if (lp.nStores == 1u64 && width >= 4u64 && stride == step) { return false }
+  if (lp.kind[val0] == 1u64 && lp.iv[val0] != IR_NONE) { return false }
+  if (lp.kind[val0] != 1u64 && lp.kind[val0] != 4u64) { return false }
+  var seen = 0u64
+  for (k in 0u64 until 16u64) {
+    if (k >= lp.nStores) { break }
+    val sk = lp.store[k] & 63u64
+    val ik = lp.inst[sk]
+    val ak = irScratch(w, irA(w, ik)) & 63u64
+    val vk = irScratch(w, irB(w, ik)) & 63u64
+    if (imStoreWidth(irC(w, ik)) != width || imStoreWide(irC(w, ik)) != imStoreWide(irC(w, i0)) ||
+        irImm(w, ik) != irImm(w, i0) || lp.iv[ak] != lp.iv[addr0] || lp.inv[ak] != lp.inv[addr0] ||
+        lp.inv2[ak] != lp.inv2[addr0]) { return false }
+    // The same value: the same instruction, or equal linear symbols.
+    if (vk != val0) {
+      if (lp.kind[vk] != 1u64 || lp.kind[val0] != 1u64 || lp.inv[vk] != lp.inv[val0] ||
+          lp.inv2[vk] != lp.inv2[val0] || lp.off[vk] != lp.off[val0]) { return false }
+    }
+    // Offsets relative to store 0, as signed 32-bit, must be multiples of
+    // the width inside (-stride, stride).
+    val rel = (lp.off[ak] -% lp.off[addr0]) & 0xFFFF_FFFFu64
+    val neg = (rel & 0x8000_0000u64) != 0u64
+    val mag = if (neg) { (0u64 -% rel) & 0xFFFF_FFFFu64 } else { rel }
+    if (mag >= stride || (mag % width) != 0u64) { return false }
+    // Tile slot relative to store 0 shifted by one stride so it is non-negative.
+    val slot = (if (neg) { stride -% mag } else { stride +% mag }) / width
+    if (slot >= 32u64 || ((seen >> slot) & 1u64) != 0u64) { return false }
+    seen = seen | (1u64 << slot)
+  }
+  // The covered slots must be n consecutive ones (one exact tile).
+  val low = i64Ctz(seen)
+  val run = seen >> (low & 63u64)
+  if (run != (1u64 << (lp.nStores & 63u64)) -% 1u64) { return false }
+  lp.kindOf = IM_FILL
+  true
+}
+
+// The store of the fill whose offset is lowest (the tile's first byte).
+private fun imLowStore(w: &Slice<U32>, lp: &ImLoop): U64 {
+  val s0 = lp.store[0] & 63u64
+  val a0 = irScratch(w, irA(w, lp.inst[s0])) & 63u64
+  var best = s0
+  var bestRel = 0u64
+  for (k in 0u64 until 16u64) {
+    if (k >= lp.nStores) { break }
+    val sk = lp.store[k] & 63u64
+    val ak = irScratch(w, irA(w, lp.inst[sk])) & 63u64
+    val rel = (lp.off[ak] -% lp.off[a0]) & 0xFFFF_FFFFu64
+    val key = rel ^ 0x8000_0000u64
+    if (key < (bestRel ^ 0x8000_0000u64)) { best = sk; bestRel = rel }
+  }
+  best
+}
+
+// ------------------------------------------------------------------ IR
+
+private fun imC32(w: &mut Slice<U32>, ir: &mut IrState, b: U64, x: U64): U64 =
+  irEmit(w, ir, b, IR_CONST, IR_TY_I32, IR_PURE, IR_NONE, IR_NONE, IR_NONE, x & 0xFFFF_FFFFu64)
+
+private fun imBin(w: &mut Slice<U32>, ir: &mut IrState, b: U64, op: U64, x: U64, y: U64): U64 =
+  irEmit(w, ir, b, IR_BINOP, IR_TY_I32, IR_PURE, x, y, op, 0u64)
+
+private fun imCmp(w: &mut Slice<U32>, ir: &mut IrState, b: U64, op: U64, x: U64, y: U64): U64 =
+  irEmit(w, ir, b, IR_CMP, IR_TY_I32, IR_PURE, x, y, op, 0u64)
+
+private fun imGet(w: &mut Slice<U32>, ir: &mut IrState, b: U64, slot: U64, ty: U64): U64 =
+  irEmit(w, ir, b, IR_VGET, ty, 0u64, IR_NONE, IR_NONE, slot, 0u64)
+
+// The i32 value of linear symbol k at the start of the first iteration.
+private fun imMat(w: &mut Slice<U32>, ir: &mut IrState, b: U64, lp: &ImLoop, k: U64, extra: U64): U64 {
+  val j = k & 63u64
+  val off = (lp.off[j] +% extra) & 0xFFFF_FFFFu64
+  var v = IR_NONE
+  if (lp.iv[j] != IR_NONE) { v = imGet(w, ir, b, lp.iv[j], IR_TY_I32) }
+  if (off != 0u64 || v == IR_NONE) {
+    val c = imC32(w, ir, b, off)
+    v = if (v == IR_NONE) { c } else { imBin(w, ir, b, 0x6Au64, v, c) }
+  }
+  for (q in 0u64 until 2u64) {
+    val inv = if (q == 0u64) { lp.inv[j] } else { lp.inv2[j] }
+    if (inv != IR_NONE) {
+      val g = imGet(w, ir, b, inv & 511u64, IR_TY_I32)
+      v = imBin(w, ir, b, if ((inv & IM_NEG) != 0u64) { 0x6Bu64 } else { 0x6Au64 }, v, g)
+    }
+  }
+  v
+}
+
+// Point every edge from block `from` to `old` at `to`.
+private fun imRedirect(w: &mut Slice<U32>, from: U64, old: U64, to: U64) {
+  val t = irTermKind(w, from)
+  if (t == TERM_BR_TAB) {
+    for (k in 0u64 until 2049u64) {
+      if (k >= irSucc1(w, from)) { break }
+      if (irArg(w, irSucc0(w, from) +% k) == old) { irSetArg(w, irSucc0(w, from) +% k, to) }
+    }
+  } else {
+    if (irSucc0(w, from) == old) { irSetSucc0(w, from, to) }
+    if (t == TERM_BR_IF && irSucc1(w, from) == old) { irSetSucc1(w, from, to) }
+  }
+}
+
+inline fun imSwapCmp(c: U64): U64 =
+  if (c == 0x48u64) { 0x4Au64 } else if (c == 0x4Au64) { 0x48u64 }
+  else if (c == 0x49u64) { 0x4Bu64 } else if (c == 0x4Bu64) { 0x49u64 }
+  else if (c == 0x4Cu64) { 0x4Eu64 } else if (c == 0x4Eu64) { 0x4Cu64 }
+  else if (c == 0x4Du64) { 0x4Fu64 } else if (c == 0x4Fu64) { 0x4Du64 } else { c }
+
+inline fun imNegateCmp(c: U64): U64 =
+  if (c == 0x46u64) { 0x47u64 } else if (c == 0x47u64) { 0x46u64 }
+  else if (c == 0x48u64) { 0x4Eu64 } else if (c == 0x4Eu64) { 0x48u64 }
+  else if (c == 0x49u64) { 0x4Fu64 } else if (c == 0x4Fu64) { 0x49u64 }
+  else if (c == 0x4Au64) { 0x4Cu64 } else if (c == 0x4Cu64) { 0x4Au64 }
+  else if (c == 0x4Bu64) { 0x4Du64 } else if (c == 0x4Du64) { 0x4Bu64 } else { c }
+
+// Iterations that all continue the loop, computed in i32 from X0 (the
+// compared induction expression in the first iteration), Y (invariant),
+// the continue relation and the step of X. Modelled by im_count_* in
+// src/ir_memcopy_laws.clvr. Returns IR_NONE for unsupported forms.
+private fun imCount(w: &mut Slice<U32>, ir: &mut IrState, b: U64, op: U64, step: U64, rt: U64, x0: U64, y: U64): U64 {
+  val zero = imC32(w, ir, b, 0u64)
+  if (rt != IR_NONE) {
+    if (op != 0x47u64) { return IR_NONE }
+    // r must be +1 or -1; then (Y - X0) * r iterations reach Y.
+    val r = imGet(w, ir, b, rt, IR_TY_I32)
+    val diff = imBin(w, ir, b, 0x6Bu64, y, x0)
+    val d = imBin(w, ir, b, 0x6Cu64, diff, r)
+    val one = imC32(w, ir, b, 1u64)
+    val plus = imCmp(w, ir, b, 0x46u64, r, one)
+    val m1 = imC32(w, ir, b, 0xFFFF_FFFFu64)
+    val minus = imCmp(w, ir, b, 0x46u64, r, m1)
+    val ok = imBin(w, ir, b, 0x72u64, plus, minus)
+    return irEmit(w, ir, b, IR_SELECT, IR_TY_I32, IR_PURE, d, zero, ok, 0u64)
+  }
+  val up = (step & 0x8000_0000u64) == 0u64
+  val mag = if (up) { step } else { (0u64 -% step) & 0xFFFF_FFFFu64 }
+  val sh = imLog2(mag)
+  if (sh == IR_NONE || sh > 7u64) { return IR_NONE }
+  // D: distance from X0 towards Y in the direction of the step.
+  val d = if (up) { imBin(w, ir, b, 0x6Bu64, y, x0) } else { imBin(w, ir, b, 0x6Bu64, x0, y) }
+  val k = imC32(w, ir, b, sh)
+  if (op == 0x47u64) {
+    val q = if (sh == 0u64) { d } else { imBin(w, ir, b, 0x76u64, d, k) }
+    if (sh == 0u64) { return q }
+    val mask = imC32(w, ir, b, mag -% 1u64)
+    val low = imBin(w, ir, b, 0x71u64, d, mask)
+    val exact = irEmit(w, ir, b, IR_UNOP, IR_TY_I32, IR_PURE, low, IR_NONE, 0x45u64, 0u64)
+    return irEmit(w, ir, b, IR_SELECT, IR_TY_I32, IR_PURE, q, zero, exact, 0u64)
+  }
+  // Strict forms: ceil(D / step) when X0 is on the continuing side.
+  // Inclusive forms: floor(D / step), one short of the last iteration.
+  val strict = op == 0x48u64 || op == 0x49u64 || op == 0x4Au64 || op == 0x4Bu64
+  val wantUp = op == 0x48u64 || op == 0x49u64 || op == 0x4Cu64 || op == 0x4Du64
+  if (wantUp != up) { return IR_NONE }
+  val side = imCmp(w, ir, b, op, x0, y)
+  var m = IR_NONE
+  if (strict) {
+    val one = imC32(w, ir, b, 1u64)
+    val d1 = imBin(w, ir, b, 0x6Bu64, d, one)
+    val q = if (sh == 0u64) { d1 } else { imBin(w, ir, b, 0x76u64, d1, k) }
+    m = imBin(w, ir, b, 0x6Au64, q, one)
+  } else {
+    m = if (sh == 0u64) { d } else { imBin(w, ir, b, 0x76u64, d, k) }
+  }
+  irEmit(w, ir, b, IR_SELECT, IR_TY_I32, IR_PURE, m, zero, side, 0u64)
+}
+
+// entries -> P: M (iterations that all continue), M > IM_MIN_ITERS ->
+// V: R = prefix, every induction slot += R * step, -> h; else -> h.
+private fun imCommit(w: &mut Slice<U32>, ir: &mut IrState, lp: &ImLoop, x: U64, y: U64, op: U64): Bool {
+  val h = lp.h
+  if (ir.nVars +% 1u64 >= IR_MAX_VARS || ir.nVars >= 512u64) { return false }
+  val jx = imIvIndex(lp, lp.iv[x & 63u64]) & 3u64
+  val p = irNewBlock(w, ir)
+  val v = irNewBlock(w, ir)
+  if (p == IR_NO_BLK || v == IR_NO_BLK || ir.failed != 0u64) { return false }
+  irSetBlockStart(w, p, irBlockStart(w, h))
+  irSetBlockPos(w, p, irBlockPos(w, h))
+  irSetBlockStart(w, v, irBlockStart(w, h))
+  irSetBlockPos(w, v, irBlockPos(w, h))
+  val x0 = imMat(w, ir, p, lp, x, 0u64)
+  val y0 = imMat(w, ir, p, lp, y, 0u64)
+  val m = imCount(w, ir, p, op, lp.ivStep[jx], lp.ivRt[jx], x0, y0)
+  if (m == IR_NONE || ir.failed != 0u64) { return false }
+  val mslot = ir.nVars
+  ir.nVars = mslot +% 1u64
+  ir.varTy[mslot & 1023u64] = IR_TY_I32.truncU8()
+  irEmit(w, ir, p, IR_VSET, IR_TY_VOID, 0u64, m, IR_NONE, mslot, 0u64)
+  val floor = imC32(w, ir, p, IM_MIN_ITERS -% 1u64)
+  val mread = imGet(w, ir, p, mslot, IR_TY_I32)
+  val enough = imCmp(w, ir, p, 0x4Bu64, mread, floor)
+  irSetTerm(w, p, TERM_BR_IF, enough, h, v, 0u64)
+  // V: the prefix.
+  var input = [IR_NONE; 4]
+  input[0] = imGet(w, ir, v, mslot, IR_TY_I32)
+  var nIn = 3u64
+  var dir = IM_UP
+  var width = 1u64
+  var stride = 1u64
+  var wide = false
+  var dimm = 0u64
+  var simm = 0u64
+  if (lp.kindOf == IM_FILL) {
+    val low = imLowStore(w, lp)
+    val si = lp.inst[low & 63u64]
+    val a = irScratch(w, irA(w, si)) & 63u64
+    val vk = irScratch(w, irB(w, si)) & 63u64
+    val j = imIvIndex(lp, lp.iv[a]) & 3u64
+    val step = lp.ivStep[j]
+    dir = if ((step & 0x8000_0000u64) != 0u64) { IM_DOWN } else { IM_UP }
+    stride = if (dir == IM_DOWN) { (0u64 -% step) & 0xFFFF_FFFFu64 } else { step }
+    width = imStoreWidth(irC(w, si))
+    wide = imStoreWide(irC(w, si))
+    dimm = irImm(w, si)
+    input[1] = imMat(w, ir, v, lp, a, 0u64)
+    if (lp.kind[vk] == 4u64) {
+      val src = lp.inst[vk]
+      input[2] = if (irOp(w, src) == IR_CONST) {
+        irEmit(w, ir, v, IR_CONST, IR_TY_I64, IR_PURE, IR_NONE, IR_NONE, IR_NONE, irImm(w, src))
+      } else { imGet(w, ir, v, irC(w, src), IR_TY_I64) }
+    } else if (wide) {
+      // An i64 store of an i32 symbol does not occur (types match); refuse.
+      return false
+    } else {
+      input[2] = imMat(w, ir, v, lp, vk, 0u64)
+    }
+  } else {
+    val si = lp.inst[lp.store[0] & 63u64]
+    val li = lp.inst[lp.load & 63u64]
+    val sa = irScratch(w, irA(w, si)) & 63u64
+    val la = irScratch(w, irA(w, li)) & 63u64
+    val j = imIvIndex(lp, lp.iv[sa]) & 3u64
+    dir = if (lp.ivRt[j] != IR_NONE) { IM_RUNTIME } else if (lp.ivStep[j] == 1u64) { IM_UP } else { IM_DOWN }
+    dimm = irImm(w, si)
+    simm = irImm(w, li)
+    input[1] = imMat(w, ir, v, lp, sa, 0u64)
+    input[2] = imMat(w, ir, v, lp, la, 0u64)
+    if (dir == IM_RUNTIME) {
+      input[3] = imGet(w, ir, v, lp.ivRt[j], IR_TY_I32)
+      nIn = 4u64
+    }
+  }
+  val args = irReserveArgs(ir, nIn +% IM_PLAN_WORDS)
+  if (args == IR_NONE || ir.failed != 0u64) { return false }
+  for (k in 0u64 until 4u64) {
+    if (k >= nIn) { break }
+    irSetArg(w, args +% k, input[k])
+  }
+  val plan = args +% nIn
+  val run = irEmit(w, ir, v, IR_RUN, IR_TY_I32, IR_MEM_READ | IR_MEM_WRITE,
+                   IR_NONE, IR_NONE, nIn, args | (plan << 32u64))
+  irSetArg(w, plan, ir.vectorHead)
+  ir.vectorHead = run
+  irSetArg(w, plan +% 1u64, ivKey(1u64, 0u64, 0u64) | (IM_FMT << 24u64))
+  irSetArg(w, plan +% 2u64, ivKey(3u64, 0u64, 0u64))
+  irSetArg(w, plan +% 3u64, ivKey(0u64, 4u64, 0u64))
+  for (k in 4u64 until 9u64) { irSetArg(w, plan +% k, 0u64) }
+  irSetArg(w, plan +% IM_WORD_KIND, lp.kindOf | (dir << 4u64) | (width << 8u64) | (if (wide) { 1u64 << 16u64 } else { 0u64 }))
+  irSetArg(w, plan +% IM_WORD_STRIDE, stride)
+  irSetArg(w, plan +% IM_WORD_DIMM, dimm & 0xFFFF_FFFFu64)
+  irSetArg(w, plan +% IM_WORD_SIMM, simm & 0xFFFF_FFFFu64)
+  // Every induction slot advances by R steps.
+  for (j in 0u64 until 4u64) {
+    if (j >= lp.nIv) { break }
+    val s = lp.ivSlot[j]
+    val old = imGet(w, ir, v, s, IR_TY_I32)
+    var delta = run
+    if (lp.ivRt[j] != IR_NONE) {
+      val r = imGet(w, ir, v, lp.ivRt[j], IR_TY_I32)
+      delta = imBin(w, ir, v, 0x6Cu64, run, r)
+    } else if (lp.ivStep[j] != 1u64) {
+      val c = imC32(w, ir, v, lp.ivStep[j])
+      delta = imBin(w, ir, v, 0x6Cu64, run, c)
+    }
+    val nv = imBin(w, ir, v, 0x6Au64, old, delta)
+    irEmit(w, ir, v, IR_VSET, IR_TY_VOID, 0u64, nv, IR_NONE, s, 0u64)
+  }
+  irSetTerm(w, v, TERM_JMP, IR_NONE, h, IR_NO_BLK, 0u64)
+  var e = irPredHead(w, h)
+  var preds = [IR_NO_BLK; 16]
+  var n = 0u64
+  for (k in 0u64 until 16u64) {
+    if (e == IR_NONE) { break }
+    val q = irPredBlk(w, e)
+    if (q != h) { preds[n & 15u64] = q; n = n +% 1u64 }
+    e = irNextEdge(w, e)
+  }
+  for (k in 0u64 until 16u64) {
+    if (k >= n) { break }
+    imRedirect(w, preds[k], h, p)
+  }
+  ir.failed == 0u64
+}
+
+private fun imTry(w: &mut Slice<U32>, ir: &mut IrState, h: U64): Bool {
+  var lp = imInit()
+  lp.h = h
+  lp.backTrue = irSucc1(w, h) == h
+  lp.exit = if (lp.backTrue) { irSucc0(w, h) } else { irSucc1(w, h) }
+  // At most 15 entries; each must reach h by a plain edge we can redirect.
+  var e = irPredHead(w, h)
+  var entries = 0u64
+  for (k in 0u64 until 16u64) {
+    if (e == IR_NONE) { break }
+    val q = irPredBlk(w, e)
+    if (q != h) {
+      val t = irTermKind(w, q)
+      if (t != TERM_JMP && t != TERM_BR_IF && t != TERM_BR_TAB) { return false }
+      entries = entries +% 1u64
+    }
+    e = irNextEdge(w, e)
+  }
+  if (e != IR_NONE || entries == 0u64) { return false }
+  if (!imScan(w, ir, lp) || !imShape(w, lp)) { return false }
+  // The latch: continue iff X op Y, X with an induction slot, Y invariant.
+  val mark = 0x5A5A_0000u64 | ((h & 255u64) << 8u64)
+  val cond = irCondVal(w, h)
+  if (cond >= IR_MAX_INSTS || (irScratch(w, cond) & 0xFFFF_FF00u64) != mark) { return false }
+  val ck = irScratch(w, cond) & 63u64
+  if (ck == 0u64 || lp.inst[ck] != cond) { return false }
+  var x = 0u64
+  var y = 0u64
+  var op = 0x47u64
+  if (lp.kind[ck] == 3u64) {
+    x = lp.inv[ck] & 63u64
+    y = lp.iv[ck] & 63u64
+    op = lp.off[ck]
+  } else if (lp.kind[ck] == 1u64) {
+    x = ck
+    y = 0u64
+  } else { return false }
+  if (!lp.backTrue) { op = imNegateCmp(op) }
+  if (lp.iv[x & 63u64] == IR_NONE) {
+    val t = x
+    x = y
+    y = t
+    op = imSwapCmp(op)
+  }
+  val xi = x & 63u64
+  val yi = y & 63u64
+  if (lp.kind[xi] != 1u64 || lp.iv[xi] == IR_NONE || lp.kind[yi] != 1u64 || lp.iv[yi] != IR_NONE || op == 0x46u64) { return false }
+  imCommit(w, ir, lp, xi, yi, op)
+}
+
+// True when h is a loop this pass gave a prefix (a predecessor holds the
+// IM_FMT run). Later loop passes leave such loops alone.
+fun imClaimed(w: &Slice<U32>, h: U64): Bool {
+  var e = irPredHead(w, h)
+  for (k in 0u64 until 16u64) {
+    if (e == IR_NONE) { break }
+    val q = irPredBlk(w, e)
+    if (q != h) {
+      var i = irFirst(w, q)
+      for (j in 0u64 until 48u64) {
+        if (i == IR_NONE) { break }
+        if (irOp(w, i) == IR_RUN && imIsPlan(w, i)) { return true }
+        i = irNext(w, i)
+      }
+    }
+    e = irNextEdge(w, e)
+  }
+  false
+}
+
+inline fun imIsPlan(w: &Slice<U32>, i: U64): Bool = (ivD(irArg(w, irImmHi(w, i) +% 1u64)) & IM_FMT) != 0u64
+
+// Hook for irExpandLoops: both targets, unshared memory, whole functions.
+fun irMemLoops(w: &mut Slice<U32>, ir: &mut IrState): Bool {
+  if (ir.vectorHead > IR_NONE || ir.regionEnd != 0u64 || ir.tailKind != 0u64 ||
+      ir.nInsts +% 4096u64 > IR_EXPAND_LIMIT) { return false }
+  val original = ir.nBlocks
+  var changed = false
+  var done = 0u64
+  for (h in 1u64 until IR_MAX_BLOCKS) {
+    if (h >= original || done >= 32u64) { break }
+    if (irTermKind(w, h) == TERM_BR_IF && (irSucc0(w, h) == h) != (irSucc1(w, h) == h) &&
+        ir.nInsts +% 96u64 <= IR_EXPAND_LIMIT && ir.nBlocks +% 4u64 < IR_MAX_BLOCKS &&
+        ir.nEdges +% 40u64 < IR_MAX_EDGES && ir.nArgs +% 32u64 < IR_MAX_ARGS && ir.failed == 0u64) {
+      if (imTry(w, ir, h)) {
+        changed = true
+        done = done +% 1u64
+      }
+    }
+  }
+  changed
+}
+
+// ---------------------------------------------------------------- NEON
+//
+// Scratch: x15 (JR_S2, the result R), x16 (JR_S0), x17 (JR_S1). The run's
+// temporaries g0..g2 and v-registers f0..f3 are saved around it when live.
+
+inline fun imUnscaled(base: U64, t: U64, n: U64, simm9: U64): U64 =
+  base | ((simm9 & 0x1FFu64) << 12u64) | ((n & 31u64) << 5u64) | (t & 31u64)
+// SIMD&FP unscaled load/store bases by log2 size: B, H, S, D, Q.
+inline fun imSturBase(lg: U64): U64 =
+  if (lg == 0u64) { 0x3C00_0000u64 } else if (lg == 1u64) { 0x7C00_0000u64 }
+  else if (lg == 2u64) { 0xBC00_0000u64 } else if (lg == 3u64) { 0xFC00_0000u64 } else { 0x3C80_0000u64 }
+inline fun imLdurBase(lg: U64): U64 = imSturBase(lg) | 0x0040_0000u64
+inline fun imPairQ(load: Bool, t1: U64, t2: U64, n: U64, imm7: U64): U64 =
+  (if (load) { 0xAD40_0000u64 } else { 0xAD00_0000u64 }) | ((imm7 & 0x7Fu64) << 15u64) |
+  ((t2 & 31u64) << 10u64) | ((n & 31u64) << 5u64) | (t1 & 31u64)
+inline fun imPairQPost(load: Bool, t1: U64, t2: U64, n: U64): U64 =
+  (if (load) { 0xACC0_0000u64 } else { 0xAC80_0000u64 }) | (2u64 << 15u64) |
+  ((t2 & 31u64) << 10u64) | ((n & 31u64) << 5u64) | (t1 & 31u64)
+inline fun imQPre(load: Bool, t: U64, n: U64): U64 =
+  imUnscaled(if (load) { 0x3CC0_0C00u64 } else { 0x3C80_0C00u64 }, t, n, 0x1F0u64)
+inline fun imQReg(load: Bool, t: U64, n: U64, m: U64): U64 =
+  (if (load) { 0x3CE0_6800u64 } else { 0x3CA0_6800u64 }) | ((m & 31u64) << 16u64) | ((n & 31u64) << 5u64) | (t & 31u64)
+inline fun imDupGpr(lg: U64, d: U64, n: U64): U64 =
+  0x4E00_0C00u64 | ((1u64 << (lg & 3u64)) << 16u64) | ((n & 31u64) << 5u64) | (d & 31u64)
+inline fun imTbz(nonZero: Bool, t: U64, bit: U64): U64 =
+  (if (nonZero) { 0x3700_0000u64 } else { 0x3600_0000u64 }) | ((bit & 31u64) << 19u64) | (t & 31u64)
+inline fun imCmpR(n: U64, m: U64): U64 = jitEncRRR(JO_SUBS_R, true, JR_ZR, n, m, 0u64, 0u64)
+inline fun imCmnR(n: U64, m: U64): U64 = jitEncRRR(JO_ADDS_R, true, JR_ZR, n, m, 0u64, 0u64)
+inline fun imCmpI(n: U64, imm: U64): U64 = jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, n, imm, false)
+inline fun imCmnI(n: U64, imm: U64): U64 = jitEncAddSubImm(JO_ADDS_I, true, JR_ZR, n, imm, false)
+inline fun imAddR(d: U64, n: U64, m: U64): U64 = jitEncRRR(JO_ADD_R, true, d, n, m, 0u64, 0u64)
+inline fun imSubR(d: U64, n: U64, m: U64): U64 = jitEncRRR(JO_SUB_R, true, d, n, m, 0u64, 0u64)
+inline fun imLsl(d: U64, n: U64, s: U64): U64 = jitEncBitfield(JO_UBFM, true, d, n, jitLslImmr(s, 64u64), jitLslImms(s, 64u64))
+inline fun imLsr(d: U64, n: U64, s: U64): U64 = jitEncBitfield(JO_UBFM, true, d, n, s, 63u64)
+inline fun imZext(d: U64): U64 = jitEncRRR(JO_ORR_R, false, d, JR_ZR, d, 0u64, 0u64)
+
+// Patch the branch at `at` to the current position.
+private fun imHere(code: &mut Slice<U32>, st: &mut JitState, at: U64) {
+  if (at >= code.len) { st.fnFailed = 1u64; return }
+  jPatchAt(code, st, at, st.pos)
+}
+
+private fun imBack(code: &mut Slice<U32>, st: &mut JitState, word: U64, top: U64) {
+  jEmit(code, st, jitPatchField(word, top -% st.pos))
+}
+
+private fun imAddImm64(code: &mut Slice<U32>, st: &mut JitState, d: U64, x: U64) {
+  if (x == 0u64) { return }
+  if (jitImm12Ok(x)) { jAddImm(code, st, false, true, d, d, x) }
+  else {
+    jMovImm(code, st, JR_S0, x)
+    jEmit(code, st, imAddR(d, d, JR_S0))
+  }
+}
+
+// x16 = live memory bytes; flags HI after `imBoundCheck` when the end
+// `base + len` (64-bit) lies past it.
+private fun imLimit(code: &mut Slice<U32>, st: &mut JitState) {
+  jLdrCtx(code, st, JR_S0, JCTX_MEMLIM)
+  jAddImm(code, st, false, true, JR_S0, JR_S0, 8u64)
+}
+
+private fun imBoundCheck(code: &mut Slice<U32>, st: &mut JitState, base: U64, len: U64) {
+  jEmit(code, st, imAddR(JR_S1, base, len))
+  jEmit(code, st, imCmpR(JR_S1, JR_S0))
+}
+
+inline fun imPairQPre(load: Bool, t1: U64, t2: U64, n: U64): U64 =
+  (if (load) { 0xADC0_0000u64 } else { 0xAD80_0000u64 }) | (0x7Eu64 << 15u64) |
+  ((t2 & 31u64) << 10u64) | ((n & 31u64) << 5u64) | (t1 & 31u64)
+// LDR/STR of 2^lg bytes, post-indexed by +2^lg or pre-indexed by -2^lg.
+inline fun imStep(load: Bool, down: Bool, lg: U64, t: U64, n: U64): U64 =
+  if (down) { imUnscaled((if (load) { imLdurBase(lg) } else { imSturBase(lg) }) | 0xC00u64, t, n, 0u64 -% (1u64 << (lg & 7u64))) }
+  else { imUnscaled((if (load) { imLdurBase(lg) } else { imSturBase(lg) }) | 0x400u64, t, n, 1u64 << (lg & 7u64)) }
+
+// Fill n bytes (register n, unchanged) with vector q: 64-byte blocks,
+// then one piece per set bit 5..0 of n, largest first. Ascending from p
+// at the low end, or descending (down) from p at the high end, so the
+// bytes the loop would write last are the ones written last (the
+// region's cache recency matches the scalar loop). The length is a
+// multiple of the store width w of the pattern (a power of two), so
+// every piece starts at a multiple of w from either end and no piece is
+// smaller than w. Clobbers p, x17.
+private fun imNeonFillBody(code: &mut Slice<U32>, st: &mut JitState, down: Bool, p: U64, n: U64, q: U64) {
+  jEmit(code, st, imLsr(JR_S1, n, 6u64))
+  val rem = st.pos
+  jEmit(code, st, jitEncCbz(false, true, JR_S1))
+  val top = st.pos
+  if (down) {
+    jEmit(code, st, imPairQ(false, q, q, p, 0x7Eu64))
+    jEmit(code, st, imPairQ(false, q, q, p, 0x7Cu64))
+    jAddImm(code, st, true, true, p, p, 64u64)
+  } else {
+    jEmit(code, st, imPairQ(false, q, q, p, 0u64))
+    jEmit(code, st, imPairQ(false, q, q, p, 2u64))
+    jAddImm(code, st, false, true, p, p, 64u64)
+  }
+  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_S1, JR_S1, 1u64, false))
+  imBack(code, st, jitEncBcond(JC_NE), top)
+  imHere(code, st, rem)
+  for (q5 in 0u64 until 6u64) {
+    val bit = 5u64 -% q5
+    val skip = st.pos
+    jEmit(code, st, imTbz(false, n, bit))
+    if (bit == 5u64) {
+      jEmit(code, st, if (down) { imPairQPre(false, q, q, p) } else { imPairQPost(false, q, q, p) })
+    }
+    else { jEmit(code, st, imStep(false, down, bit, q, p)) }
+    imHere(code, st, skip)
+  }
+}
+
+// Copy n bytes from s to p in 64-byte blocks, each loaded whole before
+// any of it is stored, then one piece per set bit 5..0 of n. Ascending
+// from the low ends, or descending from the high ends (down). This is
+// memmove when the direction runs away from the overlap: ascending when
+// p <= s, descending when p >= s, either when the ranges are disjoint.
+// Clobbers p, s, x17, f0..f3.
+private fun imNeonMove(code: &mut Slice<U32>, st: &mut JitState, down: Bool, p: U64, s: U64, n: U64,
+                       f0: U64, f1: U64, f2: U64, f3: U64) {
+  jEmit(code, st, imLsr(JR_S1, n, 6u64))
+  val rem = st.pos
+  jEmit(code, st, jitEncCbz(false, true, JR_S1))
+  val top = st.pos
+  if (down) {
+    jEmit(code, st, imPairQPre(true, f2, f3, s))
+    jEmit(code, st, imPairQPre(true, f0, f1, s))
+    jEmit(code, st, imPairQPre(false, f2, f3, p))
+    jEmit(code, st, imPairQPre(false, f0, f1, p))
+  } else {
+    jEmit(code, st, imPairQPost(true, f0, f1, s))
+    jEmit(code, st, imPairQPost(true, f2, f3, s))
+    jEmit(code, st, imPairQPost(false, f0, f1, p))
+    jEmit(code, st, imPairQPost(false, f2, f3, p))
+  }
+  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_S1, JR_S1, 1u64, false))
+  imBack(code, st, jitEncBcond(JC_NE), top)
+  imHere(code, st, rem)
+  for (q5 in 0u64 until 6u64) {
+    val bit = 5u64 -% q5
+    val skip = st.pos
+    jEmit(code, st, imTbz(false, n, bit))
+    if (bit == 5u64) {
+      if (down) {
+        jEmit(code, st, imPairQPre(true, f0, f1, s))
+        jEmit(code, st, imPairQPre(false, f0, f1, p))
+      } else {
+        jEmit(code, st, imPairQPost(true, f0, f1, s))
+        jEmit(code, st, imPairQPost(false, f0, f1, p))
+      }
+    } else {
+      jEmit(code, st, imStep(true, down, bit, f0, s))
+      jEmit(code, st, imStep(false, down, bit, f0, p))
+    }
+    imHere(code, st, skip)
+  }
+}
+
+private fun imNeonSave(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, v: &IvRun, restore: Bool) {
+  var mask = v.saves
+  jClearSlots(st)
+  for (k in 0u64 until 32u64) {
+    if (mask == 0u64) { break }
+    val r = i64Ctz(mask)
+    if (restore) { irMove(code, w, st, r, v.base +% k, true) }
+    else { irMove(code, w, st, v.base +% k, r, true) }
+    mask = mask & (mask -% 1u64)
+  }
+  jClearSlots(st)
+}
+
+// Input k of the run, zero-extended from 32 bits into register r.
+private fun imNeonInput(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, v: &IvRun, i: U64, k: U64, r: U64, wide: Bool) {
+  irMove(code, w, st, r, ivHome(v, irHome(w, ivArg(w, i, k))), wide)
+  if (!wide) { jEmit(code, st, imZext(r)) }
+}
+
+// Fill prefix. x15 = R on exit.
+private fun imNeonFill(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, v: &IvRun, i: U64,
+                       desc: U64, stride: U64, dimm: U64, slow: &mut Array<U64, 16>, ns: U64): U64 {
+  var n = ns
+  val g0 = v.gp[0]
+  val g1 = v.gp[1]
+  val g2 = v.gp[2]
+  val dir = (desc >> 4u64) & 15u64
+  val width = (desc >> 8u64) & 255u64
+  val wide = ((desc >> 16u64) & 1u64) != 0u64
+  imNeonInput(code, w, st, v, i, 0u64, g0, false)
+  imNeonInput(code, w, st, v, i, 1u64, g1, false)
+  irMove(code, w, st, g2, ivHome(v, irHome(w, ivArg(w, i, 2u64))), wide)
+  val lg = imLog2(stride)
+  if (lg != IR_NONE) { jEmit(code, st, imLsl(JR_S2, g0, lg)) }
+  else {
+    jMovImm(code, st, JR_S0, stride)
+    jEmit(code, st, jitEncDp3(JO_MADD, true, JR_S2, g0, JR_S0, JR_ZR))
+  }
+  if (dir == IM_DOWN) {
+    // The lowest tile starts at A0 + S - M*S: the i32 address must not
+    // wrap below zero (the scalar loop would address 2^32 - k + offset).
+    jAddImm(code, st, false, true, g1, g1, stride)
+    jEmit(code, st, jitEncRRR(JO_SUBS_R, true, g1, g1, JR_S2, 0u64, 0u64))
+    slow[n & 15u64] = st.pos
+    n = n +% 1u64
+    jEmit(code, st, jitEncBcond(JC_LO))
+  }
+  imAddImm64(code, st, g1, dimm)
+  imLimit(code, st)
+  imBoundCheck(code, st, g1, JR_S2)
+  slow[n & 15u64] = st.pos
+  n = n +% 1u64
+  jEmit(code, st, jitEncBcond(JC_HI))
+  val f0 = v.fp[0]
+  jEmit(code, st, imDupGpr(i64Ctz(width), f0, g2))
+  jEmit(code, st, imAddR(g1, g1, JR_MEMBASE))
+  if (dir == IM_DOWN) {
+    jEmit(code, st, imCmpI(JR_S2, IM_SMALL_FILL))
+    val big = st.pos
+    jEmit(code, st, jitEncBcond(JC_HI))
+    jEmit(code, st, imAddR(g1, g1, JR_S2))
+    imNeonFillBody(code, st, true, g1, JR_S2, f0)
+    val done = st.pos
+    jEmit(code, st, JO_B)
+    imHere(code, st, big)
+    imNeonFillBody(code, st, false, g1, JR_S2, f0)
+    imHere(code, st, done)
+  } else {
+    imNeonFillBody(code, st, false, g1, JR_S2, f0)
+  }
+  jMov(code, st, JR_S2, g0)
+  n
+}
+
+// Copy prefix in one direction; g1/g2 hold the 64-bit effective
+// addresses of iteration 0 (dst/src). Exits to `out` (x15 = R) or `slow`.
+private fun imNeonCopyDir(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, v: &IvRun, down: Bool,
+                          dimm: U64, simm: U64,
+                          slow: &mut Array<U64, 16>, ns: U64, outs: &mut Array<U64, 8>, no: U64): (U64, U64) {
+  var n = ns
+  var o = no
+  val g0 = v.gp[0]
+  val g1 = v.gp[1]
+  val g2 = v.gp[2]
+  val f0 = v.fp[0]
+  val f1 = v.fp[1]
+  val f2 = v.fp[2]
+  val f3 = v.fp[3]
+  if (down) {
+    // Lowest i32 addresses A0 + 1 - M must not wrap below zero.
+    for (k in 0u64 until 2u64) {
+      val g = if (k == 0u64) { g1 } else { g2 }
+      jAddImm(code, st, false, true, g, g, 1u64)
+      jEmit(code, st, jitEncRRR(JO_SUBS_R, true, g, g, g0, 0u64, 0u64))
+      slow[n & 15u64] = st.pos
+      n = n +% 1u64
+      jEmit(code, st, jitEncBcond(JC_LO))
+    }
+  }
+  imAddImm64(code, st, g1, dimm)
+  imAddImm64(code, st, g2, simm)
+  imLimit(code, st)
+  for (k in 0u64 until 2u64) {
+    imBoundCheck(code, st, if (k == 0u64) { g1 } else { g2 }, g0)
+    slow[n & 15u64] = st.pos
+    n = n +% 1u64
+    jEmit(code, st, jitEncBcond(JC_HI))
+  }
+  // d = dst - src (signed). Disjoint when d >= M or d <= -M.
+  jEmit(code, st, imSubR(JR_S2, g1, g2))
+  jEmit(code, st, imCmpR(JR_S2, g0))
+  val disj1 = st.pos
+  jEmit(code, st, jitEncBcond(JC_GE))
+  jEmit(code, st, imCmnR(JR_S2, g0))
+  val disj2 = st.pos
+  jEmit(code, st, jitEncBcond(JC_LE))
+  // Whole 64-byte blocks, each loaded before it is stored, are exact
+  // when the copy runs away from the overlap (ascending d <= 0,
+  // descending d >= 0) or every byte a block reads was written by an
+  // earlier block (|d| >= 64): the same code as the disjoint case.
+  jEmit(code, st, if (down) { imCmnI(JR_S2, 64u64) } else { imCmpI(JR_S2, 64u64) })
+  val full1 = st.pos
+  jEmit(code, st, jitEncBcond(if (down) { JC_LE } else { JC_GE }))
+  jEmit(code, st, imCmpI(JR_S2, 0u64))
+  val full2 = st.pos
+  jEmit(code, st, jitEncBcond(if (down) { JC_GE } else { JC_LE }))
+  // 16 <= |d| <= 63: 16-byte chunks.
+  jEmit(code, st, if (down) { imCmnI(JR_S2, 16u64) } else { imCmpI(JR_S2, 16u64) })
+  val chunk = st.pos
+  jEmit(code, st, jitEncBcond(if (down) { JC_LE } else { JC_GE }))
+  if (!down) {
+    // 1 <= d <= 15: dst[k] = src[k mod d]. Needs M >= 16.
+    jEmit(code, st, imCmpI(g0, 16u64))
+    slow[n & 15u64] = st.pos
+    n = n +% 1u64
+    jEmit(code, st, jitEncBcond(JC_LO))
+    jEmit(code, st, imAddR(g1, g1, JR_MEMBASE))
+    jEmit(code, st, imAddR(g2, g2, JR_MEMBASE))
+    jEmit(code, st, jitEncLdStImm(JO_LDR_Q, f0, g2, 0u64))
+    jEmit(code, st, jitEncAdr(JR_S0, 8u64))
+    jEmit(code, st, jitPatchField(JO_B, 5u64))
+    jEmit(code, st, 0x0302_0100u64)
+    jEmit(code, st, 0x0706_0504u64)
+    jEmit(code, st, 0x0B0A_0908u64)
+    jEmit(code, st, 0x0F0E_0D0Cu64)
+    jEmit(code, st, jitEncLdStImm(JO_LDR_Q, f1, JR_S0, 0u64))
+    // idx = iota mod d: subtract 8d, 4d, 2d, d where the lane reaches them.
+    for (q in 0u64 until 4u64) {
+      val sh = 3u64 -% q
+      if (sh == 0u64) { jMov(code, st, JR_S0, JR_S2) } else { jEmit(code, st, imLsl(JR_S0, JR_S2, sh)) }
+      jEmit(code, st, imDupGpr(0u64, f2, JR_S0))
+      jEmit(code, st, ibCmhs(f3, f1, f2))
+      jEmit(code, st, ibAnd(f3, f3, f2))
+      jEmit(code, st, ibSubB(f1, f1, f3))
+    }
+    jEmit(code, st, ibTbl(f0, f0, f1))
+    // L = d * floor(16 / d), the store step that keeps the phase.
+    jMovImm(code, st, JR_S0, 16u64)
+    jEmit(code, st, jitEncDp2(JO_UDIV, true, JR_S0, JR_S0, JR_S2))
+    jEmit(code, st, jitEncDp3(JO_MADD, true, JR_S0, JR_S0, JR_S2, JR_ZR))
+    jAddImm(code, st, true, true, JR_S1, g0, 16u64)
+    jMov(code, st, JR_S2, JR_ZR)
+    val lz = st.pos
+    jEmit(code, st, imQReg(false, f0, g1, JR_S2))
+    jEmit(code, st, imAddR(JR_S2, JR_S2, JR_S0))
+    jEmit(code, st, imCmpR(JR_S2, JR_S1))
+    imBack(code, st, jitEncBcond(JC_LS), lz)
+    // R = last offset + 16.
+    jEmit(code, st, imSubR(JR_S2, JR_S2, JR_S0))
+    jAddImm(code, st, false, true, JR_S2, JR_S2, 16u64)
+    outs[o & 7u64] = st.pos
+    o = o +% 1u64
+    jEmit(code, st, JO_B)
+  } else {
+    // -15 <= d <= -1 descending: no prefix.
+    slow[n & 15u64] = st.pos
+    n = n +% 1u64
+    jEmit(code, st, JO_B)
+  }
+  imHere(code, st, chunk)
+  jEmit(code, st, imLsr(JR_S1, g0, 4u64))
+  slow[n & 15u64] = st.pos
+  n = n +% 1u64
+  jEmit(code, st, jitEncCbz(false, true, JR_S1))
+  if (down) {
+    jEmit(code, st, imAddR(g1, g1, g0))
+    jEmit(code, st, imAddR(g2, g2, g0))
+  }
+  jEmit(code, st, imAddR(g1, g1, JR_MEMBASE))
+  jEmit(code, st, imAddR(g2, g2, JR_MEMBASE))
+  jEmit(code, st, imLsl(JR_S2, JR_S1, 4u64))
+  val top = st.pos
+  if (down) {
+    jEmit(code, st, imQPre(true, f0, g2))
+    jEmit(code, st, imQPre(false, f0, g1))
+  } else {
+    jEmit(code, st, jitQPost(true, f0, g2))
+    jEmit(code, st, jitQPost(false, f0, g1))
+  }
+  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_S1, JR_S1, 1u64, false))
+  imBack(code, st, jitEncBcond(JC_NE), top)
+  outs[o & 7u64] = st.pos
+  o = o +% 1u64
+  jEmit(code, st, JO_B)
+  imHere(code, st, disj1)
+  imHere(code, st, disj2)
+  imHere(code, st, full1)
+  imHere(code, st, full2)
+  // Disjoint: the whole region, in the loop's direction (cache recency).
+  if (down) {
+    jEmit(code, st, imAddR(g1, g1, g0))
+    jEmit(code, st, imAddR(g2, g2, g0))
+  }
+  jEmit(code, st, imAddR(g1, g1, JR_MEMBASE))
+  jEmit(code, st, imAddR(g2, g2, JR_MEMBASE))
+  imNeonMove(code, st, down, g1, g2, g0, f0, f1, f2, f3)
+  jMov(code, st, JR_S2, g0)
+  outs[o & 7u64] = st.pos
+  o = o +% 1u64
+  jEmit(code, st, JO_B)
+  (n, o)
+}
+
+fun imNeon(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, i: U64, d: U64) {
+  val v = ivOpen(w, i)
+  val at = v.plan
+  val desc = irArg(w, at +% IM_WORD_KIND)
+  val kind = desc & 15u64
+  val dir = (desc >> 4u64) & 15u64
+  val stride = irArg(w, at +% IM_WORD_STRIDE)
+  val dimm = irArg(w, at +% IM_WORD_DIMM)
+  val simm = irArg(w, at +% IM_WORD_SIMM)
+  var slow = [0u64; 16]
+  var n = 0u64
+  var outs = [0u64; 8]
+  var o = 0u64
+  imNeonSave(code, w, st, v, false)
+  if (kind == IM_FILL) {
+    n = imNeonFill(code, w, st, v, i, desc, stride, dimm, slow, n)
+    outs[0] = st.pos
+    o = 1u64
+    jEmit(code, st, JO_B)
+  } else {
+    val g1 = v.gp[1]
+    val g2 = v.gp[2]
+    imNeonInput(code, w, st, v, i, 0u64, v.gp[0], false)
+    imNeonInput(code, w, st, v, i, 1u64, g1, false)
+    imNeonInput(code, w, st, v, i, 2u64, g2, false)
+    // irMove may use x17: the step goes there last.
+    if (dir == IM_RUNTIME) {
+      irMove(code, w, st, JR_S1, ivHome(v, irHome(w, ivArg(w, i, 3u64))), false)
+    }
+    if (dir == IM_RUNTIME) {
+      jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, JR_S1, 1u64, false))
+      val up = st.pos
+      jEmit(code, st, jitEncBcond(JC_EQ))
+      jEmit(code, st, jitEncAddSubImm(JO_ADDS_I, false, JR_ZR, JR_S1, 1u64, false))
+      slow[0] = st.pos
+      n = 1u64
+      jEmit(code, st, jitEncBcond(JC_NE))
+      val (n1, o1) = imNeonCopyDir(code, w, st, v, true, dimm, simm, slow, n, outs, o)
+      n = n1
+      o = o1
+      imHere(code, st, up)
+      val (n2, o2) = imNeonCopyDir(code, w, st, v, false, dimm, simm, slow, n, outs, o)
+      n = n2
+      o = o2
+    } else {
+      val (n1, o1) = imNeonCopyDir(code, w, st, v, dir == IM_DOWN, dimm, simm, slow, n, outs, o)
+      n = n1
+      o = o1
+    }
+  }
+  for (q in 0u64 until 16u64) {
+    if (q >= n) { break }
+    imHere(code, st, slow[q])
+  }
+  jMov(code, st, JR_S2, JR_ZR)
+  for (q in 0u64 until 8u64) {
+    if (q >= o) { break }
+    imHere(code, st, outs[q])
+  }
+  imNeonSave(code, w, st, v, true)
+  jMov(code, st, d, JR_S2)
+  st.immValid = 0u64
+}
+
+// Inline memory.copy / memory.fill on ARM64. x0, x1, x2 hold the three
+// i32 operands. `imNeonBulkBound` leaves flags HI exactly when a range
+// end lies past the live memory size (the caller branches to the trap
+// before any byte is written); `imNeonBulkBody` then performs the
+// operation with memmove semantics. The op counts as a call for register
+// allocation, so x0..x17 and the caller-saved v-registers are free.
+fun imNeonBulkBound(code: &mut Slice<U32>, st: &mut JitState, copy: Bool) {
+  jEmit(code, st, imZext(0u64))
+  jEmit(code, st, imZext(1u64))
+  jEmit(code, st, imZext(2u64))
+  imLimit(code, st)
+  if (copy) {
+    jEmit(code, st, imCmpR(0u64, 1u64))
+    jEmit(code, st, jitEncCsel(JO_CSEL, true, JR_S1, 0u64, 1u64, JC_HI))
+    jEmit(code, st, imAddR(JR_S1, JR_S1, 2u64))
+    jEmit(code, st, imCmpR(JR_S1, JR_S0))
+  } else {
+    imBoundCheck(code, st, 0u64, 2u64)
+  }
+}
+
+fun imNeonBulkBody(code: &mut Slice<U32>, st: &mut JitState, copy: Bool) {
+  jClearSlots(st)
+  jEmit(code, st, imAddR(0u64, 0u64, JR_MEMBASE))
+  if (!copy) {
+    jEmit(code, st, imDupGpr(0u64, 0u64, 1u64))
+    imNeonFillBody(code, st, false, 0u64, 2u64, 0u64)
+  } else {
+    jEmit(code, st, imAddR(1u64, 1u64, JR_MEMBASE))
+    // dst - src >= n (unsigned): dst below src or no overlap; ascending.
+    jEmit(code, st, imSubR(JR_S0, 0u64, 1u64))
+    jEmit(code, st, imCmpR(JR_S0, 2u64))
+    val fwd = st.pos
+    jEmit(code, st, jitEncBcond(JC_HS))
+    jEmit(code, st, imAddR(0u64, 0u64, 2u64))
+    jEmit(code, st, imAddR(1u64, 1u64, 2u64))
+    imNeonMove(code, st, true, 0u64, 1u64, 2u64, 0u64, 1u64, 2u64, 3u64)
+    val done = st.pos
+    jEmit(code, st, JO_B)
+    imHere(code, st, fwd)
+    imNeonMove(code, st, false, 0u64, 1u64, 2u64, 0u64, 1u64, 2u64, 3u64)
+    imHere(code, st, done)
+  }
+  jClearSlots(st)
+  st.immValid = 0u64
+}
+
+// -------------------------------------------------------------- x86_64
+//
+// Scratch: r10 (XR_S0), r11 (XR_S1, the result R). The run's
+// temporaries g0..g3 and xmm f0..f3 are saved around it when live.
+
+// GPR load (zero-extending) or store of 1, 2, 4 or 8 bytes at
+// [base + idx + disp] (idx IR_NONE: no index).
+private fun imxGpr(code: &mut Slice<U8>, st: &mut JitState, width: U64, load: Bool, reg: U64, base: U64, idx: U64, disp: U64) {
+  if (width == 2u64 && !load) { xB(code, st, 0x66u64) }
+  val x = if (idx == IR_NONE) { 0u64 } else { idx }
+  xRex(code, st, width == 8u64, reg, x, base, !load && width == 1u64 && reg >= 4u64)
+  if (load) {
+    if (width >= 4u64) { xB(code, st, 0x8Bu64) }
+    else { xB(code, st, 0x0Fu64); xB(code, st, if (width == 2u64) { 0xB7u64 } else { 0xB6u64 }) }
+  } else { xB(code, st, if (width == 1u64) { 0x88u64 } else { 0x89u64 }) }
+  if (idx == IR_NONE) { xMemDisp(code, st, reg, base, disp) } else { xMemSib(code, st, reg, base, idx, 0u64, disp) }
+}
+
+private fun imxVmov(code: &mut Slice<U8>, st: &mut JitState, is256: Bool, load: Bool, vec: U64, base: U64, idx: U64, disp: U64) {
+  if (idx == IR_NONE) { xVmovdquDisp(code, st, is256, load, vec, base, disp); return }
+  xVex3(code, st, false, vec, idx, base, 0u64, is256, 1u64, 2u64)
+  xB(code, st, if (load) { 0x6Fu64 } else { 0x7Fu64 })
+  xMemSib(code, st, vec, base, idx, 0u64, disp)
+}
+
+private fun imxAddImm(code: &mut Slice<U8>, st: &mut JitState, d: U64, x: U64) {
+  if (x == 0u64) { return }
+  if (x < 0x8000_0000u64) { xAluRI(code, st, true, 0u64, d, x) }
+  else {
+    xMovImm(code, st, XR_S0, x)
+    xAluRR(code, st, true, 0x01u64, d, XR_S0)
+  }
+}
+
+private fun imxLimit(code: &mut Slice<U8>, st: &mut JitState, r: U64) {
+  xLdCtx(code, st, r, JCTX_MEMLIM)
+  xAluRI(code, st, true, 0u64, r, 8u64)
+}
+
+// Fill n bytes with the pattern in ymm q (see imNeonFillBody), from p
+// at the low end ascending or at the high end descending (down).
+// Clobbers p, t1, t2.
+private fun imxFillBody(code: &mut Slice<U8>, st: &mut JitState, down: Bool, p: U64, n: U64, q: U64, t1: U64, t2: U64) {
+  xMov64(code, st, t1, n)
+  xShiftImm(code, st, true, 5u64, t1, 6u64)
+  val rem = xJccRel(code, st, XC_E)
+  val top = st.pos
+  if (down) {
+    xAluRI(code, st, true, 5u64, p, 64u64)
+    xVmovdquDisp(code, st, true, false, q, p, 32u64)
+    xVmovdquDisp(code, st, true, false, q, p, 0u64)
+  } else {
+    xVmovdquDisp(code, st, true, false, q, p, 0u64)
+    xVmovdquDisp(code, st, true, false, q, p, 32u64)
+    xAluRI(code, st, true, 0u64, p, 64u64)
+  }
+  xAluRI(code, st, true, 5u64, t1, 1u64)
+  xBranchKnown(code, st, XC_NE, top)
+  xPatchRel32(code, st, rem, st.pos)
+  xVmovGpr(code, st, true, false, q, t2)
+  for (q5 in 0u64 until 6u64) {
+    val size = 32u64 >> q5
+    xTestRI(code, st, false, n, size)
+    val skip = xJccRel(code, st, XC_E)
+    if (down) { xAluRI(code, st, true, 5u64, p, size) }
+    if (size >= 16u64) { xVmovdquDisp(code, st, size == 32u64, false, q, p, 0u64) }
+    else { imxGpr(code, st, size, false, t2, p, IR_NONE, 0u64) }
+    if (!down) { xAluRI(code, st, true, 0u64, p, size) }
+    xPatchRel32(code, st, skip, st.pos)
+  }
+}
+
+// Copy n bytes s -> p (see imNeonMove): 64-byte blocks loaded whole
+// before they are stored, then one piece per set bit 5..0 of n,
+// ascending from the low ends or descending from the high ends.
+// Clobbers p, s, t1, t2, ymm f0, f1.
+private fun imxMove(code: &mut Slice<U8>, st: &mut JitState, down: Bool, p: U64, s: U64, n: U64, t1: U64, t2: U64, f0: U64, f1: U64) {
+  xMov64(code, st, t1, n)
+  xShiftImm(code, st, true, 5u64, t1, 6u64)
+  val rem = xJccRel(code, st, XC_E)
+  val top = st.pos
+  if (down) {
+    xAluRI(code, st, true, 5u64, s, 64u64)
+    xAluRI(code, st, true, 5u64, p, 64u64)
+  }
+  xVmovdquDisp(code, st, true, true, f0, s, 0u64)
+  xVmovdquDisp(code, st, true, true, f1, s, 32u64)
+  xVmovdquDisp(code, st, true, false, f0, p, 0u64)
+  xVmovdquDisp(code, st, true, false, f1, p, 32u64)
+  if (!down) {
+    xAluRI(code, st, true, 0u64, s, 64u64)
+    xAluRI(code, st, true, 0u64, p, 64u64)
+  }
+  xAluRI(code, st, true, 5u64, t1, 1u64)
+  xBranchKnown(code, st, XC_NE, top)
+  xPatchRel32(code, st, rem, st.pos)
+  for (q5 in 0u64 until 6u64) {
+    val size = 32u64 >> q5
+    xTestRI(code, st, false, n, size)
+    val skip = xJccRel(code, st, XC_E)
+    if (down) {
+      xAluRI(code, st, true, 5u64, s, size)
+      xAluRI(code, st, true, 5u64, p, size)
+    }
+    if (size >= 16u64) {
+      xVmovdquDisp(code, st, size == 32u64, true, f0, s, 0u64)
+      xVmovdquDisp(code, st, size == 32u64, false, f0, p, 0u64)
+    } else {
+      imxGpr(code, st, size, true, t2, s, IR_NONE, 0u64)
+      imxGpr(code, st, size, false, t2, p, IR_NONE, 0u64)
+    }
+    if (!down) {
+      xAluRI(code, st, true, 0u64, s, size)
+      xAluRI(code, st, true, 0u64, p, size)
+    }
+    xPatchRel32(code, st, skip, st.pos)
+  }
+}
+
+private fun imxSave(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, v: &IvRun, restore: Bool) {
+  var mask = v.saves
+  for (k in 0u64 until 32u64) {
+    if (mask == 0u64) { break }
+    val r = i64Ctz(mask)
+    if (restore) { irxMove(code, w, st, r, v.base +% k, true) }
+    else { irxMove(code, w, st, v.base +% k, r, true) }
+    mask = mask & (mask -% 1u64)
+  }
+}
+
+private fun imAvxFill(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, v: &IvRun, i: U64,
+                      desc: U64, stride: U64, dimm: U64, slow: &mut Array<U64, 16>, ns: U64): U64 {
+  var n = ns
+  val g0 = v.gp[0]
+  val g1 = v.gp[1]
+  val g2 = v.gp[2]
+  val g3 = v.gp[3]
+  val f0 = v.fp[0]
+  val dir = (desc >> 4u64) & 15u64
+  val width = (desc >> 8u64) & 255u64
+  val wide = ((desc >> 16u64) & 1u64) != 0u64
+  irxMove(code, w, st, g0, ivHome(v, irxHome(w, ivArg(w, i, 0u64))), false)
+  irxMove(code, w, st, g1, ivHome(v, irxHome(w, ivArg(w, i, 1u64))), false)
+  irxMove(code, w, st, g2, ivHome(v, irxHome(w, ivArg(w, i, 2u64))), wide)
+  xMov32(code, st, g0, g0)
+  xMov32(code, st, g1, g1)
+  xMov64(code, st, XR_S1, g0)
+  val lg = imLog2(stride)
+  if (lg != IR_NONE) { xShiftImm(code, st, true, 4u64, XR_S1, lg) }
+  else { xImulRRI(code, st, true, XR_S1, g0, stride) }
+  if (dir == IM_DOWN) {
+    xAluRI(code, st, true, 0u64, g1, stride)
+    xAluRR(code, st, true, 0x29u64, g1, XR_S1)
+    slow[n & 15u64] = xJccRel(code, st, XC_B)
+    n = n +% 1u64
+  }
+  imxAddImm(code, st, g1, dimm)
+  imxLimit(code, st, XR_S0)
+  xLeaSib(code, st, true, g3, g1, XR_S1, 0u64, 0u64)
+  xAluRR(code, st, true, 0x39u64, g3, XR_S0)
+  slow[n & 15u64] = xJccRel(code, st, XC_A)
+  n = n +% 1u64
+  xVmovGpr(code, st, true, true, f0, g2)
+  xVpbroadcast(code, st, if (width == 1u64) { 0x78u64 } else if (width == 2u64) { 0x79u64 } else if (width == 4u64) { 0x58u64 } else { 0x59u64 }, f0, f0)
+  xAluRR(code, st, true, 0x01u64, g1, XR_MEMBASE)
+  if (dir == IM_DOWN) {
+    xAluRI(code, st, true, 7u64, XR_S1, IM_SMALL_FILL)
+    val big = xJccRel(code, st, XC_A)
+    xAluRR(code, st, true, 0x01u64, g1, XR_S1)
+    imxFillBody(code, st, true, g1, XR_S1, f0, XR_S0, g2)
+    val done = xJmpRel(code, st)
+    xPatchRel32(code, st, big, st.pos)
+    imxFillBody(code, st, false, g1, XR_S1, f0, XR_S0, g2)
+    xPatchRel32(code, st, done, st.pos)
+  } else {
+    imxFillBody(code, st, false, g1, XR_S1, f0, XR_S0, g2)
+  }
+  xMov64(code, st, XR_S1, g0)
+  n
+}
+
+private fun imAvxCopyDir(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, v: &IvRun, down: Bool,
+                         dimm: U64, simm: U64,
+                         slow: &mut Array<U64, 16>, ns: U64, outs: &mut Array<U64, 8>, no: U64): (U64, U64) {
+  var n = ns
+  var o = no
+  val g0 = v.gp[0]
+  val g1 = v.gp[1]
+  val g2 = v.gp[2]
+  val g3 = v.gp[3]
+  val f0 = v.fp[0]
+  val f1 = v.fp[1]
+  val f2 = v.fp[2]
+  val f3 = v.fp[3]
+  if (down) {
+    for (k in 0u64 until 2u64) {
+      val g = if (k == 0u64) { g1 } else { g2 }
+      xAluRI(code, st, true, 0u64, g, 1u64)
+      xAluRR(code, st, true, 0x29u64, g, g0)
+      slow[n & 15u64] = xJccRel(code, st, XC_B)
+      n = n +% 1u64
+    }
+  }
+  imxAddImm(code, st, g1, dimm)
+  imxAddImm(code, st, g2, simm)
+  imxLimit(code, st, XR_S0)
+  for (k in 0u64 until 2u64) {
+    xLeaSib(code, st, true, XR_S1, if (k == 0u64) { g1 } else { g2 }, g0, 0u64, 0u64)
+    xAluRR(code, st, true, 0x39u64, XR_S1, XR_S0)
+    slow[n & 15u64] = xJccRel(code, st, XC_A)
+    n = n +% 1u64
+  }
+  xMov64(code, st, XR_S1, g1)
+  xAluRR(code, st, true, 0x29u64, XR_S1, g2)
+  xAluRR(code, st, true, 0x39u64, XR_S1, g0)
+  val disj1 = xJccRel(code, st, XC_GE)
+  xMov64(code, st, XR_S0, XR_S1)
+  xAluRR(code, st, true, 0x01u64, XR_S0, g0)
+  val disj2 = xJccRel(code, st, XC_LE)
+  // Whole 64-byte blocks (see imNeonCopyDir).
+  xAluRI(code, st, true, 7u64, XR_S1, if (down) { 0xFFFF_FFFF_FFFF_FFC0u64 } else { 64u64 })
+  val full1 = xJccRel(code, st, if (down) { XC_LE } else { XC_GE })
+  xTestRR(code, st, true, XR_S1, XR_S1)
+  val full2 = xJccRel(code, st, if (down) { XC_GE } else { XC_LE })
+  xAluRI(code, st, true, 7u64, XR_S1, if (down) { 0xFFFF_FFFF_FFFF_FFF0u64 } else { 16u64 })
+  val chunk = xJccRel(code, st, if (down) { XC_LE } else { XC_GE })
+  if (!down) {
+    // 1 <= d <= 15: dst[k] = src[k mod d], M >= 16.
+    xAluRI(code, st, true, 7u64, g0, 16u64)
+    slow[n & 15u64] = xJccRel(code, st, XC_B)
+    n = n +% 1u64
+    xAluRR(code, st, true, 0x01u64, g1, XR_MEMBASE)
+    xAluRR(code, st, true, 0x01u64, g2, XR_MEMBASE)
+    xVmovdquDisp(code, st, false, true, f0, g2, 0u64)
+    xMovImm(code, st, XR_S0, 0x0706_0504_0302_0100u64)
+    xVmovGpr(code, st, true, true, f1, XR_S0)
+    xMovImm(code, st, XR_S0, 0x0F0E_0D0C_0B0A_0908u64)
+    xVex3(code, st, true, f1, 0u64, XR_S0, f1, false, 3u64, 1u64)
+    xB(code, st, 0x22u64)
+    xB(code, st, xjitModRM(3u64, f1, XR_S0))
+    xB(code, st, 1u64)
+    for (q in 0u64 until 4u64) {
+      val sh = 3u64 -% q
+      xMov64(code, st, XR_S0, XR_S1)
+      if (sh != 0u64) { xShiftImm(code, st, true, 4u64, XR_S0, sh) }
+      xVmovGpr(code, st, false, true, f2, XR_S0)
+      xVpbroadcast(code, st, 0x78u64, f2, f2)
+      xAvxRR(code, st, false, 1u64, 1u64, 0x64u64, f3, f2, f1)
+      xAvxRR(code, st, false, 1u64, 1u64, 0xDFu64, f3, f3, f2)
+      xAvxRR(code, st, false, 1u64, 1u64, 0xF8u64, f1, f1, f3)
+    }
+    xAvxRR(code, st, false, 2u64, 1u64, 0x00u64, f0, f0, f1)
+    // L: k = 15 - (15 mod d), the largest multiple of d up to 15; k + d
+    // when that is still at most 16.
+    xVex3(code, st, false, f1, 0u64, XR_S0, 0u64, false, 3u64, 1u64)
+    xB(code, st, 0x14u64)
+    xB(code, st, xjitModRM(3u64, f1, XR_S0))
+    xB(code, st, 15u64)
+    xNeg(code, st, true, XR_S0)
+    xAluRI(code, st, true, 0u64, XR_S0, 15u64)
+    xLeaSib(code, st, true, g3, XR_S0, XR_S1, 0u64, 0u64)
+    xAluRI(code, st, true, 7u64, g3, 16u64)
+    xCmov(code, st, true, XC_A, g3, XR_S0)
+    xMov64(code, st, XR_S0, g0)
+    xAluRI(code, st, true, 5u64, XR_S0, 16u64)
+    xMovImm(code, st, XR_S1, 0u64)
+    val lz = st.pos
+    xVmovdquDisp(code, st, false, false, f0, g1, 0u64)
+    xAluRR(code, st, true, 0x01u64, g1, g3)
+    xAluRR(code, st, true, 0x01u64, XR_S1, g3)
+    xAluRR(code, st, true, 0x39u64, XR_S1, XR_S0)
+    xBranchKnown(code, st, XC_BE, lz)
+    xAluRR(code, st, true, 0x29u64, XR_S1, g3)
+    xAluRI(code, st, true, 0u64, XR_S1, 16u64)
+    outs[o & 7u64] = xJmpRel(code, st)
+    o = o +% 1u64
+  } else {
+    slow[n & 15u64] = xJmpRel(code, st)
+    n = n +% 1u64
+  }
+  xPatchRel32(code, st, chunk, st.pos)
+  xMov64(code, st, XR_S0, g0)
+  xShiftImm(code, st, true, 5u64, XR_S0, 4u64)
+  slow[n & 15u64] = xJccRel(code, st, XC_E)
+  n = n +% 1u64
+  if (down) {
+    xAluRR(code, st, true, 0x01u64, g1, g0)
+    xAluRR(code, st, true, 0x01u64, g2, g0)
+  }
+  xAluRR(code, st, true, 0x01u64, g1, XR_MEMBASE)
+  xAluRR(code, st, true, 0x01u64, g2, XR_MEMBASE)
+  xMov64(code, st, XR_S1, XR_S0)
+  xShiftImm(code, st, true, 4u64, XR_S1, 4u64)
+  val top = st.pos
+  if (down) {
+    xAluRI(code, st, true, 5u64, g2, 16u64)
+    xAluRI(code, st, true, 5u64, g1, 16u64)
+  }
+  xVmovdquDisp(code, st, false, true, f0, g2, 0u64)
+  xVmovdquDisp(code, st, false, false, f0, g1, 0u64)
+  if (!down) {
+    xAluRI(code, st, true, 0u64, g2, 16u64)
+    xAluRI(code, st, true, 0u64, g1, 16u64)
+  }
+  xAluRI(code, st, true, 5u64, XR_S0, 1u64)
+  xBranchKnown(code, st, XC_NE, top)
+  outs[o & 7u64] = xJmpRel(code, st)
+  o = o +% 1u64
+  xPatchRel32(code, st, disj1, st.pos)
+  xPatchRel32(code, st, disj2, st.pos)
+  xPatchRel32(code, st, full1, st.pos)
+  xPatchRel32(code, st, full2, st.pos)
+  if (down) {
+    xAluRR(code, st, true, 0x01u64, g1, g0)
+    xAluRR(code, st, true, 0x01u64, g2, g0)
+  }
+  xAluRR(code, st, true, 0x01u64, g1, XR_MEMBASE)
+  xAluRR(code, st, true, 0x01u64, g2, XR_MEMBASE)
+  imxMove(code, st, down, g1, g2, g0, XR_S0, XR_S1, f0, f1)
+  xMov64(code, st, XR_S1, g0)
+  outs[o & 7u64] = xJmpRel(code, st)
+  o = o +% 1u64
+  (n, o)
+}
+
+fun imAvx(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, i: U64, d: U64) {
+  val v = ivOpen(w, i)
+  val at = v.plan
+  val desc = irArg(w, at +% IM_WORD_KIND)
+  val kind = desc & 15u64
+  val dir = (desc >> 4u64) & 15u64
+  val stride = irArg(w, at +% IM_WORD_STRIDE)
+  val dimm = irArg(w, at +% IM_WORD_DIMM)
+  val simm = irArg(w, at +% IM_WORD_SIMM)
+  var slow = [0u64; 16]
+  var n = 0u64
+  var outs = [0u64; 8]
+  var o = 0u64
+  imxSave(code, w, st, v, false)
+  if (kind == IM_FILL) {
+    n = imAvxFill(code, w, st, v, i, desc, stride, dimm, slow, n)
+    outs[0] = xJmpRel(code, st)
+    o = 1u64
+  } else {
+    val g0 = v.gp[0]
+    val g1 = v.gp[1]
+    val g2 = v.gp[2]
+    val g3 = v.gp[3]
+    irxMove(code, w, st, g0, ivHome(v, irxHome(w, ivArg(w, i, 0u64))), false)
+    irxMove(code, w, st, g1, ivHome(v, irxHome(w, ivArg(w, i, 1u64))), false)
+    irxMove(code, w, st, g2, ivHome(v, irxHome(w, ivArg(w, i, 2u64))), false)
+    if (dir == IM_RUNTIME) {
+      irxMove(code, w, st, g3, ivHome(v, irxHome(w, ivArg(w, i, 3u64))), false)
+    }
+    xMov32(code, st, g0, g0)
+    xMov32(code, st, g1, g1)
+    xMov32(code, st, g2, g2)
+    if (dir == IM_RUNTIME) {
+      xAluRI(code, st, false, 7u64, g3, 1u64)
+      val up = xJccRel(code, st, XC_E)
+      xAluRI(code, st, false, 7u64, g3, 0xFFFF_FFFFu64)
+      slow[0] = xJccRel(code, st, XC_NE)
+      n = 1u64
+      val (n1, o1) = imAvxCopyDir(code, w, st, v, true, dimm, simm, slow, n, outs, o)
+      n = n1
+      o = o1
+      xPatchRel32(code, st, up, st.pos)
+      val (n2, o2) = imAvxCopyDir(code, w, st, v, false, dimm, simm, slow, n, outs, o)
+      n = n2
+      o = o2
+    } else {
+      val (n1, o1) = imAvxCopyDir(code, w, st, v, dir == IM_DOWN, dimm, simm, slow, n, outs, o)
+      n = n1
+      o = o1
+    }
+  }
+  for (q in 0u64 until 16u64) {
+    if (q >= n) { break }
+    xPatchRel32(code, st, slow[q], st.pos)
+  }
+  xMovImm(code, st, XR_S1, 0u64)
+  for (q in 0u64 until 8u64) {
+    if (q >= o) { break }
+    xPatchRel32(code, st, outs[q], st.pos)
+  }
+  xVzeroupper(code, st)
+  imxSave(code, w, st, v, true)
+  xMov32(code, st, d, XR_S1)
+}
+
+// Inline memory.copy / memory.fill on x86_64: rdi, rsi, rdx hold the
+// operands; flags A after `imAvxBulkBound` exactly when a range end lies
+// past the live memory size. The op counts as a call, so the SysV
+// caller-saved registers (rax, rcx, rdx, rsi, rdi, r8-r11, xmm0-8) are free.
+fun imAvxBulkBound(code: &mut Slice<U8>, st: &mut JitState, copy: Bool) {
+  xMov32(code, st, XR_RDI, XR_RDI)
+  xMov32(code, st, XR_RSI, XR_RSI)
+  xMov32(code, st, XR_RDX, XR_RDX)
+  imxLimit(code, st, XR_S0)
+  if (copy) {
+    xMov64(code, st, XR_S1, XR_RDI)
+    xAluRR(code, st, true, 0x39u64, XR_S1, XR_RSI)
+    xCmov(code, st, true, XC_B, XR_S1, XR_RSI)
+    xAluRR(code, st, true, 0x01u64, XR_S1, XR_RDX)
+  } else {
+    xLeaSib(code, st, true, XR_S1, XR_RDI, XR_RDX, 0u64, 0u64)
+  }
+  xAluRR(code, st, true, 0x39u64, XR_S1, XR_S0)
+}
+
+fun imAvxBulkBody(code: &mut Slice<U8>, st: &mut JitState, copy: Bool) {
+  xAluRR(code, st, true, 0x01u64, XR_RDI, XR_MEMBASE)
+  if (!copy) {
+    xVmovGpr(code, st, false, true, 0u64, XR_RSI)
+    xVpbroadcast(code, st, 0x78u64, 0u64, 0u64)
+    imxFillBody(code, st, false, XR_RDI, XR_RDX, 0u64, XR_S0, XR_S1)
+  } else {
+    xAluRR(code, st, true, 0x01u64, XR_RSI, XR_MEMBASE)
+    xMov64(code, st, XR_S0, XR_RDI)
+    xAluRR(code, st, true, 0x29u64, XR_S0, XR_RSI)
+    xAluRR(code, st, true, 0x39u64, XR_S0, XR_RDX)
+    val fwd = xJccRel(code, st, XC_AE)
+    // dst above src, overlapping: descending from the high ends.
+    xAluRR(code, st, true, 0x01u64, XR_RDI, XR_RDX)
+    xAluRR(code, st, true, 0x01u64, XR_RSI, XR_RDX)
+    imxMove(code, st, true, XR_RDI, XR_RSI, XR_RDX, XR_S0, XR_S1, 0u64, 1u64)
+    val done = xJmpRel(code, st)
+    xPatchRel32(code, st, fwd, st.pos)
+    imxMove(code, st, false, XR_RDI, XR_RSI, XR_RDX, XR_S0, XR_S1, 0u64, 1u64)
+    xPatchRel32(code, st, done, st.pos)
+  }
+  xVzeroupper(code, st)
+}
