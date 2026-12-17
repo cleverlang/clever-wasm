@@ -3385,6 +3385,39 @@ def adv_ir_partitions():
     return wat, calls
 
 
+def adv_passive_data():
+    # Empty writes still test both one-past-the-end addresses. Keep a
+    # live scalar across the copy, and observe a drop in a separate callee.
+    payload = "".join(f"\\{(91 + 17 * i) % 256:02x}" for i in range(97))
+    wat = f"""(module (memory 1 2)
+      (data $a "{payload}") (data $b (i32.const 64) "abc") (data $e "")
+      (func $drop data.drop $a data.drop $a)
+      (func (export "copy") (param i32 i32 i32 i32) (result i32)
+        local.get 0 local.get 1 i32.add local.get 2 i32.xor
+        local.get 3 if call $drop end
+        local.get 0 local.get 1 local.get 2 memory.init $a)
+      (func (export "grow") (param i32) (result i32)
+        i32.const 1 memory.grow
+        local.get 0 i32.const 1 i32.const 96 memory.init $a)
+      (func (export "other") (param i32)
+        i32.const 0 i32.const 0 i32.const 0 memory.init $e
+        i32.const 0 i32.const 0 local.get 0 memory.init $b)
+      (func (export "two") (param i32)
+        i32.const 1 i32.const 0 i32.const 97 memory.init $a
+        data.drop $a
+        i32.const 10 i32.const 0 local.get 0 memory.init $a))"""
+    calls = []
+    for d in (0, 19, 65439, 65535, 65536, 65537, M32):
+        for a in (0, 1, 96, 97, 98, M32):
+            for n in (0, 1, 7, 15, 16, 17, 32, 48, 95, 96, 97, M32):
+                for drop in (0, 1):
+                    ok = d + n <= 65536 and a + n <= (0 if drop else 97)
+                    calls.append(("copy", [d, a, n, drop], "ok" if ok else 4))
+    calls += [("grow", [d], "ok" if d + 96 <= 131072 else 4) for d in (0, 65536, 130976, 130977, M32)]
+    calls += [(name, [n], "ok" if n == 0 else 4) for name in ("other", "two") for n in (0, 1, M32)]
+    return wat, calls
+
+
 def adv_ir_positions():
     # Exceed 16-bit allocation positions (each block also needs an entry
     # and an exit) while keeping the instruction IDs representable.
@@ -4264,6 +4297,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("ir_loops", adv_ir_loops, True), ("ir_arena", adv_ir_arena, True),
                              ("ir_positions", adv_ir_positions, True),
                              ("ir_partitions", adv_ir_partitions, True),
+                             ("passive_data", adv_passive_data, True),
                              ("ir_rebuild", adv_ir_rebuild, True),
                              ("ir_long_edges", adv_ir_long_edges, True),
                              ("frame_restore", adv_frame_restore, True), ("cinc_wrap", adv_cinc_wrap, True),

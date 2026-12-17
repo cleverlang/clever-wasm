@@ -1304,6 +1304,50 @@ private fun irCall(code: &mut Slice<U32>, w: &mut Slice<U32>, vm: &Slice<U64>, s
   irEmitCopyList(code, w, st, n)
 }
 
+// x0, x1, x2 hold destination, source and count after parallel copies.
+// Both end positions are checked before the first byte is touched. The
+// payload is immutable in the VM arena, disjoint from linear memory.
+private fun irDataInit(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, i: U64) {
+  val len = irImmLo(w, i)
+  jMovImm(code, st, JR_S0, len)
+  jEmit(code, st, jitEncLdStReg(JO_LDRX_R, JR_S0, JR_CTX, JR_S0))
+  jEmit(code, st, jitEncRRR(JO_ORR_R, false, 2u64, JR_ZR, 2u64, 0u64, 0u64))
+  jEmit(code, st, jitEncAddExt(JR_S1, 2u64, 1u64, 2u64, 0u64))
+  jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, JR_S1, JR_S0, 0u64, 0u64))
+  irBranch(code, w, st, ir, jitEncBcond(JC_HI), JP_TRAP, 4u64)
+  jEmit(code, st, jitEncAddExt(JR_S1, 2u64, 0u64, 2u64, 0u64))
+  jLdrCtx(code, st, JR_S0, jVmOff(HDR_MEM_PAGES))
+  jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, JR_S1, JR_S0, 0u64, 16u64))
+  irBranch(code, w, st, ir, jitEncBcond(JC_HI), JP_TRAP, 4u64)
+  jLdrCtx(code, st, JR_S0, JCTX_MEMLEN)
+  jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, JR_S1, JR_S0, 0u64, 0u64))
+  irBranch(code, w, st, ir, jitEncBcond(JC_HI), JP_TRAP, 4u64)
+  jMovImm(code, st, JR_S0, irImmHi(w, i))
+  jEmit(code, st, jitEncAddExt(1u64, JR_S0, 1u64, 2u64, 0u64))
+  jEmit(code, st, jitEncRRR(JO_ADD_R, true, 1u64, JR_CTX, 1u64, 0u64, 0u64))
+  jEmit(code, st, jitEncAddExt(0u64, JR_MEMBASE, 0u64, 2u64, 0u64))
+  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, 2u64, 16u64, false))
+  val tail = st.pos
+  jEmit(code, st, jitEncBcond(JC_LO))
+  val bulk = st.pos
+  jEmit(code, st, 0x3CC1_0427u64) // LDR Q7, [X1], #16
+  jEmit(code, st, 0x3C81_0407u64) // STR Q7, [X0], #16
+  jAddImm(code, st, true, false, 2u64, 2u64, 16u64)
+  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, 2u64, 16u64, false))
+  jEmit(code, st, jitEncBcond(JC_HS))
+  jPatchAt(code, st, st.pos -% 1u64, bulk)
+  jPatchAt(code, st, tail, st.pos)
+  val done = st.pos
+  jEmit(code, st, jitEncCbz(false, false, 2u64))
+  val bytes = st.pos
+  jEmit(code, st, 0x3840_1420u64 | JR_S0) // LDRB Wt, [X1], #1
+  jEmit(code, st, 0x3800_1400u64 | JR_S0) // STRB Wt, [X0], #1
+  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, 2u64, 2u64, 1u64, false))
+  jEmit(code, st, jitEncBcond(JC_NE))
+  jPatchAt(code, st, st.pos -% 1u64, bytes)
+  jPatchAt(code, st, done, st.pos)
+}
+
 private fun irHelperCall(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, i: U64) {
   val op = irOp(w, i)
   var n = irCopy(w, 0u64, 0u64, irHome(w, irA(w, i)), false)
@@ -1314,6 +1358,7 @@ private fun irHelperCall(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut Jit
     slot = if (op == IR_MEM_COPY) { JCTX_H_COPY } else { JCTX_H_FILL }
   }
   irEmitCopyList(code, w, st, n)
+  if (op == IR_MEM_INIT) { irDataInit(code, w, st, ir, i); return }
   jMov(code, st, if (irBulk(op)) { 3u64 } else { 1u64 }, JR_CTX)
   jLdrCtx(code, st, JR_S0, slot)
   jEmit(code, st, jitEncBlr(JR_S0))
@@ -1450,7 +1495,10 @@ private fun irEmitInst(code: &mut Slice<U32>, w: &mut Slice<U32>, vm: &Slice<U64
   } else if (op == IR_MEM_OFF) {
     irMemOffset(code, st, d, irImmLo(w, i))
   } else if (op == IR_LOAD || op == IR_STORE || op == IR_LOAD_OFF || op == IR_STORE_OFF) { irMemory(code, w, st, ir, i, d) }
-  else if (op == IR_FRAME_READ) {
+  else if (op == IR_DATA_DROP) {
+    jMovImm(code, st, JR_S0, irImmLo(w, i))
+    jEmit(code, st, jitEncLdStReg(JO_STRX_R, JR_ZR, JR_CTX, JR_S0))
+  } else if (op == IR_FRAME_READ) {
     val slot = IR_FRAME_BASE +% c
     val wide = irWide(w, i)
     val load = if (fp) { if (wide) { 0xFD40_0000u64 } else { 0xBD40_0000u64 } }

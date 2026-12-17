@@ -15,13 +15,14 @@ private inline fun irUnary(op: U64): Bool =
 private inline fun irDoubleWord(op: U64): Bool = op >= 0xE3u64 && op <= 0xE6u64
 
 private inline fun irSupported(op: U64): Bool =
-  irIsTerm(op) || irDoubleWord(op) || op == 0x10u64 || op == 0x11u64 || op == 0x1Au64 || op == 0x1Bu64 ||
+  irIsTerm(op) || irDoubleWord(op) || op == OP_BULK.toU64() || op == 0x10u64 || op == 0x11u64 || op == 0x1Au64 || op == 0x1Bu64 ||
   (op >= 0x20u64 && op <= 0x24u64) || (op >= 0x28u64 && op <= 0x40u64) || op == 0xF2u64 || op == 0xF3u64 ||
   (op >= 0x41u64 && op <= 0xC4u64) || (op >= 0xF5u64 && op <= 0xFCu64)
 
 // Calls and terminators check their variable arity separately. Reject a
 // stale height before reading an uninitialized operand as an instruction.
 private inline fun irRequiredDepth(op: U64): U64 {
+  if (op == OP_BULK.toU64()) { return 0u64 }
   if (irDoubleWord(op)) { return if (op <= 0xE4u64) { 4u64 } else { 2u64 } }
   if (op == 0x1Bu64 || op == 0xF2u64 || op == 0xF3u64) { return 3u64 }
   if ((op >= 0x36u64 && op <= 0x3Eu64) || (op >= 0x45u64 && op < 0xF0u64 && !irUnary(op))) { return 2u64 }
@@ -350,7 +351,7 @@ private fun irCheckInline(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir
     if (!hot && st.nCanon != JIT_NCANON && (op == 0x0Cu64 || op == 0x0Du64) && x <= pc) { return false }
     // An inlined call_indirect stays a call. Each copy only multiplies
     // clobbers of both caller-saved banks, so keep such helpers out of line.
-    if (!irSupported(op) || op == 0x11u64 ||
+    if (!irSupported(op) || op == OP_BULK.toU64() || op == 0x11u64 ||
         (depth == 3u64 && (op == 0x10u64 || op == 0x40u64 || op == 0xF2u64 || op == 0xF3u64))) { return false }
     if (op >= 0x20u64 && op <= 0x22u64) {
       if (x >= base) { return false }
@@ -834,6 +835,26 @@ private fun irLower(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut
           d = d -% 3u64
           irEmit(w, ir, b, if (op == 0xF2u64) { IR_MEM_COPY } else { IR_MEM_FILL },
                  IR_TY_VOID, flags, stack[d & 511u64], left, top, 0u64)
+        }
+      } else if (op == OP_BULK.toU64()) {
+        val start = vmGet(vm, HDR_DATA)
+        if (x > 0xFFFF_FFFFu64 || start >= vm.len) { return false }
+        // Both targets can add a positive signed 32-bit displacement
+        // to the pinned context. Neither offset is a process pointer.
+        val maxWord = (0x7FFF_FFFFu64 >> 3u64) -% JCTX_VMWORDS
+        val desc = start +% x *% 2u64
+        if (desc < start || desc >= vm.len || desc +% 1u64 >= vm.len || desc >= maxWord) { return false }
+        val size = jVmOff(desc +% 1u64)
+        if (insnAux1(word) == 9u32) {
+          irEmit(w, ir, b, IR_DATA_DROP, IR_TY_VOID, IR_MEM_WRITE, IR_NONE, IR_NONE, IR_NONE, size)
+        } else {
+          if (insnAux1(word) != 8u32 || d < 3u64) { return false }
+          val payload = vmGet(vm, desc)
+          if (payload > maxWord || payload > vm.len || vmGet(vm, desc +% 1u64) > (vm.len -% payload) *% 8u64) { return false }
+          d = d -% 3u64
+          ir.hasCalls = 1u64
+          irEmit(w, ir, b, IR_MEM_INIT, IR_TY_VOID, IR_MEM_WRITE | IR_CALL_FLAG | IR_TRAP,
+                 stack[d & 511u64], left, top, size | (jVmOff(payload) << 32u64))
         }
       } else if (irDoubleWord(op)) {
         // Keep the two results independently optimizable. The compare
