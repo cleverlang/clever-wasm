@@ -454,8 +454,72 @@ private fun ivAvxFinish(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState,
   xMov32(code, st, d, XR_S1)
 }
 
+// Runtime direction. XR_S0 holds the byte count through the entire
+// vector loop. No stream pointer, frame slot or payload register is
+// touched on the short edge. On failure report the original index.
+private fun ivAvxBytes(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, v: &IvRun, i: U64, d: U64) {
+  val start = irxHome(w, ivArg(w, i, 0u64))
+  val step = irxHome(w, ivArg(w, i, 4u64))
+  val a = v.gp[0]
+  val b = v.gp[1]
+  irxMove(code, w, st, XR_S0, irxHome(w, ivArg(w, i, 1u64)), false)
+  irxMove(code, w, st, XR_S1, start, false)
+  xAluRR(code, st, false, 0x29u64, XR_S0, XR_S1)
+  irxMove(code, w, st, XR_S1, step, false)
+  xImulRR(code, st, false, XR_S0, XR_S1)
+  xAluRI(code, st, false, 4u64, XR_S0, 0xFFFF_FFC0u64)
+  val short = xJccRel(code, st, XC_E)
+  // (step + 1) <= 2 admits -1, 0, +1. Zero already took the short edge.
+  xAluRI(code, st, false, 0u64, XR_S1, 1u64)
+  xAluRI(code, st, false, 7u64, XR_S1, 2u64)
+  val invalid = xJccRel(code, st, XC_A)
+  ivAvxSave(code, w, st, v, false)
+  irxMove(code, w, st, a, ivHome(v, start), false)
+  xTestRR(code, st, false, XR_S1, XR_S1)
+  val forward = xJccRel(code, st, XC_NE)
+  xAluRR(code, st, false, 0x29u64, a, XR_S0)
+  xAluRI(code, st, false, 0u64, a, 1u64)
+  xPatchRel32(code, st, forward, st.pos)
+  irxMove(code, w, st, b, ivHome(v, irxHome(w, ivArg(w, i, 3u64))), false)
+  xAluRR(code, st, false, 0x01u64, b, a)
+  irxMove(code, w, st, XR_S1, ivHome(v, irxHome(w, ivArg(w, i, 2u64))), false)
+  xAluRR(code, st, false, 0x01u64, a, XR_S1)
+  var slow = [0u64; 4]
+  for (k in 0u64 until 2u64) {
+    xLeaSib(code, st, true, XR_S1, v.gp[k], XR_S0, 0u64, 0u64 -% 8u64)
+    xCmpRM(code, st, true, XR_S1, XR_CTX, JCTX_MEMLIM)
+    slow[k] = xJccRel(code, st, XC_G)
+  }
+  // Reject intersection in either direction before the first write.
+  xMov64(code, st, XR_S1, a)
+  xAluRR(code, st, true, 0x29u64, XR_S1, b)
+  xAluRR(code, st, true, 0x39u64, XR_S1, XR_S0)
+  slow[2] = xJccRel(code, st, XC_B)
+  xNeg(code, st, true, XR_S1)
+  xAluRR(code, st, true, 0x39u64, XR_S1, XR_S0)
+  slow[3] = xJccRel(code, st, XC_B)
+  xAluRR(code, st, true, 0x01u64, a, XR_MEMBASE)
+  xAluRR(code, st, true, 0x01u64, b, XR_MEMBASE)
+  ivAvxLoop(code, w, st, v, XR_S0, false, 6u64, false)
+  xVzeroupper(code, st)
+  ivAvxSave(code, w, st, v, true)
+  irxMove(code, w, st, XR_S1, step, false)
+  xImulRR(code, st, false, XR_S0, XR_S1)
+  irxMove(code, w, st, XR_S1, start, false)
+  xAluRR(code, st, false, 0x01u64, XR_S1, XR_S0)
+  xMov32(code, st, d, XR_S1)
+  val done = xJmpRel(code, st)
+  for (k in 0u64 until 4u64) { xPatchRel32(code, st, slow[k], st.pos) }
+  ivAvxSave(code, w, st, v, true)
+  xPatchRel32(code, st, short, st.pos)
+  xPatchRel32(code, st, invalid, st.pos)
+  irxMove(code, w, st, d, start, false)
+  xPatchRel32(code, st, done, st.pos)
+}
+
 fun ivAvx(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, i: U64, d: U64) {
   val v = ivOpen(w, i)
+  if ((ivD(irArg(w, v.plan +% 1u64)) & IV_DIRECTIONAL) != 0u64) { ivAvxBytes(code, w, st, v, i, d); return }
   if ((v.mode & IV_BUNDLE) != 0u64) { ivAvxBundle(code, w, st, v, i, d); return }
   val affine = v.mode >= IV_AFFINE
   val probe = !affine && ivCanProbe(w, v)
