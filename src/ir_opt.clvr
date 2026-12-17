@@ -1193,6 +1193,91 @@ private fun irIndexedReads(w: &Slice<U32>, h: U64): Bool {
   integer >= 2u64 && fp >= 2u64 && irOp(w, irCondVal(w, h)) == IR_BINOP
 }
 
+// A runtime increment can wrap at any iteration. In signed 64-bit
+// arithmetic, i < bound - 4 * step proves that four unsigned updates
+// neither wrap nor leave the loop. On failure, resume with the original
+// tested loop. Keep every access in order, including the first fault.
+private fun irStrideGuard(w: &mut Slice<U32>, ir: &mut IrState, b: U64, idx: U64, step: U64, end: U64,
+                          tail: U64, loop: U64) {
+  val x = irEmit(w, ir, b, IR_UNOP, IR_TY_I64, IR_PURE, idx, IR_NONE, 0xADu64, 0u64)
+  val d = irEmit(w, ir, b, IR_UNOP, IR_TY_I64, IR_PURE, step, IR_NONE, 0xADu64, 0u64)
+  val y = irEmit(w, ir, b, IR_UNOP, IR_TY_I64, IR_PURE, end, IR_NONE, 0xADu64, 0u64)
+  val two = irEmit(w, ir, b, IR_CONST, IR_TY_I64, IR_PURE, IR_NONE, IR_NONE, 0u64, 2u64)
+  val span = irEmit(w, ir, b, IR_BINOP, IR_TY_I64, IR_PURE, d, two, 0x86u64, 0u64)
+  val limit = irEmit(w, ir, b, IR_BINOP, IR_TY_I64, IR_PURE, y, span, 0x7Du64, 0u64)
+  val cond = irEmit(w, ir, b, IR_CMP, IR_TY_I32, IR_PURE, x, limit, 0x53u64, 0u64)
+  irSetTerm(w, b, TERM_BR_IF, cond, tail, loop, 0u64)
+}
+
+private fun irStrideLoop(w: &mut Slice<U32>, ir: &mut IrState, h: U64): Bool {
+  val test = irCondVal(w, h)
+  val zero = irSucc0(w, h) == h
+  if (irOp(w, test) != IR_CMP || irC(w, test) != (if (zero) { 0x4Fu64 } else { 0x49u64 })) { return false }
+  val next = irA(w, test)
+  val end = irB(w, test)
+  if (irOp(w, next) != IR_BINOP || irC(w, next) != 0x6Au64 || irOp(w, end) != IR_VGET) { return false }
+  var idx = irA(w, next)
+  var step = irB(w, next)
+  if (irOp(w, idx) != IR_VGET || irOp(w, step) != IR_VGET || irC(w, idx) == irC(w, step)) { return false }
+  var i = irFirst(w, h)
+  var updated = false
+  var access = false
+  for (k in 0u64 until 64u64) {
+    if (i == IR_NONE) { break }
+    val op = irOp(w, i)
+    if (op == IR_VSET) {
+      if (updated || irA(w, i) != next || irC(w, i) == irC(w, end)) { return false }
+      if (irC(w, step) == irC(w, i)) { step = idx; idx = irB(w, next) }
+      if (irC(w, idx) != irC(w, i)) { return false }
+      updated = true
+    } else if (op == IR_LOAD || op == IR_STORE) { access = true }
+    else if (op != IR_VGET && op != IR_CONST && op != IR_BINOP && op != IR_UNOP && op != IR_CMP && op != IR_SELECT) { return false }
+    i = irNext(w, i)
+  }
+  if (!access || !updated || i != IR_NONE) { return false }
+  val exit = if (zero) { irSucc1(w, h) } else { irSucc0(w, h) }
+  val tail = irNewBlock(w, ir)
+  val body = irNewBlock(w, ir)
+  irSetBlockStart(w, tail, irBlockStart(w, h))
+  irSetBlockPos(w, tail, irBlockPos(w, h))
+  irSetBlockStart(w, body, irBlockStart(w, h))
+  irSetBlockPos(w, body, irBlockPos(w, h))
+  i = irFirst(w, h)
+  for (k in 0u64 until 64u64) {
+    if (i == IR_NONE) { break }
+    val after = irNext(w, i)
+    irUnlinkInst(w, i)
+    irAppendInst(w, tail, i)
+    i = after
+  }
+  irSetTerm(w, tail, TERM_BR_IF, test, if (zero) { tail } else { exit }, if (zero) { exit } else { tail }, 0u64)
+  val a = irEmit(w, ir, h, IR_VGET, IR_TY_I32, 0u64, IR_NONE, IR_NONE, irC(w, idx), 0u64)
+  val d = irEmit(w, ir, h, IR_VGET, IR_TY_I32, 0u64, IR_NONE, IR_NONE, irC(w, step), 0u64)
+  val z = irEmit(w, ir, h, IR_VGET, IR_TY_I32, 0u64, IR_NONE, IR_NONE, irC(w, end), 0u64)
+  irStrideGuard(w, ir, h, a, d, z, tail, body)
+  // Compute the second and fourth updates from the same base. These
+  // are wrapping integer additions and the original stores stay ordered.
+  irCloneTestedBlock(w, ir, tail, body)
+  val first = irScratch(w, idx)
+  val delta = irScratch(w, step)
+  for (k in 1u64 until 4u64) {
+    irCloneTestedBlock(w, ir, tail, body)
+    if ((k & 1u64) != 0u64) {
+      val update = irScratch(w, next)
+      val n = irEmit(w, ir, body, IR_CONST, IR_TY_I32, IR_PURE, IR_NONE, IR_NONE, 0u64, (k +% 1u64) >> 1u64)
+      val scaled = irEmit(w, ir, body, IR_BINOP, IR_TY_I32, IR_PURE, delta, n, 0x74u64, 0u64)
+      irUnlinkInst(w, n)
+      irUnlinkInst(w, scaled)
+      irInsertBefore(w, body, update, n)
+      irInsertBefore(w, body, update, scaled)
+      irSetA(w, update, first)
+      irSetB(w, update, scaled)
+    }
+  }
+  irStrideGuard(w, ir, body, irScratch(w, next), irScratch(w, step), irScratch(w, end), tail, body)
+  true
+}
+
 private fun irUnrollLoops(w: &mut Slice<U32>, ir: &mut IrState): Bool {
   val original = ir.nBlocks
   var changed = false
@@ -1209,7 +1294,10 @@ private fun irUnrollLoops(w: &mut Slice<U32>, ir: &mut IrState): Bool {
         val (cost, total) = irLoopSize(w, h, false)
         val extra = if (cost <= 28u64 && irUnrollFits(ir, edges, total, 3u64)) { 3u64 } else { 1u64 }
         if (cost <= 88u64 && irUnrollFits(ir, edges, total, extra)) {
-          if (irWholeGroups(w, h, extra +% 1u64)) {
+          if (cost <= 12u64 && irUnrollFits(ir, edges, total, 4u64) && irStrideLoop(w, ir, h)) {
+            edges = edges +% 4u64
+            changed = true
+          } else if (irWholeGroups(w, h, extra +% 1u64)) {
             irCloneTestedBlock(w, ir, h, h)
             if (extra == 3u64) { irCloneTestedBlock(w, ir, h, h) }
           } else if (!ir.targetX86 || !irIndexedReads(w, h)) {

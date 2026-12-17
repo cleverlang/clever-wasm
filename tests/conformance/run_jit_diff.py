@@ -3248,6 +3248,35 @@ def adv_ir_scaled():
     return '(module (memory 1) (data (i32.const 0) "\\03\\00\\10\\00") ' + " ".join(funcs) + ")", calls
 
 
+def adv_stride_guards():
+    """Rotated fill loops, partial stores and wrapping runtime increments."""
+    funcs, calls = [], []
+    for rev in (False, True):
+        x, y = ("2", "0") if rev else ("0", "2")
+        for size, store in ((1, "i32.store8"), (2, "i32.store16"), (4, "i32.store")):
+            name = f"stride_{size}_{int(rev)}"
+            funcs.append(f"""(func (export "{name}") (param i32 i32 i32 i32) (result i32)
+              block loop local.get 0 local.get 1 i32.ge_u br_if 1
+                local.get 0 local.get 3 {store} offset=1
+                local.get {x} local.get {y} i32.add local.set 0 br 0
+              end end local.get 0)""")
+            for start, end, step in ((1, 1, 0), (4, 8, 1), (7, 45, 3), (8, 193, 2),
+                                     (1, 512, 0x80000000), (6, 35, M32), (5, 201, M32 - 2),
+                                     (65520, 65536, 3), (65531, 65600, 2), (65532, M32, 1)):
+                calls.append((name, [start, end, step, 0xCAFED00D], None))
+    for size, store in ((1, "i32.store8"), (2, "i32.store16"), (4, "i32.store"), (8, "i64.store")):
+        name = f"fill_{size}"
+        ty = "i64" if size == 8 else "i32"
+        funcs.append(f"""(func (export "{name}") (param i32 i32 {ty}) (result i32)
+            block loop local.get 1 local.get 0 i32.le_u br_if 1
+              local.get 0 local.get 2 {store}
+              local.get 0 i32.const {size} i32.add local.set 0 br 0
+            end end local.get 0)""")
+        for start, end in ((0, 0), (0, 4), (1, 65), (3, 68), (11, 387), (65406, 65536), (65411, 65792)):
+            calls.append((name, [start, end, 0xA5B6C7D8], None))
+    return "(module (memory 1) " + " ".join(funcs) + ")", calls
+
+
 def adv_ir_loops():
     funcs, calls = [], []
     def add(name, params, locals_, body, vectors):
@@ -4319,6 +4348,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("fp_paths", adv_fp_paths, True),
                              ("guarded_recursion", adv_guarded_recursion, True),
                              ("ir_tail", adv_ir_tail, True), ("ir_memory_edges", adv_ir_memory_edges, True),
+                             ("stride_guards", adv_stride_guards, True),
                              ("ir_loops", adv_ir_loops, True), ("ir_arena", adv_ir_arena, True),
                              ("ir_positions", adv_ir_positions, True),
                              ("ir_partitions", adv_ir_partitions, True),

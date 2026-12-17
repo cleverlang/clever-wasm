@@ -64,6 +64,51 @@ private inline fun ivSrc(w: &Slice<U32>, g: &IvGraph, v: U64): U64 {
   if (v < IR_MAX_INSTS && k > 0u64 && k <= g.n && g.inst[k & 127u64] == v) { k } else { 0u64 }
 }
 
+// Rotation appends a copy of the loop test. Bind each redundant local
+// read to the most recent value in this block before matching the latch.
+// Keep definitions in place for the scalar path, including on a trap.
+// Check the entire block first so no unvisited use (e.g. a call argument)
+// can retain a reference to an unlinked read.
+private fun ivForwardLocals(w: &mut Slice<U32>, h: U64): Bool {
+  var value = [IR_NONE; 512]
+  var i = irFirst(w, h)
+  var repeated = false
+  for (k in 1u64 until 128u64) {
+    if (i == IR_NONE) { break }
+    val op = irOp(w, i)
+    irSetScratch(w, i, i)
+    if (op == IR_VGET || op == IR_VSET) {
+      val c = irC(w, i)
+      if (c >= 512u64) { return false }
+      val slot = c & 511u64
+      if (op == IR_VSET) { value[slot] = irScratch(w, irA(w, i)) }
+      else if (value[slot] == IR_NONE) { value[slot] = i }
+      else {
+        irSetScratch(w, i, value[slot])
+        repeated = true
+      }
+    } else if (op != IR_LOAD && op != IR_STORE && op != IR_CONST && op != IR_UNOP &&
+               op != IR_BINOP && op != IR_CMP && op != IR_SELECT) { return false }
+    i = irNext(w, i)
+  }
+  if (i != IR_NONE) { return false }
+  if (!repeated) { return true }
+  i = irFirst(w, h)
+  for (k in 1u64 until 128u64) {
+    if (i == IR_NONE) { break }
+    val next = irNext(w, i)
+    val op = irOp(w, i)
+    if (irScratch(w, i) != i) { irSetAFlags(w, i, IRA_DEAD); irUnlinkInst(w, i) }
+    else {
+      if (irHasA(op)) { irSetA(w, i, irScratch(w, irA(w, i))) }
+      if (irHasB(op)) { irSetB(w, i, irScratch(w, irB(w, i))) }
+      if (irHasC(op)) { irSetC(w, i, irScratch(w, irC(w, i))) }
+    }
+    i = next
+  }
+  true
+}
+
 private fun ivReadGraph(w: &mut Slice<U32>, h: U64, g: &mut IvGraph): Bool {
   var input = [0u8; 512]
   var output = [0u8; 512]
@@ -148,8 +193,11 @@ private fun ivReadGraph(w: &mut Slice<U32>, h: U64, g: &mut IvGraph): Bool {
   val test = irCondVal(w, h)
   val zero = irSucc0(w, h) == h
   val raw = if (irOp(w, test) == IR_CMP) { irC(w, test) } else { 0u64 }
-  val cmp = if (zero && raw == 0x46u64) { 0x47u64 } else { raw }
-  if (zero && raw != 0x46u64) { return false }
+  // Normalize only the analysis predicate. The scalar exit is unchanged.
+  val cmp = if (zero) {
+    if (raw == 0x46u64) { 0x47u64 } else if (raw == 0x4Fu64) { 0x49u64 }
+    else if (raw == 0x4Du64) { 0x4Bu64 } else { IR_NONE }
+  } else { raw }
   if (cmp != 0u64 && cmp != 0x47u64 && cmp != 0x49u64 && cmp != 0x4Bu64) { return false }
   for (k in 1u64 until 128u64) {
     if (k > g.n) { break }
@@ -913,10 +961,10 @@ fun irVectorLoop(w: &mut Slice<U32>, ir: &mut IrState, h: U64, residual: U64, co
   val cond = irOp(w, test)
   if (cond == IR_CMP) {
     val c = irC(w, test)
-    if (c != 0x46u64 && c != 0x47u64 && c != 0x49u64 && c != 0x4Bu64) { return false }
+    if (c != 0x46u64 && c != 0x47u64 && c != 0x49u64 && c != 0x4Bu64 && c != 0x4Du64 && c != 0x4Fu64) { return false }
   } else if (cond != IR_BINOP || (irC(w, test) != 0x6Au64 && irC(w, test) != 0x6Bu64)) { return false }
   var g = ivInitGraph()
-  if (!ivReadGraph(w, h, g)) { return false }
+  if ((residual == IR_NONE && !ivForwardLocals(w, h)) || !ivReadGraph(w, h, g)) { return false }
   if (!complete) { g.ordered = g.ordered & 1u64 }
   var p = ivInitPlan()
   val normal = g.inc <= 64u64 && (g.inc & (g.inc -% 1u64)) == 0u64 &&
