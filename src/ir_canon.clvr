@@ -1,0 +1,527 @@
+package clever_wasm
+
+// Pre-optimization canonicalization of the IR (Track T2).
+//
+// Producers and bytecode rewriters emit the same computation in many
+// equivalent shapes: `x - (-8)` for `x + 8`, `8 + x` for `x + 8`,
+// `k1 ^ k2` for a constant, `x + x` for `x << 1`, `eqz (eqz (a == b))`
+// for `a == b`, `if (eqz c) {} else {B}` for `if c {B}`, an `if` whose
+// empty arm only jumps to the join, and so on. The loop, vector, stream
+// and addressing recognizers that run on the pre-SSA graph match one
+// shape each. This file rewrites every shape into one canonical form
+// while the graph is built.
+//
+// Inliner limits stay on raw bytecode words. An effective-cost measure
+// (moves, constants and folded identities free) was built and measured
+// on the public and balanced corpora on Apple M5 and AMD Zen 5: it
+// inlined more and grew code without a measurable speedup, so it is not
+// used (docs/TIER_A_T2_OCORP_CANON.md).
+//
+// Canonical form of a pure integer expression (all rewrites are proved
+// in ir_canon_laws.clvr against the interpreter primitives irEval folds
+// with, ircEval):
+//   - constant operands of a commutative operation are on the right, and
+//     an instruction operand ranks before a variable read (rank below);
+//   - an ordered comparison keeps its constant (or lower-ranked operand)
+//     on the right with the predicate swapped;
+//   - `x - k` is `x + (-k)`;
+//   - `(x op k1) op k2` is `x op (k1 op k2)` for op in add, mul, and, or,
+//     xor (each associative and commutative on fixed-width integers);
+//   - identities (`x + 0`, `x | 0`, `x ^ 0`, `x * 1`, `x & -1`, shifts by
+//     a multiple of the width) are `x`; absorbing constants (`x * 0`,
+//     `x & 0`, `x | -1`) are the constant; shift counts are reduced
+//     modulo the width;
+//   - `x - x`, `x ^ x` are 0, `x & x`, `x | x` are x, `x + x` is `x << 1`;
+//   - operations on constants are folded with irEval;
+//   - `eqz (a cmp b)` is `a !cmp b` for integer comparisons; `eqz (eqz b)`
+//     is b for a boolean b and `b != 0` otherwise; `wrap (extend x)` is x;
+//     repeated sign extension keeps the narrowest one;
+//   - `select (c, x, x)` is x, a constant condition selects its arm, and
+//     `select (eqz c, x, y)` is `select (c, y, x)`.
+// Floating-point arithmetic is only reordered where the result is the
+// same bit pattern: f32/f64 add and mul are commutative, and every NaN
+// result is the canonical NaN on both sides (float_ops.clvr).
+//
+// Canonical control flow, before dominators and loop expansion:
+//   - a conditional branch tests its value directly: `br_if (eqz c) T F`
+//     is `br_if c F T`, `c != 0` is c and `c == 0` swaps the targets;
+//   - a constant condition becomes a jump;
+//   - an edge to an empty block that only jumps on goes to its target;
+//   - a branch with equal targets becomes a jump.
+//   - each conditional edge into a short loop latch gets its own empty
+//     block, so every source enters the latch by a jump (ircSplitLatchEdges).
+// An empty block defines no virtual variable, so every value read after
+// the forwarded edge is the one read before it.
+
+// ---------------------------------------------------------------------
+// Opcode classes and pure decision helpers (all proved by bv).
+
+// Non-trapping integer binary operators irEval folds: i32 0x6A..0x78 and
+// i64 0x7C..0x8A, without the divisions and remainders.
+inline fun ircIntBinop(c: U64): Bool =
+  (c >= 0x6Au64 && c <= 0x78u64 && (c < 0x6Du64 || c > 0x70u64)) ||
+  (c >= 0x7Cu64 && c <= 0x8Au64 && (c < 0x7Fu64 || c > 0x82u64))
+
+inline fun ircWide(c: U64): Bool = c >= 0x7Cu64
+
+inline fun ircMask(wide: Bool): U64 = if (wide) { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0xFFFF_FFFFu64 }
+
+// add, mul, and, or, xor of either width: associative and commutative.
+inline fun ircAssoc(c: U64): Bool =
+  c == 0x6Au64 || c == 0x6Cu64 || (c >= 0x71u64 && c <= 0x73u64) ||
+  c == 0x7Cu64 || c == 0x7Eu64 || (c >= 0x83u64 && c <= 0x85u64)
+
+inline fun ircShift(c: U64): Bool = (c >= 0x74u64 && c <= 0x78u64) || (c >= 0x86u64 && c <= 0x8Au64)
+
+inline fun ircIsSub(c: U64): Bool = c == 0x6Bu64 || c == 0x7Du64
+
+// f32.add, f32.mul, f64.add, f64.mul.
+inline fun ircFpComm(c: U64): Bool = c == 0x92u64 || c == 0x94u64 || c == 0xA0u64 || c == 0xA2u64
+
+// Integer comparisons (eq .. ge_u of both widths).
+inline fun ircIntCmp(c: U64): Bool = (c >= 0x46u64 && c <= 0x4Fu64) || (c >= 0x51u64 && c <= 0x5Au64)
+
+// Folded integer unary operators: eqz, wrap, extend and the
+// sign-extension operators (non-trapping). clz, ctz and popcnt are left
+// to the post-SSA simplifier.
+inline fun ircIntUnop(c: U64): Bool =
+  c == 0x45u64 || c == 0x50u64 || c == 0xA7u64 || c == 0xACu64 || c == 0xADu64 || (c >= 0xC0u64 && c <= 0xC4u64)
+
+// Predicate index within its width group: 0 eq, 1 ne, 2 lt_s, 3 lt_u,
+// 4 gt_s, 5 gt_u, 6 le_s, 7 le_u, 8 ge_s, 9 ge_u.
+inline fun ircCmpBase(c: U64): U64 = if (c >= 0x51u64) { 0x51u64 } else { 0x46u64 }
+
+// a cmp b == b (ircSwapCmp cmp) a.
+fun ircSwapCmp(c: U64): U64 {
+  val base = ircCmpBase(c)
+  val k = c -% base
+  val s = if (k <= 1u64) { k } else if (k == 2u64) { 4u64 } else if (k == 4u64) { 2u64 }
+          else if (k == 3u64) { 5u64 } else if (k == 5u64) { 3u64 }
+          else if (k == 6u64) { 8u64 } else if (k == 8u64) { 6u64 }
+          else if (k == 7u64) { 9u64 } else { 7u64 }
+  base +% s
+}
+
+// eqz (a cmp b) == a (ircNegCmp cmp) b.
+fun ircNegCmp(c: U64): U64 {
+  val base = ircCmpBase(c)
+  val k = c -% base
+  val s = if (k == 0u64) { 1u64 } else if (k == 1u64) { 0u64 }
+          else if (k == 2u64) { 8u64 } else if (k == 8u64) { 2u64 }
+          else if (k == 3u64) { 9u64 } else if (k == 9u64) { 3u64 }
+          else if (k == 4u64) { 6u64 } else if (k == 6u64) { 4u64 }
+          else if (k == 5u64) { 7u64 } else { 5u64 }
+  base +% s
+}
+
+// `x - k` is `x + ircNegK(wide, k)`.
+inline fun ircNegK(wide: Bool, k: U64): U64 = (0u64 -% k) & ircMask(wide)
+
+// A shift or rotate by k uses k modulo the width.
+inline fun ircShiftK(wide: Bool, k: U64): U64 = k & (if (wide) { 63u64 } else { 31u64 })
+
+// What `x c k` simplifies to for a constant k (already reduced modulo the
+// width for shifts): 1 x itself, 2 the constant ircAbsorbK, 0 nothing.
+fun ircIdentity(c: U64, k0: U64): U64 {
+  val wide = ircWide(c)
+  val m = ircMask(wide)
+  val k = k0 & m
+  val base = if (wide) { c -% 0x12u64 } else { c }
+  if (k == 0u64) {
+    if (base == 0x6Cu64 || base == 0x71u64) { 2u64 }
+    else if (base == 0x6Au64 || base == 0x6Bu64 || base == 0x72u64 || base == 0x73u64 ||
+             (base >= 0x74u64 && base <= 0x78u64)) { 1u64 }
+    else { 0u64 }
+  } else if (base == 0x6Cu64 && k == 1u64) { 1u64 }
+  else if (base == 0x71u64 && k == m) { 1u64 }
+  else if (base == 0x72u64 && k == m) { 2u64 }
+  else { 0u64 }
+}
+
+// The absorbing result of ircIdentity == 2: 0 for mul and and, all ones for or.
+inline fun ircAbsorbK(c: U64): U64 {
+  val base = if (ircWide(c)) { c -% 0x12u64 } else { c }
+  if (base == 0x72u64) { ircMask(ircWide(c)) } else { 0u64 }
+}
+
+// Operand complexity: constants 0, variable and parameter reads 1, unary
+// operations 2, anything else 3. Commutative operations and comparisons
+// put the higher rank on the left (A).
+inline fun ircRank(op: U64): U64 =
+  if (op == IR_CONST) { 0u64 } else if (op == IR_VGET || op == IR_PARAM || op == IR_GGET) { 1u64 }
+  else if (op == IR_UNOP) { 2u64 } else { 3u64 }
+
+// Two sign extensions in a row: the result of the outer one applied to
+// the inner one's result equals the narrower of the two applied to x.
+// Returns the opcode of the single equivalent extension, or 0.
+fun ircSextPair(outer: U64, inner: U64): U64 =
+  if ((outer >= 0xC0u64 && outer <= 0xC1u64 && inner >= 0xC0u64 && inner <= 0xC1u64) ||
+      (outer >= 0xC2u64 && outer <= 0xC4u64 && inner >= 0xC2u64 && inner <= 0xC4u64)) {
+    if (outer < inner) { outer } else { inner }
+  } else { 0u64 }
+
+// i32.wrap_i64 (i64.extend_i32_s/u x) == x.
+inline fun ircWrapOfExtend(outer: U64, inner: U64): Bool = outer == 0xA7u64 && (inner == 0xACu64 || inner == 0xADu64)
+
+// The evaluator the canonicalizer folds with: irEval (ir_opt.clvr)
+// restricted to the operators above, in expression form so that every
+// law of ir_canon_laws.clvr is a claim about this exact function. i32
+// results are zero-extended; operands are read as irEval reads them.
+fun ircEval(op: U64, a: U64, b: U64): U64 {
+  val x = i32WrapI64(a)
+  val y = i32WrapI64(b)
+  if (op == 0x45u64) { i32Eqz(x).toU64() }
+  else if (op == 0x50u64) { i64Eqz(a).toU64() }
+  else if (op == 0x46u64) { i32Eq(x, y).toU64() }
+  else if (op == 0x47u64) { i32Ne(x, y).toU64() }
+  else if (op == 0x48u64) { i32LtS(x, y).toU64() }
+  else if (op == 0x49u64) { i32LtU(x, y).toU64() }
+  else if (op == 0x4Au64) { i32GtS(x, y).toU64() }
+  else if (op == 0x4Bu64) { i32GtU(x, y).toU64() }
+  else if (op == 0x4Cu64) { i32LeS(x, y).toU64() }
+  else if (op == 0x4Du64) { i32LeU(x, y).toU64() }
+  else if (op == 0x4Eu64) { i32GeS(x, y).toU64() }
+  else if (op == 0x4Fu64) { i32GeU(x, y).toU64() }
+  else if (op == 0x6Au64) { i32Add(x, y).toU64() }
+  else if (op == 0x6Bu64) { i32Sub(x, y).toU64() }
+  else if (op == 0x6Cu64) { i32Mul(x, y).toU64() }
+  else if (op == 0x71u64) { i32And(x, y).toU64() }
+  else if (op == 0x72u64) { i32Or(x, y).toU64() }
+  else if (op == 0x73u64) { i32Xor(x, y).toU64() }
+  else if (op == 0x74u64) { i32Shl(x, y).toU64() }
+  else if (op == 0x75u64) { i32ShrS(x, y).toU64() }
+  else if (op == 0x76u64) { i32ShrU(x, y).toU64() }
+  else if (op == 0x77u64) { i32Rotl(x, y).toU64() }
+  else if (op == 0x78u64) { i32Rotr(x, y).toU64() }
+  else if (op == 0x51u64) { i64Eq(a, b).toU64() }
+  else if (op == 0x52u64) { i64Ne(a, b).toU64() }
+  else if (op == 0x53u64) { i64LtS(a, b).toU64() }
+  else if (op == 0x54u64) { i64LtU(a, b).toU64() }
+  else if (op == 0x55u64) { i64GtS(a, b).toU64() }
+  else if (op == 0x56u64) { i64GtU(a, b).toU64() }
+  else if (op == 0x57u64) { i64LeS(a, b).toU64() }
+  else if (op == 0x58u64) { i64LeU(a, b).toU64() }
+  else if (op == 0x59u64) { i64GeS(a, b).toU64() }
+  else if (op == 0x5Au64) { i64GeU(a, b).toU64() }
+  else if (op == 0x7Cu64) { i64Add(a, b) }
+  else if (op == 0x7Du64) { i64Sub(a, b) }
+  else if (op == 0x7Eu64) { i64Mul(a, b) }
+  else if (op == 0x83u64) { i64And(a, b) }
+  else if (op == 0x84u64) { i64Or(a, b) }
+  else if (op == 0x85u64) { i64Xor(a, b) }
+  else if (op == 0x86u64) { i64Shl(a, b) }
+  else if (op == 0x87u64) { i64ShrS(a, b) }
+  else if (op == 0x88u64) { i64ShrU(a, b) }
+  else if (op == 0x89u64) { i64Rotl(a, b) }
+  else if (op == 0x8Au64) { i64Rotr(a, b) }
+  else if (op == 0xA7u64) { x.toU64() }
+  else if (op == 0xACu64) { i64ExtendI32S(x) }
+  else if (op == 0xADu64) { i64ExtendI32U(x) }
+  else if (op == 0xC0u64) { i32Extend8S(x).toU64() }
+  else if (op == 0xC1u64) { i32Extend16S(x).toU64() }
+  else if (op == 0xC2u64) { i64Extend8S(a) }
+  else if (op == 0xC3u64) { i64Extend16S(a) }
+  else { i64Extend32S(a) }
+}
+
+// ---------------------------------------------------------------------
+// Canonicalizing constructors, called by irLower for every unary,
+// binary, comparison and select operator. They return the value of the
+// operator, which may be an existing operand. Every operand is a value
+// of the current block (or a shared entry constant), so instructions
+// emitted here may refer to the operands' operands.
+
+// Leave room for the folded constants of one operator.
+inline fun ircRoom(ir: &IrState): Bool = ir.failed == 0u64 && ir.nInsts +% 8u64 < IR_MAX_INSTS
+
+private fun ircConst(w: &mut Slice<U32>, ir: &mut IrState, b: U64, ty: U64, value: U64): U64 =
+  irEmit(w, ir, b, IR_CONST, ty, IR_PURE, IR_NONE, IR_NONE, IR_NONE, value)
+
+private inline fun ircIsConst(w: &Slice<U32>, v: U64): Bool = v < IR_MAX_INSTS && irOp(w, v) == IR_CONST
+
+fun ircBinary(w: &mut Slice<U32>, ir: &mut IrState, b: U64, kind: U64, ty: U64, flags: U64,
+              left: U64, right: U64, op: U64): U64 {
+  if (flags != IR_PURE || !ircRoom(ir) || left >= IR_MAX_INSTS || right >= IR_MAX_INSTS) {
+    return irEmit(w, ir, b, kind, ty, flags, left, right, op, 0u64)
+  }
+  var x = left
+  var y = right
+  var c = op
+  if (kind == IR_BINOP && ircFpComm(c)) {
+    if (ircRank(irOp(w, x)) < ircRank(irOp(w, y))) { x = right; y = left }
+    return irEmit(w, ir, b, kind, ty, flags, x, y, c, 0u64)
+  }
+  val integer = if (kind == IR_CMP) { ircIntCmp(c) } else { kind == IR_BINOP && ircIntBinop(c) }
+  if (!integer) { return irEmit(w, ir, b, kind, ty, flags, x, y, c, 0u64) }
+  if (ircIsConst(w, x) && ircIsConst(w, y)) { return ircConst(w, ir, b, ty, ircEval(c, irImm(w, x), irImm(w, y))) }
+  if (kind == IR_CMP) {
+    if (x == y) { return ircConst(w, ir, b, IR_TY_I32, ircEval(c, 0u64, 0u64)) }
+    if (ircRank(irOp(w, x)) < ircRank(irOp(w, y))) { x = right; y = left; c = ircSwapCmp(c) }
+    return irEmit(w, ir, b, kind, ty, flags, x, y, c, 0u64)
+  }
+  val wide = ircWide(c)
+  if (ircAssoc(c) && ircRank(irOp(w, x)) < ircRank(irOp(w, y))) { x = right; y = left }
+  if (x == y) {
+    val base = if (wide) { c -% 0x12u64 } else { c }
+    if (base == 0x6Bu64 || base == 0x73u64) { return ircConst(w, ir, b, ty, 0u64) }
+    if (base == 0x71u64 || base == 0x72u64) { return x }
+    if (base == 0x6Au64) {
+      val one = ircConst(w, ir, b, ty, 1u64)
+      return irEmit(w, ir, b, kind, ty, flags, x, one, if (wide) { 0x86u64 } else { 0x74u64 }, 0u64)
+    }
+  }
+  if (!ircIsConst(w, y)) { return irEmit(w, ir, b, kind, ty, flags, x, y, c, 0u64) }
+  var k = irImm(w, y) & ircMask(wide)
+  if (ircIsSub(c)) {
+    c = if (wide) { 0x7Cu64 } else { 0x6Au64 }
+    k = ircNegK(wide, k)
+    if (k != 0u64) { y = ircConst(w, ir, b, ty, k) }
+  }
+  if (ircShift(c)) {
+    val s = ircShiftK(wide, k)
+    if (s != k) { k = s; y = ircConst(w, ir, b, ty, k) }
+  }
+  val id = ircIdentity(c, k)
+  if (id == 1u64) { return x }
+  if (id == 2u64) { return ircConst(w, ir, b, ty, ircAbsorbK(c)) }
+  if (ircAssoc(c) && irOp(w, x) == IR_BINOP && irC(w, x) == c && irFlags(w, x) == IR_PURE &&
+      ircIsConst(w, irB(w, x)) && irA(w, x) < IR_MAX_INSTS) {
+    val inner = irA(w, x)
+    val k2 = ircEval(c, irImm(w, irB(w, x)), k) & ircMask(wide)
+    val id2 = ircIdentity(c, k2)
+    if (id2 == 1u64) { return inner }
+    if (id2 == 2u64) { return ircConst(w, ir, b, ty, ircAbsorbK(c)) }
+    val combined = ircConst(w, ir, b, ty, k2)
+    return irEmit(w, ir, b, kind, ty, flags, inner, combined, c, 0u64)
+  }
+  irEmit(w, ir, b, kind, ty, flags, x, y, c, 0u64)
+}
+
+private inline fun ircBoolean(w: &Slice<U32>, v: U64): Bool =
+  irOp(w, v) == IR_CMP || (irOp(w, v) == IR_UNOP && (irC(w, v) == 0x45u64 || irC(w, v) == 0x50u64))
+
+fun ircUnary(w: &mut Slice<U32>, ir: &mut IrState, b: U64, ty: U64, flags: U64, a: U64, op: U64): U64 {
+  if (flags != IR_PURE || !ircRoom(ir) || a >= IR_MAX_INSTS || !ircIntUnop(op)) {
+    return irEmit(w, ir, b, IR_UNOP, ty, flags, a, IR_NONE, op, 0u64)
+  }
+  val aop = irOp(w, a)
+  if (aop == IR_CONST) { return ircConst(w, ir, b, ty, ircEval(op, irImm(w, a), 0u64)) }
+  val ac = irC(w, a)
+  if (op == 0x45u64 && aop == IR_CMP && ircIntCmp(ac) && irA(w, a) < IR_MAX_INSTS && irB(w, a) < IR_MAX_INSTS) {
+    return irEmit(w, ir, b, IR_CMP, IR_TY_I32, IR_PURE, irA(w, a), irB(w, a), ircNegCmp(ac), 0u64)
+  }
+  if (op == 0x45u64 && aop == IR_UNOP && (ac == 0x45u64 || ac == 0x50u64) && irA(w, a) < IR_MAX_INSTS) {
+    val inner = irA(w, a)
+    if (ac == 0x45u64 && ircBoolean(w, inner)) { return inner }
+    val wide = ac == 0x50u64
+    val zero = ircConst(w, ir, b, if (wide) { IR_TY_I64 } else { IR_TY_I32 }, 0u64)
+    return irEmit(w, ir, b, IR_CMP, IR_TY_I32, IR_PURE, inner, zero, if (wide) { 0x52u64 } else { 0x47u64 }, 0u64)
+  }
+  if (aop == IR_UNOP && ircWrapOfExtend(op, ac)) { return irA(w, a) }
+  if (aop == IR_UNOP) {
+    val single = ircSextPair(op, ac)
+    if (single != 0u64 && irA(w, a) < IR_MAX_INSTS) {
+      if (single == ac) { return a }
+      return irEmit(w, ir, b, IR_UNOP, ty, flags, irA(w, a), IR_NONE, single, 0u64)
+    }
+  }
+  irEmit(w, ir, b, IR_UNOP, ty, flags, a, IR_NONE, op, 0u64)
+}
+
+fun ircSelect(w: &mut Slice<U32>, ir: &mut IrState, b: U64, x: U64, y: U64, cond: U64): U64 {
+  if (!ircRoom(ir) || x >= IR_MAX_INSTS || y >= IR_MAX_INSTS || cond >= IR_MAX_INSTS) {
+    return irEmit(w, ir, b, IR_SELECT, IR_TY_VOID, IR_PURE, x, y, cond, 0u64)
+  }
+  if (x == y) { return x }
+  if (irOp(w, cond) == IR_CONST) { return if ((irImm(w, cond) & 0xFFFF_FFFFu64) != 0u64) { x } else { y } }
+  if (irOp(w, cond) == IR_UNOP && irC(w, cond) == 0x45u64 && irA(w, cond) < IR_MAX_INSTS) {
+    return irEmit(w, ir, b, IR_SELECT, IR_TY_VOID, IR_PURE, y, x, irA(w, cond), 0u64)
+  }
+  irEmit(w, ir, b, IR_SELECT, IR_TY_VOID, IR_PURE, x, y, cond, 0u64)
+}
+
+// ---------------------------------------------------------------------
+// Control-flow canonicalization on the pre-SSA graph.
+
+// A branch hint names the likely edge: 1 unlikely, 2 likely (succ1).
+// Swapping the successors keeps the hint on the same edge.
+inline fun ircSwapHint(h: U64): U64 = if (h == 1u64) { 2u64 } else if (h == 2u64) { 1u64 } else { h }
+
+// Normalize the condition of one BR_IF. Returns the (cond, swap) pair.
+private fun ircBranchCond(w: &Slice<U32>, cond0: U64): (U64, Bool) {
+  var cond = cond0
+  var swap = false
+  for (k in 0u64 until 16u64) {
+    if (cond >= IR_MAX_INSTS) { break }
+    val op = irOp(w, cond)
+    val c = irC(w, cond)
+    if (op == IR_UNOP && c == 0x45u64 && irA(w, cond) < IR_MAX_INSTS) {
+      cond = irA(w, cond)
+      swap = !swap
+    } else if (op == IR_CMP && (c == 0x46u64 || c == 0x47u64) && irB(w, cond) < IR_MAX_INSTS &&
+               irOp(w, irB(w, cond)) == IR_CONST && (irImm(w, irB(w, cond)) & 0xFFFF_FFFFu64) == 0u64 &&
+               irA(w, cond) < IR_MAX_INSTS) {
+      cond = irA(w, cond)
+      if (c == 0x46u64) { swap = !swap }
+    } else { break }
+  }
+  (cond, swap)
+}
+
+// An empty block that only jumps on is a trampoline. The later passes
+// use such blocks as edge positions where control flow joins or splits
+// (latch duplication, if-conversion arms), so one is bypassed only on a
+// straight path: the edge b -> s -> t goes to t when s is reached only
+// from b and t only from s, and s and t share one frame (the same
+// variable base and entry height: an edge never enters an inlined body
+// or its continuation directly). Every join and every split edge keeps
+// its block; the bypassed block becomes unreachable. Block 0 is the
+// entry.
+private inline fun ircEmptyJump(w: &Slice<U32>, ir: &IrState, s: U64): Bool =
+  s != 0u64 && s < ir.nBlocks && irFirst(w, s) == IR_NONE && irTermKind(w, s) == TERM_JMP
+
+private fun ircSolePred(w: &Slice<U32>, x: U64, p: U64): Bool {
+  val e = irPredHead(w, x)
+  e != IR_NONE && irPredBlk(w, e) == p && irNextEdge(w, e) == IR_NONE
+}
+
+private fun ircForward(w: &Slice<U32>, ir: &IrState, b: U64, s0: U64): U64 {
+  var p = b
+  var s = s0
+  for (k in 0u64 until 8u64) {
+    if (!ircEmptyJump(w, ir, s) || !ircSolePred(w, s, p)) { return s }
+    val t = irSucc0(w, s)
+    if (t == 0u64 || t == s || t == b || t >= ir.nBlocks || !ircSolePred(w, t, s) ||
+        irBlockPos(w, t) > irBlockPos(w, s)) { return s }
+    p = s
+    s = t
+  }
+  s
+}
+
+// A short loop latch (a block that jumps backwards) reached from two to
+// four blocks, at least one of them by a conditional branch, has a
+// critical edge: the branch has two targets and the latch several
+// sources. Each such edge gets its own empty block, as the edge from an
+// `if` without `else` to its end has after lowering. Every source of the
+// latch then jumps to it unconditionally, the shape latch duplication
+// copies the latch into. The new block holds no instruction and enters
+// the latch with the latch's own frame.
+private fun ircSplitLatchEdges(w: &mut Slice<U32>, ir: &mut IrState): Bool {
+  var changed = false
+  val original = ir.nBlocks
+  for (t in 1u64 until IR_MAX_BLOCKS) {
+    if (t >= original || ir.failed != 0u64 || ir.nBlocks +% 8u64 > IR_MAX_BLOCKS) { break }
+    if (irTermKind(w, t) == TERM_JMP && irSucc0(w, t) <= t) {
+      var size = 0u64
+      var i = irFirst(w, t)
+      for (k in 0u64 until 17u64) {
+        if (i == IR_NONE) { break }
+        size = size +% 1u64
+        i = irNext(w, i)
+      }
+      var n = 0u64
+      var conds = 0u64
+      var ok = i == IR_NONE
+      var e = irPredHead(w, t)
+      for (k in 0u64 until 5u64) {
+        if (e == IR_NONE) { break }
+        val p = irPredBlk(w, e)
+        val kind = irTermKind(w, p)
+        if (p == t) { ok = false }
+        else if (kind == TERM_BR_IF && irSucc0(w, p) != irSucc1(w, p)) { conds = conds +% 1u64 }
+        else if (kind != TERM_JMP) { ok = false }
+        n = n +% 1u64
+        e = irNextEdge(w, e)
+      }
+      if (ok && e == IR_NONE && n >= 2u64 && conds >= 1u64) {
+        e = irPredHead(w, t)
+        for (k in 0u64 until 4u64) {
+          if (e == IR_NONE) { break }
+          val p = irPredBlk(w, e)
+          if (irTermKind(w, p) == TERM_BR_IF) {
+            val g = irNewBlock(w, ir)
+            if (g == IR_NO_BLK) { return changed }
+            irSetBlockStart(w, g, irBlockStart(w, t))
+            irSetBlockPos(w, g, irBlockPos(w, t))
+            irSetTerm(w, g, TERM_JMP, IR_NONE, t, IR_NO_BLK, 0u64)
+            if (irSucc0(w, p) == t) { irSetSucc0(w, p, g) } else { irSetSucc1(w, p, g) }
+            changed = true
+          }
+          e = irNextEdge(w, e)
+        }
+      }
+    }
+  }
+  changed
+}
+
+fun ircCanonCFG(w: &mut Slice<U32>, ir: &mut IrState): Bool {
+  if (ir.failed != 0u64) { return false }
+  ircUpdateOrder(w, ir)
+  var edges = false
+  for (b in 0u64 until IR_MAX_BLOCKS) {
+    if (b >= ir.nBlocks) { break }
+    val t = irTermKind(w, b)
+    if (t == TERM_BR_IF) {
+      val (cond, swap) = ircBranchCond(w, irCondVal(w, b))
+      var s0 = irSucc0(w, b)
+      var s1 = irSucc1(w, b)
+      var hint = irExtra(w, b)
+      if (swap) { val tmp = s0; s0 = s1; s1 = tmp; hint = ircSwapHint(hint) }
+      val f0 = ircForward(w, ir, b, s0)
+      val f1 = ircForward(w, ir, b, s1)
+      if (f0 != s0 || f1 != s1) { edges = true }
+      if (cond < IR_MAX_INSTS && irOp(w, cond) == IR_CONST) {
+        irSetTerm(w, b, TERM_JMP, IR_NONE, if ((irImm(w, cond) & 0xFFFF_FFFFu64) != 0u64) { f1 } else { f0 }, IR_NO_BLK, 0u64)
+        edges = true
+      } else if (f0 == f1) {
+        irSetTerm(w, b, TERM_JMP, IR_NONE, f0, IR_NO_BLK, 0u64)
+        edges = true
+      } else {
+        irSetTerm(w, b, TERM_BR_IF, cond, f0, f1, hint)
+      }
+    } else if (t == TERM_JMP) {
+      val s = irSucc0(w, b)
+      val f = ircForward(w, ir, b, s)
+      if (f != s && f != b) { irSetSucc0(w, b, f); edges = true }
+    } else if (t == TERM_BR_TAB) {
+      val at = irSucc0(w, b)
+      for (k in 0u64 until 2049u64) {
+        if (k >= irSucc1(w, b)) { break }
+        val s = irArg(w, at +% k)
+        val f = ircForward(w, ir, b, s)
+        if (f != s) { irSetArg(w, at +% k, f); edges = true }
+      }
+    }
+  }
+  if (edges) { irRepairCFG(w, ir) }
+  if (ir.failed == 0u64 && ircSplitLatchEdges(w, ir)) { irRepairCFG(w, ir) }
+  ir.failed == 0u64
+}
+
+// Recurrence order. In `v = y op v` with op commutative and y another
+// variable read, the update reads its own variable first: `v = v op y`.
+// Done once per block after lowering, when the stored variable is known.
+fun ircUpdateOrder(w: &mut Slice<U32>, ir: &IrState) {
+  for (b in 0u64 until IR_MAX_BLOCKS) {
+    if (b >= ir.nBlocks) { break }
+    var i = irFirst(w, b)
+    for (k in 0u64 until IR_MAX_INSTS) {
+      if (i == IR_NONE) { break }
+      if (irOp(w, i) == IR_VSET) {
+        val v = irA(w, i)
+        if (v < IR_MAX_INSTS && irOp(w, v) == IR_BINOP && (ircAssoc(irC(w, v)) || ircFpComm(irC(w, v)))) {
+          val x = irA(w, v)
+          val y = irB(w, v)
+          if (x < IR_MAX_INSTS && y < IR_MAX_INSTS && irOp(w, x) == IR_VGET && irOp(w, y) == IR_VGET &&
+              irC(w, y) == irC(w, i) && irC(w, x) != irC(w, i)) {
+            irSetA(w, v, y)
+            irSetB(w, v, x)
+          }
+        }
+      }
+      i = irNext(w, i)
+    }
+  }
+}
