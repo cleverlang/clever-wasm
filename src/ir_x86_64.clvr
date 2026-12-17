@@ -2570,7 +2570,7 @@ private fun irxLeafFact(w: &Slice<U32>, st: &JitState, ir: &IrState, i: U64): U6
   if (fact == 0u64 || need > JIT_VSTACK_CAP) { 0u64 } else { (fact & 0xFFFF_0000u64) | need }
 }
 
-private fun irxGuardLeaves(w: &Slice<U32>, st: &mut JitState, ir: &mut IrState) {
+private fun irxGuardLeaves(w: &Slice<U32>, vm: &Slice<U64>, st: &mut JitState, ir: &mut IrState) {
   st.skipDepthUpdate = 0u64
   st.guardChildren = 0u64
   st.fastDelta = 0u64
@@ -2581,7 +2581,14 @@ private fun irxGuardLeaves(w: &Slice<U32>, st: &mut JitState, ir: &mut IrState) 
     if (i >= ir.nInsts) { break }
     if ((irAFlags(w, i) & IRA_DEAD) == 0u64 && irIsCall(irOp(w, i))) {
       val fact = irxLeafFact(w, st, ir, i)
-      if (fact == 0u64) {
+      if (spHostCall(w, vm, ir, i, jwRead(w, X_MOD_FP))) {
+        // The prologue also covers the import's own stack checks.
+        val info = irImmHi(w, i)
+        val need = spHostNeed(info, irC(w, i), st.nLocals)
+        st.guardChildren = 1u64
+        ir.inlineDepth = spHostDepth(ir.inlineDepth, info >> 30u64)
+        if (need > ir.maxH) { ir.maxH = need }
+      } else if (fact == 0u64) {
         val op = irOp(w, i)
         if (op == IR_CALL || op == IR_CALL_IND) {
           real = true
@@ -2606,6 +2613,12 @@ private fun irxCall(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64>, s
   val frames = info >> (30u64 & 63u64)
   val results = (info >> (16u64 & 63u64)) & 15u64
   val indirect = irOp(w, i) == IR_CALL_IND
+  if (spHostCall(w, vm, ir, i, jwRead(w, X_MOD_FP))) {
+    spxHostEnter(code, w, st, i, IRX_CTX)
+    irxBranch(code, w, st, ir, XC_NE, JP_TRAP, 0u64)
+    spxHostResults(code, w, st, i, IRX_CTX)
+    return
+  }
   val entry = if (indirect) { irxUniqueTarget(w, target) } else { 0u64 }
   val canon = irxCallType(w, vm, i)
   val sig = jTypeMask(w, canon, false)
@@ -3472,7 +3485,7 @@ fun irxEmit(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st:
     if (b >= ir.nBlocks) { break }
     irSetBlockPos(work, b, 0xFFFF_FFFFu64)
   }
-  irxGuardLeaves(work, st, ir)
+  irxGuardLeaves(work, vmBuf, st, ir)
   val entry = st.pos
   if (ir.regionStart == 0u64) { irxPrologue(code, work, st, ir, sig) }
   val ranges = irxRangeTypes(work, ir)
@@ -3521,6 +3534,8 @@ fun irxEmit(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st:
       val rejoin = xJmpRel(code, st)
       xPatchRel32(code, st, rejoin, entry +% st.fastDelta)
     }
+    // Target zero: eax already holds the trap code (an inline host call).
+    st.trapOff[0] = st.trapExit
     for (tc in 1u64 until 16u64) {
       if (jFpBit(st.trapUsed, tc)) {
         st.trapOff[tc & 15u64] = st.pos
@@ -3625,7 +3640,7 @@ fun irCompileFnX64(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U6
   val start = st.pos
   val calls = st.nCallPatches
   if (ir.failed == 0u64 && irxEmit(code, work, vmBuf, st, ir, leaf, sig)) {
-    st.funcNative[f & 32767u64] = if (ir.vectorHead < IR_NONE) { 3u8 } else { 1u8 }
+    st.funcNative[f & 32767u64] = if (ir.vectorHead < IR_NONE) { 3u8 } else if (spPureLeaf(work, st, ir, sig | (jResSig(work, vmBuf, f) & 255u64))) { 5u8 } else { 1u8 }
     return true
   }
   // Keep the canonical entry. A region must never patch sites from a

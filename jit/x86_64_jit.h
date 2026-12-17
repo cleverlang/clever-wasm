@@ -139,6 +139,7 @@ typedef struct {
     void *entry; /* NULL when there is no callable JIT entry */
     void *tramp;
     uint32_t need_csr;
+    const void *direct; /* entry of a pure leaf, or NULL */
 } CwJitFn;
 
 int cw_jit_prepare(const CwJit *j, uint32_t func, CwJitFn *out);

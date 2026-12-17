@@ -9,8 +9,15 @@
 #define OFF_VSTACK 84000u
 #define VM_VSTACK_CAP 16384u
 
+/* Native code calls the context's callback without testing it. An instance without one
+ * has this function, which reports an unsupported import. */
+static uint32_t no_host_fn(void *ud, uint32_t f, const uint64_t *args, uint32_t np, uint64_t *results, uint32_t nr) {
+    (void)ud, (void)f, (void)args, (void)np, (void)results, (void)nr;
+    return 24u;
+}
+
 void cw_jit_set_host_fn(CwJit *j, CwHostFn fn, void *ud) {
-    j->ctx->h_host_call = fn;
+    j->ctx->h_host_call = fn ? fn : no_host_fn;
     j->ctx->host_ud = ud;
 }
 

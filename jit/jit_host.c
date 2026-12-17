@@ -53,16 +53,8 @@
 #define CW_JIT_XARGS 1
 #include "jit_host_imports.h"
 
-typedef struct {
-    uintptr_t code_lo;
-    uintptr_t code_hi;
-    uintptr_t trap_exit;
-    uintptr_t mem_lo;
-    uintptr_t mem_hi;
-    volatile sig_atomic_t active;
-} CwTrapFrame;
+#include "jit_host_fast_call.h"
 
-static _Thread_local CwTrapFrame cw_tls_trap;
 static pthread_once_t cw_trap_once = PTHREAD_ONCE_INIT;
 
 /* Faulting PC and x0 in the signal frame (x28 = CwJitCtx, x27 = linear memory base). */
@@ -76,14 +68,14 @@ static struct sigaction cw_prev_segv;
 #endif
 
 static void cw_segv_handler(int sig, siginfo_t *si, void *uctx) {
-    if (cw_tls_trap.active) {
+    const CwJitCtx *ctx = cw_guard_find((uintptr_t)si->si_addr, CW_JIT_GUARD_BYTES);
+    const CwJitImage *img = ctx ? (const CwJitImage *)(uintptr_t)ctx->reserved[CW_CTX_IMAGE] : NULL;
+    if (img) {
         ucontext_t *uc = (ucontext_t *)uctx;
-        uintptr_t pc = (uintptr_t)CW_UC_PC(uc);
-        uintptr_t addr = (uintptr_t)si->si_addr;
-        if (pc >= cw_tls_trap.code_lo && pc < cw_tls_trap.code_hi &&
-            addr >= cw_tls_trap.mem_lo && addr < cw_tls_trap.mem_hi) {
+        uintptr_t pc = (uintptr_t)CW_UC_PC(uc), code = (uintptr_t)img->code;
+        if (pc - code < (uintptr_t)img->meta[CW_META_WORDS] * 4u) {
             CW_UC_X(uc, 0) = 4ull; /* TRAP_MEM_OOB */
-            CW_UC_PC(uc) = cw_tls_trap.trap_exit;
+            CW_UC_PC(uc) = code + (uintptr_t)img->meta[CW_META_TRAP_EXIT] * 4u;
             return;
         }
     }
@@ -425,10 +417,15 @@ int cw_jit_init(CwJit *j, uint64_t vm_words, uint64_t mem_len) {
     j->ctx->h_grow = (void *)h_grow;
     j->ctx->h_copy = (void *)h_copy;
     j->ctx->h_fill = (void *)h_fill;
+    j->ctx->h_host_call = no_host_fn;
     j->ctx->reserved[0] = 0; /* active PROT_READ|PROT_WRITE bytes */
 #if CW_HOST_LINUX
     j->ctx->interp_mem = interp_mem;
 #endif
+    if (cw_guard_add(j->ctx)) {
+        cw_jit_free(j);
+        return -1;
+    }
     return 0;
 }
 
@@ -554,6 +551,7 @@ int cw_jit_set_mem_pages(CwJit *j, uint32_t target_pages) {
 
 uint32_t cw_jit_compile(CwJit *j, const uint8_t *wasm, size_t len) {
     if (j->image) {
+        j->ctx->reserved[CW_CTX_IMAGE] = 0;
         cw_jit_cache_release(j->image);
         j->image = NULL;
     }
@@ -569,6 +567,10 @@ uint32_t cw_jit_compile(CwJit *j, const uint8_t *wasm, size_t len) {
 }
 
 void cw_jit_free(CwJit *j) {
+    if (j->ctx) {
+        cw_guard_remove(j->ctx);
+        j->ctx->reserved[CW_CTX_IMAGE] = 0;
+    }
     if (j->image) cw_jit_cache_release(j->image);
 #if CW_HOST_DARWIN
     if (j->ctx && j->ctx->interp_mem) mach_vm_deallocate(mach_task_self(), (uintptr_t)j->ctx->interp_mem, j->mem_len);
@@ -581,9 +583,10 @@ void cw_jit_free(CwJit *j) {
 }
 
 void cw_jit_reset(CwJit *j) {
+    CwJitCtx *ctx = j->ctx;
+    ctx->reserved[CW_CTX_IMAGE] = 0;
     if (j->image) cw_jit_cache_release(j->image);
     j->image = NULL;
-    CwJitCtx *ctx = j->ctx;
     uint64_t active = ctx->reserved[0];
     if (active > j->mem_len) active = j->mem_len;
     if (active > 0) {
@@ -663,21 +666,6 @@ static __attribute__((noinline)) uint32_t cw_jit_call_slow(
 
 typedef uint32_t (*cw_trampoline_fn)(CwJitCtx *, void *);
 
-static inline void arm_trap(CwTrapFrame *t, const CwJitImage *img, CwJitCtx *ctx) {
-    uintptr_t code = (uintptr_t)img->code, mem = (uintptr_t)ctx->mem;
-    uintptr_t end = code + (uintptr_t)img->meta[CW_META_WORDS] * 4u;
-    uintptr_t exit_pc = code + (uintptr_t)img->meta[CW_META_TRAP_EXIT] * 4u;
-    /* mmap can recycle both base addresses for a differently sized image. */
-    if (t->code_lo != code || t->mem_lo != mem || t->code_hi != end || t->trap_exit != exit_pc) {
-        t->code_lo = code;
-        t->code_hi = end;
-        t->trap_exit = exit_pc;
-        t->mem_lo = mem;
-        t->mem_hi = mem + CW_JIT_GUARD_BYTES;
-    }
-    t->active = 1;
-}
-
 static inline void copy_values(uint64_t *dst, const uint64_t *src, uint32_t n) {
     CW_UNROLL_FULL
     for (unsigned i = 0; i < 8; ++i) {
@@ -703,17 +691,17 @@ static inline void pack_args(CwJitCtx *ctx, const uint64_t *args, uint32_t np, u
     }
 }
 
+/* The instance is already running native code below a host callback. Its context still
+ * holds the arguments and results of that callback, so put everything back on return. */
 static __attribute__((noinline)) uint32_t nested_call(CwJit *j, void *entry, const uint64_t *args,
                                                       uint32_t np, uint64_t *results, uint32_t nr, uint32_t fp, uint64_t params) {
-    CwTrapFrame prev = cw_tls_trap;
     CwJitCtx *ctx = j->ctx;
     CwJitCtx saved = *ctx;
     const CwJitImage *img = j->image;
     pack_args(ctx, args, np, params);
-    arm_trap(&cw_tls_trap, img, ctx);
+    ctx->reserved[CW_CTX_IMAGE] = (uintptr_t)img;
     cw_trampoline_fn tramp = (cw_trampoline_fn)(img->code + img->meta[CW_META_FAST_TRAMPOLINE]);
     uint32_t rc = tramp(ctx, entry);
-    cw_tls_trap = prev;
     uint64_t out[8];
     if (!rc) collect_results(out, ctx, nr, fp);
     ctx->entry_sp = saved.entry_sp;
@@ -736,16 +724,16 @@ static inline uint32_t enter(CwJit *j, void *entry, const uint64_t *args, uint32
                              uint64_t *results, uint32_t nr, uint32_t *nresults, uint32_t fp, uint64_t params) {
     CwJitCtx *ctx = j->ctx;
     const CwJitImage *img = j->image;
-    CwTrapFrame *t = &cw_tls_trap;
     uint32_t rc;
-    if (__builtin_expect(t->active != 0, 0)) {
+    /* The trampoline records its stack pointer. Zero means no native frame is live. */
+    if (__builtin_expect(ctx->entry_sp != 0, 0)) {
         rc = nested_call(j, entry, args, np, results, nr, fp, params);
     } else {
         pack_args(ctx, args, np, params);
-        arm_trap(t, img, ctx);
+        ctx->reserved[CW_CTX_IMAGE] = (uintptr_t)img;
         cw_trampoline_fn tramp = (cw_trampoline_fn)(img->code + img->meta[CW_META_FAST_TRAMPOLINE]);
         rc = tramp(ctx, entry);
-        t->active = 0;
+        ctx->entry_sp = 0;
         if (!rc) collect_results(results, ctx, nr, fp);
     }
     if (!rc) {
@@ -771,15 +759,35 @@ int cw_jit_prepare(const CwJit *j, uint32_t func, CwJitFn *out) {
         out->fp_results = img->fp_results[func];
         if (np <= CW_JIT_MAX_PARAMS && nr <= 8 && np == ((flags >> 8) & 255) && nr == ((flags >> 16) & 255))
             out->entry = img->code + img->meta[CW_META_ENTRY(func)];
+        out->direct = cw_pure_entry(flags, np, nr, out->entry);
     }
     return 0;
 }
 
-uint32_t cw_jit_call_fn(CwJit *j, const CwJitFn *fn, const uint64_t *args, uint32_t nargs,
-                        uint64_t *results, uint32_t *nresults) {
+static __attribute__((noinline)) uint32_t call_prepared(CwJit *j, const CwJitFn *fn, const uint64_t *args,
+                                                        uint32_t nargs, uint64_t *results, uint32_t *nresults) {
     if (fn->entry && nargs == fn->nparams && canonical(args, nargs, fn->i32_mask))
         return enter(j, fn->entry, args, nargs, results, fn->nresults, nresults, fn->fp_results, fn->fp_params);
     return cw_jit_call_slow(j, fn->func, args, nargs, 0, results, nresults);
+}
+
+uint32_t cw_jit_call_fn(CwJit *j, const CwJitFn *fn, const uint64_t *args, uint32_t nargs,
+                        uint64_t *results, uint32_t *nresults) {
+    if (!fn->direct || nargs != fn->nparams) return call_prepared(j, fn, args, nargs, results, nresults);
+    /* A pure leaf always returns one value, so publish the count first: only `results` then
+     * has to outlive the call. One argument is the common case and gets a straight line. */
+    if (__builtin_expect(nargs == 1u, 1)) {
+        if ((fn->i32_mask & 1u) && args[0] >> 32) return call_prepared(j, fn, args, nargs, results, nresults);
+        if (nresults) *nresults = 1;
+        j->vm[HDR_LAST_NRES] = 1;
+        results[0] = cw_pure_enter1(fn->direct, args[0]);
+        return 0;
+    }
+    if (!cw_pure_ok(fn, args, nargs)) return call_prepared(j, fn, args, nargs, results, nresults);
+    if (nresults) *nresults = 1;
+    j->vm[HDR_LAST_NRES] = 1;
+    results[0] = cw_pure_many(fn, args, nargs);
+    return 0;
 }
 
 uint32_t cw_jit_call(CwJit *j, uint32_t func, const uint64_t *args, uint32_t nargs,

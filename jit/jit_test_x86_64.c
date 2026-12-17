@@ -95,6 +95,8 @@ static uint32_t global_callback(void *ud, uint32_t f, const uint64_t *args, uint
     return args[0] ? 1u : 0u;
 }
 
+#include "jit_test_host.h"
+
 static int run_call(CwJit *ji, CwJit *jj, const uint8_t *wasm, size_t len, const char *name,
                     const uint64_t *args, uint32_t nargs, const Opts *o) {
     cw_jit_reset(ji);
@@ -114,7 +116,7 @@ static int run_call(CwJit *ji, CwJit *jj, const uint8_t *wasm, size_t len, const
     uint64_t ri[8] = {0}, rj[8] = {0};
     uint32_t ni = 0, nj = 0;
     uint32_t si = cw_jit_call(ji, func, args, nargs, o->fuel, ri, &ni);
-    uint32_t sj = cw_jit_call(jj, func, args, nargs, 0, rj, &nj);
+    uint32_t sj = native_call(jj, func, args, nargs, rj, &nj);
     if (si == 5u) {
         printf("%s status=5 skip=fuel native=%d compile=%u\n", name, native, cst);
         return 0;
@@ -193,9 +195,13 @@ int main(int argc, char **argv) {
         fprintf(stderr, "out of memory\n");
         return 2;
     }
-    if (getenv("CW_TEST_GLOBAL_CALLBACK")) {
-        cw_jit_set_host_fn(&ji, global_callback, &ji);
-        cw_jit_set_host_fn(&jj, global_callback, &jj);
+    const char *callback = getenv("CW_TEST_GLOBAL_CALLBACK");
+    if (callback) {
+        CwHostFn fn = *callback == '2' ? specialize_callback : global_callback;
+        test_wasm = wasm;
+        test_wasm_len = len;
+        cw_jit_set_host_fn(&ji, fn, &ji);
+        cw_jit_set_host_fn(&jj, fn, &jj);
     }
     int worst = 0;
     if (!batch) {

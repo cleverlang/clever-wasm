@@ -1,0 +1,260 @@
+package clever_wasm
+
+// Host-call fast paths and call-site specialization.
+//
+// 1. Pure leaves. A function that only computes on integer registers
+//    (no memory, globals, traps, calls, frame or preserved registers) can
+//    be entered by the host as an ordinary C call behind its stack guard.
+// 2. Host calls in loops. A typed import called from a loop is emitted in
+//    the caller: the arguments go straight to the context buffer, and the
+//    caller's prologue checks the import's two logical stack limits.
+
+// ---------------------------------------------------------------------
+// Pure leaves
+
+// Bit of JitState.funcNative and of meta flags (CW_FLAG_PURE in
+// jit/jit_host_fast_call.h).
+const SP_NATIVE_PURE: U64 = 4u64
+const SP_META_PURE: U64 = 16u64
+// The host passes at most this many integer arguments in registers.
+const SP_PURE_PARAMS: U64 = 4u64
+
+inline fun spMetaPure(native: U64): U64 = if ((native & SP_NATIVE_PURE) != 0u64) { SP_META_PURE } else { 0u64 }
+
+// Operations that read and write nothing but integer registers. A
+// rematerialized global (IR_GGET) reads the context and is not one.
+inline fun spPureOp(op: U64): Bool =
+  op == IR_NOP || op == IR_PARAM || op == IR_CONST || op == IR_PHI || op == IR_COPY ||
+    op == IR_UNOP || op == IR_BINOP || op == IR_CMP || op == IR_SELECT
+
+// The facts of an emitted function the C entry relies on: no calls, spill
+// slots, preserved registers, regions or traps (bit 6 is the cold stack
+// recheck, unreachable from the host entry), the two-limit SP guard whose
+// length the host skips, and a signature of integer registers.
+inline fun spPureShape(calls: U64, frame: U64, traps: U64, guarded: Bool, np: U64, nr: U64, fp: U64): Bool =
+  (calls | frame | fp | (traps & 0xFFFF_FFFF_FFFF_FFBFu64)) == 0u64 && guarded && np <= SP_PURE_PARAMS && nr == 1u64
+
+fun spPureLeaf(w: &Slice<U32>, st: &JitState, ir: &IrState, fp: U64): Bool {
+  val frame = ir.nSpills | ir.usedCalleeGpr | ir.regionEnd | ir.tailKind | st.savedRegs |
+    (if (ir.maxCalleeFpr >= 8u64) { 1u64 } else { 0u64 }) | (if (ir.explicitSimd) { 1u64 } else { 0u64 })
+  if (!spPureShape(ir.hasCalls, frame, st.trapUsed, jStackSafe(ir.maxH, ir.inlineDepth), st.nParams, st.nResults, fp)) { return false }
+  for (i in 0u64 until IR_MAX_INSTS) {
+    if (i >= ir.nInsts) { return true }
+    if ((irAFlags(w, i) & IRA_DEAD) == 0u64 && (!spPureOp(irOp(w, i)) || irFp(w, i))) { return false }
+  }
+  false
+}
+
+// ---------------------------------------------------------------------
+// Host calls in loops
+
+// Logical height an import needs: its arguments, or its results if more.
+inline fun spHostPeak(np: U64, nr: U64): U64 = if (np > nr) { np } else { nr }
+
+// Frames below the caller's entry, counted as one more inlined level than
+// the call site's own, so the caller's entry guard admits exactly the
+// depths at which the import itself would pass its depth check.
+inline fun spHostDepth(inlineDepth: U64, frames: U64): U64 =
+  if (inlineDepth > frames) { inlineDepth } else { frames +% 1u64 }
+
+inline fun spHostShape(target: U64, imports: U64, np: U64, nr: U64, loops: U64): Bool =
+  target < imports && np <= JIT_MAX_ARGS && nr <= JIT_MAX_ARGS && loops != 0u64
+
+// Whether call i is a host import emitted in place. Modules whose import
+// stub also switches the FP environment (`fpMode`) keep the stub.
+fun spHostCall(w: &Slice<U32>, vm: &Slice<U64>, ir: &IrState, i: U64, fpMode: U64): Bool {
+  if (fpMode != 0u64 || ir.regionEnd != 0u64 || irOp(w, i) != IR_CALL) { return false }
+  val info = irImmHi(w, i)
+  spHostShape(info & IR_NONE, vmGet(vm, HDR_NUM_IMPORTED_FUNCS), irC(w, i), (info >> 16u64) & 15u64,
+              irLoopDepth(w, irBlock(w, i)))
+}
+
+// Logical height at call i of an import emitted in place.
+inline fun spHostNeed(info: U64, np: U64, nLocals: U64): U64 =
+  nLocals +% ((info >> 20u64) & 1023u64) +% spHostPeak(np, (info >> 16u64) & 15u64)
+
+// ARM64: store the arguments, load the callback and its data, and branch.
+// The caller emits the trap test on w0, then spHostResults.
+fun spHostEnter(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, i: U64) {
+  val info = irImmHi(w, i)
+  val np = irC(w, i)
+  for (k in 0u64 until JIT_MAX_ARGS) {
+    if (k >= np) { break }
+    val v = irArg(w, irImmLo(w, i) +% k)
+    val slot = (JCTX_ARGS >> 3u64) +% k
+    val fp = irFp(w, v)
+    val r = if (fp) { irReadF(code, w, st, v, 7u64) } else { irReadG(code, w, st, v, JR_S1) }
+    jEmit(code, st, jitEncLdStImm(if (fp) { 0xFD00_0000u64 } else { JO_STR_X }, r, JR_CTX, slot))
+  }
+  if (st.pinGlobal0 != 0u64) { jStrCtx(code, st, JR_GLOB0, jVmOff(OFF_GLOBALS)) }
+  jEmit(code, st, jitEncPair(JO_LDP_X, JR_S0, 0u64, JR_CTX, JCTX_H_HOST_CALL >> 3u64))
+  jEmit(code, st, jitEncMovWide(JO_MOVZ, false, 1u64, info & IR_NONE, 0u64))
+  jAddImm(code, st, false, true, 2u64, JR_CTX, JCTX_ARGS)
+  jEmit(code, st, jitEncMovWide(JO_MOVZ, false, 3u64, np, 0u64))
+  jAddImm(code, st, false, true, 4u64, JR_CTX, JCTX_RESULTS)
+  jEmit(code, st, jitEncMovWide(JO_MOVZ, false, 5u64, (info >> 16u64) & 15u64, 0u64))
+  // Both registers are safe without this pair. The argument and result go
+  // through memory, and on an M5 a loop carried through them settles at
+  // 3.2 or at 8 cycles per call depending on when the loads issue. With
+  // the pair it stays at the fast end (docs/TIER_A_T3_HOST_CLONE.md).
+  jEmit(code, st, jitEncPair(0xA980_0000u64, 29u64, 30u64, JR_SP, 126u64))
+  jEmit(code, st, jitEncBlr(JR_S0))
+  jEmit(code, st, jitEncPair(0xA8C0_0000u64, 29u64, 30u64, JR_SP, 2u64))
+  if (st.pinGlobal0 != 0u64) { jEmit(code, st, jitEncLdStImm(JO_LDR_X, JR_GLOB0, JR_CTX, JCTX_VMWORDS +% OFF_GLOBALS)) }
+}
+
+// ARM64: load each live result from the context into its home.
+fun spHostResults(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, i: U64) {
+  val nr = (irImmHi(w, i) >> 16u64) & 15u64
+  for (k in 0u64 until JIT_MAX_ARGS) {
+    if (k >= nr) { break }
+    val v = i +% k
+    if ((irAFlags(w, v) & IRA_DEAD) == 0u64) {
+      val home = irHome(w, v)
+      val slot = (JCTX_RESULTS >> 3u64) +% k
+      if (home >= 32u64 && home < 64u64) { jEmit(code, st, jitEncLdStImm(0xFD40_0000u64, home -% 32u64, JR_CTX, slot)) }
+      else {
+        // Load the same 64 bits the host stored: Apple cores forward those
+        // at near-zero latency, but not a narrower load. The host returns
+        // i32 results zero-extended.
+        val r = if (home < 32u64) { home } else { JR_S0 }
+        jEmit(code, st, jitEncLdStImm(JO_LDR_X, r, JR_CTX, slot))
+        if (home >= 32u64) { irMove(code, w, st, home, JR_S0, true) }
+      }
+    }
+  }
+}
+
+// x86-64: the same call with SysV argument registers. `ctx` is the
+// allocator's location of context word zero.
+fun spxHostEnter(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, i: U64, ctx: U64) {
+  val info = irImmHi(w, i)
+  val np = irC(w, i)
+  for (k in 0u64 until JIT_MAX_ARGS) {
+    if (k >= np) { break }
+    val v = irArg(w, irImmLo(w, i) +% k)
+    irxMove(code, w, st, ctx +% (JCTX_ARGS >> 3u64) +% k, irxHome(w, v), irWide(w, v))
+  }
+  xLdCtx(code, st, XR_RDI, 504u64)
+  xMovImm(code, st, XR_RSI, info & IR_NONE)
+  xLeaDisp(code, st, true, XR_RDX, XR_CTX, JCTX_ARGS)
+  xMovImm(code, st, XR_RCX, np)
+  xLeaDisp(code, st, true, XR_R8, XR_CTX, JCTX_RESULTS)
+  xMovImm(code, st, XR_R9, (info >> 16u64) & 15u64)
+  xCallMem(code, st, XR_CTX, 496u64)
+  xTestRR(code, st, false, XR_RAX, XR_RAX)
+}
+
+fun spxHostResults(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, i: U64, ctx: U64) {
+  val nr = (irImmHi(w, i) >> 16u64) & 15u64
+  for (k in 0u64 until JIT_MAX_ARGS) {
+    if (k >= nr) { break }
+    val v = i +% k
+    if ((irAFlags(w, v) & IRA_DEAD) == 0u64) {
+      irxMove(code, w, st, irxHome(w, v), ctx +% (JCTX_RESULTS >> 3u64) +% k, irWide(w, v))
+    }
+  }
+}
+
+// ---------------------------------------------------------------------
+// Single-call-site inlining
+
+// ARM64 only. On x86-64 the pass did not improve both corpora and cost too
+// much compile time (docs/TIER_A_T3_HOST_CLONE.md); that backend never
+// calls spScanCalls, so its sets stay empty and nothing is a candidate.
+
+// Longest body moved into its only caller.
+const SP_ONCE_MAX: U64 = 500u64
+
+inline fun spBit(set: &Array<U64, 512>, f: U64): Bool = ((set[(f >> 6u64) & 511u64] >> (f & 63u64)) & 1u64) != 0u64
+
+// A saturating count to two per function: the new `more` word. The new
+// `once` word is once | bit.
+inline fun spMore(once: U64, more: U64, bit: U64): U64 = more | (once & bit)
+
+inline fun spMark(st: &mut JitState, f: U64) {
+  val at = (f >> 6u64) & 511u64
+  val bit = 1u64 << (f & 63u64)
+  st.calledMore[at] = spMore(st.calledOnce[at], st.calledMore[at], bit)
+  st.calledOnce[at] = st.calledOnce[at] | bit
+}
+
+// Count direct calls up to two. A reference, a table element or an export
+// counts as several: such a body is needed out of line as well. A module
+// with more exports than the loader records has no candidates.
+fun spScanCalls(vm: &Slice<U64>, st: &mut JitState) {
+  for (f in 0u64 until JIT_MAX_FUNCS) {
+    if (f >= st.nFuncs) { break }
+    val range = vmGet(vm, OFF_FUNCS +% 2u64 *% f)
+    for (pc in (range & 0xFFFF_FFFFu64) until (range >> 32u64)) {
+      val op = jInsnW0(vm, pc) & 255u64
+      if (op == 0x10u64) {
+        val g = jInsnW1(vm, pc) & 32767u64
+        spMark(st, g)
+        if (g == f) { spMark(st, g) }
+      } else if (op == 0xD2u64) {
+        val g = jInsnW1(vm, pc) & 32767u64
+        spMark(st, g)
+        spMark(st, g)
+      }
+    }
+  }
+  for (idx in 0u64 until 16384u64) {
+    if (idx >= st.tableLim) { break }
+    val g = vmGet(vm, OFF_TABLE +% idx)
+    if (g < st.nFuncs) { spMark(st, g); spMark(st, g) }
+  }
+  val exports = vmGet(vm, HDR_NUM_EXPORTS)
+  for (k in 0u64 until 512u64) {
+    if (exports > 512u64) { st.calledMore[k] = 0xFFFF_FFFF_FFFF_FFFFu64 }
+    val e = vmGet(vm, OFF_EXPORTS +% 2u64 *% k +% 1u64)
+    if (k < exports && (e & 255u64) == 0u64) { spMark(st, e >> 32u64); spMark(st, e >> 32u64) }
+  }
+}
+
+inline fun spOnceFits(once: Bool, more: Bool, len: U64): Bool = once && !more && len <= SP_ONCE_MAX
+
+// Function f, of `len` instructions, has one direct call and no other use.
+fun spOnce(st: &JitState, f: U64, len: U64): Bool =
+  f < st.nFuncs && spOnceFits(spBit(st.calledOnce, f), spBit(st.calledMore, f), len)
+
+// Bodies one graph may absorb this way, and their inline depth.
+const SP_ONCE_FNS: U64 = 16u64
+
+inline fun spMoves(depth: U64, recursive: Bool, n: U64): Bool = depth < 2u64 && !recursive && n < SP_ONCE_FNS
+
+fun spOnceFn(vm: &Slice<U64>, st: &JitState, f: U64): Bool {
+  val range = vmGet(vm, OFF_FUNCS +% 2u64 *% f)
+  f >= vmGet(vm, HDR_NUM_IMPORTED_FUNCS) && spOnce(st, f, (range >> 32u64) -% (range & 0xFFFF_FFFFu64))
+}
+
+// Compilation order. Waves 0 and 1 are the leaves and the other functions.
+// A single call site can still be copied with the caller around it, so a
+// moved function is compiled after all if any call to it was emitted;
+// such a body may in turn call another one.
+const SP_WAVES: U64 = 6u64
+
+inline fun spWaveRuns(candidate: Bool, moved: Bool, pending: Bool, wave: U64): Bool =
+  if (wave < 2u64) { !candidate } else if (wave == 2u64) { !moved } else { wave == 5u64 || pending }
+
+fun spWave(vm: &Slice<U64>, st: &JitState, f: U64, wave: U64): Bool =
+  spWaveRuns(wave < 2u64 && spOnceFn(vm, st, f), spBit(st.moved, f), spBit(st.pending, f), wave)
+
+// Whether a function reached by its wave keeps only its interpreter entry.
+inline fun spStubOnly(moved: Bool, pending: Bool): Bool = moved && !pending
+
+// A body has moved once the graph holding it became native code. The
+// function then keeps only its interpreter entry.
+fun spMoveBegin(ir: &mut IrState, f: U64) {
+  ir.onceFn[ir.nOnce & 15u64] = f
+  ir.nOnce = ir.nOnce +% 1u64
+}
+
+fun spMoveCommit(st: &mut JitState, ir: &IrState) {
+  for (k in 0u64 until 16u64) {
+    if (k >= ir.nOnce) { break }
+    val f = ir.onceFn[k]
+    val at = (f >> 6u64) & 511u64
+    st.moved[at] = st.moved[at] | (1u64 << (f & 63u64))
+  }
+}
