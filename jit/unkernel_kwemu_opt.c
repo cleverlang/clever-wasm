@@ -108,7 +108,7 @@ typedef struct {
     struct { U x, block; W k; } near[8];
     U nnear;
     struct { U at, code; } traps[4096];
-    U ntraps, fast_at, hc_slot, extra;
+    U ntraps, fast_at, hc_slot, hx_slot, extra;
     U *group, *member, *slot_of[2];
     float *len;
 } Opt;
@@ -2777,7 +2777,8 @@ static void place(Opt *o) {
 
 /* x7, x16, x17, q7, q30 and q31 stay free for instruction sequences; x18 is the system's,
  * x27 and x28 the kernel's. */
-static const uint8_t pool_g[] = {8, 9, 10, 11, 12, 13, 14, 15, 4, 5, 6, 3, 2, 1, 0, 19, 20, 21, 22, 23, 24, 25, 26};
+/* x25 is not here: the outer JIT keeps its native stack limit there across calls. */
+static const uint8_t pool_g[] = {8, 9, 10, 11, 12, 13, 14, 15, 4, 5, 6, 3, 2, 1, 0, 19, 20, 21, 22, 23, 24, 26};
 static const uint8_t pool_v[] = {16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15};
 enum { NG = sizeof pool_g, NV = sizeof pool_v };
 
@@ -3774,7 +3775,7 @@ static void layout_frame(Opt *o) {
     U at = 0;
     if (o->calls) { /* vectors first: they are aligned */
         at += 2 * (U)__builtin_popcount(o->used[1]);
-        at += ((U)__builtin_popcount(o->used[0] & 0x7ffff) + 2) & ~1u;
+        at += ((U)__builtin_popcount(o->used[0] & 0x7ffff) + 3) & ~1u; /* then struct x, struct kw_cpu */
     }
     U need = at + o->nslots, base = FRAME_HEAD;
     o->extra = 0;
@@ -3787,6 +3788,7 @@ static void layout_frame(Opt *o) {
     f->save = base;
     o->save_area = base + at;
     o->hc_slot = base + at - 1;
+    o->hx_slot = base + at - 2;
 }
 
 static void save_stub(Opt *o, int load) { /* every register in use, for a call that rarely happens */
@@ -3919,7 +3921,12 @@ static void write_call(Opt *o, U n, U d) {
     to_stub(o, 0);
     slot_io(c, 30, o->hc_slot, 1);
     target(o, a);
+    /* The callee reads its logical depth and value-stack base from x29 and gives it back
+     * unchanged: pass the word this region was entered with (frame slot 0). */
+    slot_io(c, 29, o->hx_slot, 0);
+    slot_io(c, 29, o->extra, 1);
     emit(c, 0xd63f0200);
+    slot_io(c, 29, o->hx_slot, 1);
     mov(c, 17, 0);
     to_stub(o, 1);
     slot_io(c, 30, o->hc_slot, 1);

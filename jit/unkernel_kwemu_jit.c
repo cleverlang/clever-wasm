@@ -790,21 +790,31 @@ static void vector_homes(Compiler *c) {
     c->vsaved = n > 7 ? (n - 7 + 1) & ~1u : 0;
 }
 
+/* The outer JIT pins two registers across Wasm calls: x25 is the native stack limit and x29 the
+ * packed logical depth and value-stack base (src/arm64_inline_call.clvr, src/jit_stack.clvr).
+ * A function that calls Wasm code leaves x25 alone, keeping x19..x24 and x26 as callee-saved
+ * homes and x9..x15 as caller-saved ones; call sites reload x29 from the frame (indirect()). */
+static U gpr_home(const Compiler *c, U used) {
+    if (!c->calls) return used < 8 ? 19 + used : used == 15 ? 8 : used + 1;
+    return used < 6 ? 19 + used : used == 6 ? 26 : used + 2;
+}
+
 /* Frame slots: FP/LR, saved register pairs, saved vector halves, caller-save homes, cold
  * locals, then one spill slot per operand depth. */
 static void prologue(Compiler *c) {
     U used = 0;
-    for (; used < 16 - c->calls; used++) {
+    for (; used < (c->calls ? 14u : 16u); used++) {
         Local *best = NULL;
         for (U i = 0; i < c->nlocal; i++) {
             Local *l = &c->local[i];
             if (l->type != V128 && !l->reg && l->heat && (!best || l->heat > best->heat)) best = l;
         }
         if (!best) break;
-        best->reg = used < 8 ? 19 + used : used == 15 ? 8 : used + 1;
+        best->reg = gpr_home(c, used);
     }
-    c->saved = used < 8 ? (used + 1) & ~1u : 8;
-    c->temps = c->calls && used > 8 ? used - 8 : 0;
+    U callee = c->calls ? 7 : 8; /* homes in callee-saved registers */
+    c->saved = used < callee ? (used + 1) & ~1u : 8;
+    c->temps = c->calls && used > callee ? used - callee : 0;
     vector_homes(c);
     c->base = 2 * c->calls + c->saved + c->vsaved + c->temps;
     if (c->calls && c->vhomes) c->base = ((c->base + 1) & ~1u) + 2 * c->vhomes;
@@ -889,25 +899,31 @@ static void indirect(Compiler *c, int tail) {
     U homes = c->temps || c->vhomes;
     CHECK(c->ncalls < MAX_CALLS);
     if (homes) c->calls_at[c->ncalls++] = c->n;
+    else emit(c, 0xf94003fd); /* ldr x29, [sp]: the caller's depth word, saved by the frame */
     emit(c, homes ? 0x94000000 : 0xd63f0200); /* bl, or blr x16 */
     mov(c, scratch(base), 0);
     push(c, I64, VK_REG, 0);
 }
 
 /* The subroutine of indirect(): save the homes, call x16, load them again, return. x0..x3 are
- * the arguments; its return address waits in x29, which the frame saved. */
+ * the arguments. Its return address waits below the frame while x29 carries the caller's depth
+ * word (frame slot 0) into the callee, which gives it back unchanged. */
 static void call_stub(Compiler *c) {
     if (!c->ncalls) return;
     for (U i = 0; i < c->ncalls; i++)
         c->words[c->calls_at[i]] |= disp(c, c->calls_at[i], c->n, 26);
     U at = 2 + c->saved + c->vsaved, v = (at + c->temps + 1) & ~1u;
-    mov(c, 29, 30);
     for (int load = 0; load < 2; load++) {
+        if (load) emit(c, 0xf84107fe); /* ldr x30, [sp], #16 */
         for (U i = 0; i < c->temps; i++) slot_io(c, 9 + i, at + i, load);
         for (U i = 0; i < c->vhomes; i++) vector_io(c, i < 7 ? 23 + i : i + 1, v + 2 * i, load);
-        if (!load) emit(c, 0xd63f0200); /* blr x16 */
+        if (!load) {
+            emit(c, 0xf81f0ffe); /* str x30, [sp, #-16]! */
+            emit(c, 0xf9400bfd); /* ldr x29, [sp, #16] */
+            emit(c, 0xd63f0200); /* blr x16 */
+        }
     }
-    emit(c, 0xd65f03a0);                /* ret x29 */
+    emit(c, 0xd65f03c0); /* ret */
 }
 
 /* Branches carry the result in x0/d0. Live prefixes always occupy the
