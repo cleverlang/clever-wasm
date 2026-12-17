@@ -1,0 +1,424 @@
+package clever_wasm
+
+// Laws for the byte-loop prefix (src/ir_bytevec.clvr): the NEON mask
+// reduction to the first leaving byte (CMEQ/CMHS/CMTST masks, SHRN #4,
+// FMOV, RBIT, CLZ), the lane tests for ranges, equality atoms and the
+// nibble table, the block count against every latch form, the memory
+// clamp, the distance returned to the scalar loop, the latch
+// normalization and the instruction encodings.
+
+// ---------------------------------------------------------------------
+// Lane models. A 16-byte mask whose lane j is 0xFF iff bit j of m is set,
+// as two 64-bit halves (lanes 0-7 and 8-15, lane 0 in the low byte).
+
+inline fun ibLaneByte(m: U64, j: U64): U64 = if (((m >> (j & 63u64)) & 1u64) != 0u64) { 0xFFu64 << ((8u64 *% (j & 7u64)) & 63u64) } else { 0u64 }
+
+inline fun ibLanes(m: U64, first: U64): U64 =
+  ibLaneByte(m, first) | ibLaneByte(m, first +% 1u64) | ibLaneByte(m, first +% 2u64) | ibLaneByte(m, first +% 3u64) |
+  ibLaneByte(m, first +% 4u64) | ibLaneByte(m, first +% 5u64) | ibLaneByte(m, first +% 6u64) | ibLaneByte(m, first +% 7u64)
+
+// SHRN Vd.8B, Vn.8H, #4: byte i of the result is bits [4, 12) of the
+// 16-bit element i (lanes 2i and 2i+1).
+inline fun ibShrnElem(half: U64, i: U64): U64 =
+  ((((half >> ((16u64 *% (i & 3u64)) & 63u64)) & 0xFFFFu64) >> 4u64) & 0xFFu64) << ((8u64 *% (i & 3u64)) & 63u64)
+
+inline fun ibShrn(lo: U64, hi: U64): U64 =
+  ibShrnElem(lo, 0u64) | ibShrnElem(lo, 1u64) | ibShrnElem(lo, 2u64) | ibShrnElem(lo, 3u64) |
+  ((ibShrnElem(hi, 0u64) | ibShrnElem(hi, 1u64) | ibShrnElem(hi, 2u64) | ibShrnElem(hi, 3u64)) << 32u64)
+
+// RBIT Xd, Xn.
+inline fun ibRbit(x0: U64): U64 {
+  val x1 = ((x0 >> 1u64) & 0x5555_5555_5555_5555u64) | ((x0 & 0x5555_5555_5555_5555u64) << 1u64)
+  val x2 = ((x1 >> 2u64) & 0x3333_3333_3333_3333u64) | ((x1 & 0x3333_3333_3333_3333u64) << 2u64)
+  val x3 = ((x2 >> 4u64) & 0x0F0F_0F0F_0F0F_0F0Fu64) | ((x2 & 0x0F0F_0F0F_0F0F_0F0Fu64) << 4u64)
+  val x4 = ((x3 >> 8u64) & 0x00FF_00FF_00FF_00FFu64) | ((x3 & 0x00FF_00FF_00FF_00FFu64) << 8u64)
+  val x5 = ((x4 >> 16u64) & 0x0000_FFFF_0000_FFFFu64) | ((x4 & 0x0000_FFFF_0000_FFFFu64) << 16u64)
+  (x5 >> 32u64) | (x5 << 32u64)
+}
+
+// The wasm i32 compare c (0x46 eq .. 0x4F ge_u), as the interpreter's
+// helpers define it.
+inline fun ibCmp32(c: U64, x: U32, y: U32): Bool =
+  if (c == 0x46u64) { x == y } else if (c == 0x47u64) { x != y }
+  else if (c == 0x48u64) { i32LtS(x, y) == 1u32 } else if (c == 0x49u64) { x < y }
+  else if (c == 0x4Au64) { i32GtS(x, y) == 1u32 } else if (c == 0x4Bu64) { x > y }
+  else if (c == 0x4Cu64) { i32LeS(x, y) == 1u32 } else if (c == 0x4Du64) { x <= y }
+  else if (c == 0x4Eu64) { i32GeS(x, y) == 1u32 } else { x >= y }
+
+// The latch test "next OP end" of each normal bound form.
+inline fun ibContinue(form: U64, next: U32, end: U32): Bool =
+  if (form == IB_NE) { next != end } else if (form == IB_LTU) { next < end }
+  else if (form == IB_LTS) { i32LtS(next, end) == 1u32 } else if (form == IB_LEU) { next <= end }
+  else { i32LeS(next, end) == 1u32 }
+
+// Whole 16-byte blocks the prefix may run for a loop entered with index s
+// and invariant end e: (iterations - 1) / 16 when the scalar loop would run
+// `iterations` (absent other exits), 0 when it runs once.
+inline fun ibBlocks(form: U64, s0: U32, e0: U32): U64 {
+  val s = s0.toU64()
+  val e = e0.toU64()
+  val strict = ((e -% s -% 1u64) & 0xFFFF_FFFFu64) >> 4u64
+  val loose = ((e -% s) & 0xFFFF_FFFFu64) >> 4u64
+  if (form == IB_NE) { strict }
+  else if (form == IB_LTU) { if (e > s) { strict } else { 0u64 } }
+  else if (form == IB_LTS) { if (i32GtS(e0, s0) == 1u32) { strict } else { 0u64 } }
+  else if (form == IB_LEU) { if (e >= s) { loose } else { 0u64 } }
+  else if (i32GeS(e0, s0) == 1u32) { loose } else { 0u64 }
+}
+
+// ---------------------------------------------------------------------
+// Mask reduction.
+
+// SHRN #4 of a lane mask gives one nibble per lane, 0xF iff the lane is set.
+law ib_shrn_nibbles(m0: U16, j0: U8):
+  {
+    val m = m0.toU64()
+    val j = j0.toU64() & 15u64
+    val x = ibShrn(ibLanes(m, 0u64), ibLanes(m, 8u64))
+    ((x >> ((4u64 *% j) & 63u64)) & 15u64) == (if (((m >> j) & 1u64) != 0u64) { 15u64 } else { 0u64 })
+  }
+  proof by bv
+
+// RBIT moves the lowest set bit of x to the highest set bit at 63 - ctz(x)
+// (and zero to zero). With ff_i64_clz_ctz_locate_bits, CLZ of RBIT x is
+// therefore ctz(x), also for x = 0 (64).
+law ib_rbit_clz(x: U64):
+  if (x == 0u64) { ibRbit(x) == 0u64 } else { (ibRbit(x) >> ((63u64 -% i64Ctz(x)) & 63u64)) == 1u64 }
+  proof by bv
+
+// Scan: the block has a leaving byte iff the FMOV'd word is nonzero (CBNZ),
+// and its lowest set bit is bit 4k for the lowest set lane k, so RBIT, CLZ,
+// LSR #2 give k, exactly, for each of the 16 lanes.
+law ib_first_lane(m0: U16):
+  {
+    val m = m0.toU64()
+    val x = ibShrn(ibLanes(m, 0u64), ibLanes(m, 8u64))
+    val k = (4u64 *% i64Ctz(m)) & 63u64
+    (x == 0u64) == (m == 0u64) && (m == 0u64 || (((x >> k) & 1u64) == 1u64 && (x & ((1u64 << k) -% 1u64)) == 0u64))
+  }
+  proof by bv
+
+// Match: with d the differing lanes, the equal-lane word is all ones
+// (CMN #1) iff no lane differs, and after MVN its lowest set bit is bit 4k
+// for the first differing lane k.
+law ib_first_clear_lane(d0: U16):
+  {
+    val d = d0.toU64()
+    val x = ibShrn(ibLanes(d ^ 0xFFFFu64, 0u64), ibLanes(d ^ 0xFFFFu64, 8u64))
+    val inv = 0xFFFF_FFFF_FFFF_FFFFu64 ^ x
+    val k = (4u64 *% i64Ctz(d)) & 63u64
+    (x == 0xFFFF_FFFF_FFFF_FFFFu64) == (d == 0u64) &&
+      (d == 0u64 || (((inv >> k) & 1u64) == 1u64 && (inv & ((1u64 << k) -% 1u64)) == 0u64))
+  }
+  proof by bv
+
+// The returned distance: the found block is block k < n, the pointer has
+// advanced past it, and the lane is below 16. The distance is that byte's
+// index, below the 16n bytes the block count allows.
+law ib_found_distance(start: U64, k0: U32, n0: U32, lane0: U8):
+  {
+    val n = n0.toU64() & 0x0FFF_FFFFu64
+    val k = k0.toU64()
+    val lane = lane0.toU64() & 15u64
+    val now = start +% 16u64 *% (k +% 1u64)
+    val adv = now -% start -% 16u64 +% lane
+    k >= n || (adv == 16u64 *% k +% lane && adv < 16u64 *% n)
+  }
+  proof by bv
+
+// ---------------------------------------------------------------------
+// Lane predicates.
+
+// A middle range [lo, hi]: SUB.16B then CMHS against hi - lo.
+law ib_range_mid(v0: U8, lo0: U8, hi0: U8):
+  {
+    val v = v0.toU64()
+    val lo = lo0.toU64()
+    val hi = hi0.toU64()
+    lo > hi || (((v -% lo) & 255u64) <= hi -% lo) == (lo <= v && v <= hi)
+  }
+  proof by bv
+
+// Edge ranges and points use one compare: CMHS hi, v (from 0), CMHS v, lo
+// (to 255), CMEQ v, c.
+law ib_range_edges(v0: U8, k0: U8):
+  {
+    val v = v0.toU64()
+    val k = k0.toU64()
+    (k >= v) == (0u64 <= v && v <= k) && (v >= k) == (k <= v && v <= 255u64) && (v == k) == (k <= v && v <= k)
+  }
+  proof by bv
+
+// The nibble table: v = 16h + lo with h = v >> 4; the high bit of v selects
+// the row table (CMLT #0, BSL) and BITS[h] = 1 << (h & 7) selects the bit.
+law ib_table_lane(e0: U64, e1: U64, e2: U64, e3: U64, v0: U8):
+  {
+    val v = v0.toU64()
+    val lo = v & 15u64
+    val h = v >> 4u64
+    val row = if (v >= 128u64) { ibRow(e0, e1, e2, e3, lo, true) } else { ibRow(e0, e1, e2, e3, lo, false) }
+    val bits = 1u64 << (h & 7u64)
+    ((row & bits) != 0u64) == ibSetHas(e0, e1, e2, e3, v)
+  }
+  proof by bv
+
+// The row and bit indices cover every byte exactly once.
+law ib_table_index(v0: U8):
+  {
+    val v = v0.toU64()
+    v == 16u64 *% (v >> 4u64) +% (v & 15u64) && ((v >> 4u64) & 7u64) +% 8u64 *% (v >> 7u64) == (v >> 4u64)
+  }
+  proof by bv
+
+// An equality atom compares the loaded value with an invariant x. The lane
+// test (range check on x, then CMEQ with DUP of its low byte) is exact for
+// each byte load: i32.load8_u, i32.load8_s, i64.load8_u, i64.load8_s.
+law ib_atom_u32(b0: U8, x0: U32):
+  {
+    val b = b0.toU64()
+    val x = x0.toU64()
+    (ibExtend(0x2Du64, b) == x) == (x <= 255u64 && (x & 255u64) == b)
+  }
+  proof by bv
+
+law ib_atom_s32(b0: U8, x0: U32):
+  {
+    val b = b0.toU64()
+    val x = x0.toU64()
+    (ibExtend(0x2Cu64, b) == x) == (((x +% 128u64) & 0xFFFF_FFFFu64) <= 255u64 && (x & 255u64) == b)
+  }
+  proof by bv
+
+law ib_atom_u64(b0: U8, x: U64):
+  {
+    val b = b0.toU64()
+    (ibExtend(0x31u64, b) == x) == (x <= 255u64 && (x & 255u64) == b)
+  }
+  proof by bv
+
+law ib_atom_s64(b0: U8, x: U64):
+  {
+    val b = b0.toU64()
+    (ibExtend(0x30u64, b) == x) == ((x +% 128u64) <= 255u64 && (x & 255u64) == b)
+  }
+  proof by bv
+
+// With atoms: if the loop decides c whenever an atom holds and e otherwise,
+// the lane is c ? e | a : e & ~a (ORR or BIC of the atom mask).
+law ib_atom_polarity(e: Bool, a: Bool, c: Bool, f: Bool):
+  (a && f != c) || (!a && f != e) || f == (if (c) { e || a } else { e && !a })
+  proof by bv
+
+// ---------------------------------------------------------------------
+// Block counts. Every index the prefix steps over (and the one it resumes
+// at) is one the scalar loop reaches: after each of the first 16n
+// iterations its latch test continues.
+law ib_blocks_ne(s: U32, e: U32, j: U32):
+  j.toU64() >= 16u64 *% ibBlocks(IB_NE, s, e) || ibContinue(IB_NE, s +% j +% 1u32, e)
+  proof by bv
+
+law ib_blocks_ltu(s: U32, e: U32, j: U32):
+  j.toU64() >= 16u64 *% ibBlocks(IB_LTU, s, e) || ibContinue(IB_LTU, s +% j +% 1u32, e)
+  proof by bv
+
+law ib_blocks_lts(s: U32, e: U32, j: U32):
+  j.toU64() >= 16u64 *% ibBlocks(IB_LTS, s, e) || ibContinue(IB_LTS, s +% j +% 1u32, e)
+  proof by bv
+
+law ib_blocks_leu(s: U32, e: U32, j: U32):
+  j.toU64() >= 16u64 *% ibBlocks(IB_LEU, s, e) || ibContinue(IB_LEU, s +% j +% 1u32, e)
+  proof by bv
+
+law ib_blocks_les(s: U32, e: U32, j: U32):
+  j.toU64() >= 16u64 *% ibBlocks(IB_LES, s, e) || ibContinue(IB_LES, s +% j +% 1u32, e)
+  proof by bv
+
+// The emitted W-register sequence: SUB (or SUBS, branch on the bound
+// condition), SUB #1 for strict forms, LSR #4.
+law ib_blocks_machine(s0: U32, e0: U32):
+  {
+    val s = s0.toU64()
+    val e = e0.toU64()
+    val diff = (e -% s) & 0xFFFF_FFFFu64
+    val strict = ((diff -% 1u64) & 0xFFFF_FFFFu64) >> 4u64
+    val ne = strict
+    val ltu = if (e <= s) { 0u64 } else { strict }
+    val lts = if (i32LeS(e0, s0) == 1u32) { 0u64 } else { strict }
+    val leu = if (e < s) { 0u64 } else { diff >> 4u64 }
+    val les = if (i32LtS(e0, s0) == 1u32) { 0u64 } else { diff >> 4u64 }
+    ne == ibBlocks(IB_NE, s0, e0) && ltu == ibBlocks(IB_LTU, s0, e0) && lts == ibBlocks(IB_LTS, s0, e0) &&
+      leu == ibBlocks(IB_LEU, s0, e0) && les == ibBlocks(IB_LES, s0, e0)
+  }
+  proof by bv
+
+// ---------------------------------------------------------------------
+// The scalar peel. P computes lim (modelled here as emitted), the copy of
+// the loop runs while next OP lim, and E sends it to the prefix iff
+// next OP end still holds. The copy never runs an iteration the loop
+// would not. When lim != end the copy stops after at most IB_PEEL
+// iterations, before the loop would, and after a single iteration only
+// if at least 17 remain, so the prefix has a whole block.
+inline fun ibPeelLim(form: U64, s0: U32, e: U32): U32 {
+  val peel = IB_PEEL.truncU32()
+  val short = IB_SHORT.truncU32()
+  val loose = if (form == IB_LEU || form == IB_LES) { 1u32 } else { 0u32 }
+  val far = s0 +% (peel -% loose)
+  val near = s0 +% (1u32 -% loose)
+  val xs = s0 +% (short -% loose)
+  val x17 = s0 +% (17u32 -% loose)
+  val d1 = e -% s0 -% 1u32
+  val signed = form == IB_LTS || form == IB_LES
+  val big = if (form == IB_NE) { d1 >= short }
+            else if (signed) { i32GtS(xs, s0) == 1u32 && i32LtS(xs, e) == 1u32 } else { xs > s0 && xs < e }
+  val mid = if (form == IB_NE) { d1 >= 17u32 }
+            else if (signed) { i32GtS(x17, s0) == 1u32 && i32LtS(x17, e) == 1u32 } else { x17 > s0 && x17 < e }
+  if (big) { far } else if (mid) { near } else { e }
+}
+
+// A != loop entered at s0 runs ((x - s0 - 1) mod 2^32) + 1 iterations
+// against x.
+inline fun ibTrips(s0: U32, x: U32): U64 = (x -% s0 -% 1u32).toU64() +% 1u64
+
+// The copy's iteration count c against the loop's n when lim != end.
+inline fun ibPeelFits(c: U64, n: U64): Bool = c <= IB_PEEL && c < n && (c != 1u64 || n >= 18u64)
+
+law ib_peel_ne(s0: U32, e: U32):
+  {
+    val lim = ibPeelLim(IB_NE, s0, e)
+    ibTrips(s0, lim) <= ibTrips(s0, e) && (lim == e || ibPeelFits(ibTrips(s0, lim), ibTrips(s0, e)))
+  }
+  proof by bv
+
+law ib_peel_ltu(s0: U32, e: U32, x: U32):
+  {
+    val lim = ibPeelLim(IB_LTU, s0, e)
+    (x >= lim || x < e) &&
+      (lim == e || (lim > s0 && lim < e && ibPeelFits((lim -% s0).toU64(), (e -% s0).toU64())))
+  }
+  proof by bv
+
+law ib_peel_lts(s0: U32, e: U32, x: U32):
+  {
+    val lim = ibPeelLim(IB_LTS, s0, e)
+    (i32LtS(x, lim) == 0u32 || i32LtS(x, e) == 1u32) &&
+      (lim == e || (i32GtS(lim, s0) == 1u32 && i32LtS(lim, e) == 1u32 &&
+                    ibPeelFits((lim -% s0).toU64(), (e -% s0).toU64())))
+  }
+  proof by bv
+
+law ib_peel_leu(s0: U32, e: U32, x: U32):
+  {
+    val lim = ibPeelLim(IB_LEU, s0, e)
+    (x > lim || x <= e) &&
+      (lim == e || (lim >= s0 && lim < e && ibPeelFits((lim -% s0).toU64() +% 1u64, (e -% s0).toU64() +% 1u64)))
+  }
+  proof by bv
+
+law ib_peel_les(s0: U32, e: U32, x: U32):
+  {
+    val lim = ibPeelLim(IB_LES, s0, e)
+    (i32LeS(x, lim) == 0u32 || i32LeS(x, e) == 1u32) &&
+      (lim == e || (i32GeS(lim, s0) == 1u32 && i32LtS(lim, e) == 1u32 &&
+                    ibPeelFits((lim -% s0).toU64() +% 1u64, (e -% s0).toU64() +% 1u64)))
+  }
+  proof by bv
+
+// ---------------------------------------------------------------------
+// Memory. With bytes <= 2^32 linear bytes and a stream at the zero-extended
+// i32 address g plus the load offset, the clamped count reads only in-bounds
+// bytes, and no i32 address of a covered iteration wraps.
+law ib_clamp_inbounds(g0: U32, off0: U32, bytes: U64, n0: U32, j0: U32):
+  {
+    val g = g0.toU64()
+    val off = off0.toU64()
+    val j = j0.toU64()
+    val start = g +% off
+    val avail = (bytes -% start) >> 4u64
+    val n = if (n0.toU64() <= avail) { n0.toU64() } else { avail }
+    bytes > 0x1_0000_0000u64 || bytes <= start || j >= 16u64 *% n ||
+      ((((g +% j) & 0xFFFF_FFFFu64) +% off) == start +% j && start +% j < bytes)
+  }
+  proof by bv
+
+// CMP + CSEL LS keeps the smaller count.
+law ib_clamp_min(x: U64, y: U64):
+  {
+    val m = if (x <= y) { x } else { y }
+    m <= x && m <= y && (m == x || m == y)
+  }
+  proof by bv
+
+// ---------------------------------------------------------------------
+// Latch normalization: swapped operands and an inverted branch keep the
+// compare's meaning for every i32 compare opcode.
+law ib_swap_cmp(c0: U8, x: U32, y: U32):
+  {
+    val c = 0x46u64 +% (c0.toU64() % 10u64)
+    ibCmp32(ibSwap(c), y, x) == ibCmp32(c, x, y)
+  }
+  proof by bv
+
+law ib_negate_cmp(c0: U8, x: U32, y: U32):
+  {
+    val c = 0x46u64 +% (c0.toU64() % 10u64)
+    ibCmp32(ibNegate(c), x, y) == !ibCmp32(c, x, y)
+  }
+  proof by bv
+
+// Only increasing bounds are accepted, each mapped to its form.
+law ib_bound_forms(c0: U8, x: U32, y: U32):
+  {
+    val c = c0.toU64()
+    val f = ibBound(c)
+    (f == IR_NONE) == !(c == 0x47u64 || c == 0x49u64 || c == 0x48u64 || c == 0x4Du64 || c == 0x4Cu64) &&
+      (f == IR_NONE || (f <= IB_LES && ibContinue(f, x, y) == ibCmp32(c, x, y)))
+  }
+  proof by bv
+
+// Ranges are packed four to a word and read back unchanged.
+law ib_run_pack(lo0: U8, hi0: U8, k0: U8, other: U64):
+  {
+    val k = k0.toU64() & 3u64
+    val lo = lo0.toU64()
+    val hi = hi0.toU64()
+    val sh = (8u64 +% 16u64 *% k) & 63u64
+    val packed = (other & (0xFFFF_FFFF_FFFF_FFFFu64 ^ (0xFFFFu64 << sh))) | ((lo | (hi << 8u64)) << sh)
+    k == 3u64 || (ibRunLo(packed, k) == lo && ibRunHi(packed, k) == hi)
+  }
+  proof by bv
+
+// ---------------------------------------------------------------------
+// Encodings (checked against the assembler) and their register fields.
+law ib_neon_encodings():
+  ibCmeq(1u64, 2u64, 3u64) == 0x6E23_8C41u64 && ibCmhs(1u64, 2u64, 3u64) == 0x6E23_3C41u64 &&
+  ibCmtst(1u64, 2u64, 3u64) == 0x4E23_8C41u64 && ibOrr(1u64, 2u64, 3u64) == 0x4EA3_1C41u64 &&
+  ibAnd(1u64, 2u64, 3u64) == 0x4E23_1C41u64 && ibBic(1u64, 2u64, 3u64) == 0x4E63_1C41u64 &&
+  ibBsl(1u64, 2u64, 3u64) == 0x6E63_1C41u64 && ibSubB(1u64, 2u64, 3u64) == 0x6E23_8441u64 &&
+  ibTbl(1u64, 2u64, 3u64) == 0x4E03_0041u64 && ibMvn(1u64, 2u64) == 0x6E20_5841u64 &&
+  ibShrn4(1u64, 2u64) == 0x0F0C_8441u64 && ibUshr4(1u64, 2u64) == 0x6F0C_0441u64 &&
+  ibCmlt0(1u64, 2u64) == 0x4E20_A841u64 && ibDup(6u64, 9u64) == 0x4E01_0D26u64 &&
+  ibFmovXD(17u64, 1u64) == 0x9E66_0031u64 && ibMovi(4u64, 0x22u64) == 0x4F01_E444u64 &&
+  ibMovi(4u64, 0xFFu64) == 0x4F07_E7E4u64 && jitQPost(true, 3u64, 5u64) == 0x3CC1_04A3u64 &&
+  jitEncAdr(16u64, 8u64) == 0x1000_0050u64
+  proof by bv
+
+law ib_movi_fields(d0: U8, imm0: U8):
+  {
+    val d = d0.toU64() & 31u64
+    val imm = imm0.toU64()
+    val e = ibMovi(d, imm)
+    (e & 31u64) == d && ((((e >> 16u64) & 7u64) << 5u64) | ((e >> 5u64) & 31u64)) == imm &&
+      (e & 0xFFF8_FC00u64) == 0x4F00_E400u64
+  }
+  proof by bv
+
+law ib_vec3_fields(d0: U8, n0: U8, m0: U8):
+  {
+    val d = d0.toU64() & 31u64
+    val n = n0.toU64() & 31u64
+    val m = m0.toU64() & 31u64
+    val e = ibCmeq(d, n, m)
+    (e & 31u64) == d && ((e >> 5u64) & 31u64) == n && ((e >> 16u64) & 31u64) == m &&
+      (ibTbl(d, n, m) & 0xFFE0_FC00u64) == 0x4E00_0000u64 && (ibShrn4(d, n) >> 10u64) == (0x0F0C_8400u64 >> 10u64)
+  }
+  proof by bv
