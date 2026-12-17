@@ -3669,6 +3669,39 @@ def adv_strip_exit():
     return f'(module (memory 1) (data (i32.const 2048) "{data}") (data (i32.const 4096) "{data}") {" ".join(funcs)})', calls
 
 
+def adv_index_limits():
+    """Scaled memory indices must wrap as i32 before adding the memarg."""
+    funcs, calls = [], []
+    cases = ((0, 1, 32, "ne"), (3, 5, 63, "ne"), (1, 2, 30, "ne"),
+             (7, 1, 37, "lt_u"), (1, 3, 64, "le_u"), (0, 1, 10, "ge_u"),
+             (0x20000000, 1, 0x20000017, "ne"), (0x40000003, 1, 27, "ne"),
+             (0, 0x40000001, 5, "ne"), (0, 0x20000001, 256, "lt_u"),
+             (0x40000001, 1, 50, "lt_s"), (4, 0xffffffff, 0, "ne"),
+             (10, 3, 10, "ne"), (0x80000002, 2, 0x80000010, "le_u"))
+    for j, (start, step, end, cmp) in enumerate(cases):
+        for shift in (2, 3):
+            for dynamic in (False, True):
+                name = f"index_{j}_{shift}_{int(dynamic)}"
+                start_expr = "(i32.and (local.get 0) (i32.const 7))" if dynamic else f"(i32.const {start})"
+                addr = f"(i32.shl (local.get 2) (i32.const {shift}))"
+                load = f"(i32.load offset=19 {addr})" if shift == 2 else f"(i32.wrap_i64 (i64.load offset=23 {addr}))"
+                store = f"(i32.store offset=99 {addr} (local.get 3))" if shift == 2 else \
+                        f"(i64.store offset=103 {addr} (i64.extend_i32_u (local.get 3)))"
+                funcs.append(f"""(func (export "{name}") (param i32 i32) (result i32 i32)
+                  (local i32 i32)
+                  (local.set 2 {start_expr})
+                  (block $stop (loop $loop
+                    (local.set 3 (i32.add (local.get 3) {load}))
+                    (br_if $stop (i32.eqz (local.tee 1 (i32.sub (local.get 1) (i32.const 1)))))
+                    (local.set 2 (i32.add (local.get 2) (i32.const {step})))
+                    {store}
+                    (br_if $loop (i32.{cmp} (local.get 2) (i32.const {end})))))
+                  (local.get 3) (local.get 2))""")
+                calls += [(name, [x, n], None) for x in (0, 1, 6, 11) for n in (1, 2, 7, 59)]
+    raw = "".join(f"\\{((i * 53 + 59) & 255):02x}" for i in range(2048))
+    return f'(module (memory 1) (data (i32.const 0) "{raw}") {" ".join(funcs)})', calls
+
+
 def adv_vector_exit():
     """An exact vector trip can bypass the suffix only with complete live-outs."""
     funcs, calls = [], []
@@ -4181,6 +4214,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("strip_exit", adv_strip_exit, True),
                              ("short_prefix", adv_short_prefix, True), ("affine", adv_affine, True),
                              ("dot_stores", adv_dot_stores, True), ("vector_exit", adv_vector_exit, True),
+                             ("index_limits", adv_index_limits, True),
                              ("ir_vectors", adv_ir_vectors, True), ("ir_regions", adv_ir_regions, True),
                              ("ir_groups", adv_ir_groups, True), ("ir_nan_bits", adv_ir_nan_bits, True),
                              ("fp_paths", adv_fp_paths, True),

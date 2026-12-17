@@ -2503,6 +2503,53 @@ fun irMaxU32(w: &Slice<U32>, v: U64): U64 {
   0xFFFF_FFFFu64
 }
 
+// Bound phi(start, next) and next = phi + step at the back edge.
+// For NE the induction must hit the sentinel exactly. For LT / LE the
+// edge itself bounds the next phi, even when the addition wraps. Never
+// infer an order from a signed test or an unguarded second back edge.
+private fun irIndexLimit(w: &Slice<U32>, v: U64): U64 {
+  val top = 0xFFFF_FFFFu64
+  val known = irMaxU32(w, v)
+  if (known != top) { return known }
+  var x = v
+  if (irOp(w, v) == IR_BINOP && irC(w, v) == 0x6Au64) { x = irA(w, v) }
+  if (irOp(w, x) != IR_PHI || irTy(w, x) != IR_TY_I32 || irC(w, x) != 2u64) { return top }
+  val h = irBlock(w, x)
+  val args = irImmLo(w, x)
+  for (k in 0u64 until 2u64) {
+    val arg = irArg(w, args +% k)
+    val latch = arg >> 16u64
+    val next = arg & IR_NONE
+    if ((v == x || v == next) && irOp(w, next) == IR_BINOP && irC(w, next) == 0x6Au64 &&
+        irA(w, next) == x && irOp(w, irB(w, next)) == IR_CONST &&
+        irTermKind(w, latch) == TERM_BR_IF && irSucc0(w, latch) != irSucc1(w, latch)) {
+      val cond = irCondVal(w, latch)
+      if (irOp(w, cond) != IR_CMP || irA(w, cond) != next || irOp(w, irB(w, cond)) != IR_CONST) { return top }
+      val taken = irSucc1(w, latch) == h
+      if (!taken && irSucc0(w, latch) != h) { return top }
+      val cmp = irC(w, cond) -% 0x46u64
+      if (cmp > 9u64) { return top }
+      val test = if (taken) { cmp } else { irNegCmpK(cmp) }
+      val limit = irImmLo(w, irB(w, cond))
+      val step = irImmLo(w, irB(w, next))
+      val origin = irArg(w, args +% (1u64 -% k)) & IR_NONE
+      val start = irMaxU32(w, origin)
+      var high = limit
+      if (test == 1u64) {
+        if (start >= limit || step == 0u64 ||
+            (step != 1u64 && (irOp(w, origin) != IR_CONST || i64RemUVal(limit -% start, step) != 0u64))) { return top }
+        high = limit -% step
+      } else if (test == 3u64 || test == 7u64) {
+        if (test == 3u64 && high != 0u64) { high = high -% 1u64 }
+        if (start > high) { high = start }
+      } else { return top }
+      if (v == x) { return high }
+      return if (high +% step > top) { top } else { high +% step }
+    }
+  }
+  top
+}
+
 private fun irScaledAddress(w: &mut Slice<U32>, ir: &mut IrState, i: U64, shift: U64, arm: Bool): Bool {
   val a = irA(w, i)
   if (shift == 0u64 || irOp(w, a) != IR_BINOP) { return false }
@@ -2519,7 +2566,7 @@ private fun irScaledAddress(w: &mut Slice<U32>, ir: &mut IrState, i: U64, shift:
   val bound = if (base == IR_NONE) { 0u64 } else { irMaxU32(w, base) }
   // Check both Wasm operations before widening. Memarg offset is added
   // afterwards, in 64 bits, and must never be folded modulo 2^32.
-  if (irMaxU32(w, idx) > ((0xFFFF_FFFFu64 -% bound) >> (shift & 63u64))) { return false }
+  if (irIndexLimit(w, idx) > ((0xFFFF_FFFFu64 -% bound) >> (shift & 63u64))) { return false }
   val fixed = base == IR_NONE || irOp(w, base) == IR_CONST
   val off = irImmLo(w, i) +% (if (fixed) { bound } else { 0u64 })
   if (off > 0x7FFF_FFFFu64 || (!fixed && off != 0u64 && !jitImm12Ok(off))) { return false }
