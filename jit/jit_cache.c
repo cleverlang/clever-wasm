@@ -43,7 +43,7 @@ const CwJitImage *cw_jit_cache_get(const uint8_t *wasm, size_t len, const uint64
     pthread_mutex_lock(&cache_lock);
     for (int i = 0; i < CACHE_SLOTS; i++) {
         CwJitImage *s = slots[i];
-        if (s && s->hash == h && s->wasm_len == len && s->vm_words == vm_words && !memcmp(s->wasm_copy, wasm, len)) {
+        if (s && s->hash == h && s->wasm_len == len && !memcmp(s->wasm_copy, wasm, len)) {
             s->refs++;
             pthread_mutex_unlock(&cache_lock);
             return s;
