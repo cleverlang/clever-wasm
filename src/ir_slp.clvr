@@ -299,7 +299,13 @@ private fun ivInstallGroup(w: &mut Slice<U32>, ir: &mut IrState, g: &IvGroup, p:
   val plan = at +% p.inputs
   val run = irEmit(w, ir, b, IR_RUN, ty, IR_MEM_READ | IR_MEM_WRITE,
                    IR_NONE, IR_NONE, p.inputs, at | (plan << 32u64))
-  ivWritePlan(w, ir, ivKey(width, g.bounds, g.alias) | (IV_BUNDLE << 24u64), p, run, plan)
+  val mode = if (p.folds != 0u64) { IV_DOT } else { IV_BUNDLE }
+  ivWritePlan(w, ir, ivKey(width, g.bounds, g.alias) | (mode << 24u64), p, run, plan)
+  if (mode == IV_DOT) {
+    for (k in 1u64 until 3u64) {
+      irSetArg(w, plan +% IV_STREAMS +% 2u64 *% k +% 1u64, p.load[k] << 8u64)
+    }
+  }
   if (guarded) { irSetTerm(w, b, TERM_BR_IF, run, slow, after, 0u64) }
   else if (next != IR_NONE) {
     irUnlinkInst(w, run)
@@ -328,6 +334,111 @@ private fun ivTryGroup(w: &mut Slice<U32>, ir: &mut IrState, stores: U64, root: 
   if (guarded) { 2u64 } else { 1u64 }
 }
 
+// A fully unrolled reduction may store each successive sum back to
+// the same cell. Replace that whole chain by one guarded straight-line
+// bundle. Reads must not see the cell and every intermediate value
+// must be private to the chain. On failure the original loads and
+// partial stores run in order, including any late trapping access.
+const IV_DOT: U64 = 12u64
+
+private fun ivDotGap(w: &Slice<U32>, a: U64, b: U64): U64 {
+  val x = irA(w, a)
+  val y = irA(w, b)
+  if (x == y) { return irImm(w, b) -% irImm(w, a) }
+  if (irOp(w, x) == IR_CONST && irOp(w, y) == IR_CONST) {
+    return irImmLo(w, y) +% irImm(w, b) -% irImmLo(w, x) -% irImm(w, a)
+  }
+  if (irImm(w, a) != irImm(w, b) || irAddrBase(w, x) != irAddrBase(w, y)) { return 0u64 }
+  irAddrDelta(w, y) -% irAddrDelta(w, x)
+}
+
+private fun ivDotRead(w: &mut Slice<U32>, g: &mut IvGroup, p: &mut IvPlan, b: U64,
+                      slot: U64, lane: U64, load: U64): Bool {
+  if (irOp(w, load) != IR_LOAD || irC(w, load) != 0x2Bu64 || !irRawMemory(w, load) ||
+      irImm(w, load) > 0x7FFF_FFFFu64 || !ivGroupAdd(w, g, b, load, 0u64)) { return false }
+  val k = slot & 7u64
+  if (lane == 0u64) {
+    p.base[k] = irA(w, load)
+    p.input[k] = irA(w, load)
+    p.offset[k] = irImm(w, load)
+    p.load[k +% 8u64] = load
+  } else {
+    val x = p.load[k +% 8u64]
+    if (lane == 1u64) {
+      val pitch = ivDotGap(w, x, load)
+      if (pitch < 8u64 || pitch > 2040u64 || (pitch & 7u64) != 0u64) { return false }
+      p.load[k] = pitch
+    }
+    if (!ivAdjacent(w, x, load, lane *% p.load[k])) { return false }
+  }
+  true
+}
+
+private inline fun ivDotTerm(w: &Slice<U32>, x: U64): Bool =
+  irOp(w, x) == IR_BINOP && irC(w, x) == 0xA2u64 &&
+  irOp(w, irA(w, x)) == IR_LOAD && irOp(w, irB(w, x)) == IR_LOAD
+
+private fun ivTryDot(w: &mut Slice<U32>, ir: &mut IrState, first: U64, splits: U64): Bool {
+  val b = irBlock(w, first)
+  if (splits >= 16u64 || ir.nBlocks +% 2u64 >= IR_MAX_BLOCKS ||
+      ir.nEdges +% 3u64 *% (splits +% 1u64) >= IR_MAX_EDGES || irTermKind(w, b) == TERM_BR_TAB ||
+      ir.nArgs +% 7u64 +% IV_OPS >= IR_MAX_ARGS || irImm(w, first) > 0x7FFF_FFFFu64) { return false }
+  val op = irC(w, irB(w, first))
+  if (op != 0xA0u64 && op != 0xA1u64) { return false }
+  var g = IvGroup(0u64, 0u64, 0u64, [IR_NONE; 128], [0u64; 128], [0u64; 128])
+  var p = ivInitPlan()
+  p.count = 3u64
+  p.moving = 6u64
+  p.writes = 1u64
+  p.inputs = 4u64
+  p.base[0] = irA(w, first)
+  p.input[0] = p.base[0]
+  p.offset[0] = irImm(w, first)
+  var prev = IR_NONE
+  var last = IR_NONE
+  var rev = false
+  var count = 0u64
+  var i = first
+  for (q in 0u64 until 128u64) {
+    if (i == IR_NONE || count >= 24u64) { break }
+    if (irOp(w, i) == IR_STORE) {
+      if (irA(w, i) != p.base[0] || irImm(w, i) != p.offset[0] || irC(w, i) != 0x39u64) { break }
+      val sum = irB(w, i)
+      if (irOp(w, sum) != IR_BINOP || irC(w, sum) != op) { break }
+      val a = irA(w, sum)
+      val x = irB(w, sum)
+      val right = if (count == 0u64) { !ivDotTerm(w, x) } else { x == prev }
+      val acc = if (right) { x } else { a }
+      val term = if (right) { a } else { x }
+      if (count == 0u64) { p.input[3] = acc; rev = right }
+      else if (acc != prev || (op == 0xA1u64 && right != rev)) { break }
+      if (!ivDotTerm(w, term) || !ivGroupAdd(w, g, b, i, 0u64) ||
+          !ivGroupAdd(w, g, b, sum, 0u64) || !ivGroupAdd(w, g, b, term, 0u64) ||
+          !ivDotRead(w, g, p, b, 1u64, count, irA(w, term)) ||
+          !ivDotRead(w, g, p, b, 2u64, count, irB(w, term))) { return false }
+      prev = sum
+      last = i
+      count = count +% 1u64
+      if (irUses(w, sum) <= 1u64) { break }
+    } else if (irOp(w, i) != IR_LOAD && (irFlags(w, i) & (IR_PURE | IR_TRAP)) != IR_PURE) { break }
+    i = irNext(w, i)
+  }
+  if (count < 6u64 || (count & 1u64) != 0u64 || !ivGroupClosed(w, g, p, first, last)) { return false }
+  val a = ivNode(p, ivKey(IV_READ, 1u64, 0u64))
+  val x = ivNode(p, ivKey(IV_READ, 2u64, 0u64))
+  val prod = ivNode(p, ivKey(0xA2u64, a, x))
+  p.folds = 1u64
+  p.acc[0] = ivKey(op, 0u64, if (rev) { 1u64 } else { 0u64 })
+  p.term[0] = prod
+  p.last[prod & 63u64] = 64u64
+  if (!ivColor(p, ir.targetX86)) { return false }
+  // The destination is stationary, the two read envelopes start at
+  // lane zero. A single dynamic check protects all the unrolled pairs.
+  g.bounds = count
+  ivInstallGroup(w, ir, g, p, 8u64, last, true)
+  true
+}
+
 // Scan forward only in the original instruction order, skipping the
 // slow edges we create. Count uses lazily once per promising function.
 fun irBlockPacks(w: &mut Slice<U32>, ir: &mut IrState): Bool {
@@ -352,6 +463,12 @@ fun irBlockPacks(w: &mut Slice<U32>, ir: &mut IrState): Bool {
             val packed = ivTryGroup(w, ir, stores, root, width, lanes, splits)
             if (packed != 0u64) { next = end }
             if (packed == 2u64) { splits = splits +% 1u64 }
+          } else if (irC(w, i) == 0x39u64 && irOp(w, irB(w, i)) == IR_BINOP) {
+            if (!counted) { irCountUses(w, ir); counted = true }
+            if (irUses(w, irB(w, i)) >= 2u64 && ivTryDot(w, ir, i, splits)) {
+              next = irFirst(w, ir.nBlocks -% 2u64)
+              splits = splits +% 1u64
+            }
           }
         }
       }

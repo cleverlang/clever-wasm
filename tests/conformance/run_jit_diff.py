@@ -3669,6 +3669,47 @@ def adv_strip_exit():
     return f'(module (memory 1) (data (i32.const 2048) "{data}") (data (i32.const 4096) "{data}") {" ".join(funcs)})', calls
 
 
+def adv_dot_stores():
+    """Closed dot products and partial stores visible on alias and trap exits."""
+    import struct
+    funcs, calls = [], []
+    for n, step in ((6, 8), (7, 32), (12, 56), (16, 320), (22, 2040)):
+        for mode in ("add", "sub", "reverse", "live", "alias"):
+            name = f"chain_{mode}_{n}"
+            lanes = []
+            for k in range(n):
+                x = f"(f64.load offset={8*k} (local.get 0))"
+                y = f"(f64.load (i32.add (local.get 1) (i32.const {step*k})))"
+                term = f"(f64.mul {x} {y})"
+                if mode == "reverse":
+                    value = f"(f64.sub {term} (local.get 3))"
+                elif mode == "sub":
+                    value = f"(f64.sub (local.get 3) {term})"
+                else:
+                    value = f"(f64.add (local.get 3) {term})"
+                lanes.append(f"(f64.store (local.get 2) (local.tee 3 {value}))")
+                if k == 2 and mode == "live":
+                    lanes.append("(local.set 4 (local.get 3))")
+                if k == 2 and mode == "alias":
+                    lanes.append("(i32.store (local.get 1) (i32.const 97))")
+            funcs.append(f'''(func (export "{name}") (param i32 i32 i32 f64)
+              (result f64) (local f64) {" ".join(lanes)} (local.get 4))''')
+            for init in (0, 1, 0x8000000000000000, 0x7ff0123412345678, 0x3ff0000000000000):
+                for a, b, dst in ((1024, 4096, 256), (1025, 4101, 257), (1024, 1024, 65528),
+                                  (1024, 4096, 1033), (1024, 4096, 4096 + step * 2),
+                                  (1024, 4096, 4096 + step * (n - 1) - 7),
+                                  (1024, 4096, 4096 - 7), (1024, 4096, 4096 + step * (n - 1) + 7),
+                                  (1024, 4096, 65529), (65536 - (8*n) + 1, 4096, 256),
+                                  (1024, 65536 - (n-1)*step - 8, 256),
+                                  (1024, 65536 - (n-1)*step - 7, 256),
+                                  (1024, M32 - step, 256), (M32, 4096, 256)):
+                    calls.append((name, [a, b, dst, init], None))
+    eps = 2.**-52
+    raw = struct.pack("<8d", 2.**60, 1., -2.**60, 4., 1. + eps, 1. - eps, -2., 0.5)
+    pattern = "".join(f"\\{b:02x}" for b in raw * 80)
+    return f'(module (memory 1) (data (i32.const 1024) "{pattern}") {" ".join(funcs)})', calls
+
+
 def adv_affine():
     """Strided inputs, partial sums in memory, odd unrolls and late faults."""
     import struct
@@ -4100,6 +4141,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("prefixes", adv_prefixes, True), ("bundles", adv_bundles, True),
                              ("strip_exit", adv_strip_exit, True),
                              ("short_prefix", adv_short_prefix, True), ("affine", adv_affine, True),
+                             ("dot_stores", adv_dot_stores, True),
                              ("ir_vectors", adv_ir_vectors, True), ("ir_regions", adv_ir_regions, True),
                              ("ir_groups", adv_ir_groups, True), ("ir_nan_bits", adv_ir_nan_bits, True),
                              ("fp_paths", adv_fp_paths, True),
