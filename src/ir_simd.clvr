@@ -192,6 +192,12 @@ const IR_Q_ROL64: U64 = 0x201u64
 const IR_Q_MUL32: U64 = 0x202u64
 const IR_Q_MUL64: U64 = 0x203u64
 
+// x86_64: i64x2.extmul_{low,high}_i32x4_{s,u} as one PMULDQ / PMULUDQ. Bit 0
+// (bit 1) of the immediate: the A (B) operand already holds its multiplicand
+// in dwords 0 and 2, bit 2: the high half.
+const IR_Q_PMULDQ: U64 = 0x220u64
+const IR_Q_PMULUDQ: U64 = 0x221u64
+
 const IR_Q_EOR3: U64 = 0x204u64
 const IR_Q_BCAX: U64 = 0x205u64
 const IR_Q_RAX1: U64 = 0x206u64
@@ -246,6 +252,21 @@ private fun irQRotate(w: &mut Slice<U32>, i: U64, l: U64, r: U64): Bool {
   true
 }
 
+// The source vector of an i8x16.shuffle whose result dwords 0 and 1 (2 and
+// 3 for the high half) are dwords 0 and 2 of that source, else IR_NONE.
+// PMULDQ / PMULUDQ multiply exactly those source dwords, so an extended
+// multiply of such shuffles needs neither the shuffle nor a PSHUFD: this is
+// how wasm spells _mm_mul_epu32 (e.g. the BlaMka product of Argon2).
+fun irQMulSource(vm: &Slice<U64>, w: &Slice<U32>, v: U64, high: Bool): U64 {
+  if (v >= IR_MAX_INSTS || irOp(w, v) != IR_SIMD2 || irQKind(w, v) != SK_SHUFFLE) { return IR_NONE }
+  val pc = irImmLo(w, v)
+  if (pc < 2u64) { return IR_NONE }
+  val m = jInsnW1(vm, pc -% (if (high) { 1u64 } else { 2u64 }))
+  val s = m & 255u64
+  if ((s != 0u64 && s != 16u64) || m != s *% 0x0101_0101_0101_0101u64 +% 0x0B0A_0908_0302_0100u64) { return IR_NONE }
+  if (s == 0u64) { irA(w, v) } else { irB(w, v) }
+}
+
 private fun irQCombine(vm: &Slice<U64>, w: &mut Slice<U32>, ir: &IrState) {
   for (i in 0u64 until IR_MAX_INSTS) {
     if (i >= ir.nInsts) { break }
@@ -255,6 +276,17 @@ private fun irQCombine(vm: &Slice<U64>, w: &mut Slice<U32>, ir: &IrState) {
       val b = irB(w, i)
       if ((sub == 80u64 || sub == 81u64) && irOp(w, a) == IR_SIMD2 && irOp(w, b) == IR_SIMD2) {
         if (!irQRotate(w, i, a, b)) { irQRotate(w, i, b, a) }
+      } else if (ir.targetX86 && sub >= 220u64 && sub <= 223u64) {
+        val high = (sub & 1u64) == 1u64
+        val sa = irQMulSource(vm, w, a, high)
+        val sb = irQMulSource(vm, w, b, high)
+        if (sa != IR_NONE || sb != IR_NONE) {
+          if (sa != IR_NONE) { irSetA(w, i, sa) }
+          if (sb != IR_NONE) { irSetB(w, i, sb) }
+          irSetImmLo(w, i, (if (sa != IR_NONE) { 1u64 } else { 0u64 }) | (if (sb != IR_NONE) { 2u64 } else { 0u64 }) |
+                           (if (high) { 4u64 } else { 0u64 }))
+          irSetImmHi(w, i, if (sub <= 221u64) { IR_Q_PMULDQ } else { IR_Q_PMULUDQ })
+        }
       } else if (!ir.targetX86 && (sub == 230u64 || sub == 242u64) && irOp(w, b) == IR_SIMD2 &&
                  irQKind(w, b) == SK_SHUFFLE) {
         val pc = irImmLo(w, b)

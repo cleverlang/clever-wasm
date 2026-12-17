@@ -5220,6 +5220,48 @@ def adv_simd_crypto():
     return f'(module (memory 1) (data (i32.const 0) "{data}") ' + " ".join(funcs) + ")", calls
 
 
+def adv_mul_epu32():
+    """i64x2.extmul_{low,high}_i32x4_{s,u} of i8x16.shuffle inputs that pick dwords 0 and 2 of one
+    vector (x86_64: one PMULDQ / PMULUDQ on the shuffle source), from either shuffle operand, with
+    one or both inputs matching, near-miss masks, and a shuffle that has another user."""
+    funcs, calls = [], []
+    a, b = ["local.get 0 v128.load offset=" + str(16*i) for i in range(2)]
+    lo0 = "0 1 2 3 8 9 10 11"
+    masks = {"lo0": f"{lo0} 4 5 6 7 12 13 14 15", "lo1": "16 17 18 19 24 25 26 27 4 5 6 7 12 13 14 15",
+             "hi0": f"4 5 6 7 12 13 14 15 {lo0}", "hi1": "1 2 3 4 5 6 7 8 16 17 18 19 24 25 26 27",
+             "both": f"{lo0} {lo0}", "miss": "0 1 2 3 8 9 10 12 0 1 2 3 8 9 10 11",
+             "d01": "0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15", "rev": "8 9 10 11 0 1 2 3 8 9 10 11 0 1 2 3"}
+    for op in ("extmul_low_i32x4_u", "extmul_high_i32x4_u", "extmul_low_i32x4_s", "extmul_high_i32x4_s"):
+        for mx, my in (("lo0", "lo0"), ("lo1", "lo0"), ("hi0", "hi1"), ("both", "both"), ("lo0", None),
+                       (None, "hi1"), ("miss", "lo0"), ("d01", "rev"), ("rev", "miss")):
+            x = f"{a} {b} i8x16.shuffle {masks[mx]}" if mx else a
+            y = f"{b} {a} i8x16.shuffle {masks[my]}" if my else b
+            name = f"mul_{op}_{mx}_{my}"
+            funcs.append(f'''(func (export "{name}") (param i32)
+                i32.const 1024 {x} {y} i64x2.{op} v128.store)''')
+            calls.extend((name, [q], None) for q in (0, 3, 16, 29, 64, 100))
+    funcs.append(f'''(func (export "mul_shared") (param i32) (local v128)
+        i32.const 1024 {a} {b} i8x16.shuffle {masks["lo0"]} local.tee 1 {b} {a} i8x16.shuffle {masks["lo1"]}
+        i64x2.extmul_low_i32x4_u local.get 1 i64x2.add v128.store
+        i32.const 1040 local.get 1 v128.store)''')
+    calls.extend(("mul_shared", [q], None) for q in (0, 5, 48))
+    # A BlaMka round: x + y + 2 * lo32(x) * lo32(y) per lane.
+    funcs.append(f'''(func (export "mul_blamka") (param i32 i32) (result i64) (local v128 v128)
+        {a} local.set 2 {b} local.set 3
+        block $done loop $l
+          local.get 1 i32.eqz br_if $done
+          local.get 2 local.get 3 i64x2.add
+          local.get 2 local.get 2 i8x16.shuffle {masks["both"]} local.get 3 local.get 3 i8x16.shuffle {masks["both"]}
+          i64x2.extmul_low_i32x4_u i32.const 1 i64x2.shl i64x2.add local.tee 2
+          local.get 3 v128.xor i32.const 40 i64x2.shl local.get 2 local.get 3 v128.xor i32.const 24 i64x2.shr_u v128.or
+          local.set 3
+          local.get 1 i32.const 1 i32.sub local.set 1 br $l end end
+        local.get 2 i64x2.extract_lane 0 local.get 3 i64x2.extract_lane 1 i64.xor)''')
+    calls.extend(("mul_blamka", [q, n], None) for q in (0, 7, 32) for n in (0, 1, 5, 64))
+    data = "".join("\\%02x" % ((i * 0x9d + i * i * 7 + 0x80 * ((i >> 3) & 1)) & 255) for i in range(160))
+    return f'(module (memory 1) (data (i32.const 0) "{data}") ' + " ".join(funcs) + ")", calls
+
+
 def adv_lane_pressure():
     """Keccak-f-shaped rounds over 25 i64 (and i32) lanes in locals: far more live values than
     registers, so ALU results and inputs sit in frame slots. Covers ANDN with a spilled
@@ -6542,7 +6584,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None, groups=""
                              ("ir_long_edges", adv_ir_long_edges, True),
                              ("frame_restore", adv_frame_restore, True), ("cinc_wrap", adv_cinc_wrap, True),
                              ("const_uses", adv_const_uses, True),
-                             ("dispatch_data", adv_dispatch_data, True), ("simd_crypto", adv_simd_crypto, True), ("lane_pressure", adv_lane_pressure, True), ("reload_reach", adv_reload_reach, True),
+                             ("dispatch_data", adv_dispatch_data, True), ("simd_crypto", adv_simd_crypto, True), ("mul_epu32", adv_mul_epu32, True), ("lane_pressure", adv_lane_pressure, True), ("reload_reach", adv_reload_reach, True),
                              ("unswitch", adv_unswitch, True), ("multi_acc", adv_multi_acc, True),
                              ("host_iv", adv_host_iv, True), ("host_iv_bounded", adv_host_iv_bounded, True), ("dominating_access", adv_dominating_access, True),
                              ("flag_reuse", adv_flag_reuse, True), ("bytevec", adv_bytevec, True), ("f64_lanes", adv_f64_lanes, True),
