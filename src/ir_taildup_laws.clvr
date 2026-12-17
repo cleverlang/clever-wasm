@@ -1,0 +1,286 @@
+package clever_wasm
+
+// Laws for dispatch tail duplication, switch formation and the
+// branch-or-select model (src/ir_taildup.clvr).
+//
+//   1. Switch formation: the br_table index x - lo, its range test, and
+//      the equivalence of the table with the chain of equality tests.
+//   2. Tail duplication: a copied dispatch reaches the same targets as
+//      the original, through its own table or the shared one, on ARM64
+//      (ADR + halfword entries, B.HS bounds test) and x86-64 (RIP-relative
+//      LEA + rel32 entries, CMP/JAE).
+//   3. The copy budget: estimates never overflow and stay bounded.
+//   4. irShouldIfConvert: only pure, trap-free arms run eagerly, a select
+//      equals the branch it replaces, and ordering compares (min, max,
+//      clamp, binary search) are never classed as rare-event tests.
+
+// ---------------------------------------------------------------------
+// 1. Switch formation.
+
+// The emitted index, i32.sub(key, lo), is itsIndex(key, lo).
+law its_index_is_i32_sub(key0: U32, lo0: U32):
+  {
+    val lo = itsSext(lo0.toU64())
+    i32Sub(key0, lo0).toU64() == itsIndex(key0.toU64(), lo)
+  }
+  proof by bv
+
+// itsSext gives the signed order itsChain uses for lo and hi: the sign
+// of the 64-bit difference of sign-extended values is the i32 order.
+law its_sext_signed_order(a0: U32, b0: U32):
+  {
+    val a = itsSext(a0.toU64())
+    val b = itsSext(b0.toU64())
+    (((a -% b) >> 63u64) == 1u64) == (i32LtS(a0, b0) == 1u32)
+  }
+  proof by bv
+
+// The br_table bounds test is the signed range test: with lo + span in
+// i32 range, x - lo <=u span exactly when lo <=s x <=s lo + span. A key
+// outside the tested range reaches the default (the chain's miss).
+law its_index_range(key0: U32, lo0: U32, span0: U8):
+  {
+    val span = span0.toU64()
+    val lo = itsSext(lo0.toU64())
+    val key = itsSext(key0.toU64())
+    val hi = lo +% span
+    // lo + span past i32 max: the formation never builds such a table.
+    val overflow = ((0x7FFF_FFFFu64 -% hi) >> 63u64) == 1u64
+    overflow ||
+      ((itsIndex(key0.toU64(), lo) <= span) ==
+        (((key -% lo) >> 63u64) == 0u64 && ((hi -% key) >> 63u64) == 0u64))
+  }
+  proof by bv
+
+// Different keys get different table slots: x - lo is a bijection.
+law its_index_injective(a0: U32, b0: U32, lo0: U32):
+  {
+    val lo = itsSext(lo0.toU64())
+    (itsIndex(a0.toU64(), lo) == itsIndex(b0.toU64(), lo)) == (a0 == b0)
+  }
+  proof by bv
+
+// Each branch form itsTest reads selects `hit` exactly when x == c. A
+// two-way branch takes its second successor when the condition is true.
+law its_test_forms(x0: U32, c0: U32, s0: U16, s1: U16, form0: U8):
+  {
+    val x = x0.toU64()
+    val c = c0.toU64()
+    val form = form0.toU64() & 3u64
+    // 0: x == c, 1: x != c, 2: eqz(x) (c = 0), 3: bare x (c = 0).
+    val k = if (form >= 2u64) { 0u64 } else { c }
+    val cond = if (form == 0u64) { x == c } else if (form == 1u64) { x != c }
+               else if (form == 2u64) { x == 0u64 } else { x != 0u64 }
+    val taken = if (cond) { s1.toU64() } else { s0.toU64() }
+    val hit = if (form == 0u64 || form == 2u64) { s1.toU64() } else { s0.toU64() }
+    val miss = if (form == 0u64 || form == 2u64) { s0.toU64() } else { s1.toU64() }
+    taken == (if (x == k) { hit } else { miss })
+  }
+  proof by bv
+
+// A four-link chain over distinct constants inside [lo, lo + span]
+// selects the same target as the table built from it: every slot the
+// miss target, then each constant's slot its hit, plus the default.
+law its_table_matches_chain(x0: U32, lo0: U32, span0: U8,
+                            c0: U32, c1: U32, c2: U32, c3: U32,
+                            h0: U16, h1: U16, h2: U16, h3: U16, miss: U16):
+  {
+    val lo = itsSext(lo0.toU64())
+    val span = span0.toU64()
+    val i0 = itsIndex(c0.toU64(), lo)
+    val i1 = itsIndex(c1.toU64(), lo)
+    val i2 = itsIndex(c2.toU64(), lo)
+    val i3 = itsIndex(c3.toU64(), lo)
+    val distinct = c0 != c1 && c0 != c2 && c0 != c3 && c1 != c2 && c1 != c3 && c2 != c3
+    val inRange = i0 <= span && i1 <= span && i2 <= span && i3 <= span
+    val chain = if (x0 == c0) { h0 } else if (x0 == c1) { h1 } else if (x0 == c2) { h2 }
+                else if (x0 == c3) { h3 } else { miss }
+    val idx = itsIndex(x0.toU64(), lo)
+    val table = if (idx > span) { miss } else if (idx == i0) { h0 } else if (idx == i1) { h1 }
+                else if (idx == i2) { h2 } else if (idx == i3) { h3 } else { miss }
+    !distinct || !inRange || chain == table
+  }
+  proof by bv
+
+// A dense switch fits both table lowerings: at most 257 entries plus the
+// default (the 2049-entry limit and itdIndirect's bound), and the span
+// grows at most four times as fast as the case count.
+law its_dense_bounds(cases0: U8, span0: U16):
+  {
+    val cases = cases0.toU64()
+    val span = span0.toU64()
+    !itsDense(cases, span) ||
+      (span +% 2u64 <= 258u64 && span +% 2u64 <= 2049u64 && cases >= ITS_MIN_CASES &&
+       span < cases *% 4u64 && cases <= ITS_MAX_CASES)
+  }
+  proof by bv
+
+// ---------------------------------------------------------------------
+// 2. Tail duplication: copied dispatches reach the original targets.
+
+// ARM64 ADR, as emitted for a shared table, encodes the word distance
+// back to the table exactly when the copy is within the emitter's
+// margin: decoding immhi:immlo gives (table - pos) * 4.
+law itd_adr_reaches_table(pos0: U32, back0: U32):
+  {
+    val back = back0.toU64() & 0x3_FFFFu64
+    val pos = pos0.toU64() +% back
+    val table = pos -% back
+    val delta = (table -% pos) *% 4u64
+    val word = jitEncAdr(JR_S0, delta)
+    val imm = (((word >> 5u64) & 0x7FFFFu64) << 2u64) | ((word >> 29u64) & 3u64)
+    val sext = if ((imm & 0x10_0000u64) != 0u64) { imm | 0xFFFF_FFFF_FFE0_0000u64 } else { imm }
+    back >= 0x3_0000u64 || (sext == delta && (word & 31u64) == JR_S0)
+  }
+  proof by bv
+
+// Halfword table entries are offsets from the table, not from the jump:
+// whichever copy loads entry e through ADR to the table lands on the
+// same target, table + sext16(e) words.
+law itd_halfword_entry_target(pos0: U32, table0: U32, target0: U32, old0: U32, index0: U16):
+  {
+    val pos = pos0.toU64()
+    val table = table0.toU64()
+    val target = target0.toU64()
+    val delta = target -% table
+    val index = index0.toU64()
+    val word = armInsertHalf(old0.toU64(), index, delta)
+    val half = (word >> (((index & 1u64) << 4u64) & 63u64)) & 0xFFFFu64
+    val e = if ((half & 0x8000u64) != 0u64) { half | 0xFFFF_FFFF_FFFF_0000u64 } else { half }
+    val x16 = (pos *% 4u64) +% ((table -% pos) *% 4u64)
+    !jitDispFits(delta, 16u64) || x16 +% (e << 2u64) == target *% 4u64
+  }
+  proof by bv
+
+// Writing one halfword entry leaves its neighbour in the same word alone,
+// so the entries of a shared table stay valid as later ones are filled.
+law itd_halfword_neighbour(old0: U32, index0: U16, delta: U64):
+  {
+    val index = index0.toU64()
+    val old = old0.toU64()
+    val word = armInsertHalf(old, index, delta)
+    val other = ((index & 1u64) ^ 1u64) << 4u64
+    ((word >> other) & 0xFFFFu64) == ((old >> other) & 0xFFFFu64)
+  }
+  proof by bv
+
+// Relaxed 32-bit entries hold byte offsets from the table: the same
+// target from every copy.
+law itd_word_entry_target(pos0: U32, table0: U32, target0: U32):
+  {
+    val pos = pos0.toU64()
+    val table = table0.toU64()
+    val target = target0.toU64()
+    val entry = ((target -% table) *% 4u64) & 0xFFFF_FFFFu64
+    val e = if ((entry & 0x8000_0000u64) != 0u64) { entry | 0xFFFF_FFFF_0000_0000u64 } else { entry }
+    val x16 = (pos *% 4u64) +% ((table -% pos) *% 4u64)
+    val far = ((target -% table) +% 0x2000_0000u64) >= 0x4000_0000u64
+    far || x16 +% e == target *% 4u64
+  }
+  proof by bv
+
+// The copy's B.HS to the default edge stays in range: within the margin
+// a backward displacement always fits B.cond's 19 signed bits.
+law itd_default_branch_fits(pos0: U32, back0: U32):
+  {
+    val back = back0.toU64()
+    val pos = pos0.toU64() +% back
+    val defAt = pos -% back
+    back >= 0x3_0000u64 || jitPatchFits(jitEncBcond(JC_HS), defAt -% pos)
+  }
+  proof by bv
+
+// The bounds test both copies run: SUBS wzr, r, n sets C exactly when
+// r >=u n (ARM64 B.HS), as CMP r, n sets CF exactly when r <u n (x86
+// JAE takes the other case). Out-of-range keys take the default edge.
+law itd_bounds_test(r0: U32, n0: U16):
+  {
+    val r = r0.toU64()
+    val n = n0.toU64()
+    val carry = (r +% ((n ^ 0xFFFF_FFFFu64) & 0xFFFF_FFFFu64) +% 1u64) >> 32u64
+    val cf = (r -% n) >> 63u64
+    (carry == 1u64) == (r >= n) && (cf == 0u64) == (r >= n)
+  }
+  proof by bv
+
+// x86-64: LEA rip-relative to the shared table from any copy site, then
+// table + sext32(entry), reaches the target the original reaches.
+law itdx_shared_table_target(site0: U32, table0: U32, target0: U32):
+  {
+    val site = site0.toU64()
+    val table = table0.toU64()
+    val target = target0.toU64()
+    val rel = (table -% (site +% 4u64)) & 0xFFFF_FFFFu64
+    val srel = if ((rel & 0x8000_0000u64) != 0u64) { rel | 0xFFFF_FFFF_0000_0000u64 } else { rel }
+    val entry = (target -% table) & 0xFFFF_FFFFu64
+    val se = if ((entry & 0x8000_0000u64) != 0u64) { entry | 0xFFFF_FFFF_0000_0000u64 } else { entry }
+    // Positions are offsets inside one code buffer below 2^31 bytes.
+    site >= 0x7FFF_0000u64 || table >= 0x7FFF_0000u64 || target >= 0x7FFF_0000u64 ||
+      ((site +% 4u64) +% srel == table && table +% se == target)
+  }
+  proof by bv
+
+// ---------------------------------------------------------------------
+// 3. The copy budget.
+
+// itdFits never admits words past the budget, whatever was used.
+law itd_fits_budget(used: U64, words: U64):
+  !itdFits(used, words) || (used +% words <= ITD_BUDGET && used +% words >= used)
+  proof by bv
+
+// Copies within the chain and table limits cost a bounded number of
+// words, and sharing a table never costs more than an own table.
+law itd_copy_words_bounded(cost0: U8, entries0: U16, copies0: U8):
+  {
+    val cost = cost0.toU64() % (ITD_MAX_COST +% 1u64)
+    val entries = entries0.toU64() % 2050u64
+    val copies = copies0.toU64() % (ITD_MAX_PREDS +% 1u64)
+    val own = itdCopyWords(cost, entries, false)
+    val shared = itdCopyWords(cost, entries, true)
+    shared <= own && own <= 2u64 *% ITD_MAX_COST +% 8u64 +% 1025u64 &&
+      copies *% shared <= ITD_MAX_PREDS *% (2u64 *% ITD_MAX_COST +% 8u64)
+  }
+  proof by bv
+
+// ---------------------------------------------------------------------
+// 4. Branch or select.
+
+// The arm test of irArmPureCount: an instruction it accepts is pure and
+// can neither trap, read or write memory, nor call, so running it
+// eagerly on the untaken side has no effect.
+law isc_arm_trap_free(fl: U64):
+  {
+    val ok = (fl & (IR_PURE | IR_TRAP | IR_MEM_READ | IR_MEM_WRITE | IR_CALL_FLAG)) == IR_PURE
+    !ok || ((fl & IR_TRAP) == 0u64 && (fl & IR_MEM_WRITE) == 0u64 && (fl & IR_MEM_READ) == 0u64 &&
+            (fl & IR_CALL_FLAG) == 0u64 && (fl & IR_PURE) != 0u64)
+  }
+  proof by bv
+
+// A converted phi: its two arguments, from pTrue and pFalse in either
+// order, are looked up by the edge the branch takes (true: pTrue). The
+// select of the two arm values picks the same one.
+law isc_select_matches_branch(c: U32, vt: U64, vf: U64, pt: U16, pf: U16, swap: Bool):
+  {
+    val a0 = if (swap) { pf } else { pt }
+    val v0 = if (swap) { vf } else { vt }
+    val a1 = if (swap) { pt } else { pf }
+    val v1 = if (swap) { vt } else { vf }
+    val from = if (c != 0u32) { pt } else { pf }
+    val phi = if (a0 == from) { v0 } else { v1 }
+    val sel = if (c != 0u32) { vt } else { vf }
+    pt == pf || phi == sel
+  }
+  proof by bv
+
+// Ordering compares (lt, gt, le, ge, signed and unsigned, i32 and i64)
+// are never rare-event tests: min, max, clamp and the binary search step
+// stay selects. Only eq, ne and eqz are.
+law isc_ordering_stays_select(op0: U8):
+  {
+    val op = op0.toU64()
+    val ordering = (op >= 0x48u64 && op <= 0x4Fu64) || (op >= 0x53u64 && op <= 0x5Au64)
+    val rare = iscEquality(op) || iscZeroTest(op)
+    (!ordering || !rare) &&
+      (rare == (op == 0x45u64 || op == 0x46u64 || op == 0x47u64 || op == 0x50u64 || op == 0x51u64 || op == 0x52u64))
+  }
+  proof by bv
