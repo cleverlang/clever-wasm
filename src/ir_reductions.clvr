@@ -1,0 +1,282 @@
+package clever_wasm
+
+// These two rewrites run while values still cross edges in virtual
+// locals. Keep the original graph for unsupported shapes, and let
+// pruned SSA place the phis for each cloned path.
+private fun ilLocal(w: &Slice<U32>, i: U64, b: U64): Bool {
+  val op = irOp(w, i)
+  (op == IR_VGET || op == IR_VSET || op == IR_CONST || op == IR_BINOP || op == IR_CMP ||
+   op == IR_UNOP || op == IR_SELECT || op == IR_LOAD || op == IR_STORE || op == IR_GGET) &&
+  (!irHasA(op) || irBlock(w, irA(w, i)) == b) &&
+  (!irHasB(op) || irBlock(w, irB(w, i)) == b) && (!irHasC(op) || irBlock(w, irC(w, i)) == b)
+}
+
+private fun ilOnly(w: &Slice<U32>, b: U64, from: U64): Bool {
+  val e = irPredHead(w, b)
+  e != IR_NONE && irPredBlk(w, e) == from && irNextEdge(w, e) == IR_NONE
+}
+
+//     h: if mode -> a / b     becomes     h: if mode -> a / b
+//     a, b -> t                           a+t -> a / exit
+//     t: if more -> h / exit              b+t -> b / exit
+// An empty arm can enter t directly, in which case t is its own latch.
+// Both the predicate and *all* its inputs must remain invariant across
+// either path. A write even after a read disqualifies that local.
+private fun ilUnswitch(w: &mut Slice<U32>, ir: &mut IrState, h: U64): Bool {
+  val x = irSucc0(w, h)
+  val y = irSucc1(w, h)
+  if (h == x || h == y || x == y || x == 0u64 || y == 0u64) { return false }
+  val t = if (irTermKind(w, x) == TERM_JMP) { irSucc0(w, x) } else { x }
+  if (t == 0u64 || t == h || irTermKind(w, t) != TERM_BR_IF ||
+      ((irSucc0(w, t) == h) == (irSucc1(w, t) == h))) { return false }
+  val exit = if (irSucc1(w, t) == h) { irSucc0(w, t) } else { irSucc1(w, t) }
+  if (exit == x || exit == y || exit == t) { return false }
+  val e = irPredHead(w, t)
+  if (e == IR_NONE) { return false }
+  val f = irNextEdge(w, e)
+  if (f == IR_NONE || irNextEdge(w, f) != IR_NONE) { return false }
+  var inputs = [0u64; 8]
+  var i = irFirst(w, h)
+  for (j in 0u64 until 10u64) {
+    if (i == IR_NONE) { break }
+    val op = irOp(w, i)
+    if (!ilLocal(w, i, h) || (op != IR_VGET && op != IR_CONST && op != IR_CMP && op != IR_BINOP &&
+        op != IR_UNOP && op != IR_SELECT) || (irFlags(w, i) & IR_TRAP) != 0u64) { return false }
+    if (op == IR_VGET) {
+      val v = irC(w, i)
+      val k = (v >> 6u64) & 7u64
+      inputs[k] = inputs[k] | (1u64 << (v & 63u64))
+    }
+    i = irNext(w, i)
+  }
+  if (i != IR_NONE || irCondVal(w, h) == IR_NONE) { return false }
+  var cost = 0u64
+  for (side in 0u64 until 3u64) {
+    val b = if (side == 0u64) { x } else if (side == 1u64) { y } else { t }
+    if (irBlockPos(w, b) != irBlockPos(w, h) || jwRead(w, IRW_GVN +% b) != 0u64) { return false }
+    if (side < 2u64) {
+      val p = if (b == t) { h } else { b }
+      if (irPredBlk(w, e) != p && irPredBlk(w, f) != p) { return false }
+      if (b != t && (!ilOnly(w, b, h) || irTermKind(w, b) != TERM_JMP || irSucc0(w, b) != t)) { return false }
+      if (irBlockStart(w, b) != irBlockStart(w, h)) { return false }
+    }
+    if (side == 2u64 || b != t) {
+      i = irFirst(w, b)
+      for (j in 0u64 until 48u64) {
+        if (i == IR_NONE) { break }
+        if (!ilLocal(w, i, b)) { return false }
+        if (irOp(w, i) == IR_VSET) {
+          val v = irC(w, i)
+          if ((inputs[(v >> 6u64) & 7u64] & (1u64 << (v & 63u64))) != 0u64) { return false }
+        }
+        cost = cost +% 1u64
+        i = irNext(w, i)
+      }
+      if (i != IR_NONE || cost > 64u64) { return false }
+    }
+  }
+  // The reachability repair will retire t if neither arm was empty.
+  val taken = irSucc1(w, t) == h
+  for (side in 0u64 until 2u64) {
+    val b = if (side == 0u64) { x } else { y }
+    if (b != t) { irCloneTestedBlock(w, ir, t, b) }
+    if (taken) { irSetSucc1(w, b, b) } else { irSetSucc0(w, b, b) }
+  }
+  true
+}
+
+fun irUnswitchLoops(w: &mut Slice<U32>, ir: &mut IrState): Bool {
+  if (ir.tailKind != 0u64 || ir.nInsts > IR_EXPAND_LIMIT) { return false }
+  var changed = false
+  var edges = ir.nEdges
+  // Mark changed blocks in the idle GVN column. The cloning scratch
+  // column is indexed by instruction and cannot hold block marks.
+  for (b in 0u64 until IR_MAX_BLOCKS) {
+    if (b >= ir.nBlocks) { break }
+    jwWrite(w, IRW_GVN +% b, 0u64)
+  }
+  for (h in 1u64 until IR_MAX_BLOCKS) {
+    if (h >= ir.nBlocks || ir.failed != 0u64 || ir.nInsts +% 96u64 > IR_EXPAND_LIMIT ||
+        edges +% 4u64 > IR_MAX_EDGES) { break }
+    if (irTermKind(w, h) == TERM_BR_IF && jwRead(w, IRW_GVN +% h) == 0u64) {
+      val x = irSucc0(w, h)
+      val y = irSucc1(w, h)
+      val t = if (irTermKind(w, x) == TERM_JMP) { irSucc0(w, x) } else { x }
+      if (ilUnswitch(w, ir, h)) {
+        jwWrite(w, IRW_GVN +% h, 1u64)
+        jwWrite(w, IRW_GVN +% x, 1u64)
+        jwWrite(w, IRW_GVN +% y, 1u64)
+        jwWrite(w, IRW_GVN +% t, 1u64)
+        edges = edges +% 2u64
+        changed = true
+      }
+    }
+  }
+  changed
+}
+
+private inline fun ilGet(w: &mut Slice<U32>, ir: &mut IrState, b: U64, ty: U64, slot: U64): U64 =
+  irEmit(w, ir, b, IR_VGET, ty, 0u64, IR_NONE, IR_NONE, slot, 0u64)
+
+private inline fun ilSet(w: &mut Slice<U32>, ir: &mut IrState, b: U64, slot: U64, v: U64) {
+  irEmit(w, ir, b, IR_VSET, IR_TY_VOID, 0u64, v, IR_NONE, slot, 0u64)
+}
+
+private inline fun ilConst(w: &mut Slice<U32>, ir: &mut IrState, b: U64, ty: U64, bits: U64): U64 =
+  irEmit(w, ir, b, IR_CONST, ty, IR_PURE, IR_NONE, IR_NONE, 0u64, bits)
+
+// A strict comparison in 64 bits guarantees all N scalar latch tests
+// succeed without wrapping. The original loop executes the last 1..N
+// iterations, including the final (possibly wrapping) update.
+private fun ilGuard(w: &mut Slice<U32>, ir: &mut IrState, b: U64, slot: U64, end: U64, span: U64,
+                    down: Bool, slow: U64, fast: U64) {
+  val x = ilGet(w, ir, b, IR_TY_I32, slot)
+  val y = if (end == IR_NONE) { ilConst(w, ir, b, IR_TY_I32, 0u64) }
+          else if (irOp(w, end) == IR_CONST) { ilConst(w, ir, b, IR_TY_I32, irImmLo(w, end)) }
+          else { ilGet(w, ir, b, IR_TY_I32, irC(w, end)) }
+  val a = irEmit(w, ir, b, IR_UNOP, IR_TY_I64, IR_PURE, if (down) { y } else { x }, IR_NONE, 0xADu64, 0u64)
+  val z = irEmit(w, ir, b, IR_UNOP, IR_TY_I64, IR_PURE, if (down) { x } else { y }, IR_NONE, 0xADu64, 0u64)
+  val d = ilConst(w, ir, b, IR_TY_I64, span)
+  val limit = irEmit(w, ir, b, IR_BINOP, IR_TY_I64, IR_PURE, a, d, 0x7Cu64, 0u64)
+  val ok = irEmit(w, ir, b, IR_CMP, IR_TY_I32, IR_PURE, limit, z, 0x54u64, 0u64)
+  irSetTerm(w, b, TERM_BR_IF, ok, slow, fast, 0u64)
+}
+
+// Integer operations that are associative and commutative with an
+// identity (ilIdentity). Floating-point operations are never split.
+inline fun ilReduction(op: U64): Bool =
+  op == 0x6Au64 || op == 0x6Cu64 || (op >= 0x71u64 && op <= 0x73u64) ||
+  op == 0x7Cu64 || op == 0x7Eu64 || (op >= 0x83u64 && op <= 0x85u64)
+
+inline fun ilIdentity(op: U64): U64 =
+  if (op == 0x6Cu64 || op == 0x7Eu64) { 1u64 }
+  else if (op == 0x71u64) { 0xFFFF_FFFFu64 } else if (op == 0x83u64) { 0u64 -% 1u64 } else { 0u64 }
+
+// Split only a closed integer recurrence. Neither the old value nor
+// the updated value may be tested, stored, returned on a side edge,
+// or observed by a different operation within the original body.
+private fun ilClosed(w: &Slice<U32>, h: U64, read: U64, write: U64): Bool {
+  val v = irC(w, write)
+  val result = irA(w, write)
+  var uses = 0u64
+  var i = irFirst(w, h)
+  for (j in 0u64 until 48u64) {
+    if (i == IR_NONE) { break }
+    val op = irOp(w, i)
+    if ((op == IR_VGET || op == IR_VSET) && irC(w, i) == v && i != read && i != write) { return false }
+    if (irHasA(op) && (irA(w, i) == read || irA(w, i) == result)) { uses = uses +% 1u64 }
+    if (irHasB(op) && (irB(w, i) == read || irB(w, i) == result)) { uses = uses +% 1u64 }
+    if (irHasC(op) && (irC(w, i) == read || irC(w, i) == result)) { uses = uses +% 1u64 }
+    i = irNext(w, i)
+  }
+  i == IR_NONE && uses == 2u64 && irCondVal(w, h) != read && irCondVal(w, h) != result
+}
+
+fun irMultiAccLoop(w: &mut Slice<U32>, ir: &mut IrState, h: U64, edges: U64): Bool {
+  if (h == 0u64 || ir.vectorHead > IR_NONE || ir.tailKind != 0u64 || ir.nVars +% 3u64 > IR_MAX_VARS ||
+      ir.nInsts +% 256u64 > IR_EXPAND_LIMIT || ir.nBlocks +% 4u64 > IR_MAX_BLOCKS || edges +% 8u64 > IR_MAX_EDGES) { return false }
+  val taken = irSucc1(w, h) == h
+  val cond = irCondVal(w, h)
+  var next = cond
+  var end = IR_NONE
+  var sense = 0x47u64
+  if (irOp(w, cond) == IR_CMP) {
+    next = irA(w, cond)
+    end = irB(w, cond)
+    if (irOp(w, end) != IR_CONST && irOp(w, end) != IR_VGET) { return false }
+    sense = irC(w, cond)
+  } else if (irOp(w, cond) == IR_UNOP && irC(w, cond) == 0x45u64 && !taken) { next = irA(w, cond); sense = 0x46u64 }
+  if (irOp(w, next) != IR_BINOP || (irC(w, next) != 0x6Au64 && irC(w, next) != 0x6Bu64) ||
+      irOp(w, irA(w, next)) != IR_VGET || irOp(w, irB(w, next)) != IR_CONST) { return false }
+  val slot = irC(w, irA(w, next))
+  val n = irImmLo(w, irB(w, next))
+  val step = if (irC(w, next) == 0x6Au64) { n } else { (0u64 -% n) & 0xFFFF_FFFFu64 }
+  val down = step >= 0x8000_0000u64
+  val delta = if (down) { 0x1_0000_0000u64 -% step } else { step }
+  val cmp = if (down) { if (taken) { 0x4Bu64 } else { 0x4Du64 } } else { if (taken) { 0x49u64 } else { 0x4Fu64 } }
+  if (delta == 0u64 || delta > 0xFFFFu64 || (sense != cmp && sense != (if (taken) { 0x47u64 } else { 0x46u64 }))) { return false }
+  var sets = 0u64
+  var read = IR_NONE
+  var write = IR_NONE
+  var loads = 0u64
+  var count = 0u64
+  var i = irFirst(w, h)
+  for (k in 0u64 until 48u64) {
+    if (i == IR_NONE) { break }
+    if (!ilLocal(w, i, h)) { return false }
+    val op = irOp(w, i)
+    if (op == IR_LOAD) { loads = loads +% 1u64 }
+    if (op == IR_VSET) {
+      val v = irC(w, i)
+      val value = irA(w, i)
+      if (end != IR_NONE && irOp(w, end) == IR_VGET && irC(w, end) == v) { return false }
+      if (v == slot) {
+        if (value != next) { return false }
+        sets = sets +% 1u64
+      } else if (write == IR_NONE && irOp(w, value) == IR_BINOP && ilReduction(irC(w, value))) {
+        val a = irA(w, value)
+        val b = irB(w, value)
+        val r = if (irOp(w, a) == IR_VGET && irC(w, a) == v) { a } else { b }
+        if (irOp(w, r) == IR_VGET && irC(w, r) == v && ilClosed(w, h, r, i)) { read = r; write = i }
+      }
+    }
+    count = count +% 1u64
+    i = irNext(w, i)
+  }
+  if (i != IR_NONE || sets != 1u64 || write == IR_NONE || loads == 0u64 || loads > 4u64) { return false }
+  val ways = if (count <= 22u64 && loads <= 2u64) { 4u64 } else { 2u64 }
+  val result = irA(w, write)
+  val op = irC(w, result)
+  val ty = irTy(w, result)
+  val acc = irC(w, write)
+  val first = ir.nVars
+  val exit = if (taken) { irSucc0(w, h) } else { irSucc1(w, h) }
+  val tail = irNewBlock(w, ir)
+  val body = irNewBlock(w, ir)
+  val fold = irNewBlock(w, ir)
+  for (b in tail until fold +% 1u64) {
+    irSetBlockStart(w, b, irBlockStart(w, h))
+    irSetBlockPos(w, b, irBlockPos(w, h))
+  }
+  i = irFirst(w, h)
+  for (k in 0u64 until 48u64) {
+    if (i == IR_NONE) { break }
+    val after = irNext(w, i)
+    irUnlinkInst(w, i)
+    irAppendInst(w, tail, i)
+    i = after
+  }
+  irSetTerm(w, tail, TERM_BR_IF, cond, if (taken) { exit } else { tail }, if (taken) { tail } else { exit }, 0u64)
+  val identity = ilConst(w, ir, h, ty, ilIdentity(op))
+  for (k in 1u64 until 4u64) {
+    if (k >= ways) { break }
+    val v = ir.nVars
+    ir.nVars = v +% 1u64
+    ir.varTy[v & 511u64] = ty.truncU8()
+    ilSet(w, ir, h, v, identity)
+  }
+  irSetBlockStart(w, body, ir.nVars)
+  ilGuard(w, ir, h, slot, end, ways *% delta, down, tail, body)
+  // Clones retain every access and potentially trapping operation in
+  // order. Only the reduction input and its private update differ.
+  for (k in 0u64 until 4u64) {
+    if (k >= ways) { break }
+    irCloneTestedBlock(w, ir, tail, body)
+    if (k != 0u64) {
+      irSetC(w, irScratch(w, read), first +% k -% 1u64)
+      irSetC(w, irScratch(w, write), first +% k -% 1u64)
+    }
+  }
+  ilGuard(w, ir, body, slot, end, ways *% delta, down, fold, body)
+  var pair = [IR_NONE; 2]
+  for (k in 0u64 until 2u64) {
+    if (k *% 2u64 >= ways) { break }
+    val a = ilGet(w, ir, fold, ty, if (k == 0u64) { acc } else { first +% 1u64 })
+    val b = ilGet(w, ir, fold, ty, first +% k *% 2u64)
+    pair[k] = irEmit(w, ir, fold, IR_BINOP, ty, IR_PURE, a, b, op, 0u64)
+  }
+  val sum = if (ways == 2u64) { pair[0] } else { irEmit(w, ir, fold, IR_BINOP, ty, IR_PURE, pair[0], pair[1], op, 0u64) }
+  ilSet(w, ir, fold, acc, sum)
+  irSetTerm(w, fold, TERM_JMP, IR_NONE, tail, IR_NO_BLK, 0u64)
+  true
+}

@@ -142,7 +142,7 @@ private fun irFuse(w: &mut Slice<U32>, b: U64, v: U64, branch: Bool) {
   val op = irOp(w, v)
   val c = irC(w, v)
   if (op == IR_CMP || (op == IR_UNOP && (c == 0x45u64 || c == 0x50u64)) ||
-      (branch && irQCondition(w, v)) || (branch && op == IR_BINOP && (c == 0x71u64 || c == 0x83u64)) || irIsChain(w, v)) {
+      (branch && (op == IR_BITSET || irQCondition(w, v))) || (branch && op == IR_BINOP && (c == 0x71u64 || c == 0x83u64)) || irIsChain(w, v)) {
     irSetAFlags(w, v, irAFlags(w, v) | IRA_FUSED)
   }
 }
@@ -2040,4 +2040,77 @@ fun irRegAlloc(work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &JitState, ir: &mu
   irColdSaves(work, ir, IR_GCALLER, IR_FCALLER)
   irSetScratch(work, 2048u64, saves)
   ir.failed == 0u64
+}
+
+// Allocation uses reverse postorder. Only after the intervals and edge
+// copies are fixed may a short latch precede a different predecessor,
+// or a whole chain leading to a nonempty trap block move out of line.
+// Keep the numbered ordinals intact. GVN weights are dead at this point.
+fun irFinishLayout(w: &mut Slice<U32>, ir: &IrState) {
+  if (ir.regionEnd != 0u64 || ir.nBlocks < 3u64 || ir.nInsts > IR_EXPAND_LIMIT) { return }
+  val order = IRW_GVN +% IR_MAX_BLOCKS
+  var n = 0u64
+  for (j in 0u64 until IR_MAX_BLOCKS) {
+    if (j >= ir.nBlocks) { break }
+    val b = irBcBlk(w, j)
+    if (b == IR_NO_BLK) { break }
+    jwWrite(w, order +% j, b)
+    val trap = (irBFlags(w, b) & IRB_COLD_TRAP) != 0u64 || irTermKind(w, b) == TERM_TRAP
+    jwWrite(w, IRW_GVN +% b, if (trap && b != 0u64) { 1u64 } else { 0u64 })
+    n = n +% 1u64
+  }
+  var end = n
+  // Pack the cold tail backwards, preserving order within it.
+  for (j in 0u64 until IR_MAX_BLOCKS) {
+    if (j +% 1u64 >= n) { break }
+    val b = jwRead(w, order +% n -% 1u64 -% j)
+    val t = irTermKind(w, b)
+    if (irLoopDepth(w, b) == 0u64 && (t == TERM_JMP || t == TERM_BR_IF) &&
+        jwRead(w, IRW_GVN +% irSucc0(w, b)) != 0u64 &&
+        (t == TERM_JMP || jwRead(w, IRW_GVN +% irSucc1(w, b)) != 0u64)) {
+      jwWrite(w, IRW_GVN +% b, 1u64)
+    }
+    if (jwRead(w, IRW_GVN +% b) != 0u64) {
+      end = end -% 1u64
+      irSetBcBlk(w, end, b)
+    }
+  }
+  var hot = 0u64
+  for (j in 0u64 until IR_MAX_BLOCKS) {
+    if (j >= n) { break }
+    val b = jwRead(w, order +% j)
+    if (jwRead(w, IRW_GVN +% b) == 0u64) {
+      irSetBcBlk(w, hot, b)
+      hot = hot +% 1u64
+    }
+  }
+  if (ir.hasLoops == 0u64) { return }
+  for (j in 0u64 until IR_MAX_BLOCKS) {
+    if (j +% 2u64 >= end) { break }
+    val b = irBcBlk(w, j)
+    val h = irLoopHeader(w, b)
+    if (h < ir.nBlocks && irTermKind(w, b) == TERM_BR_IF) {
+      val x = irSucc0(w, b)
+      val y = irSucc1(w, b)
+      val z = if (irLoopHeader(w, x) == h) { x } else { y }
+      val other = if (x == z) { y } else { x }
+      if (z != h && irLoopHeader(w, z) == h && irLoopDepth(w, other) < irLoopDepth(w, b) &&
+          irTermKind(w, z) == TERM_BR_IF && (irSucc0(w, z) == h || irSucc1(w, z) == h) &&
+          irBcBlk(w, j +% 1u64) != z && irBlockEnd(w, z) -% irBlockStart(w, z) <= 12u64) {
+        for (k in 2u64 until 25u64) {
+          if (j +% k >= end) { break }
+          val candidate = irBcBlk(w, j +% k)
+          if (candidate == z) {
+            for (m in 1u64 until 24u64) {
+              if (m >= k) { break }
+              irSetBcBlk(w, j +% k -% m +% 1u64, irBcBlk(w, j +% k -% m))
+            }
+            irSetBcBlk(w, j +% 1u64, z)
+            break
+          }
+          if (irLoopHeader(w, candidate) == candidate) { break }
+        }
+      }
+    }
+  }
 }

@@ -1,0 +1,257 @@
+package clever_wasm
+
+// Recover a nonnegative affine address without assuming the first
+// access succeeds. The maximum of every intermediate i32 expression
+// is bounded by the final sum since only positive terms are accepted.
+// Return (invariant base, shift, constant bias) or shift = IR_NONE.
+private fun ipAddress(w: &Slice<U32>, ir: &IrState, pre: U64, iv: U64, addr: U64): (U64, U64, U64) {
+  var v = addr
+  var base = IR_NONE
+  var shift = 0u64
+  var bias = 0u64
+  for (k in 0u64 until 8u64) {
+    if (v == iv) { return (base, shift, bias) }
+    if (irOp(w, v) != IR_BINOP) { break }
+    val op = irC(w, v)
+    val a = irA(w, v)
+    val b = irB(w, v)
+    if (op == 0x74u64 && irOp(w, b) == IR_CONST) {
+      shift = shift +% (irImmLo(w, b) & 31u64)
+      if (shift > 4u64) { break }
+      v = a
+    } else if (op == 0x6Au64 && irOp(w, b) == IR_CONST) {
+      bias = bias +% (irImmLo(w, b) << (shift & 7u64))
+      v = a
+    } else if (op == 0x6Au64 && base == IR_NONE && shift == 0u64) {
+      base = if (irDominates(w, ir, irBlock(w, a), pre)) { a } else { b }
+      if (!irDominates(w, ir, irBlock(w, base), pre)) { break }
+      v = if (base == a) { b } else { a }
+    } else { break }
+  }
+  (IR_NONE, IR_NONE, 0u64)
+}
+
+private fun ipStart(w: &mut Slice<U32>, ir: &mut IrState, b: U64, value: U64, shift: U64, base: U64): U64 {
+  var x = value
+  if (irOp(w, value) == IR_CONST) {
+    // The same wrapping i32 shift, evaluated once at compile time.
+    val bits = (irImmLo(w, value) << (shift & 31u64)) & 0xFFFF_FFFFu64
+    x = irEmit(w, ir, b, IR_CONST, IR_TY_I32, IR_PURE, IR_NONE, IR_NONE, 0u64, bits)
+  } else if (shift != 0u64) {
+    val k = irEmit(w, ir, b, IR_CONST, IR_TY_I32, IR_PURE, IR_NONE, IR_NONE, 0u64, shift)
+    x = irEmit(w, ir, b, IR_BINOP, IR_TY_I32, IR_PURE, value, k, 0x74u64, 0u64)
+  }
+  if (base != IR_NONE) { x = irEmit(w, ir, b, IR_BINOP, IR_TY_I32, IR_PURE, x, base, 0x6Au64, 0u64) }
+  irEmit(w, ir, b, IR_MEM_BASE, IR_TY_I64, IR_PURE, x, IR_NONE, IR_NONE, 0u64)
+}
+
+// From distance r below the sentinel, steps of a power of two land on it
+// exactly when r is a multiple of the step.
+inline fun ipReaches(r: U64, step: U64): Bool =
+  step != 0u64 && (step & (step -% 1u64)) == 0u64 && (r & (step -% 1u64)) == 0u64
+
+// The largest value of the induction phi on any iteration. The first
+// is origin <= start. Every later one passed the latch test against an
+// end <= bound: below it (lt), up to it (le), or short of an exactly
+// reached sentinel (ne, for which bound - start is a multiple of step).
+inline fun ipHigh(start: U64, bound: U64, step: U64, lt: Bool, ne: Bool): U64 =
+  if (ne) { bound -% step }
+  else if (lt && bound != 0u64) { if (start > bound -% 1u64) { start } else { bound -% 1u64 } }
+  else if (start > bound) { start } else { bound }
+
+// Every native access stays below the end of the 4 GiB guest window:
+// the largest base plus scaled phi, the next pointer, and the largest
+// access including its constant bias, memarg offset and width.
+inline fun ipFits(lim: U64, high: U64, s: U64, step: U64, off: U64, width: U64): Bool {
+  val peak = lim +% (high << (s & 7u64))
+  peak +% (step << (s & 7u64)) <= 0xFFFF_FFFFu64 && peak +% off +% width <= 0x1_0000_0000u64 && off <= 0x7FFF_FFFFu64
+}
+
+// pre -> h -> h / exit. Require the actual back-edge value as an
+// operand of the latch test. Every taken edge bounds the next phi,
+// while the first is bounded independently from its entry producer.
+private fun ipLoop(w: &mut Slice<U32>, ir: &mut IrState, h: U64, pre: U64): Bool {
+  val taken = irSucc1(w, h) == h
+  if (irTermKind(w, h) != TERM_BR_IF || taken == (irSucc0(w, h) == h)) { return false }
+  val cond = irCondVal(w, h)
+  if (irOp(w, cond) != IR_CMP || irBlock(w, cond) != h) { return false }
+  val next = irA(w, cond)
+  val end = irB(w, cond)
+  if (irOp(w, next) != IR_BINOP || irC(w, next) != 0x6Au64 || irBlock(w, next) != h ||
+      irOp(w, irB(w, next)) != IR_CONST || !irDominates(w, ir, irBlock(w, end), pre)) { return false }
+  // An unrolled body without intermediate exits advances through a chain
+  // phi + c1 + ... + ck. Each partial sum is an address bias below the
+  // total step, which bounds every intermediate value from above.
+  var iv = irA(w, next)
+  var step = irImmLo(w, irB(w, next))
+  for (k in 0u64 until 8u64) {
+    if (irOp(w, iv) != IR_BINOP || irC(w, iv) != 0x6Au64 || irBlock(w, iv) != h ||
+        irOp(w, irB(w, iv)) != IR_CONST || step > 4095u64) { break }
+    step = step +% irImmLo(w, irB(w, iv))
+    iv = irA(w, iv)
+  }
+  if (irOp(w, iv) != IR_PHI || irTy(w, iv) != IR_TY_I32 || irBlock(w, iv) != h ||
+      irC(w, iv) != 2u64 || step == 0u64 || step > 4095u64) { return false }
+  val args = irImmLo(w, iv)
+  val slot = if (irArg(w, args) == irPair(next, h)) { 1u64 } else { 0u64 }
+  val initial = irArg(w, args +% slot)
+  if ((initial >> 16u64) != pre || irArg(w, args +% (slot ^ 1u64)) != irPair(next, h)) { return false }
+  val origin = initial & IR_NONE
+  val start = irMaxU32(w, origin)
+  val bound = irMaxU32(w, end)
+  val cmp = irC(w, cond)
+  val lt = cmp == (if (taken) { 0x49u64 } else { 0x4Fu64 })
+  val le = cmp == (if (taken) { 0x4Du64 } else { 0x4Bu64 })
+  val ne = cmp == (if (taken) { 0x47u64 } else { 0x46u64 })
+  if (ne) {
+    // A non-unit != induction may jump over the sentinel. In that
+    // case the original i32 wrap is observable and must stay intact.
+    if (irOp(w, end) != IR_CONST || start >= bound ||
+        (step != 1u64 && (irOp(w, origin) != IR_CONST || !ipReaches(bound -% start, step)))) { return false }
+  } else if (!lt && !le) { return false }
+  val high = ipHigh(start, bound, step, lt, ne)
+  val top = 0xFFFF_FFFFu64
+  if (high +% step > top) { return false }
+  // Choose one stream per latch. Bound the search and pressure even
+  // for irregular loop bodies with many disjoint base expressions.
+  var shift = IR_NONE
+  var base = IR_NONE
+  var ptrMax = 0u64
+  var last = IR_NONE
+  var count = 0u64
+  var i = irFirst(w, h)
+  for (j in 0u64 until 160u64) {
+    if (i == IR_NONE) { break }
+    val op = irOp(w, i)
+    if (irIsCall(op) || op == IR_RUN || op == IR_MAP || op == IR_PACK) { return false }
+    if (irRawMemory(w, i)) {
+      val (b, s, off) = ipAddress(w, ir, pre, iv, irA(w, i))
+      if (s != IR_NONE && (shift == IR_NONE || (shift == s && base == b))) {
+        val lim = if (b == IR_NONE) { 0u64 } else { irMaxU32(w, b) }
+        val peak = lim +% (high << (s & 7u64))
+        val width = if (op == IR_LOAD) { jitLoadWidth(irC(w, i)) } else { jitStoreWidth(irC(w, i)) }
+        if (ipFits(lim, high, s, step, off +% irImmLo(w, i), width)) {
+          shift = s
+          base = b
+          ptrMax = peak
+          last = i
+          irSetScratch(w, count, i)
+          irSetScratch(w, 160u64 +% count, off)
+          count = count +% 1u64
+        }
+      }
+    }
+    i = irNext(w, i)
+  }
+  if (i != IR_NONE || count == 0u64 || (ir.targetX86 && count == 1u64 && base == IR_NONE)) { return false }
+  val a = ipStart(w, ir, pre, origin, shift, base)
+  val z = ipStart(w, ir, pre, end, shift, base)
+  val stride = step << (shift & 7u64)
+  val delta = irEmit(w, ir, pre, IR_CONST, IR_TY_I64, IR_PURE, IR_NONE, IR_NONE, 0u64, stride)
+  val at = irReserveArgs(ir, 2u64)
+  // Ordinary phis use only immLo. immHi on a pointer phi is one
+  // past the largest guest base, for the store-pair safety check.
+  val phi = irEmit(w, ir, h, IR_PHI, IR_TY_I64, 0u64, IR_NONE, IR_NONE, 2u64, at | ((ptrMax +% 1u64) << 32u64))
+  irUnlinkInst(w, phi)
+  irInsertBefore(w, h, irFirst(w, h), phi)
+  val update = irEmit(w, ir, h, IR_BINOP, IR_TY_I64, IR_PURE, phi, delta, 0x7Cu64, 0u64)
+  irUnlinkInst(w, update)
+  irInsertBefore(w, h, irNext(w, last), update)
+  irSetArg(w, at +% slot, irPair(a, pre))
+  irSetArg(w, at +% (slot ^ 1u64), irPair(update, h))
+  for (j in 0u64 until 160u64) {
+    if (j >= count) { break }
+    val mem = irScratch(w, j)
+    irSetA(w, mem, phi)
+    irSetImmLo(w, mem, irImmLo(w, mem) +% irScratch(w, 160u64 +% j))
+    if (irOp(w, mem) == IR_LOAD) { irSetB(w, mem, 1u64) } else { irSetImmHi(w, mem, 1u64) }
+  }
+  // The base and scale are identical on both sides. Leave other users
+  // of the i32 result alone. DCE will retire an unused guest recurrence.
+  val check = irEmit(w, ir, h, IR_CMP, IR_TY_I32, IR_PURE, update, z, cmp +% 11u64, 0u64)
+  irSetCondVal(w, h, check)
+  true
+}
+
+fun irNativeSteps(w: &mut Slice<U32>, ir: &mut IrState): Bool {
+  if (ir.hasLoops == 0u64 || ir.vectorHead > IR_NONE) { return false }
+  var changed = false
+  for (h in 1u64 until IR_MAX_BLOCKS) {
+    if (h >= ir.nBlocks || ir.failed != 0u64 || ir.nInsts +% 16u64 > IR_EXPAND_LIMIT ||
+        ir.nArgs +% 2u64 > IR_MAX_ARGS) { break }
+    if (irLoopHeader(w, h) == h && irPreheader(w, h) != IR_NO_BLK &&
+        ipLoop(w, ir, h, irPreheader(w, h))) { changed = true }
+  }
+  changed
+}
+
+// A successful earlier operation through this *same SSA address* proves
+// the prefix below its last byte accessible, even when a load inside a
+// loop is conditional. The heap cannot shrink. This is a bounds fact
+// only. The loop's independent read/write analysis still has to pass.
+fun irDominatingAccess(w: &Slice<U32>, ir: &IrState, pre: U64, i: U64): Bool {
+  if (ir.vectorHead > IR_NONE || ir.nInsts > IR_EXPAND_LIMIT || irOp(w, i) != IR_LOAD || irB(w, i) != 0u64) { return false }
+  val end = irImmLo(w, i) +% jitLoadWidth(irC(w, i))
+  val a = irA(w, i)
+  var b = pre
+  for (level in 0u64 until 4u64) {
+    if (b >= ir.nBlocks) { break }
+    var v = irLast(w, b)
+    for (k in 0u64 until 16u64) {
+      if (v == IR_NONE) { break }
+      if (irRawMemory(w, v) && irA(w, v) == a && (irFlags(w, v) & (IR_TRAP | IR_MEM_WRITE)) != 0u64) {
+        val width = if (irOp(w, v) == IR_LOAD) { jitLoadWidth(irC(w, v)) } else { jitStoreWidth(irC(w, v)) }
+        if (irImmLo(w, v) +% width >= end) { return true }
+      }
+      v = irPrev(w, v)
+    }
+    if (b == 0u64 || b == irBlock(w, a)) { break }
+    b = irIdom(w, b)
+  }
+  false
+}
+
+// Move the second member of a pair next to the first. Independent loop
+// reads can also issue before scalar arithmetic on an earlier result.
+// Never cross another memory operation, a potential trap, or a definition
+// of an input. This preserves the order of every guest-visible effect.
+// ARM64 only: x86_64 has no pair forms, its out-of-order core already
+// overlaps independent loads, and the longer live ranges spill among
+// 16 registers (Zen 5: up to +19% on Balanced with no geomean gain).
+fun irScheduleMemory(w: &mut Slice<U32>, ir: &IrState) {
+  if (ir.targetX86 || ir.vectorHead > IR_NONE || ir.nInsts > IR_EXPAND_LIMIT || ir.regionEnd != 0u64) { return }
+  for (b in 0u64 until IR_MAX_BLOCKS) {
+    if (b >= ir.nBlocks) { break }
+    val loop = irLoopDepth(w, b) != 0u64
+    var i = irFirst(w, b)
+    for (k in 0u64 until IR_MAX_INSTS) {
+      if (i == IR_NONE) { break }
+      val after = irNext(w, i)
+      val op = irOp(w, i)
+      if (op == IR_LOAD || op == IR_STORE) {
+        val read = op == IR_LOAD
+        var p = irPrev(w, i)
+        for (step in 0u64 until 7u64) {
+          if (p == IR_NONE || p == irA(w, i) || (!read && p == irB(w, i))) { break }
+          val kind = irOp(w, p)
+          if (kind == op && step > 0u64) {
+            val width = if (read) { jitLoadWidth(irC(w, i)) } else { jitStoreWidth(irC(w, i)) }
+            val left = irImmLo(w, p)
+            val right = irImmLo(w, i)
+            val pair = !ir.targetX86 && irC(w, i) == irC(w, p) && irA(w, i) == irA(w, p) &&
+              width >= 4u64 && (left +% width == right || right +% width == left)
+            if (pair || (loop && read && step <= 3u64 && irOp(w, irA(w, i)) != IR_PHI)) {
+              irUnlinkInst(w, i)
+              irInsertBefore(w, b, irNext(w, p), i)
+            }
+            break
+          }
+          if (irFlags(w, p) != IR_PURE || (kind != IR_UNOP && kind != IR_CMP && kind != IR_BINOP &&
+              kind != IR_SELECT && kind != IR_CONST)) { break }
+          p = irPrev(w, p)
+        }
+      }
+      i = after
+    }
+  }
+}

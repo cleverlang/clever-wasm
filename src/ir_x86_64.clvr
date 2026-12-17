@@ -2799,6 +2799,44 @@ private fun irxVector(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, i
   }
 }
 
+private fun irxMember(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, i: U64, d: U64) {
+  val index = irxReadG(code, w, st, irA(w, i), XR_S0)
+  val guard = irIndexLimit(w, irA(w, i)) >= 64u64
+  // Keep the index alive for the range test even when d reuses it.
+  if (guard && index != XR_S0) { xMov32(code, st, XR_S0, index) }
+  val bits = irxReadG(code, w, st, irB(w, i), XR_S1)
+  xRex(code, st, true, index, 0u64, bits, false)
+  xB(code, st, 0x0Fu64)
+  xB(code, st, 0xA3u64)
+  xB(code, st, xjitModRM(3u64, index, bits))
+  xSetccZext(code, st, XC_B, d)
+  if (guard) {
+    xAluRI(code, st, false, 7u64, XR_S0, 64u64)
+    xMovImmNoFlags(code, st, XR_S0, 0u64)
+    xCmov(code, st, false, XC_AE, d, XR_S0)
+  }
+}
+
+private fun irxLookup(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, i: U64, d: U64) {
+  val n = irC(w, i)
+  val r = irxReadG(code, w, st, irA(w, i), XR_S0)
+  xMov32(code, st, XR_S0, r)
+  if (irIndexLimit(w, irA(w, i)) > n) {
+    xMovImm(code, st, XR_S1, n)
+    xAluRR(code, st, false, 0x39u64, XR_S0, XR_S1)
+    xCmov(code, st, false, XC_AE, XR_S0, XR_S1)
+  }
+  val at = xLeaRip(code, st, XR_S1)
+  irLookupPatch(w, ir, st, at, i)
+  val shift = irImmHi(w, i) & 3u64
+  val reg = if (irFp(w, i)) { XR_S0 } else { d }
+  xRex(code, st, shift == 3u64, reg, XR_S0, XR_S1, false)
+  if (shift < 2u64) { xB(code, st, 0x0Fu64); xB(code, st, 0xB6u64 | shift) }
+  else { xB(code, st, 0x8Bu64) }
+  xMemSib(code, st, reg, XR_S1, XR_S0, shift, 0u64)
+  if (irFp(w, i)) { xVmovGpr(code, st, irWide(w, i), true, d, reg) }
+}
+
 private fun irxEmitInst(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState, ir: &mut IrState, i: U64, leaf: &Array<U64, 2048>) {
   val op = irOp(w, i)
   if (op == IR_PHI || op == IR_PARAM || op == IR_CALL_RES || irFused(w, i)) { return }
@@ -2846,7 +2884,9 @@ private fun irxEmitInst(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64
   val d = if (r < 32u64) { r } else if (fp) { IRX_FP_SCRATCH } else { XR_S1 }
   if (fp && r == IR_REG_NONE) { st.fpPairs = st.fpPairs | 0x200u64 }
   val c = irC(w, i)
-  if (irQOp(op) || op == IR_QJOIN || op == IR_QPART) {
+  if (op == IR_BITSET) { irxMember(code, w, st, i, d) }
+  else if (op == IR_LOOKUP) { irxLookup(code, w, st, ir, i, d) }
+  else if (irQOp(op) || op == IR_QJOIN || op == IR_QPART) {
     irxSelectQ(code, w, vm, st, ir, i, d)
     if (irQ(w, i)) {
       if (r == IR_REG_NONE) { irxQMove(code, st, irxHome(w, i), 32u64 +% d) }
@@ -3007,10 +3047,13 @@ private fun irxTable(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState
     irxJumpEdge(code, w, st, ir, b, defTarget, IR_NO_BLK)
     return
   }
-  xAluRI(code, st, false, 7u64, r, n)
-  val def = xJccRel(code, st, XC_AE)
+  val guard = irIndexLimit(w, irCondVal(w, b)) >= n
+  if (guard) { xAluRI(code, st, false, 7u64, r, n) }
+  val def = if (guard) { xJccRel(code, st, XC_AE) } else { 0u64 }
+  // SIB uses a full-width index even for memory32.
+  xMov32(code, st, XR_S0, r)
   val site = xLeaRip(code, st, XR_S1)
-  xMovsxdSib(code, st, XR_S0, XR_S1, r, 2u64, 0u64)
+  xMovsxdSib(code, st, XR_S0, XR_S1, XR_S0, 2u64, 0u64)
   xAluRR(code, st, true, 1u64, XR_S1, XR_S0)
   xJmpReg(code, st, XR_S1)
   val table = st.pos
@@ -3031,7 +3074,7 @@ private fun irxTable(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState
     xU32(code, st, 0u64)
   }
   for (k in 0u64 until 2049u64) {
-    if (k > n || st.failed != 0u64 || st.fnFailed != 0u64) { break }
+    if (k > n || (k == n && !guard) || st.failed != 0u64 || st.fnFailed != 0u64) { break }
     val s = irSucc(w, b, k)
     var target = jwRead(w, IRW_GVN +% s)
     if (target != 0xFFFF_FFFFu64 || k == n) {
@@ -3427,7 +3470,14 @@ fun irxEmit(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st:
                    else if (kind == JP_TRAP) { st.trapOff[t & 15u64] }
                    else if (kind == JP_EPI) { st.epiOff }
                    else if (kind == JP_FALLBACK && t == 2u64) { cold } else { st.fbOff }
-      if (kind == JP_TAB32) {
+      if (kind == JP_LOOKUP) {
+        xPatchRel32(code, st, at, st.pos)
+        val words = irLookupWords(work, t)
+        for (j in 0u64 until 4098u64) {
+          if (j >= words) { break }
+          xU32(code, st, irLookupWord(work, t, j))
+        }
+      } else if (kind == JP_TAB32) {
         val table = at -% (t >> IR_BLOCK_BITS) *% 4u64
         xPatchU32(code, st, at, irBlockPos(work, t & IR_BLOCK_MASK) -% table)
       } else if (kind == IRX_PATCH_NAN) {
@@ -3501,6 +3551,7 @@ fun irCompileFnX64(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U6
   irxNumericOutputs(work, ir)
   if (ir.failed != 0u64 || !irxRegAlloc(work, vmBuf, sig, ir)) { return irxRegions(code, work, vmBuf, st, ir, leaf, sig) }
   irVectorTemps(work, ir, true)
+  irFinishLayout(work, ir)
   val start = st.pos
   val calls = st.nCallPatches
   if (ir.failed == 0u64 && irxEmit(code, work, vmBuf, st, ir, leaf, sig)) {

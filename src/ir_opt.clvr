@@ -1319,6 +1319,9 @@ private fun irUnrollLoops(w: &mut Slice<U32>, ir: &mut IrState): Bool {
       } else if (irGuardedLoop(w, ir, h, edges)) {
         changed = true
         edges = edges +% 8u64
+      } else if (irMultiAccLoop(w, ir, h, edges)) {
+        changed = true
+        edges = edges +% 5u64
       } else {
         irVectorPrefix(w, ir, h)
         val (cost, total) = irLoopSize(w, h, false)
@@ -1522,6 +1525,8 @@ private fun irSplitSharedHeaders(w: &mut Slice<U32>, ir: &mut IrState): Bool {
 fun irExpandLoops(w: &mut Slice<U32>, ir: &mut IrState): Bool {
   if (ir.nInsts > IR_EXPAND_LIMIT) { return true }
   if (irSplitSharedHeaders(w, ir)) { irRepairCFG(w, ir) }
+  if (ir.failed != 0u64) { return false }
+  if (irUnswitchLoops(w, ir)) { irRepairCFG(w, ir) }
   if (ir.failed != 0u64) { return false }
   // A rotation changes its neighbours' predecessors; repair, then try
   // loops it left alone (e.g. one entered from a rotated loop's exit).
@@ -2497,7 +2502,7 @@ private fun irNaturalLoop(w: &mut Slice<U32>, st: &JitState, ir: &mut IrState, h
         val read = (!effect || irLoadClear(w, i, aliasOpen, aliasBase, aliasLo, aliasHi)) &&
           (op == IR_LOAD || op == IR_LOAD_OFF) &&
           irOutside(w, ir, irA(w, i), pre) && (op == IR_LOAD || irOutside(w, ir, irB(w, i), pre)) &&
-          (canRead || irSafeRead(w, ir, i))
+          (canRead || irSafeRead(w, ir, i) || irDominatingAccess(w, ir, pre, i))
         if (!read && (irFlags(w, i) & (IR_TRAP | IR_CALL_FLAG | IR_MEM_WRITE)) != 0u64) { canRead = false }
         if (read || irMovable(w, st, ir, i, pre)) {
           val isConst = irOp(w, i) == IR_CONST
@@ -2618,7 +2623,7 @@ fun irMaxU32(w: &Slice<U32>, v: U64): U64 {
 // For NE the induction must hit the sentinel exactly. For LT / LE the
 // edge itself bounds the next phi, even when the addition wraps. Never
 // infer an order from a signed test or an unguarded second back edge.
-private fun irIndexLimit(w: &Slice<U32>, v: U64): U64 {
+fun irIndexLimit(w: &Slice<U32>, v: U64): U64 {
   val top = 0xFFFF_FFFFu64
   val known = irMaxU32(w, v)
   if (known != top) { return known }
@@ -3408,6 +3413,7 @@ fun irOptimizeFunc(work: &mut Slice<U32>, st: &JitState, ir: &mut IrState) {
   if (ir.explicitSimd) {
     irDetectLoopsAndLICM(work, st, ir)
     irDCE(work, ir)
+    if (irQCrypto(work, ir)) { irDCE(work, ir) }
     irQReturns(work, ir)
     return
   }
@@ -3435,9 +3441,10 @@ fun irOptimizeFunc(work: &mut Slice<U32>, st: &JitState, ir: &mut IrState) {
     if (ir.failed == 0u64) { irDetectLoopsAndLICM(work, st, ir) }
   }
   if (ir.failed != 0u64) { return }
+  val streams = irNativeSteps(work, ir)
   val addedBases = irMaterializeMemBases(work, ir, st.nCanon == JIT_NCANON)
   if (ir.failed != 0u64) { return }
-  if (addedBases) {
+  if (streams || addedBases) {
     if (ir.hasLoops != 0u64) {
       irDetectLoopsAndLICM(work, st, ir)
       if (ir.failed != 0u64) { return }
@@ -3452,4 +3459,8 @@ fun irOptimizeFunc(work: &mut Slice<U32>, st: &JitState, ir: &mut IrState) {
   irDCE(work, ir)
   // Threading newly empty arms can remove the last use of a condition.
   if (ir.nInsts <= IR_EXPAND_LIMIT && irJumpThread(work, ir, true) && ir.failed == 0u64) { irDCE(work, ir) }
+  val (dispatch, sets) = irSimplifyDispatch(work, ir)
+  if (dispatch) { irRepairCFG(work, ir) }
+  if (dispatch || sets) { irDCE(work, ir) }
+  if (ir.failed == 0u64) { irScheduleMemory(work, ir) }
 }
