@@ -5427,6 +5427,140 @@ def adv_f64_lanes():
     return mod, calls
 
 
+def adv_arm64_sched():
+    """Branch layout and flags (src/ir_arm64_sched.clvr): loops whose latch carries copies that stay
+    live at the exit (latch first), CBZ / TBZ / i64 latches, exits with copies on both edges,
+    non-encodable constants in leaf loops, compares that branch on their flags while their 0/1
+    value has other uses, and f32 / f64 and/or chains (FCCMP) over NaN, +-0, +-inf and subnormals."""
+    rng = random.Random(0xA64)
+    F64 = [0x7FF8000000000000, 0xFFF8000000000001, 0x7FF0000000000001, 0x0000000000000000, 0x8000000000000000,
+           0x7FF0000000000000, 0xFFF0000000000000, 0x0000000000000001, 0x8000000000000001, 0x3FF0000000000000,
+           0xBFF0000000000000, 0x4000000000000000, 0x3FF0000000000001, 0x7FEFFFFFFFFFFFFF]
+    F32 = [0x7FC00000, 0xFFC00001, 0x7F800001, 0x00000000, 0x80000000, 0x7F800000, 0xFF800000, 0x00000001,
+           0x3F800000, 0xBF800000, 0x40000000, 0x3F800001]
+    funcs = []
+    # Swap / rotate loops: the copies of the latch stay live at the exit.
+    funcs.append("""(func (export "fib") (param $n i32) (param $a i32) (param $b i32) (result i32) (local $t i32) (local $i i32)
+      (loop $l (local.set $t (i32.add (local.get $a) (local.get $b))) (local.set $a (local.get $b)) (local.set $b (local.get $t))
+        (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $l (i32.lt_u (local.get $i) (local.get $n))))
+      (i32.add (i32.mul (local.get $a) (i32.const 31)) (local.get $b)))""")
+    funcs.append("""(func (export "rot") (param $n i32) (param $a i32) (param $b i32) (result i32) (local $c i32) (local $d i32)
+      (local.set $c (i32.const 7)) (local.set $d (i32.const 9))
+      (block $out (br_if $out (i32.eqz (local.get $n)))
+        (loop $l (local.set $d (local.get $c)) (local.set $c (local.get $b)) (local.set $b (local.get $a))
+          (local.set $a (i32.xor (i32.rotl (local.get $d) (i32.const 5)) (local.get $c)))
+          (local.set $n (i32.sub (local.get $n) (i32.const 1))) (br_if $l (local.get $n))))
+      (i32.xor (i32.xor (local.get $a) (i32.shl (local.get $b) (i32.const 8))) (i32.xor (i32.shl (local.get $c) (i32.const 16)) (local.get $d))))""")
+    # TBZ / TBNZ, CBZ on i64 and eqz latches.
+    funcs.append("""(func (export "tbz") (param $n i32) (param $a i32) (param $b i32) (result i32) (local $s i32)
+      (loop $l (local.set $s (i32.add (local.get $s) (local.get $a))) (local.set $a (local.get $b))
+        (local.set $b (i32.shr_u (local.get $n) (i32.const 1))) (local.set $n (i32.add (local.get $n) (i32.const 3)))
+        (br_if $l (i32.eqz (i32.and (local.get $n) (i32.const 16)))))
+      (i32.add (local.get $s) (i32.mul (local.get $a) (local.get $b))))""")
+    funcs.append("""(func (export "cbz64") (param $n i32) (param $a i32) (param $b i32) (result i64) (local $x i64) (local $y i64) (local $k i64)
+      (local.set $k (i64.extend_i32_u (i32.and (local.get $n) (i32.const 63))))
+      (local.set $x (i64.extend_i32_s (local.get $a))) (local.set $y (i64.extend_i32_u (local.get $b)))
+      (block $out (br_if $out (i64.eqz (local.get $k)))
+        (loop $l (local.set $x (i64.add (local.get $y) (i64.shl (local.get $x) (i64.const 1)))) (local.set $y (i64.sub (local.get $x) (local.get $y)))
+          (local.set $k (i64.sub (local.get $k) (i64.const 1))) (br_if $l (i64.ne (local.get $k) (i64.const 0)))))
+      (i64.xor (local.get $x) (i64.rotl (local.get $y) (i64.const 17))))""")
+    # Early exit with copies on both edges, value live on each.
+    funcs.append("""(func (export "both") (param $n i32) (param $a i32) (param $b i32) (result i32) (local $i i32) (local $r i32) (local $p i32)
+      (local.set $r (i32.const -1))
+      (block $out
+        (loop $l
+          (if (i32.gt_u (i32.and (i32.mul (local.get $a) (i32.const 2654435761)) (i32.const 1023)) (local.get $b))
+            (then (local.set $r (local.get $p)) (local.set $p (local.get $a)) (br $out)))
+          (local.set $p (local.get $a)) (local.set $a (i32.add (i32.rotl (local.get $a) (i32.const 3)) (local.get $i)))
+          (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $l (i32.lt_s (local.get $i) (local.get $n)))))
+      (i32.add (i32.add (local.get $r) (i32.mul (local.get $p) (i32.const 3))) (i32.mul (local.get $i) (i32.const 7))))""")
+    # Non-encodable constants in a leaf loop: CMP, ADD/SUB and logical immediates.
+    funcs.append("""(func (export "consts") (param $n i32) (param $a i32) (param $b i32) (result i32) (local $i i32) (local $s i32)
+      (block $out (br_if $out (i32.le_s (local.get $n) (i32.const 0)))
+        (loop $l
+          (local.set $s (i32.add (local.get $s) (select (i32.xor (local.get $a) (i32.const 0x12345))
+            (i32.and (local.get $b) (i32.const 0x5A5A1234)) (i32.lt_u (local.get $a) (i32.const 62192)))))
+          (local.set $s (i32.sub (local.get $s) (i32.const 0x87654)))
+          (local.set $a (i32.add (i32.mul (local.get $a) (i32.const 1103515245)) (i32.const 12345)))
+          (local.set $b (i32.or (i32.shr_u (local.get $b) (i32.const 1)) (i32.const 0x40001)))
+          (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $l (i32.ne (local.get $i) (local.get $n)))))
+      (local.get $s))""")
+    # A compare whose 0/1 value has other uses (the next iteration and the exit) decides the
+    # branch that ends its block on its flags.
+    # The branch tests the 0/1 value directly, through eqz, through a compare with zero, or through
+    # an AND with 1 (TBZ/TBNZ #0) or with another bit (never set).
+    tests = {"v": "(local.get $c)", "eqz": "(i32.eqz (local.get $c))", "ne0": "(i32.ne (local.get $c) (i32.const 0))",
+             "eq0": "(i32.eq (local.get $c) (i32.const 0))", "and1": "(i32.and (local.get $c) (i32.const 1))",
+             "and2": "(i32.and (local.get $c) (i32.const 2))", "lts": "(i32.lt_s (local.get $c) (i32.const 0))"}
+    flags = []
+    for name, cmp in (("flag_lt", "(i32.lt_s (local.get $a) (local.get $b))"),
+                      ("flag_eqz", "(i32.eqz (i32.and (local.get $a) (i32.const 6)))"),
+                      ("flag_geu", "(i32.ge_u (local.get $a) (i32.const 0xFFFF0000))"),
+                      ("flag_ne64", "(i64.ne (i64.extend_i32_s (local.get $a)) (i64.extend_i32_u (local.get $b)))"),
+                      ("flag_chain", "(i32.and (i32.gt_s (local.get $a) (i32.const 3)) (i32.ne (local.get $b) (local.get $a)))"),
+                      ("flag_fchain", "(i32.or (f64.lt (f64.convert_i32_s (local.get $a)) (f64.const 0x1p40)) (f32.ne (f32.reinterpret_i32 (local.get $b)) (f32.reinterpret_i32 (local.get $b))))")):
+      for tk, test in tests.items():
+        name_t = f"{name}_{tk}"
+        flags.append(name_t)
+        funcs.append(f"""(func (export "{name_t}") (param $n i32) (param $a i32) (param $b i32) (result i32) (local $c i32) (local $s i32) (local $i i32)
+          (block $out (loop $l
+            (local.set $s (i32.add (i32.mul (local.get $s) (i32.const 3)) (local.get $c)))
+            (local.set $a (i32.add (local.get $a) (i32.const 0x3F1)))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br_if $out (i32.ge_u (local.get $i) (local.get $n)))
+            (local.set $c {cmp})
+            (br_if $l {test})))
+          (i32.add (i32.mul (local.get $s) (i32.const 7)) (i32.add (local.get $i) (local.get $c))))""")
+    # f64 / f32 compare chains in branches, selects and values, mixed with integer leaves.
+    fops = ("eq", "ne", "lt", "gt", "le", "ge")
+    chains = []
+    for k in range(10):
+        ty = "f64" if k % 3 != 2 else "f32"
+        ops = [rng.choice(fops) for _ in range(3)]
+        j1, j2 = rng.choice(("and", "or")), rng.choice(("and", "or"))
+        third = rng.choice(("fp", "int", "none"))
+        X = [f"(local.get $x{t})" for t in range(4)]
+        l1 = f"({ty}.{ops[0]} {X[0]} {X[1]})"
+        l2 = f"({ty}.{ops[1]} {X[2]} {X[rng.choice((0, 3))]})"
+        e = f"(i32.{j1} {l1} {l2})"
+        if third == "fp": e = f"(i32.{j2} {e} ({ty}.{ops[2]} {X[1]} {X[3]}))"
+        elif third == "int": e = f"(i32.{j2} ({rng.choice(('i32.lt_s', 'i32.ne', 'i32.ge_u'))} (local.get $m) (i32.const 5)) {e})"
+        chains.append((ty, e))
+    for k, (ty, e) in enumerate(chains):
+        cv = "f64.reinterpret_i64" if ty == "f64" else "f32.reinterpret_i32"
+        wrap = (lambda v: f"({cv} (local.get {v}))") if ty == "f64" else (lambda v: f"({cv} (i32.wrap_i64 (local.get {v})))")
+        sets = " ".join(f"(local.set $x{t} {wrap('$p' + str(t))})" for t in range(4))
+        funcs.append(f"""(func (export "fc_br{k}") (param $p0 i64) (param $p1 i64) (param $p2 i64) (param $p3 i64) (param $m i32) (result i32)
+          (local $x0 {ty}) (local $x1 {ty}) (local $x2 {ty}) (local $x3 {ty}) {sets}
+          (block $t (br_if $t {e}) (return (i32.const 11))) (i32.const 22))""")
+        funcs.append(f"""(func (export "fc_val{k}") (param $p0 i64) (param $p1 i64) (param $p2 i64) (param $p3 i64) (param $m i32) (result i32)
+          (local $x0 {ty}) (local $x1 {ty}) (local $x2 {ty}) (local $x3 {ty}) {sets}
+          (i32.add (i32.mul {e} (i32.const 5)) (select (i32.const 100) (i32.const 200) {e})))""")
+        funcs.append(f"""(func (export "fc_loop{k}") (param $p0 i64) (param $p1 i64) (param $p2 i64) (param $p3 i64) (param $m i32) (result i32)
+          (local $x0 {ty}) (local $x1 {ty}) (local $x2 {ty}) (local $x3 {ty}) (local $i i32) {sets}
+          (loop $l (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (local.set $x0 ({ty}.add (local.get $x0) ({ty}.const 0.5)))
+            (br_if $l (i32.and (i32.lt_u (local.get $i) (i32.const 9)) {e})))
+          (local.get $i))""")
+    calls = []
+    ints = [0, 1, 2, 3, 5, 7, 8, 15, 16, 31, 33, 100, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0xFFFF0000, 62192, 0x12345]
+    for name in ["fib", "rot", "tbz", "cbz64", "both", "consts"] + flags:
+        for _ in range(40 if not name.startswith("flag") else 16):
+            n = rng.choice((0, 1, 2, 3, 4, 7, 17, 64, 100))
+            calls.append((name, [n, rng.choice(ints) if rng.random() < 0.5 else rng.getrandbits(32),
+                                 rng.choice(ints) if rng.random() < 0.5 else rng.getrandbits(32)], None))
+    for k, (ty, e) in enumerate(chains):
+        pool = F64 if ty == "f64" else F32
+        for _ in range(48):
+            ps = [rng.choice(pool) if rng.random() < 0.8 else rng.getrandbits(64 if ty == "f64" else 32) for _ in range(4)]
+            if rng.random() < 0.3: ps[2] = ps[0]
+            m = rng.choice((0, 4, 5, 6, 0xFFFFFFFF))
+            for f in ("fc_br", "fc_val", "fc_loop"):
+                calls.append((f"{f}{k}", ps + [m], None))
+    mod = f"""(module (memory 1) {" ".join(funcs)})"""
+    return mod, calls
+
+
 def adv_bytevec():
     """Byte scan and compare loops with a NEON prefix (src/ir_bytevec.clvr): every bound form,
     single / multiple / range / table / runtime (atom) byte sets, signed and i64 loads, load offsets,
@@ -5645,7 +5779,8 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("dispatch_data", adv_dispatch_data, True), ("simd_crypto", adv_simd_crypto, True),
                              ("unswitch", adv_unswitch, True), ("multi_acc", adv_multi_acc, True),
                              ("host_iv", adv_host_iv, True), ("host_iv_bounded", adv_host_iv_bounded, True), ("dominating_access", adv_dominating_access, True),
-                             ("flag_reuse", adv_flag_reuse, True), ("bytevec", adv_bytevec, True), ("f64_lanes", adv_f64_lanes, True)):
+                             ("flag_reuse", adv_flag_reuse, True), ("bytevec", adv_bytevec, True), ("f64_lanes", adv_f64_lanes, True),
+                             ("arm64_sched", adv_arm64_sched, True)):
         wat, calls = fn()
         p = wat2wasm(wat, td, f"adv_{name}")
         tally.add("adversarial", run_batch(jit_test, p, calls, require_native=native,
