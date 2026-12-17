@@ -1,0 +1,340 @@
+package clever_wasm
+
+// ARM64 loop latches, loop exits, flag branches and FP compare chains
+// (Track T4). Laws: src/ir_arm64_sched_laws.clvr.
+//
+//   armLatchFirst        back-edge copies before one closing branch
+//   armExitStub          loop-exit copies out of line
+//   armPinLoopConstants  non-encodable loop operand constants in x8-x14
+//   armFlagBranch        `cset; cbnz` decides on the compare's flags
+//   armFpCcmp            FP leaves of and/or chains lower to FCCMP
+//
+// The first two place the parallel phi copies that a conditional
+// branch needs on one of its edges. Both run inside irTerm, after the branch
+// condition is final (a B.cond on flags that the compare already set, or
+// a CBZ/CBNZ/TBZ/TBNZ on one register) and before the branch is emitted.
+//
+// Latch first (armLatchFirst). A latch whose back edge needs copies and
+// whose loop exit is the next block used to emit
+//
+//     b.<!cc> exit ; copies ; b header ; exit:
+//
+// which is the x86_64 `irxLatchFirst` pattern before that pass existed.
+// When it is safe the copies run first and one conditional branch closes
+// the loop:
+//
+//     copies ; b.<cc> header ; exit:
+//
+// The exit path then also runs the copies. That is harmless when
+//   1. no copy destination is live at the start of the exit block, so the
+//      exit sees the same value in every location it reads, and
+//   2. no copy writes the register the branch reads (a CBZ/TBZ operand)
+//      or a scratch register the copy sequence uses (x15, x16, x17).
+// Copies never write NZCV: they are ORR, MOVZ/MOVN/MOVK, FMOV, LDR, STR
+// and STP only, so a B.cond reads the flags of the latch compare.
+// Only innermost loops qualify: an outer latch runs once per inner trip,
+// so the branch it saves does not pay for the liveness check.
+//
+// Exit stub (armExitStub). A branch inside a loop whose taken edge leaves
+// the loop and needs copies, while its in-loop fall-through edge needs
+// copies too, used to emit the exit copies inline and branch over them:
+//
+//     b.<!cc> skip ; exit copies ; b exit ; skip: loop copies ; (fall)
+//
+// The exit copies now go to an out-of-line stub after the function body,
+// the same mechanism irTerm already uses when the fall-through edge has
+// no copies:
+//
+//     b.<cc> stub ; loop copies ; (fall)      ...   stub: exit copies ; b exit
+//
+// Each edge still runs exactly its own copies, from the state at the
+// branch: the hot path in the loop no longer takes a branch.
+
+// The register a branch word reads, or 32 for a B.cond (flags only).
+inline fun armBranchReg(word: U64): U64 {
+  val cls = jitBranchClass(word)
+  if (cls == 3u64 || (cls == 2u64 && (word & 0x7E00_0000u64) == 0x3400_0000u64)) { word & 31u64 } else { 32u64 }
+}
+
+// Copies may use x15 (cycle temporary), x16 and x17 as scratch.
+inline fun armCopyScratch(r: U64): Bool = r >= JR_S2 && r <= JR_S1
+
+// May the copies of one edge run before a branch that reads register r?
+// Destinations are locations (GPR, FP register, frame or context slot).
+inline fun armCopySafeForBranch(dst: U64, r: U64): Bool =
+  r >= 32u64 || (dst != r && !armCopyScratch(r))
+
+// Could value v be live at ord in one of the destinations? regs holds the
+// register destinations (GPR r as bit r, FPR r as bit 32 + r), slots the
+// frame-slot destinations by slot number mod 64. A value without a
+// register, or saved across calls, also occupies its spill slot. The
+// allocation word alone rejects most values before their interval is read.
+fun armLiveInto(w: &Slice<U32>, v: U64, n: U64, regs: U64, slots: U64, ord: U64): Bool {
+  val r = irReg(w, v)
+  val spilled = r == IR_REG_NONE || (irAFlags(w, v) & IRA_CALL_SAVE) != 0u64
+  val pairs = regs | (regs >> 32u64)
+  if (!((r < 32u64 && ((pairs >> r) & 1u64) == 1u64) || (spilled && ((slots >> (irSpill(w, v) & 63u64)) & 1u64) == 1u64)) ||
+      irStartOrd(w, v) > ord || irEndOrd(w, v) < ord ||
+      (irAFlags(w, v) & (IRA_DEAD | IRA_FUSED)) != 0u64 || irTy(w, v) == IR_TY_VOID) { return false }
+  val h = irHome(w, v)
+  if (h < 64u64 && ((regs >> h) & 1u64) == 1u64) { return true }
+  for (k in 0u64 until 8u64) {
+    if (k >= n) { break }
+    val dst = irCopyDst(irScratch(w, k))
+    if (dst >= IRC_SLOT && dst < IRC_CTX && spilled && irSpill(w, v) == dst -% IRC_SLOT) { return true }
+  }
+  false
+}
+
+// Is any of the first n copy destinations in scratch live at ordinal
+// ord, the start of the loop exit? Exact, as the x86_64 irxHomeLiveAt
+// asks per destination, in one pass for all of them. A value starts at or
+// after the start of its block, so only blocks that start at or before
+// ord can hold a value live there.
+fun armCopiesLiveAt(w: &Slice<U32>, ir: &IrState, n: U64, ord: U64): Bool {
+  var regs = 0u64
+  var slots = 0u64
+  for (k in 0u64 until 8u64) {
+    if (k >= n) { break }
+    val dst = irCopyDst(irScratch(w, k))
+    if (dst < 64u64) { regs = regs | (1u64 << dst) }
+    else if (dst >= IRC_SLOT && dst < IRC_CTX) { slots = slots | (1u64 << ((dst -% IRC_SLOT) & 63u64)) }
+  }
+  for (blk in 0u64 until IR_MAX_BLOCKS) {
+    if (blk >= ir.nBlocks) { break }
+    if (irBlockStart(w, blk) <= ord) {
+      var i = irFirst(w, blk)
+      for (j in 0u64 until IR_MAX_INSTS) {
+        if (i == IR_NONE) { break }
+        if (armLiveInto(w, i, n, regs, slots, ord)) { return true }
+        i = irNext(w, i)
+      }
+    }
+  }
+  false
+}
+
+// No block laid out from loop header `head` to latch b is deeper in loops
+// than b: the loop has no inner loop.
+fun armInnermost(w: &Slice<U32>, ir: &IrState, head: U64, b: U64): Bool {
+  val lo = irBlockStart(w, head)
+  val hi = irBlockStart(w, b)
+  val depth = irLoopDepth(w, b)
+  for (blk in 0u64 until IR_MAX_BLOCKS) {
+    if (blk >= ir.nBlocks) { break }
+    val at = irBlockStart(w, blk)
+    if (at >= lo && at <= hi && irLoopDepth(w, blk) > depth) { return false }
+  }
+  true
+}
+
+// The loop latch b ends in a conditional branch whose fall-through `fall`
+// is the next block, has no copies and leaves the loop, while the other
+// edge goes back to a block at or before b and needs at most 8 copies.
+// Emit those copies, then the branch (word, or its inverse when the back
+// edge is s0). False, emitting nothing, when this is not safe.
+fun armLatchFirst(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState,
+                  b: U64, fall: U64, word: U64): Bool {
+  val s0 = irSucc0(w, b)
+  val s1 = irSucc1(w, b)
+  if ((fall != s0 && fall != s1) || s0 == s1 || fall == b) { return false }
+  val back = if (fall == s0) { s1 } else { s0 }
+  if (irBlockStart(w, back) > irBlockStart(w, b) || irBlockStart(w, fall) <= irBlockEnd(w, b) ||
+      (irBFlags(w, fall) & IRB_COLD) != 0u64) { return false }
+  if (irEdge(w, st, b, fall) != 0u64) { return false }
+  val n = irEdge(w, st, b, back)
+  if (n == 0u64 || n > 8u64) { return false }
+  // Only innermost loops: an outer latch runs once per inner trip, so the
+  // branch it saves is not worth the liveness scan below.
+  if (!armInnermost(w, ir, back, b)) { return false }
+  val r = armBranchReg(word)
+  val at = irBlockStart(w, fall)
+  for (k in 0u64 until 8u64) {
+    if (k >= n) { break }
+    if (!armCopySafeForBranch(irCopyDst(irScratch(w, k)), r)) { return false }
+  }
+  if (armCopiesLiveAt(w, ir, n, at)) { return false }
+  irEmitCopyList(code, w, st, n)
+  irBranch(code, w, st, ir, if (back == s1) { word } else { jInvertBranch(word) }, JP_LABEL, back)
+  true
+}
+
+// Is `exit` a loop exit of b whose other successor `stay` remains in the loop?
+inline fun armLeavesLoop(w: &Slice<U32>, b: U64, stay: U64, exit: U64): Bool {
+  val depth = irLoopDepth(w, b)
+  depth > 0u64 && irLoopDepth(w, stay) >= depth && irLoopDepth(w, exit) < depth
+}
+
+// Both edges of b need copies, the fall-through stays in the loop and the
+// other edge leaves it. Branch to a stub for the exit edge and emit the
+// loop edge's copies inline. Returns the new stub count, or nStubs when
+// it does not apply (nothing emitted).
+fun armExitStub(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState,
+                b: U64, fall: U64, word: U64,
+                stubAt: &mut Array<U32, 128>, stubFrom: &mut Array<U16, 128>, stubTo: &mut Array<U16, 128>,
+                nStubs: U64): U64 {
+  val s0 = irSucc0(w, b)
+  val s1 = irSucc1(w, b)
+  if ((fall != s0 && fall != s1) || s0 == s1 || nStubs >= 128u64) { return nStubs }
+  val exit = if (fall == s0) { s1 } else { s0 }
+  if (!armLeavesLoop(w, b, fall, exit) || irEdge(w, st, b, exit) == 0u64) { return nStubs }
+  val k = nStubs & 127u64
+  stubAt[k] = st.pos.truncU32()
+  stubFrom[k] = b.truncU16()
+  stubTo[k] = exit.truncU16()
+  jEmit(code, st, if (exit == s1) { word } else { jInvertBranch(word) })
+  irJumpEdge(code, w, st, ir, b, fall, fall)
+  nStubs +% 1u64
+}
+
+// ---------------------------------------------------------------------
+// Loop-invariant operand constants (armPinLoopConstants).
+//
+// A constant that no ARM64 immediate form can encode is rematerialized
+// into x17 at every use: `mov w17, #62192 ; cmp w13, w17` in the body of
+// a scan loop, `mov w17, #14160 ; add w26, w22, w17` in an index
+// computation. In a leaf function whose allocation left a caller-saved
+// GPR completely idle, such a constant defined outside the loop takes
+// that register for the whole function, so the loop reads it directly.
+// This extends irPinLeafConstants (multiplier and store operands) to
+// compares, additions, subtractions and logical operations.
+
+// Can ADD/SUB/CMP/CMN take x (or its negation) as an immediate?
+inline fun armAddImmOk(x: U64, wide: Bool): Bool {
+  val mask = if (wide) { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0xFFFF_FFFFu64 }
+  jitImm12Ok(x & mask) || jitImm12Ok((0u64 -% x) & mask)
+}
+
+// Does instruction i read constant v as an operand that needs a register?
+fun armNeedsConstReg(w: &Slice<U32>, i: U64, v: U64): Bool {
+  val op = irOp(w, i)
+  val x = irImm(w, v)
+  if (op == IR_CMP && irC(w, i) < 0x5Bu64 && (irA(w, i) == v || irB(w, i) == v) && irA(w, i) != irB(w, i)) {
+    return !armAddImmOk(x, irWide(w, v))
+  }
+  if (op != IR_BINOP || irFp(w, i) || irB(w, i) != v || irA(w, i) == v) { return false }
+  val k = irBinKind(w, i)
+  if (k <= 1u64) { return !armAddImmOk(x, irWide(w, i)) }
+  if (k >= 7u64 && k <= 9u64) {
+    val mask = if (irWide(w, i)) { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0xFFFF_FFFFu64 }
+    return jLogicalMask(x, irIntSize(irWide(w, i))) == JIT_NO_MASK && (x & mask) != mask
+  }
+  false
+}
+
+fun armPinLoopConstants(w: &mut Slice<U32>, ir: &mut IrState) {
+  if (ir.hasCalls != 0u64 || ir.hasLoops == 0u64) { return }
+  var free = 0x7F00u64 & (ir.usedCallerGpr ^ 0xFFFF_FFFFu64)
+  for (i in 0u64 until IR_MAX_INSTS) {
+    if (free == 0u64 || i >= ir.nInsts) { break }
+    if ((irAFlags(w, i) & IRA_DEAD) == 0u64 && irLoopDepth(w, irBlock(w, i)) != 0u64 &&
+        (irOp(w, i) == IR_CMP || irOp(w, i) == IR_BINOP)) {
+      for (s in 0u64 until 2u64) {
+        val v = if (s == 0u64) { irA(w, i) } else { irB(w, i) }
+        if (v < ir.nInsts && irOp(w, v) == IR_CONST && irReg(w, v) == IR_REG_REMAT && !irFp(w, v) &&
+            (irAFlags(w, v) & (IRA_DEAD | IRA_FUSED)) == 0u64 &&
+            irLoopDepth(w, irBlock(w, v)) < irLoopDepth(w, irBlock(w, i)) && armNeedsConstReg(w, i, v)) {
+          val r = i64Ctz(free)
+          irSetReg(w, v, r)
+          ir.usedCallerGpr = ir.usedCallerGpr | (1u64 << (r & 63u64))
+          free = free & (free -% 1u64)
+        }
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------
+// Branch on the flags of a materialized compare (armFlagBranch).
+//
+// A compare whose 0/1 result has another use besides the branch is not
+// fused into it. It lowers to `cmp/fcmp ; cset rN, cc` and the branch
+// then tests the register: `cbnz rN` (or cbz, tbnz/tbz #0). When the
+// CSET is the last word emitted in this block, NZCV still holds the
+// compare: CSET does not write flags. The branch can read them directly,
+// `b.cc` for cbnz/tbnz and `b.!cc` for cbz/tbz, which removes the
+// CSET -> branch dependency from the decision. rN is still written for
+// its other uses.
+
+// CSET Rd, cc is CSINC Rd, ZR, ZR, !cc. The condition field it stores,
+// or 16 when w is not a CSET (or encodes AL/NV, which CSET cannot).
+inline fun armCsetField(w: U64): U64 =
+  if ((w & 0x7FE0_0C00u64) == 0x1A80_0400u64 && ((w >> 16u64) & 31u64) == 31u64 &&
+      ((w >> 5u64) & 31u64) == 31u64 && ((w >> 12u64) & 14u64) != 14u64) { (w >> 12u64) & 15u64 } else { 16u64 }
+
+// The B.cond that decides the same as `word` (a CBZ/CBNZ, or TBZ/TBNZ on
+// bit 0, of the CSET's register), or `word` itself when it does not apply.
+inline fun armFlagWord(word: U64, prev: U64): U64 {
+  val field = armCsetField(prev)
+  val zero = (word & 0x7E00_0000u64) == 0x3400_0000u64
+  val bit0 = (word & 0xFEF8_0000u64) == 0x3600_0000u64
+  if (field >= 16u64 || (!zero && !bit0) || (word & 31u64) != (prev & 31u64)) { word }
+  else if (((word >> 24u64) & 1u64) == 1u64) { jitEncBcond(field ^ 1u64) }
+  else { jitEncBcond(field) }
+}
+
+// Emits no code where it stands: fused into its user, dead, a phi, a
+// parameter or call result (placed by the call or the prologue), or a
+// value rematerialized at its uses (irEmitInst returns early for all).
+inline fun armNoCode(w: &Slice<U32>, i: U64): Bool {
+  val op = irOp(w, i)
+  (irAFlags(w, i) & (IRA_FUSED | IRA_DEAD)) != 0u64 || op == IR_PHI || op == IR_PARAM || op == IR_CALL_RES ||
+    irReg(w, i) == IR_REG_REMAT || (op == IR_CONST && irReg(w, i) >= 32u64)
+}
+
+// A compare, eqz or compare chain that lowers to flags then one CSET.
+inline fun armCsetValue(w: &Slice<U32>, v: U64): Bool {
+  val op = irOp(w, v)
+  !irFused(w, v) && (irAFlags(w, v) & (IRA_DEAD | IRA_CARRY_CSET)) == 0u64 &&
+    (op == IR_CMP || (op == IR_UNOP && (irC(w, v) == 0x45u64 || irC(w, v) == 0x50u64)) || (op == IR_BINOP && irIsChain(w, v)))
+}
+
+// Only when the value v the branch tests (the condition c, or the operand
+// of a fused zero or bit test c) lowers to flags plus a final CSET and is the last
+// instruction of b that emits code: the CSET is then the word just before
+// the branch, inside the block, with no label between them. The rewrite
+// itself is checked on the words (armFlagWord): the previous word must be
+// a CSET of the register the branch tests.
+fun armFlagBranch(code: &Slice<U32>, w: &Slice<U32>, st: &JitState, b: U64, c: U64, word: U64): U64 {
+  if (st.pos == 0u64 || st.pos > code.len || irBlockPos(w, b) >= st.pos || c >= IR_MAX_INSTS || irBlock(w, c) != b) { return word }
+  // Fused conditions that test a register of their first operand
+  // (irBranchWord): eqz and compares with zero (CBZ/CBNZ, TBZ/TBNZ of the
+  // sign) and an AND with a power of two (TBZ/TBNZ).
+  val op = irOp(w, c)
+  val viaA = irFused(w, c) && ((op == IR_UNOP && (irC(w, c) == 0x45u64 || irC(w, c) == 0x50u64)) ||
+    ((op == IR_CMP || op == IR_BINOP) && irOp(w, irB(w, c)) == IR_CONST))
+  val v = if (viaA) { irA(w, c) } else { c }
+  if (v >= IR_MAX_INSTS || irBlock(w, v) != b || !armCsetValue(w, v)) { return word }
+  var i = irNext(w, v)
+  for (k in 0u64 until 64u64) {
+    if (i == IR_NONE) { break }
+    if (!armNoCode(w, i) || k == 63u64) { return word }
+    i = irNext(w, i)
+  }
+  armFlagWord(word, jwRead(code, st.pos -% 1u64))
+}
+
+// ---------------------------------------------------------------------
+// Floating-point leaves of compare chains (armFpCcmp).
+//
+// `a >= b && c >= d` on f64 used to lower to FCMP, CSET, FCMP, CSET, TST,
+// B.NE. irClaimChains now admits FP compares as chain leaves on ARM64,
+// and a leaf after the first lowers to FCCMP, which compares only while
+// the chain is undecided and otherwise installs the NZCV that decides it
+// (irCcmpNzcv), exactly as CCMP does for integer leaves. FCMP and FCCMP
+// set NZCV = 0011 for an unordered pair, under which every condition
+// jitFpCondFor assigns (EQ, NE, MI, LS, GT, GE) gives the Wasm result.
+
+inline fun armEncFccmp(wide: Bool, n: U64, m: U64, nzcv: U64, cond: U64): U64 =
+  0x1E20_0400u64 | (if (wide) { 1u64 << 22u64 } else { 0u64 }) | ((m & 31u64) << 16u64) |
+    ((cond & 15u64) << 12u64) | ((n & 31u64) << 5u64) | (nzcv & 15u64)
+
+fun armFpCcmp(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, leaf: U64, prev: U64, isOr: Bool): U64 {
+  val c = irC(w, leaf)
+  val cc = jitFpCondFor(c)
+  val (a, b, tmp) = irFpInputs(code, w, st, leaf, IR_NONE)
+  val gate = if (isOr) { jitInvertCond(prev) } else { prev }
+  jEmit(code, st, armEncFccmp(c >= 0x61u64, a, b, irCcmpNzcv(cc, isOr), gate))
+  irRestoreFp(code, st, tmp)
+  cc
+}
