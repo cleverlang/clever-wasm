@@ -4073,6 +4073,33 @@ def adv_fp_paths():
     return "(module (memory 1)" + "".join(funcs) + ")", calls
 
 
+def adv_ir_frame_pressure():
+    """Exercise mixed scalar/vector spills and crossed calls at the operand-stack limit."""
+    # Fetch distinct words before a store invalidates load-forwarding.
+    # The tall frame forces the same region backend as oversized functions.
+    words = " ".join(f"local.get 0 i32.load offset={4*k}" for k in range(254))
+    wide = " ".join(f"local.get 0 v128.load offset={16*k}" for k in range(126))
+    blob = "".join(f"\\{(11*k + 13) & 255:02x}" for k in range(2048))
+    wat = f"""(module (memory 1) (data (i32.const 0) "{blob}")
+      (func $overwrite i32.const 16 i64.const 0 i64.store i32.const 704 i32.const -1 i32.store)
+      (func (export "scalars") (param i32) (result i32) (local {"i32 "*480})
+        {words} i32.const 20 v128.load i8x16.extract_lane_u 2 call $overwrite
+        {"i32.add "*254})
+      (func (export "vectors") (param i32) (result i32) (local {"i32 "*480})
+        {wide} call $overwrite
+        {"i32x4.add "*125} i32x4.extract_lane 3)
+      (func (export "select") (param i32 i32) (result i64) (local {"i64 "*481})
+        local.get 0 if (result v128)
+          local.get 1 v128.load f64x2.sqrt
+        else
+          local.get 1 v128.load f32x4.sqrt
+        end
+        i64x2.extract_lane 1))"""
+    calls = [(tag, [n], None) for tag in ("scalars", "vectors") for n in (0, 1, 9, 255, 65525, M32)]
+    calls += [("select", [k, n], None) for k in (0, 1) for n in (0, 55, 125, 65520, 65521)]
+    return wat, calls
+
+
 def adv_ir_regions():
     """Shuffled call arguments, repeated reloads, shared latches and NaN sinks."""
     n = 30
@@ -4412,6 +4439,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("dot_stores", adv_dot_stores, True), ("vector_exit", adv_vector_exit, True),
                              ("index_limits", adv_index_limits, True),
                              ("ir_vectors", adv_ir_vectors, True), ("ir_regions", adv_ir_regions, True),
+                             ("ir_frame_pressure", adv_ir_frame_pressure, True),
                              ("ir_groups", adv_ir_groups, True), ("ir_nan_bits", adv_ir_nan_bits, True),
                              ("fp_paths", adv_fp_paths, True),
                              ("guarded_recursion", adv_guarded_recursion, True),
