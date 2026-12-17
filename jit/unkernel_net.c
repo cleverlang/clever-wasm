@@ -1,5 +1,8 @@
 /* See unkernel_net.h. One thread owns all state but the two frame queues; it sleeps in poll().
  * Every byte of a frame comes from the guest, so each length is checked before it is used. */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE /* getaddrinfo, clock_gettime under -std=c11 */
+#endif
 #include "unkernel_net.h"
 
 #include <arpa/inet.h>
