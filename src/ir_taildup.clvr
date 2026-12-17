@@ -525,7 +525,8 @@ fun irFormSwitches(w: &mut Slice<U32>, ir: &mut IrState): Bool {
 // ahead on the predicted value. The callers have already checked that
 // the arms are pure, trap-free and short, so eager evaluation is safe;
 // this model decides whether it is also profitable, from static shape
-// alone. It keeps the branch in two cases.
+// alone. It keeps the branch in two cases, and any branch the module
+// hints (`metadata.code.branch_hint`, below).
 //
 // 1. The condition is loop-invariant: it is computed outside the loop
 //    the branch sits in, so every iteration goes the same way.
@@ -604,7 +605,10 @@ private fun iscCarried(w: &Slice<U32>, ir: &IrState, h: U64, v: U64): Bool {
 // Whether to replace the branch at the end of b, on cond, with selects
 // of the phis at the head of join. Arms must already be pure.
 fun irShouldIfConvert(w: &Slice<U32>, ir: &IrState, b: U64, cond: U64, join: U64): Bool {
-  if (b >= ir.nBlocks || cond >= IR_MAX_INSTS || join >= ir.nBlocks) { return true }
+  if (b >= ir.nBlocks) { return true }
+  // A hinted branch is predictable by its producer's measure.
+  if (irTermKind(w, b) == TERM_BR_IF && irExtra(w, b) != 0u64) { return false }
+  if (cond >= IR_MAX_INSTS || join >= ir.nBlocks) { return true }
   val depth = irLoopDepth(w, b)
   if (depth == 0u64) { return true }
   if (irLoopDepth(w, irBlock(w, cond)) < depth && irOp(w, cond) != IR_CONST) { return false }
@@ -617,4 +621,81 @@ fun irShouldIfConvert(w: &Slice<U32>, ir: &IrState, b: U64, cond: U64, join: U64
     p = irNext(w, p)
   }
   true
+}
+
+// Branch hints (`metadata.code.branch_hint`). The lowering to VM
+// bytecode records each hint on the br_if or if word it belongs to, in
+// that word's otherwise unused aux3 field: 1 for unlikely, 2 for likely
+// (taken, or the then-arm). The IR builder keeps it as the BR_IF
+// terminator's extra field, and irShouldIfConvert keeps a hinted branch
+// a branch: its producer says it is predictable. A pass that rebuilds a
+// branch drops the hint, which only means the static model decides.
+
+// At a custom section: remember the first well-formed branch-hint section.
+fun bhNoteSection(cs: &mut CompileState, buf: &Slice<U8>, start: U64, end: U64) {
+  if (cs.hintEnd != 0u64 || end > buf.len) { return }
+  val hc = branchHintContent(buf, start, end)
+  if (hc == 0u64 || !branchHintsWellFormed(buf, hc, end)) { return }
+  val (nf, p, ok) = decodeU32(buf, hc, end)
+  if (!ok) { return }
+  cs.hintNext = p
+  cs.hintFns = nf.toU64()
+  cs.hintEnd = end
+}
+
+// Before lowering function f (absolute index), whose body starts at
+// `base`: skip the records of earlier functions and select f's hints.
+// Records and offsets strictly increase (branchHintsWellFormed).
+fun bhBeginFunction(cs: &mut CompileState, buf: &Slice<U8>, f: U64, base: U64) {
+  cs.hintLeft = 0u64
+  cs.hintAt = 0u64
+  cs.hintBase = base
+  for (k in 0u64 until buf.len) {
+    if (cs.hintFns == 0u64 || cs.hintEnd == 0u64) { return }
+    val (fi, p1, ok1) = decodeU32(buf, cs.hintNext, cs.hintEnd)
+    if (!ok1 || fi.toU64() > f) { return }
+    val (nh, p2, ok2) = decodeU32(buf, p1, cs.hintEnd)
+    if (!ok2) { cs.hintFns = 0u64; return }
+    var p = p2
+    for (j in 0u64 until buf.len) {
+      if (j >= nh.toU64()) { break }
+      val (_, p3, ok3) = decodeU32(buf, p, cs.hintEnd)
+      val (_, p4, ok4) = decodeU32(buf, p3, cs.hintEnd)
+      if (!ok3 || !ok4) { cs.hintFns = 0u64; return }
+      p = p4 +% 1u64
+    }
+    cs.hintNext = p
+    cs.hintFns = cs.hintFns -% 1u64
+    if (fi.toU64() == f) {
+      cs.hintAt = p2
+      cs.hintLeft = nh.toU64()
+      return
+    }
+  }
+}
+
+// The hint of the branch whose opcode is at byte p of the current body:
+// 0 for none, 1 unlikely, 2 likely. Hints before p are passed over.
+fun bhAt(cs: &mut CompileState, buf: &Slice<U8>, p: U64): U64 {
+  if (cs.hintLeft == 0u64 || p < cs.hintBase) { return 0u64 }
+  val off = p -% cs.hintBase
+  for (j in 0u64 until buf.len) {
+    if (cs.hintLeft == 0u64) { return 0u64 }
+    val (o, p3, ok3) = decodeU32(buf, cs.hintAt, cs.hintEnd)
+    if (!ok3 || o.toU64() > off) { return 0u64 }
+    val (_, p4, ok4) = decodeU32(buf, p3, cs.hintEnd)
+    if (!ok4 || p4 >= cs.hintEnd || p4 >= buf.len) { cs.hintLeft = 0u64; return 0u64 }
+    val v = buf[p4].toU64()
+    cs.hintAt = p4 +% 1u64
+    cs.hintLeft = cs.hintLeft -% 1u64
+    if (o.toU64() == off) { return if (v <= 1u64) { v +% 1u64 } else { 0u64 } }
+  }
+  0u64
+}
+
+// The hint a br_if or if bytecode word carries, as a BR_IF extra field.
+inline fun irBranchHint(word: U64): U64 {
+  val op = word & 0xFFu64
+  val h = (word >> 40u64) & 0xFF_FFFFu64
+  if ((op == 0x0Du64 || op == 0xF1u64) && h <= 2u64) { h } else { 0u64 }
 }

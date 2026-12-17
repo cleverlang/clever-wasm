@@ -3275,6 +3275,93 @@ def adv_dispatch():
     return "(module (memory 1) " + data + " " + " ".join(funcs + t1) + ")", calls
 
 
+def _leb(n):
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def _sleb(n):
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if (n == 0 and not b & 0x40) or (n == -1 and b & 0x40):
+            out.append(b)
+            return bytes(out)
+        out.append(b | 0x80)
+
+
+def adv_branch_hint_module(malformed=False):
+    """A module assembled byte by byte with a `metadata.code.branch_hint` section (wabt drops the
+    annotation): hinted and unhinted min/max diamonds that if-conversion would otherwise turn into
+    selects, a hinted escape test on a loop-carried index, a hinted br_if latch, and a hint whose
+    offset is not a branch. With `malformed`, the hint offsets of one function do not increase, so
+    the whole section is ignored. Returns (wasm bytes, calls)."""
+    I32 = 0x7F
+    funcs = []  # (export, params, results, locals, code items); ("H", v) hints the next byte
+    # select-shaped diamonds: if (a <s b) a else b, hinted likely / unlikely / not at all
+    for name, hint in (("min_likely", 1), ("min_unlikely", 0), ("min_plain", None)):
+        code = [b"\x20\x00\x20\x01\x48"] + ([("H", hint)] if hint is not None else []) + [b"\x04\x7f\x20\x00\x05\x20\x01\x0b\x0b"]
+        funcs.append((name, [I32, I32], [I32], [], code))
+    # i = 0; n = 0; loop { if (mem[i] == 92) i += 2 else i += 1; n++; br_if (i <u len) } -> n
+    loop = [b"\x03\x40",                                  # loop
+            b"\x20\x02\x2d\x00\x00\x41" + _sleb(92) + b"\x46",  # mem8[i] == 92
+            ("H", 0), b"\x04\x40",                          # if (unlikely)
+            b"\x20\x02\x41\x02\x6a\x21\x02",                # i += 2
+            b"\x05\x20\x02\x41\x01\x6a\x21\x02\x0b",        # else i += 1
+            b"\x20\x03\x41\x01\x6a\x21\x03",                # n += 1
+            b"\x20\x02\x20\x00\x49", ("H", 1), b"\x0d\x00",  # br_if 0 (i <u len), likely
+            b"\x0b\x20\x03\x41\x10\x74\x20\x02\x72\x0b"]     # end; n << 16 | i
+    funcs.append(("escapes", [I32, I32], [I32], [I32, I32], loop))
+    # a hint on local.get (not a branch) next to an unhinted diamond
+    funcs.append(("stray", [I32, I32], [I32], [], [("H", 1), b"\x20\x00\x20\x01\x4a\x04\x7f\x20\x00\x05\x20\x01\x0b\x0b"]))
+    types, codes, hints = [], [], []
+    for fi, (name, params, results, locs, items) in enumerate(funcs):
+        sig = b"\x60" + _leb(len(params)) + bytes(params) + _leb(len(results)) + bytes(results)
+        types.append(sig)
+        local_bytes = _leb(len(locs)) + b"".join(b"\x01" + bytes([t]) for t in locs)
+        body, fh, pending = bytearray(local_bytes), [], None
+        for it in items:
+            if isinstance(it, tuple):
+                pending = it[1]
+            else:
+                if pending is not None:
+                    fh.append((len(body), pending))
+                    pending = None
+                body += it
+        codes.append(_leb(len(body)) + bytes(body))
+        if fh:
+            if malformed and name == "escapes":
+                fh = list(reversed(fh))
+            hints.append((fi, fh))
+    def section(sid, payload):
+        return bytes([sid]) + _leb(len(payload)) + payload
+    def vec(items):
+        return _leb(len(items)) + b"".join(items)
+    hint_payload = b"".join(_leb(fi) + vec([_leb(off) + b"\x01" + bytes([v]) for off, v in fh]) for fi, fh in hints)
+    name = b"metadata.code.branch_hint"
+    custom = section(0, _leb(len(name)) + name + _leb(len(hints)) + hint_payload)
+    exports = vec([_leb(len(n)) + n.encode() + b"\x00" + _leb(i) for i, (n, *_r) in enumerate(funcs)])
+    data = bytes(((i * 37) % 200) if (i * 2654435761) % 23 else 92 for i in range(512))
+    module = (b"\x00asm\x01\x00\x00\x00" + section(1, vec(types)) + section(3, vec([_leb(i) for i in range(len(funcs))])) +
+              section(5, b"\x01\x00\x01") + section(7, exports) + custom + section(10, vec(codes)) +
+              section(11, b"\x01\x00\x41\x00\x0b" + _leb(len(data)) + data))
+    calls = []
+    for a, b in ((0, 0), (1, 2), (2, 1), (-5 & M32, 3), (0x7FFFFFFF, 0x80000000), (M32, M32)):
+        for n in ("min_likely", "min_unlikely", "min_plain", "stray"):
+            calls.append((n, [a, b], 0))
+    for length in (1, 2, 64, 500):
+        calls.append(("escapes", [length, 0], 0))
+    return module, calls
+
+
 def adv_switch_bits():
     """Switch bit tests `t >u N; br_if X; 1 << t & M; br_if L; X:` over every t class:
     inside the range, past it, wrapped below zero, shift amounts >= 32, N = 0 / 31, masks
@@ -5255,6 +5342,12 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                                              global_callback=name in ("pinned", "wide_import"),
                                              arithmetic_outputs=arithmetic_outputs if name in
                                              ("vectors", "dsp_tail", "ir_regions") else None), group=name)
+    for name, malformed in (("branch_hints", False), ("branch_hints_malformed", True)):
+        module, calls = adv_branch_hint_module(malformed)
+        p = os.path.join(td, f"adv_{name}.wasm")
+        with open(p, "wb") as f:
+            f.write(module)
+        tally.add("adversarial", run_batch(jit_test, p, calls, require_native=True), group=name)
 
 
 # --------------------------------------------------------------------------------------------
