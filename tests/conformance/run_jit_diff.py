@@ -3606,6 +3606,35 @@ def adv_bundles():
     return f'(module (memory 1) {" ".join(pages)} {" ".join(funcs)})', calls
 
 
+def adv_short_prefix():
+    """Constant loop bounds, including a partial last vector and an internal exit."""
+    funcs, calls = [], []
+    for ty, w in (("i32", 4), ("f32", 4), ("f64", 8)):
+        for n in (0, 1, 2, 3, 4, 5, 7, 8, 9, 11, 12, 13, 16, 19, 31, 35):
+            name = f"short_{ty}_{n}"
+            def lane(offset):
+                return f"""({ty}.store offset={offset} (local.get 4)
+                  ({ty}.add ({ty}.load offset={offset} (local.get 5)) ({ty}.load (local.get 2))))"""
+            funcs.append(f"""(func (export "{name}") (param i32 i32 i32) (result i32 i32)
+              (local i32 i32 i32)
+              (block $done
+                (loop $next
+                  (local.set 4 (i32.add (local.get 0) (local.get 3)))
+                  (local.set 5 (i32.add (local.get 1) (local.get 3)))
+                  {lane(0)}
+                  (br_if $done (i32.eq (local.get 3) (i32.const {2*w*n})))
+                  {lane(w)}
+                  (local.set 3 (i32.add (local.get 3) (i32.const {2*w})))
+                  (br $next)))
+              (local.get 4) (local.get 5))""")
+            for a, b, c in ((256, 2048, 64), (2051, 2048, 64), (512, 2048, 513),
+                            (256, 2048, 2072), (65536 - (2*n+1)*w, 2048, 64),
+                            (65536 - (2*n+1)*w + 1, 2048, 64), (256, 65408, 64), (M32 - 4, 256, 64)):
+                calls.append((name, [a, b, c], None))
+    raw = "".join(f"\\{((i * 59 + 135) & 255):02x}" for i in range(640))
+    return f'(module (memory 1) (data (i32.const 2048) "{raw}") (data (i32.const 64) "{raw}") {" ".join(funcs)})', calls
+
+
 def adv_strip_exit():
     """Exit after the first unrolled component and before the next update."""
     funcs, calls = [], []
@@ -4069,7 +4098,8 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("exit_arms", adv_exit_arms, True),
                              ("ir_selection", adv_ir_selection, True), ("ir_scaled", adv_ir_scaled, True),
                              ("prefixes", adv_prefixes, True), ("bundles", adv_bundles, True),
-                             ("strip_exit", adv_strip_exit, True), ("affine", adv_affine, True),
+                             ("strip_exit", adv_strip_exit, True),
+                             ("short_prefix", adv_short_prefix, True), ("affine", adv_affine, True),
                              ("ir_vectors", adv_ir_vectors, True), ("ir_regions", adv_ir_regions, True),
                              ("ir_groups", adv_ir_groups, True), ("ir_nan_bits", adv_ir_nan_bits, True),
                              ("fp_paths", adv_fp_paths, True),

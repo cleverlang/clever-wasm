@@ -162,9 +162,10 @@ private fun ivReadGraph(w: &mut Slice<U32>, h: U64, g: &mut IvGraph): Bool {
       val step = if (down) { IV_UNKNOWN -% g.delta[k] } else { g.delta[k] }
       g.inc = step
       // A test on the old index can exit on the very first visit.
-      // Require a strictly ordered interval. Leaving the group that
-      // reaches the bound also leaves one complete residual iteration.
-      if (old) { g.ordered = 1u64 }
+      // Require a strictly ordered interval, but the iteration that
+      // *reaches* the bound is complete. Only the following visit
+      // can observe that equality. Carry this distinction to lowering.
+      if (old) { g.ordered = 17u64 }
       if (cmp == 0x49u64 || cmp == 0x4Bu64) {
         if (down != (reverse != (cmp == 0x4Bu64))) { return false }
         g.ordered = 1u64
@@ -849,7 +850,7 @@ private fun ivCommit(w: &mut Slice<U32>, ir: &mut IrState, h: U64, g: &IvGraph, 
   true
 }
 
-fun irVectorLoop(w: &mut Slice<U32>, ir: &mut IrState, h: U64, residual: U64): Bool {
+fun irVectorLoop(w: &mut Slice<U32>, ir: &mut IrState, h: U64, residual: U64, complete: Bool): Bool {
   if (ir.vectorHead > IR_NONE || ir.nInsts > IR_EXPAND_LIMIT || h == 0u64) { return false }
   val test = irCondVal(w, h)
   val cond = irOp(w, test)
@@ -859,6 +860,7 @@ fun irVectorLoop(w: &mut Slice<U32>, ir: &mut IrState, h: U64, residual: U64): B
   } else if (cond != IR_BINOP || (irC(w, test) != 0x6Au64 && irC(w, test) != 0x6Bu64)) { return false }
   var g = ivInitGraph()
   if (!ivReadGraph(w, h, g)) { return false }
+  if (!complete) { g.ordered = g.ordered & 1u64 }
   var p = ivInitPlan()
   val normal = g.inc <= 64u64 && (g.inc & (g.inc -% 1u64)) == 0u64 &&
                ivStreams(w, g, p) && (if (g.stride > g.width) { ivPairs(w, g, p) } else { ivValues(w, g, p) })
@@ -941,7 +943,7 @@ fun irVectorTemps(w: &mut Slice<U32>, ir: &mut IrState, x86: Bool) {
 }
 
 data IvRun(
-  val plan: U64, val width: U64, val shift: U64, val step: U64, val mode: U64,
+  val plan: U64, val width: U64, val shift: U64, val step: U64, val mode: U64, val pretest: Bool,
   val count: U64, val moving: U64, val writes: U64, val folds: U64,
   val nodes: U64, val regs: U64, val numeric: U64, val saves: U64, val base: U64,
   val gp: Array<U64, 16>, val fp: Array<U64, 32>
@@ -955,7 +957,7 @@ fun ivOpen(w: &Slice<U32>, i: U64): IvRun {
   val a = irArg(w, at +% 1u64)
   val b = irArg(w, at +% 2u64)
   val c = irArg(w, at +% 3u64)
-  var v = IvRun(at, ivOp(a), ivA(a), ivB(a), ivD(a), ivOp(b), ivA(b), ivB(b), ivD(b),
+  var v = IvRun(at, ivOp(a), ivA(a), ivB(a), ivD(a) & 15u64, (ivD(a) & 16u64) != 0u64, ivOp(b), ivA(b), ivB(b), ivD(b),
                 ivOp(c), ivA(c), ivD(c), ivSaves(w, at), irArg(w, at +% 8u64), [0u64; 16], [0u64; 32])
   var gp = irArg(w, at +% 4u64)
   var fp = irArg(w, at +% 5u64)
@@ -1009,6 +1011,7 @@ fun ivCanProbe(w: &Slice<U32>, v: &IvRun): Bool {
 // to the scalar CFG or slot semantics is needed if any check fails.
 private fun ivStripView(w: &mut Slice<U32>, ir: &mut IrState, view: U64, h: U64, tail: U64): Bool {
   var env = [IR_NONE; 512]
+  var complete = true
   var changed = [0u64; 128]
   var count = 0u64
   var cond = IR_NONE
@@ -1023,6 +1026,10 @@ private fun ivStripView(w: &mut Slice<U32>, ir: &mut IrState, view: U64, h: U64,
       if (op == IR_VGET || op == IR_VSET) {
         if (c >= 512u64) { return false }
         if (op == IR_VSET) {
+          // A slot first defined in the latch can be live at exit.
+          // Unless the header redefines it or the loop transports it
+          // as a recurrence, leave a full latch on the scalar edge.
+          if (part != 0u64 && env[c & 511u64] == IR_NONE) { complete = false }
           val a = irScratch(w, irA(w, i))
           if (irBlock(w, irA(w, i)) != b || a < start || a >= ir.nInsts || count >= 128u64) { return false }
           env[c & 511u64] = a
@@ -1074,7 +1081,7 @@ private fun ivStripView(w: &mut Slice<U32>, ir: &mut IrState, view: U64, h: U64,
     }
   }
   irSetTerm(w, view, TERM_BR_IF, cond, h, view, 0u64)
-  irVectorLoop(w, ir, view, h)
+  irVectorLoop(w, ir, view, h, complete)
 }
 
 fun irSplitVectorLoop(w: &mut Slice<U32>, ir: &mut IrState, pre: U64, h: U64, tail: U64): Bool {
