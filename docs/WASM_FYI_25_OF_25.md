@@ -10,7 +10,7 @@ faster and stays smaller than Wasmtime and Node.js:
 | Peak RSS | 2.9 MiB | 22.6 MiB (7.7×) | 52.3 MiB (18×) |
 | Stripped binary | 2.9 MiB | 45.9 MiB (16×) | 62.6 MiB (22×) |
 
-The other side of the trade: 10 of the 25 features run only in the interpreter, and Wasmtime's baseline
+The other side of the trade: 8 of the 25 features run only in the interpreter, and Wasmtime's baseline
 compiler, Winch, compiles large modules about 2.7 times faster. Both are covered below.
 
 ## The 25 features
@@ -26,10 +26,10 @@ and exit status, including the trap a wrong program must get. A row passes only 
 | `sign-extension` | pass 12/12 | pass 12/12 | native | i32/i64.extend{8,16,32}_s |
 | `saturating-float-to-int` | pass 18/18 | pass 18/18 | native | all eight *.trunc_sat_* instructions |
 | `multi-value` | pass 8/8 | pass 8/8 | native | multiple results, block parameters |
-| `bulk-memory` | pass 14/14 | pass 14/14 | 5 of 10 functions | memory.{init,copy,fill}, data.drop, table.{init,copy}, elem.drop |
-| `reference-types` | pass 18/18 | pass 18/18 | 2 of 9 functions | externref/funcref tables, table.{get,set,grow,size,fill}, two tables |
-| `simd` | pass 14/14 | pass 14/14 | interpreter | v128 memory, arithmetic, shuffle, lanes, v128 result |
-| `relaxed-simd` | pass 14/14 | pass 14/14 | interpreter | madd, swizzle, laneselect, dot products on implementation-independent inputs |
+| `bulk-memory` | pass 14/14 | pass 14/14 | 9 of 10 functions | memory.{init,copy,fill}, data.drop, table.{init,copy}, elem.drop |
+| `reference-types` | pass 18/18 | pass 18/18 | 4 of 9 functions | externref/funcref tables, table.{get,set,grow,size,fill}, two tables |
+| `simd` | pass 14/14 | pass 14/14 | native | v128 memory, arithmetic, shuffle, lanes, v128 result |
+| `relaxed-simd` | pass 14/14 | pass 14/14 | native | madd, swizzle, laneselect, dot products on implementation-independent inputs |
 | `tail-call` | pass 6/6 | pass 6/6 | 1 of 4 functions | return_call / return_call_indirect far beyond any call stack |
 | `extended-const` | pass 10/10 | pass 10/10 | native | arithmetic in global initializers and segment offsets |
 | `multi-memory` | pass 12/12 | pass 12/12 | interpreter | independent memories, cross-memory copy, per-memory bounds |
@@ -40,14 +40,16 @@ and exit status, including the trap a wrong program must get. A row passes only 
 | `exceptions` | pass 16/16 | pass 16/16 | interpreter | try_table, throw, throw_ref, exnref, tag payloads |
 | `legacy-exceptions` | pass 10/10 | pass 10/10 | interpreter | try / catch / catch_all / rethrow / delegate |
 | `threads` | pass 10/10 | pass 10/10 | interpreter | shared memory and 0xFE atomics, one agent |
-| `typed-function-references` | pass 12/12 | pass 12/12 | 2 of 8 functions | call_ref, return_call_ref, br_on_null, ref.as_non_null |
+| `typed-function-references` | pass 12/12 | pass 12/12 | 3 of 8 functions | call_ref, return_call_ref, br_on_null, ref.as_non_null |
 | `gc` | pass 22/22 | pass 22/22 | interpreter | structs, arrays, i31, subtyping, casts, collection under pressure |
 | `stack-switching` | pass 14/14 | pass 14/14 | interpreter | cont.new, cont.bind, suspend, resume, resume_throw, switch |
 | `wasi-p1` | pass 4/4 | pass 4/4 | native | stdout, stdin, arguments, environment, preopened files, exit status |
-| `wasi-p2` | pass 4/4 | pass 4/4 | 3 of 4 functions | wasi:cli command: stdout, arguments, clocks, random, exit-with status |
+| `wasi-p2` | pass 4/4 | pass 4/4 | native | wasi:cli command: stdout, arguments, clocks, random, exit-with status |
 | `component-model` | pass 8/8 | pass 8/8 | native | two linked components, UTF-8 to UTF-16 strings, lists, records, resources |
 
-298 of 298 checks pass on both hosts. The same modules were run through other engines to check the probes themselves:
+298 of 298 checks pass on both hosts. The "Runs as" column counts the probe functions compiled to
+machine code by the darwin/arm64 build at `8d63c14` (after the stack compilers were retired and SIMD128,
+relaxed SIMD and wide arithmetic moved into the SSA pipeline). The same modules were run through other engines to check the probes themselves:
 
 - **Wasmtime 48.0.11** agrees on all 144 checks it can run. It does not implement legacy exceptions.
 - **V8** agrees on all 117 checks it can run (Node.js 26.15 on Linux, 24.14 on macOS).
@@ -57,10 +59,10 @@ and exit status, including the trap a wrong program must get. A row passes only 
 
 ### What "pass" does not mean
 
-- **Runs as.** The JIT declines whole modules that use SIMD, GC, exceptions, atomics, memory64, several
+- **Runs as.** The JIT declines whole modules that use GC, exceptions, atomics, memory64, several
   memories, 1-byte pages or stack switching. They run correctly in the interpreter, which is 40 to 85 times slower than
-  native code on the workloads below. Elsewhere the choice is per function: tail calls, references, table
-  instructions and `memory.init` / `data.drop` are interpreted.
+  native code on the workloads below. Elsewhere the choice is per function: most tail calls, several
+  reference and table instructions, and one of the bulk-memory probe functions are interpreted.
 - **`threads`** is shared memory and the atomic instructions with a single agent. Nothing can start a second
   thread. The adapter manifest says `partial`.
 - **`wasi-p2`** covers cli, io, clocks, random and filesystem. `wasi:sockets` links, but creating a socket fails,
