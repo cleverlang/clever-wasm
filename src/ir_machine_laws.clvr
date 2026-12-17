@@ -1,0 +1,438 @@
+package clever_wasm
+
+// Laws for the machine-level rewrites of the SSA pipeline: membership
+// sets and constant tables (ir_dispatch), native pointer inductions
+// (ir_streams), split integer reductions (ir_reductions), and the ARM64
+// encodings they emit (SHA3, writeback addressing, flag-setting forms).
+
+// ---------------------------------------------------------------------
+// Membership sets. A chain of x == c tests, joined by i32.or or by
+// branches to one target, becomes IR_BITSET over (x - lo) or, for a
+// contiguous set, one unsigned range compare.
+
+// The first constant gives the one-element set {c}.
+law ir_bitset_first(x0: U32, c0: U32):
+  {
+    val x = x0.toU64()
+    val c = c0.toU64()
+    val lo = idLow(0xFFFF_FFFFu64, c)
+    idHas(x, lo, idInsert(0xFFFF_FFFFu64, 0u64, c)) == (x == c) && lo == c
+  }
+  proof by bv
+
+// Inserting c into a set whose span stays below 64 adds exactly c, and
+// keeps every bit above the new span clear. With ir_bitset_first this
+// shows the folded set equals the disjunction of all the tests.
+law ir_bitset_insert(x0: U32, lo0: U32, span0: U8, c0: U32, mask: U64):
+  {
+    val x = x0.toU64()
+    val lo = lo0.toU64()
+    val hi = lo +% (span0.toU64() & 63u64)
+    val c = c0.toU64()
+    val low = idLow(lo, c)
+    val high = if (c > hi) { c } else { hi }
+    val set = idInsert(lo, mask, c)
+    hi > 0xFFFF_FFFFu64 || (mask >> ((hi -% lo) & 63u64)) > 1u64 || high -% low >= 64u64 ||
+      (idHas(x, low, set) == (idHas(x, lo, mask) || x == c) && (set >> ((high -% low) & 63u64)) <= 1u64)
+  }
+  proof by bv
+
+// A set without holes that starts at bit 0 is the range [lo, lo + n),
+// tested with i32.sub and i32.lt_u against its population count.
+law ir_bitset_range(x0: U32, lo0: U32, n0: U8):
+  {
+    val x = x0.toU64()
+    val lo = lo0.toU64()
+    val n = (n0.toU64() & 63u64) +% 1u64
+    val mask = if (n == 64u64) { 0xFFFF_FFFF_FFFF_FFFFu64 } else { (1u64 << n) -% 1u64 }
+    (mask & (mask +% 1u64)) == 0u64 && i64Popcnt(mask) == n &&
+      idHas(x, lo, mask) == (i32LtU(i32Sub(x0, lo0), n.truncU32()) == 1u32)
+  }
+  proof by bv
+
+// The native lowerings. ARM64: LSRV (shift modulo 64), CSEL on index
+// <u 64, then bit 0. x86_64: BT r64 (bit index modulo 64), SETB, CMOVAE.
+law ir_bitset_machine(x0: U32, lo0: U32, mask: U64):
+  {
+    val index = i32Sub(x0, lo0).toU64()
+    val shifted = mask >> (index & 63u64)
+    val arm = if (index < 64u64) { shifted & 1u64 } else { 0u64 }
+    val carry = (mask >> (index & 63u64)) & 1u64
+    val x86 = if (index >= 64u64) { 0u64 } else { carry }
+    val member = if (idHas(x0.toU64(), lo0.toU64(), mask)) { 1u64 } else { 0u64 }
+    arm == member && x86 == member
+  }
+  proof by bv
+
+// ---------------------------------------------------------------------
+// Constant tables. A br_table whose arms only return or merge constants
+// reads entry min(index, n) of an immutable table after the code.
+
+// Every entry is a subset of the union of all entries, so it fits the
+// element width chosen from that union.
+law ir_lookup_scale(e: U64, others: U64):
+  {
+    val bits = e | others
+    val scale = idScale(bits)
+    scale <= 3u64 && (scale == 3u64 || e < (1u64 << ((8u64 << scale) & 63u64)))
+  }
+  proof by bv
+
+// Packing a byte or halfword entry into its lane leaves the other lanes
+// unchanged, and the little-endian load of that lane reads it back.
+law ir_lookup_lane(word0: U32, k0: U8, half: Bool, v0: U16):
+  {
+    val scale = if (half) { 1u64 } else { 0u64 }
+    val bits = 8u64 << scale
+    val k = k0.toU64() & ((4u64 >> scale) -% 1u64)
+    val v = v0.toU64() & ((1u64 << bits) -% 1u64)
+    val at = k *% bits
+    val lane = ((1u64 << bits) -% 1u64) << at
+    val word = word0.toU64() & ~lane
+    val packed = idLane(word, k, scale, v)
+    ((packed >> at) & ((1u64 << bits) -% 1u64)) == v && (packed & ~lane) == word && packed <= 0xFFFF_FFFFu64
+  }
+  proof by bv
+
+// The clamped index min(index, n) addresses an element inside the
+// table of n + 1 entries, for every width and every table size used.
+law ir_lookup_bounds(index0: U32, n0: U16, scale0: U8):
+  {
+    val n = n0.toU64() & 4095u64
+    val scale = scale0.toU64() & 3u64
+    val index = index0.toU64()
+    val k = if (i64LtU(index, n) == 1u32) { index } else { n }
+    n > 2048u64 || (k <= n && (k << scale) +% (1u64 << scale) <= idTableWords(n, scale) *% 4u64 &&
+      idTableWords(n, scale) <= 4098u64)
+  }
+  proof by bv
+
+// A jump-table entry is a signed instruction displacement in one half of
+// a packed word. Inserting it keeps the neighbour, LDRSH (index * 2,
+// little-endian) reads it back, and ADD (LSL #2) reaches the target.
+law ir_jump_half(old0: U32, index0: U16, delta: U64, table: U64):
+  {
+    val old = old0.toU64()
+    val index = index0.toU64()
+    val word = armInsertHalf(old, index, delta)
+    val shift = (index & 1u64) << 4u64
+    val half = (word >> shift) & 0xFFFFu64
+    val other = 16u64 -% shift
+    val signed = if (half >= 0x8000u64) { half | 0xFFFF_FFFF_FFFF_0000u64 } else { half }
+    !jitDispFits(delta, 16u64) ||
+      (signed == delta && ((word >> other) & 0xFFFFu64) == ((old >> other) & 0xFFFFu64) &&
+       word <= 0xFFFF_FFFFu64 && table +% (signed << 2u64) == table +% delta *% 4u64)
+  }
+  proof by bv
+
+// ---------------------------------------------------------------------
+// Native pointer inductions. The loop keeps p = base + zext(iv << s)
+// + membase and advances it by step << s, replacing the i32 address
+// arithmetic and the latch test.
+
+// The phi never exceeds ipHigh: the first value is origin <= start and
+// every later one passed the latch test against end <= bound.
+law ir_host_iv_high(origin0: U32, start0: U32, next0: U32, end0: U32, bound0: U32, step0: U16, le: Bool):
+  {
+    val origin = origin0.toU64()
+    val start = start0.toU64()
+    val next = next0.toU64()
+    val end = end0.toU64()
+    val bound = bound0.toU64()
+    val step = step0.toU64() & 4095u64
+    val high = ipHigh(start, bound, step, !le, false)
+    val taken = if (le) { i32LeU(next0, end0) == 1u32 } else { i32LtU(next0, end0) == 1u32 }
+    origin > start || end > bound || (origin <= high && (!taken || next <= high))
+  }
+  proof by bv
+
+// For != the step is a power of two and the start a multiple of it below
+// the sentinel (ipReaches). Every phi value stays at most ipHigh, and the
+// next value either is the sentinel or keeps the invariant.
+law ir_host_iv_reaches(iv0: U32, bound0: U32, j0: U8):
+  {
+    val iv = iv0.toU64()
+    val bound = bound0.toU64()
+    val step = 1u64 << (j0.toU64() % 12u64)
+    val next = iv +% step
+    val high = ipHigh(0u64, bound, step, false, true)
+    iv >= bound || !ipReaches(bound -% iv, step) ||
+      (iv <= high && (next == bound || (next < bound && ipReaches(bound -% next, step))))
+  }
+  proof by bv
+
+// Only powers of two are accepted, since an odd step could skip the sentinel.
+law ir_host_iv_reaches_exact(r: U64, step: U64):
+  !ipReaches(r, step) || (step != 0u64 && (r == 0u64 || r >= step) && i64RemUVal(r, step) == 0u64)
+  proof by bv
+
+// Accepted accesses never wrap: neither the guest address nor the next
+// pointer leaves the 4 GiB window, so the zero-extended i32 address
+// arithmetic and the 64-bit pointer arithmetic agree.
+law ir_host_iv_no_wrap(iv0: U32, base0: U32, lim0: U32, high0: U32, s0: U8, step0: U16, off0: U32, width0: U8):
+  {
+    val iv = iv0.toU64()
+    val base = base0.toU64()
+    val lim = lim0.toU64()
+    val high = high0.toU64()
+    val s = s0.toU64() & 3u64
+    val step = step0.toU64() & 4095u64
+    val off = off0.toU64()
+    val width = 1u64 << (width0.toU64() & 3u64)
+    val guest = ((iv << s) +% base +% off) & 0xFFFF_FFFFu64
+    iv > high || base > lim || !ipFits(lim, high, s, step, off, width) ||
+      (guest == (iv << s) +% base +% off && guest +% width <= 0x1_0000_0000u64 &&
+       ((iv +% step) << s) +% base <= 0xFFFF_FFFFu64)
+  }
+  proof by bv
+
+// The latch compares the pointers with the 64-bit form of the original
+// unsigned or equality test (opcode + 11: i32.lt_u -> i64.lt_u, ...),
+// which is equivalent when neither scaled value wraps.
+law ir_host_iv_compare(next0: U32, end0: U32, base0: U32, s0: U8, mem0: U64):
+  {
+    val s = s0.toU64() & 3u64
+    val next = next0.toU64()
+    val end = end0.toU64()
+    val base = base0.toU64()
+    val mem = mem0 & 0x7FFF_FFFF_0000_0000u64
+    val p = mem +% ((next << s) +% base)
+    val q = mem +% ((end << s) +% base)
+    (next << s) +% base > 0xFFFF_FFFFu64 || (end << s) +% base > 0xFFFF_FFFFu64 ||
+      (i32LtU(next0, end0) == i64LtU(p, q) && i32LeU(next0, end0) == i64LeU(p, q) &&
+       i32GtU(next0, end0) == i64GtU(p, q) && i32GeU(next0, end0) == i64GeU(p, q) &&
+       i32Eq(next0, end0) == i64Eq(p, q) && i32Ne(next0, end0) == i64Ne(p, q))
+  }
+  proof by bv
+
+// ---------------------------------------------------------------------
+// FEAT_SHA3. The Arm ARM encodings: EOR3 1100 1110 000 Rm 0 Ra Rn Rd,
+// BCAX 1100 1110 001 Rm 0 Ra Rn Rd, RAX1 1100 1110 011 Rm 1000 11 Rn Rd.
+law ir_sha3_encodings(d0: U8, n0: U8, m0: U8, a0: U8):
+  {
+    val d = d0.toU64() & 31u64
+    val n = n0.toU64() & 31u64
+    val m = m0.toU64() & 31u64
+    val a = a0.toU64() & 31u64
+    val e = jitEncEor3(d, n, m, a)
+    val b = jitEncBcax(d, n, m, a)
+    val r = jitEncRax1(d, n, m)
+    (e >> 21u64) == 0x670u64 && ((e >> 15u64) & 1u64) == 0u64 && (b >> 21u64) == 0x671u64 && ((b >> 15u64) & 1u64) == 0u64 &&
+      (r >> 21u64) == 0x673u64 && ((r >> 10u64) & 63u64) == 0x23u64 &&
+      ((e >> 16u64) & 31u64) == m && ((e >> 10u64) & 31u64) == a && ((e >> 5u64) & 31u64) == n && (e & 31u64) == d &&
+      ((b >> 16u64) & 31u64) == m && ((b >> 10u64) & 31u64) == a && ((b >> 5u64) & 31u64) == n && (b & 31u64) == d &&
+      ((r >> 16u64) & 31u64) == m && ((r >> 5u64) & 31u64) == n && (r & 31u64) == d
+  }
+  proof by bv
+
+// Per 64-bit lane, with the Arm ARM operations on the left and the Wasm
+// operations matched by irQCrypto on the right: v128.xor of a v128.xor,
+// v128.xor of v128.andnot (a & ~b), and v128.xor of the i64x2 rotate
+// (shl 1 | shr_u 63) that irQRotate recognizes.
+law ir_sha3_lanes(x: U64, p: U64, q: U64):
+  {
+    val eor3 = x ^ p ^ q
+    val bcax = x ^ (p & ~q)
+    val rax1 = x ^ ((p << 1u64) | (p >> 63u64))
+    eor3 == i64Xor(x, i64Xor(p, q)) && bcax == i64Xor(x, i64And(p, ~q)) &&
+      rax1 == i64Xor(x, i64Or(i64Shl(p, 1u64), i64ShrU(p, 63u64))) && rax1 == i64Xor(x, i64Rotl(p, 1u64))
+  }
+  proof by bv
+
+// ---------------------------------------------------------------------
+// Split integer reductions. Copy k of an unrolled group updates its own
+// accumulator, started at the identity. The fold block combines them as
+// (acc op a1) op (a2 op a3) and the original loop finishes the rest.
+// Each law below checks one operation with its ilIdentity: two rounds of
+// the four-way group, and one round of the two-way group, against the
+// sequential loop. The primitives are the ones irEval folds with. SAT
+// cannot reassociate nine-operand adders, so the ring laws of UInt32 and
+// UInt64 do it, with the identity 0 that ir_multi_acc_identity checks.
+
+law ir_multi_acc_add32(acc: U32, x0: U32, x1: U32, x2: U32, x3: U32, x4: U32, x5: U32, x6: U32, x7: U32):
+  i32Add(i32Add(i32Add(i32Add(i32Add(i32Add(i32Add(i32Add(acc, x0), x1), x2), x3), x4), x5), x6), x7) ==
+    i32Add(i32Add(i32Add(i32Add(acc, x0), x4), i32Add(i32Add(0u32, x1), x5)), i32Add(i32Add(i32Add(0u32, x2), x6), i32Add(i32Add(0u32, x3), x7)))
+  proof by lean:
+    intro acc x0 x1 x2 x3 x4 x5 x6 x7
+    delta «clever_wasm::i32Add»
+    simp only [beq_iff_eq, UInt32.zero_add]
+    ac_rfl
+
+law ir_multi_acc_add32_pair(acc: U32, x0: U32, x1: U32, x2: U32, x3: U32):
+  i32Add(i32Add(i32Add(i32Add(acc, x0), x1), x2), x3) == i32Add(i32Add(i32Add(acc, x0), x2), i32Add(i32Add(0u32, x1), x3))
+  proof by lean:
+    intro acc x0 x1 x2 x3
+    delta «clever_wasm::i32Add»
+    simp only [beq_iff_eq, UInt32.zero_add]
+    ac_rfl
+
+law ir_multi_acc_and32(acc: U32, x0: U32, x1: U32, x2: U32, x3: U32, x4: U32, x5: U32, x6: U32, x7: U32):
+  {
+    val id = ilIdentity(0x71u64).truncU32()
+    i32And(i32And(i32And(i32And(i32And(i32And(i32And(i32And(acc, x0), x1), x2), x3), x4), x5), x6), x7) ==
+      i32And(i32And(i32And(i32And(acc, x0), x4), i32And(i32And(id, x1), x5)), i32And(i32And(i32And(id, x2), x6), i32And(i32And(id, x3), x7))) &&
+    i32And(i32And(i32And(i32And(acc, x0), x1), x2), x3) == i32And(i32And(i32And(acc, x0), x2), i32And(i32And(id, x1), x3))
+  }
+  proof by bv
+
+law ir_multi_acc_or32(acc: U32, x0: U32, x1: U32, x2: U32, x3: U32, x4: U32, x5: U32, x6: U32, x7: U32):
+  {
+    val id = ilIdentity(0x72u64).truncU32()
+    i32Or(i32Or(i32Or(i32Or(i32Or(i32Or(i32Or(i32Or(acc, x0), x1), x2), x3), x4), x5), x6), x7) ==
+      i32Or(i32Or(i32Or(i32Or(acc, x0), x4), i32Or(i32Or(id, x1), x5)), i32Or(i32Or(i32Or(id, x2), x6), i32Or(i32Or(id, x3), x7))) &&
+    i32Or(i32Or(i32Or(i32Or(acc, x0), x1), x2), x3) == i32Or(i32Or(i32Or(acc, x0), x2), i32Or(i32Or(id, x1), x3))
+  }
+  proof by bv
+
+law ir_multi_acc_xor32(acc: U32, x0: U32, x1: U32, x2: U32, x3: U32, x4: U32, x5: U32, x6: U32, x7: U32):
+  {
+    val id = ilIdentity(0x73u64).truncU32()
+    i32Xor(i32Xor(i32Xor(i32Xor(i32Xor(i32Xor(i32Xor(i32Xor(acc, x0), x1), x2), x3), x4), x5), x6), x7) ==
+      i32Xor(i32Xor(i32Xor(i32Xor(acc, x0), x4), i32Xor(i32Xor(id, x1), x5)), i32Xor(i32Xor(i32Xor(id, x2), x6), i32Xor(i32Xor(id, x3), x7))) &&
+    i32Xor(i32Xor(i32Xor(i32Xor(acc, x0), x1), x2), x3) == i32Xor(i32Xor(i32Xor(acc, x0), x2), i32Xor(i32Xor(id, x1), x3))
+  }
+  proof by bv
+
+law ir_multi_acc_add64(acc: U64, x0: U64, x1: U64, x2: U64, x3: U64, x4: U64, x5: U64, x6: U64, x7: U64):
+  i64Add(i64Add(i64Add(i64Add(i64Add(i64Add(i64Add(i64Add(acc, x0), x1), x2), x3), x4), x5), x6), x7) ==
+    i64Add(i64Add(i64Add(i64Add(acc, x0), x4), i64Add(i64Add(0u64, x1), x5)), i64Add(i64Add(i64Add(0u64, x2), x6), i64Add(i64Add(0u64, x3), x7)))
+  proof by lean:
+    intro acc x0 x1 x2 x3 x4 x5 x6 x7
+    delta «clever_wasm::i64Add»
+    simp only [beq_iff_eq, UInt64.zero_add]
+    ac_rfl
+
+law ir_multi_acc_add64_pair(acc: U64, x0: U64, x1: U64, x2: U64, x3: U64):
+  i64Add(i64Add(i64Add(i64Add(acc, x0), x1), x2), x3) == i64Add(i64Add(i64Add(acc, x0), x2), i64Add(i64Add(0u64, x1), x3))
+  proof by lean:
+    intro acc x0 x1 x2 x3
+    delta «clever_wasm::i64Add»
+    simp only [beq_iff_eq, UInt64.zero_add]
+    ac_rfl
+
+law ir_multi_acc_and64(acc: U64, x0: U64, x1: U64, x2: U64, x3: U64, x4: U64, x5: U64, x6: U64, x7: U64):
+  {
+    val id = ilIdentity(0x83u64)
+    i64And(i64And(i64And(i64And(i64And(i64And(i64And(i64And(acc, x0), x1), x2), x3), x4), x5), x6), x7) ==
+      i64And(i64And(i64And(i64And(acc, x0), x4), i64And(i64And(id, x1), x5)), i64And(i64And(i64And(id, x2), x6), i64And(i64And(id, x3), x7))) &&
+    i64And(i64And(i64And(i64And(acc, x0), x1), x2), x3) == i64And(i64And(i64And(acc, x0), x2), i64And(i64And(id, x1), x3))
+  }
+  proof by bv
+
+law ir_multi_acc_or64(acc: U64, x0: U64, x1: U64, x2: U64, x3: U64, x4: U64, x5: U64, x6: U64, x7: U64):
+  {
+    val id = ilIdentity(0x84u64)
+    i64Or(i64Or(i64Or(i64Or(i64Or(i64Or(i64Or(i64Or(acc, x0), x1), x2), x3), x4), x5), x6), x7) ==
+      i64Or(i64Or(i64Or(i64Or(acc, x0), x4), i64Or(i64Or(id, x1), x5)), i64Or(i64Or(i64Or(id, x2), x6), i64Or(i64Or(id, x3), x7))) &&
+    i64Or(i64Or(i64Or(i64Or(acc, x0), x1), x2), x3) == i64Or(i64Or(i64Or(acc, x0), x2), i64Or(i64Or(id, x1), x3))
+  }
+  proof by bv
+
+law ir_multi_acc_xor64(acc: U64, x0: U64, x1: U64, x2: U64, x3: U64, x4: U64, x5: U64, x6: U64, x7: U64):
+  {
+    val id = ilIdentity(0x85u64)
+    i64Xor(i64Xor(i64Xor(i64Xor(i64Xor(i64Xor(i64Xor(i64Xor(acc, x0), x1), x2), x3), x4), x5), x6), x7) ==
+      i64Xor(i64Xor(i64Xor(i64Xor(acc, x0), x4), i64Xor(i64Xor(id, x1), x5)), i64Xor(i64Xor(i64Xor(id, x2), x6), i64Xor(i64Xor(id, x3), x7))) &&
+    i64Xor(i64Xor(i64Xor(i64Xor(acc, x0), x1), x2), x3) == i64Xor(i64Xor(i64Xor(acc, x0), x2), i64Xor(i64Xor(id, x1), x3))
+  }
+  proof by bv
+
+law ir_multi_acc_identity(x: U64, y: U32):
+  ilReduction(0x6Au64) && ilReduction(0x6Cu64) && ilReduction(0x71u64) && ilReduction(0x72u64) && ilReduction(0x73u64) &&
+  ilReduction(0x7Cu64) && ilReduction(0x7Eu64) && ilReduction(0x83u64) && ilReduction(0x84u64) && ilReduction(0x85u64) &&
+  !ilReduction(0x6Bu64) && !ilReduction(0x7Du64) && !ilReduction(0x92u64) && !ilReduction(0xA0u64) &&
+  i32Add(ilIdentity(0x6Au64).truncU32(), y) == y &&
+  i32And(ilIdentity(0x71u64).truncU32(), y) == y &&
+  i32Or(ilIdentity(0x72u64).truncU32(), y) == y &&
+  i32Xor(ilIdentity(0x73u64).truncU32(), y) == y &&
+  i64Add(ilIdentity(0x7Cu64), x) == x &&
+  i64And(ilIdentity(0x83u64), x) == x &&
+  i64Or(ilIdentity(0x84u64), x) == x &&
+  i64Xor(ilIdentity(0x85u64), x) == x &&
+  i32Mul(ilIdentity(0x6Cu64).truncU32(), y) == y && i64Mul(ilIdentity(0x7Eu64), x) == x
+  proof by bv
+
+// Multiplication (i32.mul, i64.mul): SAT cannot reassociate products,
+// so the commutative ring laws of UInt64 and UInt32 do it.
+law ir_multi_acc_mul64(acc: U64, x0: U64, x1: U64, x2: U64, x3: U64, x4: U64, x5: U64, x6: U64, x7: U64):
+  i64Mul(i64Mul(i64Mul(i64Mul(i64Mul(i64Mul(i64Mul(i64Mul(acc, x0), x1), x2), x3), x4), x5), x6), x7) ==
+    i64Mul(i64Mul(i64Mul(i64Mul(acc, x0), x4), i64Mul(x1, x5)), i64Mul(i64Mul(x2, x6), i64Mul(x3, x7)))
+  proof by lean:
+    intro acc x0 x1 x2 x3 x4 x5 x6 x7
+    delta «clever_wasm::i64Mul»
+    have lc : ∀ x y z : UInt64, x * (y * z) = y * (x * z) := fun x y z => by
+      rw [← UInt64.mul_assoc, UInt64.mul_comm x y, UInt64.mul_assoc]
+    simp only [beq_iff_eq, UInt64.mul_assoc, UInt64.mul_comm, lc]
+
+law ir_multi_acc_mul32(acc: U32, x0: U32, x1: U32, x2: U32, x3: U32, x4: U32, x5: U32, x6: U32, x7: U32):
+  i32Mul(i32Mul(i32Mul(i32Mul(i32Mul(i32Mul(i32Mul(i32Mul(acc, x0), x1), x2), x3), x4), x5), x6), x7) ==
+    i32Mul(i32Mul(i32Mul(i32Mul(acc, x0), x4), i32Mul(x1, x5)), i32Mul(i32Mul(x2, x6), i32Mul(x3, x7)))
+  proof by lean:
+    intro acc x0 x1 x2 x3 x4 x5 x6 x7
+    delta «clever_wasm::i32Mul»
+    have lc : ∀ x y z : UInt32, x * (y * z) = y * (x * z) := fun x y z => by
+      rw [← UInt32.mul_assoc, UInt32.mul_comm x y, UInt32.mul_assoc]
+    simp only [beq_iff_eq, UInt32.mul_assoc, UInt32.mul_comm, lc]
+
+// The fast-path guard of ilGuard, zext(x) + ways * delta <u zext(end)
+// (zext(end) + span <u zext(x) when counting down), keeps every exit test
+// of the group passing and leaves at least one iteration for the
+// original loop, even when the i32 induction would wrap later.
+law ir_multi_acc_guard(x0: U32, end0: U32, delta0: U16, ways0: U8, k0: U8, down: Bool):
+  {
+    val x = x0.toU64()
+    val end = end0.toU64()
+    val delta = (delta0.toU64() & 0xFFFFu64) | 1u64
+    val ways = if ((ways0 & 1u8) == 0u8) { 2u64 } else { 4u64 }
+    val k = (k0.toU64() & (ways -% 1u64)) +% 1u64
+    val span = ways *% delta
+    val ok = if (down) { i64LtU(end +% span, x) } else { i64LtU(x +% span, end) }
+    val next = if (down) { i32Sub(x0, (k *% delta).truncU32()) } else { i32Add(x0, (k *% delta).truncU32()) }
+    val cont = if (down) { i32GtU(next, end0) } else { i32LtU(next, end0) }
+    ok == 0u32 || (cont == 1u32 && i32Ne(next, end0) == 1u32)
+  }
+  proof by bv
+
+// ---------------------------------------------------------------------
+// ARM64 forms produced after allocation.
+
+// A pointer update folded into the access: for each unsigned-offset load
+// or store, the unscaled form with bits 11:10 = 01 is post-indexed and
+// = 11 pre-indexed (Arm ARM C4.1.94); size, V, opc, Rn and Rt are kept
+// and imm9 holds the increment. Pair bases are signed-offset forms
+// (bits 25:23 = 010); 001 is post-indexed and 011 pre-indexed.
+law ir_writeback_forms(op0: U8, fp: Bool, t0: U8, n0: U8, amount0: U8):
+  {
+    val op = 0x28u64 +% (op0.toU64() % 23u64)
+    val load = op <= 0x35u64
+    val opc = (if (load) { jitLoadImmOpc(op) } else { jitStoreImmOpc(op) }) | (if (fp) { 0x0400_0000u64 } else { 0u64 })
+    val t = t0.toU64() & 31u64
+    val n = n0.toU64() & 31u64
+    val amount = amount0.toU64()
+    val post = jitUnscaled(opc, t, n, amount) | 0x400u64
+    val pre = jitUnscaled(opc, t, n, amount) | 0xC00u64
+    val pair = jitMemPairBase(opc)
+    val same = 0xFFC0_0000u64 & ~0x0100_0000u64
+    (post & same) == (opc & same) && ((post >> 24u64) & 3u64) == 0u64 && ((post >> 21u64) & 1u64) == 0u64 &&
+      ((post >> 10u64) & 3u64) == 1u64 && ((pre >> 10u64) & 3u64) == 3u64 && (pre & ~0x800u64) == post &&
+      ((post >> 12u64) & 511u64) == amount && ((post >> 5u64) & 31u64) == n && (post & 31u64) == t &&
+      ((opc >> 24u64) & 0x3Bu64) == 0x39u64 &&
+      (pair == 0u64 || (((pair >> 23u64) & 7u64) == 2u64 && (((pair -% 0x0080_0000u64) >> 23u64) & 7u64) == 1u64 &&
+                        (((pair +% 0x0080_0000u64) >> 23u64) & 7u64) == 3u64 && (pair & 0x0B80_0000u64) == 0x0900_0000u64 &&
+                        ((pair >> 22u64) & 1u64) == ((opc >> 22u64) & 1u64)))
+  }
+  proof by bv
+
+// A terminal ADD/SUB (shifted, extended or immediate) with S = 0 becomes
+// the flag-setting ADDS/SUBS by setting bit 29 alone, so a following
+// B.EQ / B.NE tests the same zero result as CBZ / CBNZ on Rd.
+law ir_flag_setting_forms(x0: U32):
+  {
+    val x = x0.toU64()
+    val kind = x & 0x3F00_0000u64
+    val s = x | 0x2000_0000u64
+    (kind != JO_ADD_R && kind != JO_ADD_I) ||
+      (((x >> 29u64) & 1u64) == 0u64 && ((s >> 29u64) & 1u64) == 1u64 && (s & ~0x2000_0000u64) == x &&
+       (if (kind == JO_ADD_R) { ((s >> 24u64) & 31u64) == 0x0Bu64 } else { ((s >> 23u64) & 63u64) == 0x22u64 || ((s >> 23u64) & 63u64) == 0x23u64 }))
+  }
+  proof by bv
