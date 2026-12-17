@@ -1,0 +1,530 @@
+package clever_wasm
+
+// Laws for the bulk fill/copy prefix and the inline memory.copy /
+// memory.fill (src/ir_memcopy.clvr): the iteration count against every
+// latch form, the range checks and their exact agreement with the trap
+// condition at page boundaries, the order of loads and stores for every
+// overlap distance, the LZ period pattern and its store step, the head
+// and tail pieces of fills, the latch normalization and the encodings.
+//
+// Copies are argued by writer indices. Iteration i of the scalar loop
+// reads the byte at source offset i, which is the byte iteration i - d
+// writes, d = dst - src. A vector routine is exact when each of its loads
+// sees precisely the writes the scalar load would see.
+
+// ---------------------------------------------------------------------
+// The wasm i32 compare c (0x46 eq .. 0x4F ge_u), by its definition.
+inline fun imRel(c: U64, x: U32, y: U32): Bool =
+  if (c == 0x46u64) { x == y } else if (c == 0x47u64) { x != y }
+  else if (c == 0x48u64) { i32LtS(x, y) == 1u32 } else if (c == 0x49u64) { x < y }
+  else if (c == 0x4Au64) { i32GtS(x, y) == 1u32 } else if (c == 0x4Bu64) { x > y }
+  else if (c == 0x4Cu64) { i32LeS(x, y) == 1u32 } else if (c == 0x4Du64) { x <= y }
+  else if (c == 0x4Eu64) { i32GeS(x, y) == 1u32 } else { x >= y }
+
+// The i32 value imCount emits for relation c and step +-2^sh: D, the
+// distance towards Y, then ceil(D / step) for strict forms and
+// floor(D / step) for inclusive ones, 0 when the first compare fails.
+inline fun imM(c: U64, down: Bool, sh: U32, x0: U32, y: U32): U32 {
+  val d = if (down) { x0 -% y } else { y -% x0 }
+  val k = sh & 7u32
+  if (c == 0x47u64) { if ((d & ((1u32 << k) -% 1u32)) == 0u32) { d >> k } else { 0u32 } }
+  else if (!imRel(c, x0, y)) { 0u32 }
+  else if (c == 0x48u64 || c == 0x49u64 || c == 0x4Au64 || c == 0x4Bu64) { ((d -% 1u32) >> k) +% 1u32 }
+  else { d >> k }
+}
+
+// The compared expression in iteration j.
+inline fun imX(down: Bool, sh: U32, x0: U32, j: U32): U32 {
+  val o = j << (sh & 7u32)
+  if (down) { x0 -% o } else { x0 +% o }
+}
+
+// Iteration counts. Every iteration j < M continues the loop, so running
+// R <= M of them at once never runs past an exit.
+law im_count_ne_up(x0: U32, y: U32, sh: U32, j: U32):
+  j >= imM(0x47u64, false, sh, x0, y) || imRel(0x47u64, imX(false, sh, x0, j), y)
+  proof by bv
+
+law im_count_ne_down(x0: U32, y: U32, sh: U32, j: U32):
+  j >= imM(0x47u64, true, sh, x0, y) || imRel(0x47u64, imX(true, sh, x0, j), y)
+  proof by bv
+
+law im_count_lts(x0: U32, y: U32, sh: U32, j: U32):
+  j >= imM(0x48u64, false, sh, x0, y) || imRel(0x48u64, imX(false, sh, x0, j), y)
+  proof by bv
+
+law im_count_ltu(x0: U32, y: U32, sh: U32, j: U32):
+  j >= imM(0x49u64, false, sh, x0, y) || imRel(0x49u64, imX(false, sh, x0, j), y)
+  proof by bv
+
+law im_count_gts(x0: U32, y: U32, sh: U32, j: U32):
+  j >= imM(0x4Au64, true, sh, x0, y) || imRel(0x4Au64, imX(true, sh, x0, j), y)
+  proof by bv
+
+law im_count_gtu(x0: U32, y: U32, sh: U32, j: U32):
+  j >= imM(0x4Bu64, true, sh, x0, y) || imRel(0x4Bu64, imX(true, sh, x0, j), y)
+  proof by bv
+
+law im_count_les(x0: U32, y: U32, sh: U32, j: U32):
+  j >= imM(0x4Cu64, false, sh, x0, y) || imRel(0x4Cu64, imX(false, sh, x0, j), y)
+  proof by bv
+
+law im_count_leu(x0: U32, y: U32, sh: U32, j: U32):
+  j >= imM(0x4Du64, false, sh, x0, y) || imRel(0x4Du64, imX(false, sh, x0, j), y)
+  proof by bv
+
+law im_count_ges(x0: U32, y: U32, sh: U32, j: U32):
+  j >= imM(0x4Eu64, true, sh, x0, y) || imRel(0x4Eu64, imX(true, sh, x0, j), y)
+  proof by bv
+
+law im_count_geu(x0: U32, y: U32, sh: U32, j: U32):
+  j >= imM(0x4Fu64, true, sh, x0, y) || imRel(0x4Fu64, imX(true, sh, x0, j), y)
+  proof by bv
+
+// A runtime step r: M = (Y - X0) * r when r is +1 or -1, else 0.
+law im_count_runtime(x0: U32, y: U32, up: Bool, j: U32):
+  {
+    val m = if (up) { y -% x0 } else { x0 -% y }
+    val x = if (up) { x0 +% j } else { x0 -% j }
+    j >= m || x != y
+  }
+  proof by bv
+
+// Multiplying by the step -1 negates (the runtime count and the final
+// induction update of a descending loop).
+law im_step_minus_one(v: U32):
+  v *% 0xFFFF_FFFFu32 == 0u32 -% v
+  proof by lean:
+    intro v
+    have h : (4294967295 : UInt32) = -1 := by decide
+    simp only [beq_iff_eq, h, UInt32.mul_neg, UInt32.mul_one, UInt32.zero_sub]
+
+// The prefix adds R * step to an induction slot. One more iteration adds
+// step, so by induction that is the slot after R scalar updates.
+law im_advance(s: U32, r: U32, step: U32):
+  s +% (r +% 1u32) *% step == (s +% r *% step) +% step
+  proof by lean:
+    intro s r step
+    simp only [beq_iff_eq, UInt32.add_mul, UInt32.one_mul]
+    ac_rfl
+
+// ---------------------------------------------------------------------
+// Range checks. lim is the live memory size in bytes, at most 2^32. The
+// context holds it minus 8; the emitted ADD #8 restores it, including for
+// an empty memory.
+law im_limit(pages0: U32):
+  {
+    val lim = (pages0.toU64() & 0x1_FFFFu64) << 16u64
+    val memlim = lim -% 8u64
+    memlim +% 8u64 == lim && (lim != 0u64 || memlim == 0xFFFF_FFFF_FFFF_FFF8u64)
+  }
+  proof by bv
+
+// Ascending region of t bytes at i32 address a plus memarg off. Once
+// a + off + t <= lim, every access [o, o + w) of the scalar iterations is
+// in bounds and its i32 address sum does not wrap.
+law im_range_up(a0: U32, off0: U32, t: U64, lim: U64, o: U64, w0: U8):
+  {
+    val a = a0.toU64()
+    val off = off0.toU64()
+    val w = (w0.toU64() & 7u64) +% 1u64
+    lim > 0x1_0000_0000u64 || t > 0x80_0000_0000u64 || a +% off +% t > lim || o > t || t -% o < w ||
+      (((a +% o) & 0xFFFF_FFFFu64) == a +% o && ((a +% o) & 0xFFFF_FFFFu64) +% off +% w <= lim)
+  }
+  proof by bv
+
+// Descending region: the lowest address is a + s - t, refused when that
+// borrows. The access o bytes above it is the scalar i32 address
+// a + s - t + o mod 2^32, in bounds and unwrapped.
+law im_range_down(a0: U32, off0: U32, s0: U8, t: U64, lim: U64, o: U64, w0: U8):
+  {
+    val a = a0.toU64()
+    val off = off0.toU64()
+    val s = (s0.toU64() & 127u64) +% 1u64
+    val w = (w0.toU64() & 7u64) +% 1u64
+    val low = a +% s -% t
+    lim > 0x1_0000_0000u64 || t > 0x80_0000_0000u64 || a +% s < t || low +% off +% t > lim || o > t || t -% o < w ||
+      (((low +% o) & 0xFFFF_FFFFu64) == low +% o && low +% o +% off +% w <= lim)
+  }
+  proof by bv
+
+// memory.fill traps exactly when the region leaves memory: for n > 0,
+// when its last byte lies at or past pages * 64 KiB, for n = 0 when the
+// start lies past the end.
+law im_bulk_fill_trap(d0: U32, n0: U32, pages0: U32):
+  {
+    val d = d0.toU64()
+    val n = n0.toU64()
+    val pages = pages0.toU64() & 0xFFFFu64
+    val trap = d +% n > (pages << 16u64)
+    trap == (if (n == 0u64) { d > (pages << 16u64) } else { ((d +% n -% 1u64) >> 16u64) >= pages })
+  }
+  proof by bv
+
+// memory.copy: one compare of max(dst, src) + n decides both ranges.
+law im_bulk_copy_trap(d0: U32, s0: U32, n0: U32, lim: U64):
+  {
+    val d = d0.toU64()
+    val s = s0.toU64()
+    val n = n0.toU64()
+    val hi = if (d > s) { d } else { s }
+    (hi +% n > lim) == (d +% n > lim || s +% n > lim)
+  }
+  proof by bv
+
+// A region that ends exactly at a page end is accepted, one byte more is
+// refused (the scalar loop then raises the trap at its own iteration).
+law im_page_end(page0: U16, n0: U16):
+  {
+    val lim = (page0.toU64() +% 1u64) << 16u64
+    val n = n0.toU64()
+    !(lim -% n +% n > lim) && lim -% n +% (n +% 1u64) > lim
+  }
+  proof by bv
+
+// ---------------------------------------------------------------------
+// Overlap. d is the signed distance dst - src, i = c + k a byte position.
+// Scalar ascending: the load of iteration i sees the write of iteration
+// i - d iff 0 <= i - d < i. A chunk at c of width w = 2^lg is loaded after
+// the writes [0, c). (Positions are below 2^40, so I64 arithmetic is exact.)
+inline fun imNeg(x: U64): Bool = (x >> 63u64) != 0u64
+
+// Ascending: whole chunks are exact when d <= 0 or d >= w.
+law im_chunk_up(c: U64, k: U64, d0: U32, neg: Bool, lg0: U8):
+  {
+    val lg = lg0.toU64() % 7u64
+    val w = 1u64 << lg
+    val mag = d0.toU64()
+    val i = c +% k
+    // The writer of the byte read at i: i - d (d = mag) or i + mag (d = -mag).
+    val j = if (neg) { i +% mag } else { i -% mag }
+    val scalar = !imNeg(j) && j < i
+    val chunk = !imNeg(j) && j < c
+    c > 0xFF_FFFF_FFFFu64 || k >= w || (!neg && mag != 0u64 && mag < w) || scalar == chunk
+  }
+  proof by bv
+
+// Descending over M bytes: iteration t handles position M - 1 - t; a chunk
+// [c, c + w) is loaded after the writes [c + w, M). Exact when d >= 0 or
+// d <= -w.
+law im_chunk_down(c: U64, k: U64, m: U64, d0: U32, neg: Bool, lg0: U8):
+  {
+    val lg = lg0.toU64() % 7u64
+    val w = 1u64 << lg
+    val mag = d0.toU64()
+    val i = c +% k
+    val j = if (neg) { i +% mag } else { i -% mag }
+    val scalar = !imNeg(j) && j > i && j < m
+    val chunk = !imNeg(j) && j >= c +% w && j < m
+    m > 0xFF_FFFF_FFFFu64 || c >= m || k >= w || (neg && mag != 0u64 && mag < w) || scalar == chunk
+  }
+  proof by bv
+
+// The bound is tight: for 1 <= d < w the first chunk [0, w), loaded before
+// any write, misses exactly the bytes the scalar loop reads back (lanes
+// d and up), so shorter distances need another routine.
+law im_chunk_tight(d0: U8, k0: U8, lg0: U8):
+  {
+    val w = 1u64 << (lg0.toU64() % 7u64)
+    val d = d0.toU64()
+    val k = k0.toU64()
+    val j = k -% d
+    val scalar = !imNeg(j) && j < k
+    val chunk = !imNeg(j) && j < 0u64
+    d == 0u64 || d >= w || k >= w || (scalar != chunk) == (k >= d)
+  }
+  proof by bv
+
+// Disjoint: |d| >= M means no iteration reads a written byte, in any order.
+law im_disjoint(m: U64, i: U64, mag: U64, neg: Bool):
+  {
+    val j = if (neg) { i +% mag } else { i -% mag }
+    m > 0xFF_FFFF_FFFFu64 || mag > 0xFF_FFFF_FFFFu64 || i >= m || mag < m || imNeg(j) || j >= m
+  }
+  proof by bv
+
+// The dispatch of the copy prefix, on the signed 64-bit distance, sends
+// every distance to a routine that is exact for it: 64-byte blocks,
+// 16-byte chunks, the LZ pattern (ascending, 1..15), or no prefix.
+inline fun imSge(x: U64, y: U64): Bool = (x ^ 0x8000_0000_0000_0000u64) >= (y ^ 0x8000_0000_0000_0000u64)
+inline fun imRoute(d: U64, m: U64, down: Bool): U64 =
+  if (imSge(d, m)) { 1u64 } else if (imSge(0u64, d +% m)) { 1u64 }
+  else if (if (down) { imSge(0u64, d +% 64u64) } else { imSge(d, 64u64) }) { 1u64 }
+  else if (if (down) { imSge(d, 0u64) } else { imSge(0u64, d) }) { 1u64 }
+  else if (if (down) { imSge(0u64, d +% 16u64) } else { imSge(d, 16u64) }) { 2u64 }
+  else if (down) { 0u64 } else { 3u64 }
+
+law im_dispatch(dst0: U32, src0: U32, m0: U32, down: Bool):
+  {
+    val m = m0.toU64()
+    val d = dst0.toU64() -% src0.toU64()
+    val mag = if (imNeg(d)) { 0u64 -% d } else { d }
+    val r = imRoute(d, m, down)
+    val away = if (down) { !imNeg(d) } else { imNeg(d) || d == 0u64 }
+    if (r == 1u64) { mag >= m || away || mag >= 64u64 }
+    else if (r == 2u64) { !away && mag >= 16u64 }
+    else if (r == 3u64) { !down && d >= 1u64 && d <= 15u64 }
+    else { down && imNeg(d) && mag <= 15u64 }
+  }
+  proof by bv
+
+// memory.copy picks the direction by one unsigned compare of dst - src
+// with n. Ascending (taken): the chunk loaded after the writes
+// dst + [0, c) reads no written byte.
+law im_memmove_up(d0: U32, s0: U32, n0: U32, c: U64, k: U64, q: U64):
+  {
+    val d = d0.toU64()
+    val s = s0.toU64()
+    val n = n0.toU64()
+    d -% s < n || c >= n || k >= 64u64 || c +% k >= n || q >= c || s +% c +% k != d +% q
+  }
+  proof by bv
+
+// Descending (not taken): the chunk [c, c + w) is loaded after the writes
+// dst + [c + w, n).
+law im_memmove_down(d0: U32, s0: U32, n0: U32, c: U64, w: U64, k: U64, q: U64):
+  {
+    val d = d0.toU64()
+    val s = s0.toU64()
+    val n = n0.toU64()
+    d -% s >= n || w > 64u64 || c >= n || k >= w || q < c +% w || q >= n || s +% c +% k != d +% q
+  }
+  proof by bv
+
+// ---------------------------------------------------------------------
+// LZ match copies, 1 <= d <= 15.
+
+// One lane of the index vector: 0..15 reduced by 8d, 4d, 2d, d where it
+// reaches them (CMHS + AND + SUB on bytes; on x86 NOT GT + SUB).
+inline fun imLzIndex(k: U8, d: U8): U8 {
+  val a = if (k >= (d << 3u8)) { k -% (d << 3u8) } else { k }
+  val b = if (a >= (d << 2u8)) { a -% (d << 2u8) } else { a }
+  val c = if (b >= (d << 1u8)) { b -% (d << 1u8) } else { b }
+  if (c >= d) { c -% d } else { c }
+}
+
+law im_lz_index(k0: U8, d0: U8):
+  {
+    val k = k0 & 15u8
+    val d = d0 & 15u8
+    d == 0u8 || imLzIndex(k, d) == k % d
+  }
+  proof by bv
+
+// Byte k of a 16-byte value.
+inline fun imByte(lo: U64, hi: U64, k: U64): U64 =
+  ((if ((k & 8u64) != 0u64) { hi } else { lo }) >> ((k & 7u64) << 3u64)) & 0xFFu64
+
+// The scalar loop replayed on data: out[k] = src[k] while k < d, then
+// out[k] = out[k - d]. One step on the 16 bytes written so far.
+inline fun imLzStepLo(lo: U64, hi: U64, o0: U64, o1: U64, d: U64, k: U64): U64 =
+  if (k >= 8u64) { o0 } else { o0 | ((if (k < d) { imByte(lo, hi, k) } else { imByte(o0, o1, k -% d) }) << ((k & 7u64) << 3u64)) }
+inline fun imLzStepHi(lo: U64, hi: U64, o0: U64, o1: U64, d: U64, k: U64): U64 =
+  if (k < 8u64) { o1 } else { o1 | ((if (k < d) { imByte(lo, hi, k) } else { imByte(o0, o1, k -% d) }) << ((k & 7u64) << 3u64)) }
+
+// Induction step of the replay: if the bytes below k follow the pattern
+// src[q mod d], so does byte k.
+law im_lz_replay(lo: U64, hi: U64, o0: U64, o1: U64, d0: U8, k0: U8):
+  {
+    val d = d0.toU64() & 15u64
+    val k = k0.toU64() & 15u64
+    val z = if (k < 8u64) { o0 >> ((k & 7u64) << 3u64) } else { o1 >> ((k & 7u64) << 3u64) }
+    val before = k < d || imByte(o0, o1, k -% d) == imByte(lo, hi, imLzIndex((k -% d).truncU8(), d.truncU8()).toU64())
+    val n0 = imLzStepLo(lo, hi, o0, o1, d, k)
+    val n1 = imLzStepHi(lo, hi, o0, o1, d, k)
+    d == 0u64 || z != 0u64 || !before ||
+      imByte(n0, n1, k) == imByte(lo, hi, imLzIndex(k.truncU8(), d.truncU8()).toU64())
+  }
+  proof by bv
+
+// The store step L: NEON computes d * (16 / d); x86 takes 15 - (15 mod d),
+// plus d when that still fits in 16. Both are the largest multiple of d up
+// to 16, so consecutive 16-byte stores leave no gap.
+inline fun imLzStep(d: U64): U64 = (16u64 / d) *% d
+
+law im_lz_store_step(d0: U8):
+  {
+    val d = d0.toU64() & 15u64
+    val k = 15u64 -% (if (d == 0u64) { 0u64 } else { 15u64 % d })
+    val x86 = if (k +% d > 16u64) { k } else { k +% d }
+    d == 0u64 ||
+      (x86 == imLzStep(d) && imLzStep(d) % d == 0u64 && imLzStep(d) <= 16u64 && imLzStep(d) >= 9u64 && imLzStep(d) +% d > 16u64)
+  }
+  proof by bv
+
+// A store at offset q * d keeps the phase: its lane k is src[k mod d], the
+// byte the scalar loop writes at q * d + k.
+law im_lz_phase(q0: U16, k0: U8, d0: U8):
+  {
+    val d = d0.toU64() & 15u64
+    val k = k0.toU64() & 15u64
+    val o = q0.toU64() *% d
+    d == 0u64 || (o +% k) % d == k % d
+  }
+  proof by bv
+
+// The scalar recurrence out[i] = out[i - d] preserves the residue.
+law im_lz_period(i0: U16, d0: U8):
+  {
+    val d = d0.toU64() & 15u64
+    val i = i0.toU64()
+    d == 0u64 || i < d || (i -% d) % d == i % d
+  }
+  proof by bv
+
+// Result of the store loop: it stops at the first offset past M - 16, so
+// R = last offset + 16 stays within M and fewer than L iterations remain.
+law im_lz_result(m0: U32, last: U64, l: U64):
+  {
+    val m = m0.toU64()
+    val top = m -% 16u64
+    val r = last +% 16u64
+    m < 16u64 || l < 9u64 || l > 16u64 || last > top || last +% l <= top || (r >= 16u64 && r <= m && m -% r < l)
+  }
+  proof by bv
+
+// ---------------------------------------------------------------------
+// Fills. n bytes are written as n / 64 blocks and one piece per set bit
+// b = 5..0 of n, largest first: piece b starts at n with bits 0..b cleared.
+inline fun imPieceAt(n: U64, b: U64): U64 = n & (0xFFFF_FFFF_FFFF_FFFEu64 << (b & 63u64))
+inline fun imPieceHas(n: U64, b: U64, j: U64): Bool =
+  ((n >> (b & 63u64)) & 1u64) != 0u64 && j >= imPieceAt(n, b) && j -% imPieceAt(n, b) < (1u64 << (b & 63u64))
+
+inline fun imHit(x: Bool): U64 = if (x) { 1u64 } else { 0u64 }
+
+// Every byte below n is written exactly once and none at or past n.
+law im_fill_cover(n: U64, j: U64):
+  {
+    val blocks = imHit(j < ((n >> 6u64) << 6u64))
+    val pieces = imHit(imPieceHas(n, 5u64, j)) +% imHit(imPieceHas(n, 4u64, j)) +% imHit(imPieceHas(n, 3u64, j)) +%
+                 imHit(imPieceHas(n, 2u64, j)) +% imHit(imPieceHas(n, 1u64, j)) +% imHit(imPieceHas(n, 0u64, j))
+    blocks +% pieces == imHit(j < n)
+  }
+  proof by bv
+
+// Pattern phase. n is a multiple of the store width w = 2^lw. A set bit b
+// has b >= lw, and its piece starts at a multiple of w from the low end
+// (ascending) and from the high end (descending), so lane k of the
+// replicated value is the byte the scalar stores put there.
+law im_fill_phase(n: U64, lw0: U8, b0: U8, k0: U8):
+  {
+    val lw = lw0.toU64() & 3u64
+    val wm = (1u64 << lw) -% 1u64
+    val b = b0.toU64() % 6u64
+    val k = k0.toU64() & 31u64
+    val up = imPieceAt(n, b)
+    val down = n -% imPieceAt(n, b) -% (1u64 << b)
+    (n & wm) != 0u64 || ((n >> b) & 1u64) == 0u64 ||
+      (b >= lw && ((up +% k) & wm) == (k & wm) && ((down +% k) & wm) == (k & wm))
+  }
+  proof by bv
+
+// One load and one store of the same 2^b bytes at each piece: ascending
+// pieces tile [0, n) from the low end, descending ones from the high end.
+law im_piece_next(n: U64, b0: U8):
+  {
+    val b = (b0.toU64() % 5u64) +% 1u64
+    val size = if (((n >> b) & 1u64) != 0u64) { 1u64 << b } else { 0u64 }
+    imPieceAt(n, b) +% size == imPieceAt(n, b -% 1u64) && imPieceAt(n, 5u64) == ((n >> 6u64) << 6u64) &&
+      imPieceAt(n, 0u64) +% (n & 1u64) == n
+  }
+  proof by bv
+
+// DUP / VPBROADCAST of a 2^lw-byte value: lane k is value byte k mod 2^lw.
+inline fun imDup64(v: U64, lw: U64): U64 =
+  if (lw == 0u64) { (v & 0xFFu64) *% 0x0101_0101_0101_0101u64 }
+  else if (lw == 1u64) { (v & 0xFFFFu64) *% 0x0001_0001_0001_0001u64 }
+  else if (lw == 2u64) { (v & 0xFFFF_FFFFu64) | (v << 32u64) } else { v }
+
+law im_fill_dup(v: U64, lw0: U8, k0: U8):
+  {
+    val lw = lw0.toU64() & 3u64
+    val k = k0.toU64() & 7u64
+    ((imDup64(v, lw) >> (k << 3u64)) & 0xFFu64) == ((v >> ((k & ((1u64 << lw) -% 1u64)) << 3u64)) & 0xFFu64)
+  }
+  proof by bv
+
+// The tile test of imShape: the slots seen form n consecutive ones iff
+// every slot in [low, low + n) was stored and no other.
+law im_tile(seen0: U32, n0: U8, q0: U8):
+  {
+    val seen = seen0.toU64()
+    val n = (n0.toU64() & 15u64) +% 1u64
+    val q = q0.toU64() & 31u64
+    val low = i64Ctz(seen)
+    val run = seen >> (low & 63u64)
+    seen == 0u64 || run != (1u64 << n) -% 1u64 || (((seen >> q) & 1u64) != 0u64) == (q >= low && q < low +% n)
+  }
+  proof by bv
+
+// ---------------------------------------------------------------------
+// Latch normalization (the functions the pass calls).
+law im_swap_cmp(c0: U8, x: U32, y: U32):
+  {
+    val c = 0x46u64 +% (c0.toU64() % 10u64)
+    imRel(imSwapCmp(c), y, x) == imRel(c, x, y)
+  }
+  proof by bv
+
+law im_negate_cmp(c0: U8, x: U32, y: U32):
+  {
+    val c = 0x46u64 +% (c0.toU64() % 10u64)
+    imRel(imNegateCmp(c), x, y) == !imRel(c, x, y)
+  }
+  proof by bv
+
+// imLog2 accepts exactly the powers of two up to 2^31.
+law im_log2(x: U64, s0: U8):
+  {
+    val r = imLog2(x)
+    val s = s0.toU64() & 31u64
+    (r == IR_NONE || (r < 32u64 && (1u64 << (r & 63u64)) == x)) && (x != (1u64 << s) || r == s)
+  }
+  proof by bv
+
+// ---------------------------------------------------------------------
+// Encodings, checked against llvm-mc, and their fields.
+law im_neon_pairs():
+  imPairQ(false, 1u64, 2u64, 3u64, 0u64) == 0xAD00_0861u64 && imPairQ(false, 1u64, 2u64, 3u64, 2u64) == 0xAD01_0861u64 &&
+  imPairQ(false, 1u64, 2u64, 3u64, 0x7Eu64) == 0xAD3F_0861u64 && imPairQ(false, 1u64, 2u64, 3u64, 0x7Cu64) == 0xAD3E_0861u64 &&
+  imPairQPost(true, 1u64, 2u64, 3u64) == 0xACC1_0861u64 && imPairQPost(false, 1u64, 2u64, 3u64) == 0xAC81_0861u64 &&
+  imPairQPre(true, 1u64, 2u64, 3u64) == 0xADFF_0861u64 && imPairQPre(false, 1u64, 2u64, 3u64) == 0xADBF_0861u64 &&
+  imQPre(true, 4u64, 5u64) == 0x3CDF_0CA4u64 && imQPre(false, 4u64, 5u64) == 0x3C9F_0CA4u64 &&
+  imQReg(false, 4u64, 5u64, 6u64) == 0x3CA6_68A4u64 && imQReg(true, 4u64, 5u64, 6u64) == 0x3CE6_68A4u64
+  proof by bv
+
+law im_neon_pieces():
+  imStep(true, false, 4u64, 1u64, 2u64) == 0x3CC1_0441u64 && imStep(false, false, 4u64, 1u64, 2u64) == 0x3C81_0441u64 &&
+  imStep(true, false, 3u64, 1u64, 2u64) == 0xFC40_8441u64 && imStep(false, false, 3u64, 1u64, 2u64) == 0xFC00_8441u64 &&
+  imStep(true, false, 2u64, 1u64, 2u64) == 0xBC40_4441u64 && imStep(false, false, 2u64, 1u64, 2u64) == 0xBC00_4441u64 &&
+  imStep(true, false, 1u64, 1u64, 2u64) == 0x7C40_2441u64 && imStep(false, false, 1u64, 1u64, 2u64) == 0x7C00_2441u64 &&
+  imStep(true, false, 0u64, 1u64, 2u64) == 0x3C40_1441u64 && imStep(false, false, 0u64, 1u64, 2u64) == 0x3C00_1441u64 &&
+  imStep(true, true, 4u64, 1u64, 2u64) == 0x3CDF_0C41u64 && imStep(false, true, 4u64, 1u64, 2u64) == 0x3C9F_0C41u64 &&
+  imStep(true, true, 3u64, 1u64, 2u64) == 0xFC5F_8C41u64 && imStep(false, true, 3u64, 1u64, 2u64) == 0xFC1F_8C41u64 &&
+  imStep(true, true, 2u64, 1u64, 2u64) == 0xBC5F_CC41u64 && imStep(false, true, 2u64, 1u64, 2u64) == 0xBC1F_CC41u64 &&
+  imStep(true, true, 1u64, 1u64, 2u64) == 0x7C5F_EC41u64 && imStep(false, true, 1u64, 1u64, 2u64) == 0x7C1F_EC41u64 &&
+  imStep(true, true, 0u64, 1u64, 2u64) == 0x3C5F_FC41u64 && imStep(false, true, 0u64, 1u64, 2u64) == 0x3C1F_FC41u64
+  proof by bv
+
+law im_neon_scalars():
+  imDupGpr(0u64, 1u64, 2u64) == 0x4E01_0C41u64 && imDupGpr(1u64, 1u64, 2u64) == 0x4E02_0C41u64 &&
+  imDupGpr(2u64, 1u64, 2u64) == 0x4E04_0C41u64 && imDupGpr(3u64, 1u64, 2u64) == 0x4E08_0C41u64 &&
+  imCmpR(1u64, 2u64) == 0xEB02_003Fu64 && imCmnR(1u64, 2u64) == 0xAB02_003Fu64 &&
+  imCmpI(1u64, 64u64) == 0xF101_003Fu64 && imCmnI(1u64, 64u64) == 0xB101_003Fu64 && imZext(7u64) == 0x2A07_03E7u64 &&
+  imLsr(1u64, 2u64, 6u64) == 0xD346_FC41u64 && imLsl(1u64, 2u64, 4u64) == 0xD37C_EC41u64 &&
+  imTbz(false, 3u64, 5u64) == 0x3628_0003u64 && imTbz(true, 3u64, 5u64) == 0x3728_0003u64
+  proof by bv
+
+// Register fields of the pair forms, for every register.
+law im_pair_fields(a0: U8, b0: U8, n0: U8, load: Bool):
+  {
+    val a = a0.toU64() & 31u64
+    val b = b0.toU64() & 31u64
+    val n = n0.toU64() & 31u64
+    val e = imPairQPost(load, a, b, n)
+    val f = imPairQPre(load, a, b, n)
+    (e & 31u64) == a && ((e >> 5u64) & 31u64) == n && ((e >> 10u64) & 31u64) == b && ((e >> 15u64) & 127u64) == 2u64 &&
+      (f & 31u64) == a && ((f >> 5u64) & 31u64) == n && ((f >> 10u64) & 31u64) == b && ((f >> 15u64) & 127u64) == 126u64 &&
+      ((e >> 22u64) & 1u64) == (if (load) { 1u64 } else { 0u64 }) && ((f >> 22u64) & 1u64) == (if (load) { 1u64 } else { 0u64 })
+  }
+  proof by bv
