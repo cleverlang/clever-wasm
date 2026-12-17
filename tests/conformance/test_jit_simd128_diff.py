@@ -933,6 +933,14 @@ def suite_state(run, tally):
                "local.get 2 i32.const 1 i32.sub local.tee 2 br_if 0 end local.get 3")
         calls = [("main", [M64, M64, 0, 0, n], None) for n in (1, 3, 10, 255)]
         tally.add("state", run.run(m, calls, f"mask_loop_{op}"))
+    # Scalar arithmetic and packed arithmetic use different NaN masks.
+    # A scalar global is a full 64-bit slot, even when its payload is f32.
+    m = Module()
+    m.globals = [("f32", "f32.const 0")]
+    m.func("main", ["v128", "f32"], ["v128"], [],
+           "local.get 1 f32.sqrt global.set 0 local.get 0 f32x4.sqrt")
+    tally.add("state", run.run(m, [("main", slots("v128", nan["f32x4"]) + [v], None)
+                                   for v in (0, 0x40800000, 0x80000000, 0xBF800000, 0xFFC00001)], "packed_scalar_masks"))
     # A two-constant scalar comparison needs an additional FP temporary.
     # Both halves of the surrounding live vector must survive it.
     m = Module()

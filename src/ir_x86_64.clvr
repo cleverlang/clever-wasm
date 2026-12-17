@@ -306,7 +306,7 @@ private fun irxFuse(w: &mut Slice<U32>, b: U64, v: U64, branch: Bool) {
   val op = irOp(w, v)
   val c = irC(w, v)
   if (op == IR_CMP || (op == IR_UNOP && (c == 0x45u64 || c == 0x50u64)) ||
-      (branch && op == IR_BINOP && (c == 0x71u64 || c == 0x83u64))) {
+      (branch && irQCondition(w, v)) || (branch && op == IR_BINOP && (c == 0x71u64 || c == 0x83u64))) {
     irSetAFlags(w, v, irAFlags(w, v) | IRA_FUSED)
   }
 }
@@ -408,7 +408,15 @@ private fun irxNumber(w: &mut Slice<U32>, ir: &mut IrState) {
     for (j in 0u64 until IR_MAX_INSTS) {
       if (i == IR_NONE) { break }
       if ((irAFlags(w, i) & (IRA_SET_FLAGS | IRA_CARRY_ADC | IRA_CARRY_CSET)) == 0u64) {
-        if (irOp(w, i) == IR_STORE) { irxFuseRmw(w, b, i) }
+        if (irOp(w, i) == IR_SIMD2 || irOp(w, i) == IR_SIMD3) {
+          // A VEX memory source permits arbitrary alignment. Keep the load
+          // immediately adjacent and preserve the full 16-byte fault extent.
+          val v = irB(w, i)
+          if (v == irPrev(w, i) && irxSingle(w, b, v) && irOp(w, v) == IR_SIMD1 &&
+              irQSub(w, v) == 0u64 && irQKind(w, v) == SK_LOAD && irxQMemOp(irQSub(w, i)) != 0u64) {
+            irxMarkFused(w, v)
+          }
+        } else if (irOp(w, i) == IR_STORE) { irxFuseRmw(w, b, i) }
         else if (irOp(w, i) == IR_BINOP && !irFused(w, i)) { irxFuseBinary(w, b, i) }
         else if (irOp(w, i) == IR_CMP && !irFp(w, irA(w, i))) { irxFuseCmp(w, b, i) }
         irxForwardWidth(w, b, i)
@@ -534,6 +542,7 @@ private fun irxEvict(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U32,
 private fun irxSafeAlias(w: &Slice<U32>, i: U64): Bool {
   val op = irOp(w, i)
   if (op == IR_BINOP || op == IR_UNOP) { return (irFlags(w, i) & IR_TRAP) == 0u64 }
+  if (irQOp(op)) { return irQSub(w, i) != 0x113u64 }
   op == IR_MEM_BASE || op == IR_LOAD || op == IR_LOAD_OFF || op == IR_SELECT
 }
 
@@ -2146,16 +2155,20 @@ private fun irxNumericOutputs(w: &mut Slice<U32>, ir: &IrState) {
   }
 }
 
-// XMM16 and XMM17 are outside both the allocator and the native
-// argument bank. Materialize only the precisions used by this body.
+// XMM16..19 are outside the allocator and the native argument bank.
+// Scalar RANGE copies bits above the low lane from its first operand.
+// Keep scalar constants zero-extended, even alongside packed constants.
 // Foreign code may clobber either register, so reestablish the values
 // after each call. VZEROUPPER leaves the low scalar bits intact.
 private fun irxRangeTypes(w: &Slice<U32>, ir: &IrState): U64 {
   if (!irxHasRange(w)) { return 0u64 }
   var types = 0u64
   for (i in 0u64 until IR_MAX_INSTS) {
-    if (i >= ir.nInsts || types == 3u64) { break }
-    if (irOp(w, i) == IR_RUN && (irAFlags(w, i) & IRA_DEAD) == 0u64) {
+    if (i >= ir.nInsts || (types == 3u64 && !ir.explicitSimd)) { break }
+    if (ir.explicitSimd && irQOp(irOp(w, i)) && (irAFlags(w, i) & IRA_DEAD) == 0u64) {
+      val width = irxQWidth(w, i)
+      if (width != 0u64) { types = types | (if (width == 64u64) { 4u64 } else { 8u64 }) }
+    } else if (irOp(w, i) == IR_RUN && (irAFlags(w, i) & IRA_DEAD) == 0u64) {
       val plan = irImmHi(w, i)
       val folds = ivD(irArg(w, plan +% 2u64))
       for (k in 0u64 until 4u64) {
@@ -2173,15 +2186,16 @@ private fun irxRangeTypes(w: &Slice<U32>, ir: &IrState): U64 {
 }
 
 private fun irxRangeInit(code: &mut Slice<U8>, st: &mut JitState, types: U64) {
-  for (k in 0u64 until 2u64) {
+  for (k in 0u64 until 4u64) {
     if (jFpBit(types, k)) {
-      val wide = k == 0u64
+      val wide = (k & 1u64) == 0u64
+      val packed = k >= 2u64
       xMovImm(code, st, XR_S0, if (wide) { F64_CANON_NAN } else { F32_CANON_NAN.toU64() })
       xB(code, st, 0x62u64)
-      xB(code, st, xjitEvexP0(k, 0u64, XR_S0, 1u64) ^ 16u64)
+      xB(code, st, xjitEvexP0(k, 0u64, XR_S0, if (packed) { 2u64 } else { 1u64 }) ^ 16u64)
       xB(code, st, xjitEvexP1(wide, 0u64, 1u64))
       xB(code, st, xjitEvexP2(0u64))
-      xB(code, st, 0x6Eu64)
+      xB(code, st, if (packed) { 0x7Cu64 } else { 0x6Eu64 })
       xB(code, st, xjitModRM(3u64, k, XR_S0))
     }
   }
@@ -2408,6 +2422,7 @@ private fun irxFlags(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, c:
     xTestRR(code, st, irWide(w, c), r, r)
     return XC_NE
   }
+  if (irQCondition(w, c)) { return irxQBranch(code, w, st, c) }
   val (cc, mode) = irxCompare(code, w, st, c)
   if (mode == 0u64) { return cc }
   xSetccZext(code, st, cc, XR_S0)
@@ -3222,9 +3237,15 @@ private fun irxNopBytes(code: &mut Slice<U8>, st: &mut JitState, n: U64) {
   else if (n == 8u64) { xB(code, st, 0x0Fu64); xB(code, st, 0x1Fu64); xB(code, st, 0x84u64); xB(code, st, 0x00u64); xU32(code, st, 0u64) }
 }
 
-private fun irxAlign16(code: &mut Slice<U8>, st: &mut JitState) {
-  val rem = (16u64 -% (st.pos & 15u64)) & 15u64
-  // At most two decoded NOPs on the incoming fall-through.
+private fun irxAlignLoop(code: &mut Slice<U8>, st: &mut JitState, vector: Bool) {
+  // Keep a compact vector loop inside one instruction-cache line.
+  val mask = if (vector) { 31u64 } else { 15u64 }
+  var rem = (0u64 -% st.pos) & mask
+  if (rem >= 16u64) {
+    irxNopBytes(code, st, 8u64)
+    irxNopBytes(code, st, 8u64)
+    rem = rem -% 16u64
+  }
   if (rem > 8u64) { irxNopBytes(code, st, rem -% 8u64); irxNopBytes(code, st, 8u64) }
   else if (rem != 0u64) { irxNopBytes(code, st, rem) }
 }
@@ -3263,7 +3284,7 @@ fun irxEmit(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st:
     val b = irBcBlk(work, idx)
     if (b == IR_NO_BLK) { break }
     // Start every loop header on a 16-byte fetch boundary.
-    if (irLoopHeader(work, b) == b) { irxAlign16(code, st) }
+    if (irLoopHeader(work, b) == b) { irxAlignLoop(code, st, ir.explicitSimd) }
     if (ir.regionEnd != 0u64 && b == (if (ir.regionStart == 0u64) { 1u64 } else { 0u64 })) {
       irxBindRegion(code, work, st, ir.regionStart)
       if (ranges != 0u64) { irxRangeInit(code, st, ranges) }
@@ -3388,6 +3409,7 @@ fun irCompileFnX64(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U6
   if (!irBuildFunc(vmBuf, work, st, ir, hasSimd)) { return irxRegions(code, work, vmBuf, st, ir, leaf, sig) }
   irxRefineGlobalWritten(work, ir, leaf)
   irOptimizeFunc(work, st, ir)
+  if (ir.explicitSimd && ir.failed == 0u64) { irxQNormalize(work, ir) }
   irxNumericOutputs(work, ir)
   if (ir.failed != 0u64 || !irxRegAlloc(work, vmBuf, sig, ir)) { return irxRegions(code, work, vmBuf, st, ir, leaf, sig) }
   irVectorTemps(work, ir, true)

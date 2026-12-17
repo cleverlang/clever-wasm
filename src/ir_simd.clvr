@@ -106,7 +106,7 @@ private fun irQPhi(w: &mut Slice<U32>, ir: &mut IrState, lo: U64, hi: U64): U64 
   phi
 }
 
-fun irJoinVectors(w: &mut Slice<U32>, ir: &mut IrState) {
+fun irJoinVectors(vm: &Slice<U64>, w: &mut Slice<U32>, ir: &mut IrState) {
   if (!ir.explicitSimd) { return }
   for (i in 0u64 until IR_MAX_INSTS) {
     if (i >= ir.nInsts) { break }
@@ -131,6 +131,7 @@ fun irJoinVectors(w: &mut Slice<U32>, ir: &mut IrState) {
     }
   }
   irFlatten(w, ir)
+  irQCombine(vm, w, ir)
 }
 
 // A vector interval occupies a pair of 8-byte spill words. Keep the
@@ -158,4 +159,78 @@ fun irQCycle(w: &Slice<U32>, n: U64, head: U64): Bool {
     if (pair != IR_COPY_DONE && irCopySrc(pair) == head && (pair & IR_COPY_Q) != 0u64) { return true }
   }
   false
+}
+
+// Private selectors above the decoded SIMD namespace. Combine only
+// bit-identical operations on SSA definitions. In particular, a lane
+// multiply still rounds separately from any subsequent addition.
+const IR_Q_ROL32: U64 = 0x200u64
+const IR_Q_ROL64: U64 = 0x201u64
+const IR_Q_MUL32: U64 = 0x202u64
+const IR_Q_MUL64: U64 = 0x203u64
+
+private fun irQRotate(w: &mut Slice<U32>, i: U64, l: U64, r: U64): Bool {
+  val op = irQSub(w, l)
+  if ((op != 171u64 && op != 203u64) || irQSub(w, r) != op +% 2u64 || irA(w, l) != irA(w, r) ||
+      irOp(w, irB(w, l)) != IR_CONST || irOp(w, irB(w, r)) != IR_CONST) { return false }
+  val width = if (op == 171u64) { 32u64 } else { 64u64 }
+  val n = irImmLo(w, irB(w, l)) & (width -% 1u64)
+  if (n == 0u64 || (irImmLo(w, irB(w, r)) & (width -% 1u64)) != width -% n) { return false }
+  irSetOp(w, i, IR_SIMD1)
+  irSetA(w, i, irA(w, l))
+  irSetB(w, i, IR_NONE)
+  irSetImmLo(w, i, n)
+  irSetImmHi(w, i, if (width == 32u64) { IR_Q_ROL32 } else { IR_Q_ROL64 })
+  true
+}
+
+private fun irQCombine(vm: &Slice<U64>, w: &mut Slice<U32>, ir: &IrState) {
+  for (i in 0u64 until IR_MAX_INSTS) {
+    if (i >= ir.nInsts) { break }
+    if (irOp(w, i) == IR_SIMD2 && irAlias(w, i) == i) {
+      val sub = irQSub(w, i)
+      val a = irA(w, i)
+      val b = irB(w, i)
+      if ((sub == 80u64 || sub == 81u64) && irOp(w, a) == IR_SIMD2 && irOp(w, b) == IR_SIMD2) {
+        if (!irQRotate(w, i, a, b)) { irQRotate(w, i, b, a) }
+      } else if (!ir.targetX86 && (sub == 230u64 || sub == 242u64) && irOp(w, b) == IR_SIMD2 &&
+                 irQKind(w, b) == SK_SHUFFLE) {
+        val pc = irImmLo(w, b)
+        val x = irA(w, b)
+        val y = irB(w, b)
+        val (e, lane) = vsBroadcast(jInsnW1(vm, pc -% 2u64), jInsnW1(vm, pc -% 1u64), x == y)
+        if ((e == 2u64 && sub == 230u64) || (e == 3u64 && sub == 242u64)) {
+          val per = 16u64 >> (e & 3u64)
+          irSetB(w, i, if (lane < per) { x } else { y })
+          irSetImmLo(w, i, lane & (per -% 1u64))
+          irSetImmHi(w, i, if (e == 2u64) { IR_Q_MUL32 } else { IR_Q_MUL64 })
+        }
+      }
+    }
+  }
+}
+
+// Postpone a projection used only at a return. This keeps the full
+// vector live across the loop exit and avoids two GPR moves per trip.
+fun irQReturns(w: &mut Slice<U32>, ir: &IrState) {
+  for (b in 0u64 until IR_MAX_BLOCKS) {
+    if (b >= ir.nBlocks) { break }
+    if ((irBFlags(w, b) & 4u64) != 0u64 && irTermKind(w, b) == TERM_RET) {
+      for (k in 0u64 until JIT_MAX_ARGS) {
+        if (k >= irSucc1(w, b)) { break }
+        val v = irArg(w, irSucc0(w, b) +% k)
+        if (irOp(w, v) == IR_QPART && irUses(w, v) == 1u64 &&
+            irLoopDepth(w, irBlock(w, v)) > irLoopDepth(w, b)) {
+          irUnlinkInst(w, v)
+          irAppendInst(w, b, v)
+        }
+      }
+    }
+  }
+}
+
+inline fun irQCondition(w: &Slice<U32>, v: U64): Bool {
+  if (irOp(w, v) != IR_SIMD1 || irQKind(w, v) != SK_TEST) { return false }
+  val sub = irQSub(w, v)
+  sub == 83u64 || sub == 99u64 || sub == 131u64 || sub == 163u64 || sub == 195u64
 }

@@ -2489,16 +2489,9 @@ private fun irxQShift(code: &mut Slice<U8>, work: &Slice<U32>, st: &mut JitState
 }
 
 private fun irxQTest(code: &mut Slice<U8>, st: &mut JitState, d: U64, a: U64, sub: U64, w: U64) {
-  if (sub == 83u64) {
-    vx3(code, st, VX_PTEST, a, 0u64, a)
-    xSetccZext(code, st, XC_NE, d)
-    return
-  }
-  if (sub == 99u64 || sub == 131u64 || sub == 163u64 || sub == 195u64) {
-    vxZero(code, st, 0u64)
-    vx3(code, st, vxCmpEq(w), 0u64, 0u64, a)
-    vx3(code, st, VX_PTEST, 0u64, 0u64, 0u64)
-    xSetccZext(code, st, XC_E, d)
+  if (sub == 83u64 || sub == 99u64 || sub == 131u64 || sub == 163u64 || sub == 195u64) {
+    val cc = irxQFlags(code, st, a, sub, w)
+    xSetccZext(code, st, cc, d)
     return
   }
   var s = a
@@ -2531,6 +2524,12 @@ private fun irxQMem(code: &mut Slice<U8>, work: &Slice<U32>, st: &mut JitState, 
              else if (sub <= 10u64) { vxBroadcast(w) }
              else if (sub == 92u64) { 0x1210u64 } else { VX_MOVSD_LD }
   vxMem(code, st, desc, d, 0u64, idx, disp)
+}
+
+fun irxQMemOp(sub: U64): U64 {
+  if (sub >= 0x105u64 && sub <= 0x108u64) { return if (sub >= 0x107u64) { 0x1159u64 } else { 0x1059u64 } }
+  val desc = vxBinOp(sub)
+  if ((desc & VX_SWAP) != 0u64) { 0u64 } else { desc }
 }
 
 fun irxSelectQ(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState, ir: &mut IrState, i: U64, d: U64) {
@@ -2569,6 +2568,24 @@ fun irxSelectQ(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64>, st:
     return
   }
   val a = irxReadQ(code, work, st, x, 2u64)
+  if (sub == IRX_Q_CANON32 || sub == IRX_Q_CANON64) {
+    val wide = sub == IRX_Q_CANON64
+    if (irxHasRange(work)) { irxRange(code, st, wide, false, 0u64, d, if (wide) { 18u64 } else { 19u64 }, a) }
+    else { vxMovV(code, st, d, a); vxCanon(code, st, d, if (wide) { 64u64 } else { 32u64 }) }
+    return
+  }
+  if (sub == IR_Q_ROL32 || sub == IR_Q_ROL64) {
+    val wide = sub == IR_Q_ROL64
+    val width = if (wide) { 64u64 } else { 32u64 }
+    val n = irImmLo(work, i)
+    if (st.qAvx512 != 0u64) { xEvexVrot(code, st, false, wide, true, d, a, n) }
+    else {
+      vxShiftImm(code, st, width, 6u64, 0u64, a, n)
+      vxShiftImm(code, st, width, 2u64, 1u64, a, width -% n)
+      vx3(code, st, VX_POR, d, 0u64, 1u64)
+    }
+    return
+  }
   if (op == IR_QPART) {
     if (irC(work, i) == 0u64) { xVmovGpr(code, st, true, false, a, d) }
     else { vx3i(code, st, VX_PEXTRQ, a, 0u64, d, 1u64) }
@@ -2595,7 +2612,8 @@ fun irxSelectQ(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64>, st:
   } else if (kind == SK_TEST) { irxQTest(code, st, d, a, sub, w) }
   else if (kind == SK_SHIFT) { irxQShift(code, work, st, d, a, y, sub, w) }
   else {
-    val b = if (op == IR_SIMD1) { a } else { irxReadQ(code, work, st, y, 3u64) }
+    val fold = op != IR_SIMD1 && irFused(work, y)
+    val b = if (op == IR_SIMD1 || fold) { a } else { irxReadQ(code, work, st, y, 3u64) }
     if (kind == SK_SHUFFLE) {
       val pc = irImmLo(work, i)
       irxQShuffle(code, st, d, a, b, jInsnW1(vm, pc -% 2u64), jInsnW1(vm, pc -% 1u64))
@@ -2606,12 +2624,147 @@ fun irxSelectQ(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64>, st:
       vx3i(code, st, 0x314Cu64, d, b, a, 0x10u64)
     } else {
       val c = if (op == IR_SIMD3) { irxReadQ(code, work, st, irC(work, i), 4u64) } else { a }
-      if (sub == 0x112u64 || sub == 0x113u64) { vxDot(code, st, sub, d, a, b, c, d) }
+      if (fold) {
+        val (addr, disp) = irxAddress(code, work, st, irA(work, y), irImmLo(work, y))
+        val idx = if (addr == IR_NONE) { VS_NOREG } else { addr }
+        vxMem(code, st, irxQMemOp(sub), if (op == IR_SIMD3) { 0u64 } else { d }, a, idx, disp)
+        if (op == IR_SIMD3) {
+          val pp = if (sub >= 0x107u64) { 0x1100u64 } else { 0x1000u64 }
+          if ((sub & 1u64) == 1u64) { vx3(code, st, pp | 0x58u64, d, 0u64, c) }
+          else { vx3(code, st, pp | 0x5Cu64, d, c, 0u64) }
+        }
+      } else if (sub == 0x112u64 || sub == 0x113u64) { vxDot(code, st, sub, d, a, b, c, d) }
       else if (op == IR_SIMD1) { vxUnary(code, st, sub, d, a) }
       else if (op == IR_SIMD2) { vxBinary(code, st, sub, d, a, b) }
       else { vxTernary(code, st, sub, d, a, b, c) }
-      val width = vxFpOut(sub)
-      if (width != 0u64) { vxCanon(code, st, d, width) }
+      val width = irxQWidth(work, i)
+      if (width != 0u64) {
+        if (irxHasRange(work) && sub != 232u64 && sub != 244u64) {
+          irxRange(code, st, width == 64u64, false, 0u64, d, if (width == 64u64) { 18u64 } else { 19u64 }, d)
+        } else { vxCanon(code, st, d, width) }
+      }
     }
   }
+}
+
+const IRX_Q_CANON32: U64 = 0x204u64
+const IRX_Q_CANON64: U64 = 0x205u64
+
+inline fun irxQWidth(w: &Slice<U32>, i: U64): U64 {
+  val sub = irQSub(w, i)
+  if (sub == IRX_Q_CANON32) { 32u64 } else if (sub == IRX_Q_CANON64) { 64u64 }
+  else if (irImmLo(w, i) == 0u64) { vxFpOut(sub) } else { 0u64 }
+}
+
+// On a loop exit the first observer of a rounded result can materialize
+// its canonical bits. Do this only for a direct arithmetic definition.
+// A phi may also carry bits of a raw argument or a sign operation.
+private fun irxQExit(w: &mut Slice<U32>, ir: &mut IrState) {
+  var changed = false
+  for (i in 0u64 until IR_MAX_INSTS) {
+    if (i >= ir.nInsts) { break }
+    irSetScratch(w, i, IR_NONE)
+  }
+  for (b in 0u64 until IR_MAX_BLOCKS) {
+    if (b >= ir.nBlocks) { break }
+    var i = irFirst(w, b)
+    for (k in 0u64 until IR_MAX_INSTS) {
+      if (i == IR_NONE || ir.nInsts >= IR_MAX_INSTS) { break }
+      val op = irOp(w, i)
+      if (op == IR_QPART || (op == IR_SIMD1 && irQKind(w, i) == SK_EXTRACT)) {
+        val v = irA(w, i)
+        if (irQOp(irOp(w, v)) && irLoopDepth(w, irBlock(w, v)) > irLoopDepth(w, b)) {
+          val sub = irQSub(w, v)
+          val width = vxFpOut(sub)
+          if (width != 0u64 && sub != 232u64 && sub != 244u64) {
+            var r = irScratch(w, v)
+            if (r == IR_NONE || irBlock(w, r) != b) {
+              val fix = if (width == 32u64) { IRX_Q_CANON32 } else { IRX_Q_CANON64 }
+              r = irEmit(w, ir, b, IR_SIMD1, IR_TY_V128, IR_PURE, v, IR_NONE, IR_NONE, fix << 32u64)
+              irUnlinkInst(w, r)
+              irInsertBefore(w, b, i, r)
+              irSetScratch(w, v, r)
+            }
+            irSetA(w, i, r)
+            changed = true
+          }
+        }
+      }
+      i = irNext(w, i)
+    }
+  }
+  if (changed) { irCountUses(w, ir) }
+}
+
+private inline fun irxQDemand(w: &mut Slice<U32>, v: U64, n: U64): U64 {
+  if (v >= IR_MAX_INSTS || !irQ(w, v) || irScratch(w, v) != 0u64) { return n }
+  irSetScratch(w, v, 1u64)
+  if (irOp(w, v) == IR_PHI) {
+    irSetScratch(w, IR_MAX_INSTS +% n, v)
+    return n +% 1u64
+  }
+  n
+}
+
+// For each lane width, propagate every bit-observable use backwards
+// through phis. At most one queue entry per phi, including cycles.
+// A same-width arithmetic or comparison use can only observe a NaN as
+// a number. The eventual bit consumer still sees the canonical payload.
+fun irxQNormalize(w: &mut Slice<U32>, ir: &mut IrState) {
+  if (ir.hasLoops != 0u64) { irxQExit(w, ir) }
+  for (pass in 0u64 until 2u64) {
+    val width = if (pass == 0u64) { 32u64 } else { 64u64 }
+    var n = 0u64
+    for (i in 0u64 until IR_MAX_INSTS) {
+      if (i >= ir.nInsts) { break }
+      irSetScratch(w, i, 0u64)
+    }
+    for (i in 0u64 until IR_MAX_INSTS) {
+      if (i >= ir.nInsts) { break }
+      val op = irOp(w, i)
+      if ((irAFlags(w, i) & IRA_DEAD) == 0u64 && (irQOp(op) || op == IR_QPART)) {
+        val sub = irQSub(w, i)
+        val input = if (sub == IRX_Q_CANON32) { 32u64 } else if (sub == IRX_Q_CANON64) { 64u64 } else { vxFpIn(sub) }
+        if (input != width) {
+          n = irxQDemand(w, irA(w, i), n)
+          if (irHasB(op)) { n = irxQDemand(w, irB(w, i), n) }
+          if (irHasC(op)) { n = irxQDemand(w, irC(w, i), n) }
+        }
+      }
+    }
+    for (k in 0u64 until IR_MAX_INSTS) {
+      if (k >= n) { break }
+      val p = irScratch(w, IR_MAX_INSTS +% k)
+      for (j in 0u64 until IR_MAX_BLOCKS) {
+        if (j >= irC(w, p)) { break }
+        n = irxQDemand(w, irArg(w, irImmLo(w, p) +% j) & IR_NONE, n)
+      }
+    }
+    for (i in 0u64 until IR_MAX_INSTS) {
+      if (i >= ir.nInsts) { break }
+      if (irQOp(irOp(w, i)) && irScratch(w, i) == 0u64 && vxFpOut(irQSub(w, i)) == width) {
+        irSetImmLo(w, i, 1u64)
+      }
+    }
+  }
+}
+
+private fun irxQFlags(code: &mut Slice<U8>, st: &mut JitState, a: U64, sub: U64, w: U64): U64 {
+  if (sub == 83u64) {
+    vx3(code, st, VX_PTEST, a, 0u64, a)
+    return XC_NE
+  }
+  if (sub == 99u64 || sub == 131u64 || sub == 163u64 || sub == 195u64) {
+    vxZero(code, st, 0u64)
+    vx3(code, st, vxCmpEq(w), 0u64, 0u64, a)
+    vx3(code, st, VX_PTEST, 0u64, 0u64, 0u64)
+    return XC_E
+  }
+  XC_E
+}
+
+fun irxQBranch(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, c: U64): U64 {
+  val a = irxReadQ(code, w, st, irA(w, c), 2u64)
+  val sub = irQSub(w, c)
+  irxQFlags(code, st, a, sub, simdShapeW(sub.truncU32()))
 }
