@@ -219,6 +219,29 @@ private fun irxCarryCond(w: &Slice<U32>, b: U64, c: U64): Bool {
   k <= 6u64 && (k & 1u64) == 0u64
 }
 
+// Recognize the two halves before claiming the comparison. Require
+// adjacency through the optional extension and high arithmetic, so
+// no unrelated instruction can disturb the low word's carry flag.
+private fun irxFusePair(w: &mut Slice<U32>, b: U64, i: U64, hi: U64, cf: U64, ext: U64) {
+  if (irOp(w, cf) != IR_CMP || irOp(w, hi) != IR_BINOP || irC(w, hi) != irC(w, i) ||
+      !irxSingle(w, b, hi) || irNext(w, hi) != i || irNext(w, ext) != hi ||
+      (ext != cf && irNext(w, cf) != ext)) { return }
+  val lo = irPrev(w, cf)
+  if (lo == IR_NONE || irOp(w, lo) != IR_BINOP || irC(w, lo) != irC(w, i) || irFused(w, lo) ||
+      (irAFlags(w, lo) & IRA_CARRY_ADC) != 0u64) { return }
+  val lt = if (irWide(w, lo)) { 0x54u64 } else { 0x49u64 }
+  if (irC(w, cf) != lt && irC(w, cf) != lt +% 2u64) { return }
+  val x = if (irC(w, cf) == lt) { irA(w, cf) } else { irB(w, cf) }
+  val y = if (irC(w, cf) == lt) { irB(w, cf) } else { irA(w, cf) }
+  if (irBinKind(w, lo) == 0u64) {
+    if (x != lo || (y != irA(w, lo) && y != irB(w, lo))) { return }
+  } else if (x != irA(w, lo) || y != irB(w, lo)) { return }
+  irSetAFlags(w, lo, irAFlags(w, lo) | IRA_SET_FLAGS)
+  irSetAFlags(w, cf, irAFlags(w, cf) | IRA_CARRY_CSET)
+  irxMarkFused(w, hi)
+  irSetAFlags(w, i, irAFlags(w, i) | IRA_CARRY_ADC)
+}
+
 // x + cond and x - cond become a compare plus ADC/SBB. For i64 the
 // condition arrives through extend_i32_u, which the add then bypasses.
 private fun irxFuseCarry(w: &mut Slice<U32>, b: U64, i: U64): Bool {
@@ -234,6 +257,7 @@ private fun irxFuseCarry(w: &mut Slice<U32>, b: U64, i: U64): Bool {
         c = irA(w, v)
       }
       if ((c != v || !irWide(w, i)) && irxCarryCond(w, b, c)) {
+        irxFusePair(w, b, i, x, c, v)
         if (c != v) {
           irxMarkFused(w, v)
           if (side == 0u64) { irSetB(w, i, c) } else { irSetA(w, i, c) }
@@ -380,10 +404,12 @@ private fun irxNumber(w: &mut Slice<U32>, ir: &mut IrState) {
     var i = irLast(w, b)
     for (j in 0u64 until IR_MAX_INSTS) {
       if (i == IR_NONE) { break }
-      if (irOp(w, i) == IR_STORE) { irxFuseRmw(w, b, i) }
-      else if (irOp(w, i) == IR_BINOP && !irFused(w, i)) { irxFuseBinary(w, b, i) }
-      else if (irOp(w, i) == IR_CMP && !irFp(w, irA(w, i))) { irxFuseCmp(w, b, i) }
-      irxForwardWidth(w, b, i)
+      if ((irAFlags(w, i) & (IRA_SET_FLAGS | IRA_CARRY_ADC | IRA_CARRY_CSET)) == 0u64) {
+        if (irOp(w, i) == IR_STORE) { irxFuseRmw(w, b, i) }
+        else if (irOp(w, i) == IR_BINOP && !irFused(w, i)) { irxFuseBinary(w, b, i) }
+        else if (irOp(w, i) == IR_CMP && !irFp(w, irA(w, i))) { irxFuseCmp(w, b, i) }
+        irxForwardWidth(w, b, i)
+      }
       i = irPrev(w, i)
     }
     i = irFirst(w, b)
@@ -1542,7 +1568,94 @@ private fun irxCarry(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, c:
   k <= 2u64
 }
 
+// The high operands can be arbitrary homes, including zero. Use MOV
+// for rematerialization on the carry edge so a zero cannot become XOR.
+private fun irxWordALU(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState, i: U64, d: U64) {
+  val wide = irWide(w, i)
+  val carry = (irAFlags(w, i) & IRA_CARRY_ADC) != 0u64
+  val node = if (!carry) { i } else if (irOp(w, irA(w, i)) == IR_BINOP) { irA(w, i) } else { irB(w, i) }
+  val sub = irBinKind(w, i) == 1u64
+  var a = irA(w, node)
+  var b = irB(w, node)
+  if (!sub && (irReg(w, b) == d || irOp(w, a) == IR_CONST)) {
+    val tmp = a
+    a = b
+    b = tmp
+  }
+  val dest = if (irReg(w, b) == d && irReg(w, a) != d) { XR_S1 } else { d }
+  if (irOp(w, a) == IR_CONST) { xMovImmNoFlags(code, st, dest, irImm(w, a) & irIntMask(wide)) }
+  else { irxMove(code, w, st, dest, irxHome(w, a), wide) }
+  val ext = if (carry) { if (sub) { 3u64 } else { 2u64 } } else if (sub) { 5u64 } else { 0u64 }
+  val rr = (ext << 3u64) | 1u64
+  if (irOp(w, b) == IR_CONST && (!wide || xjitDisp32Fits(irImm(w, b)))) {
+    xAluRI(code, st, wide, ext, dest, irImm(w, b))
+  } else if (irReg(w, b) == IR_REG_NONE) {
+    xAluRMDisp(code, st, wide, rr +% 2u64, dest, XR_RSP, irSpill(w, b) *% 8u64)
+  } else {
+    val r = irxReadG(code, w, st, b, XR_S0)
+    xAluRR(code, st, wide, rr, dest, r)
+  }
+  if (d != dest) { xMov64(code, st, d, dest) }
+  irxFlagsSet(w, st, i)
+}
+
+// Two adjacent projections of one 64-bit multiply can share the full
+// product. Physical inputs remain live until the high half, so the
+// multiply can read both before installing either result.
+private fun irxProduct(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, i: U64, hi: U64): Bool {
+  if (hi == IR_NONE || irOp(w, hi) != IR_BINOP || (irC(w, hi) != IR_MULHU && irC(w, hi) != IR_MULHS) ||
+      irFused(w, i) || irFused(w, hi) || irReg(w, hi) >= 16u64 || irReg(w, i) >= 16u64 ||
+      irReg(w, hi) == irReg(w, i)) { return false }
+  val a = irA(w, i)
+  val b = irB(w, i)
+  if ((irA(w, hi) != a || irB(w, hi) != b) && (irA(w, hi) != b || irB(w, hi) != a)) { return false }
+  val dl = irReg(w, i)
+  val dh = irReg(w, hi)
+  val ra = irxReadG(code, w, st, a, XR_S0)
+  val rb = irxReadG(code, w, st, b, XR_S1)
+  val keepD = dl != XR_RDX && dh != XR_RDX
+  if (irC(w, hi) == IR_MULHU) {
+    if (ra == XR_RDX || rb == XR_RDX) {
+      xMulx(code, st, dh, dl, if (ra == XR_RDX) { rb } else { ra })
+    } else {
+      // Prefer a free scratch over changing the native stack pointer.
+      val temp = if (ra != XR_S0) { XR_S0 } else { XR_S1 }
+      val push = keepD && temp == rb
+      if (push) { xPush(code, st, XR_RDX) }
+      else if (keepD) { xMov64(code, st, temp, XR_RDX) }
+      xMov64(code, st, XR_RDX, ra)
+      xMulx(code, st, dh, dl, rb)
+      if (push) { xPop(code, st, XR_RDX) }
+      else if (keepD) { xMov64(code, st, XR_RDX, temp) }
+    }
+  } else {
+    val keepA = dl != XR_RAX && dh != XR_RAX
+    if (keepA) { xPush(code, st, XR_RAX) }
+    if (keepD) { xPush(code, st, XR_RDX) }
+    if (rb != XR_RAX && ra != XR_RAX) { xMov64(code, st, XR_RAX, ra) }
+    xMul1(code, st, true, true, if (rb == XR_RAX) { ra } else { rb })
+    if (dl == XR_RDX && dh == XR_RAX) {
+      xMov64(code, st, XR_S0, XR_RAX)
+      xMov64(code, st, XR_RAX, XR_RDX)
+      xMov64(code, st, XR_RDX, XR_S0)
+    } else if (dl == XR_RDX) {
+      xMov64(code, st, dh, XR_RDX)
+      xMov64(code, st, dl, XR_RAX)
+    } else {
+      if (dl != XR_RAX) { xMov64(code, st, dl, XR_RAX) }
+      if (dh != XR_RDX) { xMov64(code, st, dh, XR_RDX) }
+    }
+    if (keepD) { xPop(code, st, XR_RDX) }
+    if (keepA) { xPop(code, st, XR_RAX) }
+  }
+  true
+}
+
 private fun irxIntBinary(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, i: U64, d: U64) {
+  if ((irAFlags(w, i) & (IRA_SET_FLAGS | IRA_CARRY_ADC)) != 0u64) {
+    irxWordALU(code, w, st, i, d)
+    return
+  }
   if (irC(w, i) == IR_MULHS) {
     // IMUL returns the signed high half in rdx. Read both inputs
     // before changing rsp, and choose the implicit operand first.
@@ -3028,8 +3141,13 @@ fun irxEmit(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st:
     var i = irFirst(work, b)
     for (j in 0u64 until IR_MAX_INSTS) {
       if (i == IR_NONE || st.fnFailed != 0u64 || st.failed != 0u64) { break }
-      irxEmitInst(code, work, vmBuf, st, ir, i, leaf)
-      if (ranges != 0u64 && irIsCall(irOp(work, i))) { irxRangeInit(code, st, ranges) }
+      if (irOp(work, i) == IR_BINOP && irC(work, i) == 0x7Eu64 &&
+          irxProduct(code, work, st, i, irNext(work, i))) {
+        i = irNext(work, i)
+      } else {
+        irxEmitInst(code, work, vmBuf, st, ir, i, leaf)
+        if (ranges != 0u64 && irIsCall(irOp(work, i))) { irxRangeInit(code, st, ranges) }
+      }
       i = irNext(work, i)
     }
     val fall = if (idx +% 1u64 < ir.nBlocks) { irBcBlk(work, idx +% 1u64) } else { IR_NO_BLK }
