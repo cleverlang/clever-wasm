@@ -30,7 +30,13 @@ uint32_t cw_jit_arm_features(void);
 #define CW_JIT_MAX_FUNCS 32768u
 #define CW_JIT_META_WORDS (8u + 2u * CW_JIT_MAX_FUNCS)
 #define CW_JIT_TYPE_BASE 2293760u /* JW_WORDS in src/arm64_enc.clvr */
-#define CW_JIT_WORK_WORDS (CW_JIT_TYPE_BASE + 2560u + CW_JIT_MAX_FUNCS * 10u + 4096u)
+#define CW_JW_COLD (CW_JIT_TYPE_BASE + 2560u + CW_JIT_MAX_FUNCS * 10u)
+/* Module state between the calls of the lazy and the parallel driver (JW_SAVE in src/arm64_fn.clvr) */
+#define CW_JW_SAVE (CW_JW_COLD + 4096u)
+#define CW_JW_POS CW_JW_SAVE
+#define CW_JW_ENTRY (CW_JW_SAVE + 8192u)
+#define CW_JW_WAITING (CW_JW_ENTRY + 2u * CW_JIT_MAX_FUNCS)
+#define CW_JIT_WORK_WORDS (CW_JW_WAITING + CW_JIT_MAX_FUNCS)
 #define CW_JIT_DEFAULT_VM_WORDS 1048576u
 #define CW_JIT_DEFAULT_MEM_BYTES (4u * 1024u * 1024u)
 #define CW_JIT_DEFAULT_CODE_WORDS (1u << 22) /* 16 MiB default (scales to 128 MiB for >=1 MiB modules) */
@@ -47,6 +53,7 @@ uint32_t cw_jit_arm_features(void);
 #define CW_META_ENTRY(f) (8u + (f))
 #define CW_META_FLAGS(f) (8u + CW_JIT_MAX_FUNCS + (f))
 #define CW_FLAG_NATIVE 1u
+#define CW_FLAG_LAZY 32u /* not compiled yet: the entry is a stub that compiles it */
 
 #define CW_HAS_HOST_CALL 1
 /* Dispatch by function import ordinal. Return zero on success or a Wasm error/trap.
@@ -66,7 +73,8 @@ typedef struct CwJitCtx {
     uint64_t args[8];     /*  64  */
     uint64_t results[8];  /* 128  */
     uint64_t vm_words;    /* 192  interpreter vmBuf length (words)                  */
-    uint64_t reserved[36]; /* [0] active memory bytes; [1] the image last entered (trap routing) */
+    uint64_t reserved[36]; /* [0] active memory bytes; [1] the image last entered (trap routing, lazy
+                              compilation); [2] uint64_t (*)(CwJitCtx *, uint32_t f), called by a lazy stub */
     uint8_t *interp_mem;  /* 488  writable alias for interpreter growth (Darwin: lazy mach_vm_remap; Linux: memfd view) */
     CwHostFn h_host_call;
     void *host_ud;
@@ -75,6 +83,7 @@ typedef struct CwJitCtx {
 
 _Static_assert(offsetof(CwJitCtx, h_host_call) == 496, "host callback");
 _Static_assert(offsetof(CwJitCtx, host_ud) == 504, "host data");
+_Static_assert(offsetof(CwJitCtx, reserved) + 16 == 216, "JCTX_H_LAZY");
 _Static_assert(offsetof(CwJitCtx, xargs) == 512, "JCTX_XARGS");
 _Static_assert(sizeof(CwJitCtx) == CW_JIT_CTX_WORDS * 8u, "vmBuf follows CwJitCtx");
 _Static_assert(__builtin_offsetof(CwJitCtx, mem) == 0, "JCTX_MEM");
@@ -103,7 +112,18 @@ typedef struct CwJitImage {
     uint64_t vm_words;    /* cache key: v128 globals end at the top of the VM buffer */
     uint8_t *wasm_copy;   /* cache key */
     unsigned refs;
+    uint32_t *work;       /* compiler state of a lazy image, NULL once every function is compiled */
 } CwJitImage;
+
+/* How an image is compiled. One compiler and one kind of code; only the moment and the thread differ.
+ *
+ *   CW_JIT_LAZY=1      compile each function on its first call (Darwin; elsewhere the code mapping
+ *                      is never writable again once it is executable, so this is ignored)
+ *   CW_JIT_EAGER=1     compile everything up front. This is the default and overrides CW_JIT_LAZY
+ *   CW_JIT_THREADS=N   threads for eager compilation, 1..16. Default min(8, CPUs), and fewer for
+ *                      small modules; 1 compiles serially on the calling thread
+ *   CW_JIT_FORCE_THREADS=1  use them (at least two) for any module: for tests, whose modules
+ *                      are too small to be worth a thread */
 
 typedef struct CwJit {
     uint64_t *block;      /* CwJitCtx followed by the interpreter vmBuf */
@@ -116,11 +136,15 @@ typedef struct CwJit {
     uint8_t *mem;
     uint64_t mem_len;
     const CwJitImage *image; /* NULL: interpreter only */
+    const uint8_t *loaded;   /* module bytes validated by the last cw_jit_load, or NULL */
+    size_t loaded_len;
 } CwJit;
 
 /* Instance lifecycle. cw_jit_load validates + instantiates (runs the start function in the
  * interpreter, exactly like clever_wasm_load); cw_jit_compile attaches a native image
- * (cached per module bytes). Both return WASM_OK (0) or a clever-wasm error code. */
+ * (cached per module bytes). Both return WASM_OK (0) or a clever-wasm error code.
+ * cw_jit_compile does not validate again when it gets the buffer cw_jit_load has just
+ * validated, which therefore must not change in between. */
 int cw_jit_init(CwJit *j, uint64_t vm_words, uint64_t mem_len);
 uint32_t cw_jit_load(CwJit *j, const uint8_t *wasm, size_t len);
 uint32_t cw_jit_compile(CwJit *j, const uint8_t *wasm, size_t len);
@@ -138,28 +162,35 @@ void cw_jit_reset(CwJit *j);
  * Returns WASM_OK or the exact interpreter trap / error code. */
 uint32_t cw_jit_call(CwJit *j, uint32_t func, const uint64_t *args, uint32_t nargs,
                      uint64_t fuel, uint64_t *results, uint32_t *nresults);
+/* Whether `func` has native code. Yes for a lazy function until its first call has shown otherwise. */
 int cw_jit_native(const CwJit *j, uint32_t func);
+/* Compile whatever is still lazy, for a host that copies or inspects the code. */
+uint32_t cw_jit_finish(CwJit *j);
 
 /* Prepared unmetered call. Preparation returns zero on success. Keep the
  * handle unchanged and use it only with the same instance until reset,
- * reload, recompilation or free. Signatures outside the native limits use the interpreter. */
+ * reload, recompilation or free. Signatures outside the native limits use the interpreter.
+ * Preparation compiles nothing: the first call of a lazy function does, and updates the handle. */
 typedef struct {
     uint64_t i32_mask;
-    uint32_t func, nparams, nresults, native, fp_results;
+    uint32_t func, nparams, nresults, native, fp_results, lazy;
     uint64_t fp_params;
     void *entry;        /* NULL when there is no callable JIT entry */
     const void *direct; /* entry of a pure leaf as a C function, or NULL */
 } CwJitFn;
 
 int cw_jit_prepare(const CwJit *j, uint32_t func, CwJitFn *out);
-uint32_t cw_jit_call_fn(CwJit *j, const CwJitFn *fn, const uint64_t *args, uint32_t nargs,
+uint32_t cw_jit_call_fn(CwJit *j, CwJitFn *fn, const uint64_t *args, uint32_t nargs,
                         uint64_t *results, uint32_t *nresults);
 
 /* Image cache (jit_cache.c) and raw image build (jit_host.c). */
 const CwJitImage *cw_jit_cache_get(const uint8_t *wasm, size_t len, const uint64_t *vm, uint64_t vm_words);
+const CwJitImage *cw_jit_cache_get_loaded(const uint8_t *wasm, size_t len, const uint64_t *vm, uint64_t vm_words);
 void cw_jit_cache_release(const CwJitImage *img);
 void cw_jit_cache_clear(void);
 int cw_jit_image_build(CwJitImage *img, const uint8_t *wasm, size_t len, const uint64_t *vm, uint64_t vm_words);
+/* The same two for bytes that clever_wasm_load validated when it filled `vm`. */
+int cw_jit_image_build_loaded(CwJitImage *img, const uint8_t *wasm, size_t len, const uint64_t *vm, uint64_t vm_words);
 void cw_jit_image_free(CwJitImage *img);
 
 #ifdef __cplusplus
