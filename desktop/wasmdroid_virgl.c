@@ -322,6 +322,10 @@ struct WdVirgl {
     size_t line_len;
 };
 
+#if CW_VIRGL_AOT /* desktop/cleverbox_virgl_aot.c has these */
+static int module_open(WdVirgl *v, char *why, size_t size);
+#endif
+
 static double now_ms(void) { return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e6; }
 
 static void __attribute__((format(printf, 2, 3))) say(const WdVirgl *v, const char *fmt, ...) {
@@ -915,13 +919,13 @@ static int find_angle(const char *dir, void **egl, void **gles, char *where, siz
     Dl_info self;
     if (!dir) dir = getenv("CW_ANGLE_DIR");
     if (dir) { snprintf(where, size, "%s", dir); return try_angle(where, egl, gles) ? 0 : -1; }
-    if (dladdr((void *)(uintptr_t)find_angle, &self) && self.dli_fname) { /* next to this program */
+    static const char *const own[] = {"/angle", "/../Frameworks/angle"}; /* next to this program, or in its app */
+    for (size_t i = 0; i < 2 && dladdr((void *)(uintptr_t)find_angle, &self) && self.dli_fname; i++) {
         snprintf(where, size, "%s", self.dli_fname);
         char *slash = strrchr(where, '/');
-        if (slash) {
-            snprintf(slash, size - (size_t)(slash - where), "/angle");
-            if (try_angle(where, egl, gles)) return 0;
-        }
+        if (!slash) break;
+        snprintf(slash, size - (size_t)(slash - where), "%s", own[i]);
+        if (try_angle(where, egl, gles)) return 0;
     }
     const char *const first = "/Applications/Visual Studio Code.app/Contents/Frameworks/Electron Framework.framework/Versions/A/Libraries";
     snprintf(where, size, "%s", first);
@@ -985,6 +989,7 @@ static int context_open(WdVirgl *v, char *why, size_t size) {
 }
 
 /* ---- the module ---- */
+#if !CW_VIRGL_AOT
 static int leb(const uint8_t **p, const uint8_t *end, uint32_t *out) {
     uint32_t x = 0;
     for (int shift = 0; *p < end && shift < 35; shift += 7) {
@@ -1066,6 +1071,7 @@ static int module_open(WdVirgl *v, char *why, size_t size) {
     for (uint32_t f = v->nimports; f < nfuncs; f++) v->stats.native += cw_jit_native(&v->jit, f) != 0;
     return 0;
 }
+#endif
 
 WdVirgl *wd_create(const WdConfig *cfg, char *why, size_t why_size) {
     WdVirgl *v = calloc(1, sizeof *v);
@@ -1136,6 +1142,17 @@ uint32_t wd_capset(WdVirgl *v, uint32_t id, uint8_t *out, uint32_t cap) {
     int n = (int)CALL(v, kw_vgpu_capset, id, p + 4, cap, p);
     if (n <= 0 || (uint32_t)n > cap) return 0;
     memcpy(out, v->jit.mem + p + 4, (size_t)n);
+    /* The module saves no picture of the format B10G10R10X2, so a machine with one could be neither
+     * saved nor moved to another mode, and programs take it when it is offered (eglgears does). Both
+     * capsets start with a version and the formats to sample from and to draw to, a bit for each. */
+    enum { B10G10R10X2 = 233 };
+    for (uint32_t set = 0; set < 2; set++) {
+        uint32_t at = 4 + 64 * set + B10G10R10X2 / 32 * 4, word;
+        if ((uint32_t)n < at + 4) continue;
+        memcpy(&word, out + at, 4);
+        word &= ~(1u << B10G10R10X2 % 32);
+        memcpy(out + at, &word, 4);
+    }
     return (uint32_t)n;
 }
 

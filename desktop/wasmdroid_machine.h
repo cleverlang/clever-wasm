@@ -918,7 +918,7 @@ static void tty_open(Sandbox *sb, Conn *c) {
     wr8(&c->out, 0);
     wr16(&b, 1);
     for (int i = 0; i < 4; i++) wr16(&b, i == 0 ? 50 : i == 1 ? 200 : 0);
-    tty_option(&b, 0x83, "/system/bin/sh"); /* 0x80: refuse what you do not know */
+    tty_option(&b, 0x83, "/bin/sh"); /* Android has it too. 0x80: refuse what you do not know */
     tty_option(&b, 0x83, "-c");
     tty_option(&b, 0x83, c->tty_cmd);
     tty_option(&b, 0x85, ""); /* pipes, no terminal */

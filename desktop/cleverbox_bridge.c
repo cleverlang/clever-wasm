@@ -527,13 +527,15 @@ CbScreen *cb_screen_create(CbGpu *g, void *pixels, uint64_t bytes) {
     return s;
 }
 
-int cb_screen_draw(CbScreen *s, uint32_t w, uint32_t h, uint32_t stride) {
+int cb_screen_draw(CbScreen *s, uint32_t w, uint32_t h, uint32_t stride) { return cb_screen_draw_at(s, 0, w, h, stride); }
+
+int cb_screen_draw_at(CbScreen *s, uint64_t at, uint32_t w, uint32_t h, uint32_t stride) {
     CbGpu *g = s->g;
-    if (!w || !h || stride / 4 < w || stride % 4 || (uint64_t)stride * h > s->len) return 1;
+    if (!w || !h || stride / 4 < w || stride % 4 || at % 4 || at > s->len || (uint64_t)stride * h > s->len - at) return 1;
     uint32_t t = surface_acquire(g, g->device), vw, vh;
     if (!t) return 1;
     ms_surface_get(g->shim, &vw, &vh);
-    struct { uint32_t w, h, stride, pad; float view[2]; } u = {w, h, stride, 0, {(float)vw, (float)vh}};
+    struct { uint32_t w, h, stride, base; float view[2]; } u = {w, h, stride, (uint32_t)(at / 4), {(float)vw, (float)vh}};
     uint64_t wr[4] = {s->uniform, 0, 0, sizeof u};
     uint32_t bad = (uint32_t)cb_gpu_call(g, OP_write_buffer, (uint8_t *)&u, sizeof u, wr);
     uint64_t dev = g->device, enc = cb_gpu_call(g, OP_create_encoder, NULL, 0, &dev);

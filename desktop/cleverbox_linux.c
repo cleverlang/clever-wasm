@@ -1,4 +1,13 @@
-/* CleverBox Linux sandbox: the real unkernel.wasm kernel in the cleverWASM JIT, as a child process.
+/* CleverBox Linux sandbox: the real unkernel.wasm kernel as a child process of the app.
+ *
+ * It runs in one of three modes, which --mode names and which share everything in this file:
+ *   wasm   the kernel in the cleverWASM JIT; guest programs through kwemu and that JIT
+ *   sfi    the same kernel; guest ARM64 code is copied into a software sandbox and runs directly
+ *   aot    the kernel compiled ahead of time, guest programs interpreted, no executable memory:
+ *          another binary, cleverbox-aot (desktop/cleverbox_aot.c includes this file)
+ * The fourth mode, Hypervisor.framework, is desktop/cleverbox_hv.c; it speaks the same protocol.
+ * A snapshot is the machine's memory and says nothing of the mode, so one mode can restore what
+ * another has saved, as long as both run the same kernel: --smp 1 takes the one for several CPUs.
  *
  * jit/unkernel_host.c (included below) is the machine: CPUs, console, disks, display, input and
  * snapshots. This file adds what the app needs, a control channel and machines that replace each
@@ -6,7 +15,7 @@
  *
  *   cleverbox-linux KERNEL.wasm --control FD [--shm FD] [--cpus N] [--mem MIB] [--display WxH]
  *                   [--disk FILE[:cow]]... [--virgl FILE] [--append STR] [--prompt STR] [--restore FILE]
- *                   [--cache-dir DIR]
+ *                   [--cache-dir DIR] [--mode wasm|sfi|aot] [--smp 0|1] [--net 0|1]
  *
  * stdin/stdout are the guest console (a pty in raw mode). FD carries lines, both ways:
  *   app:    boot | snap | save FILE | restore | size ROWS COLS | display W H |
@@ -16,9 +25,13 @@
  *           picture MS (the first one a restored 3D machine shows, since the restore) |
  *           touch MS (from a finger going down to the next picture) |
  *           out ID BASE64 | done ID STATUS TEXT | shot FILE | stats NAME VALUE ... |
+ *           (its `exec_pages` is the executable memory this process has besides signed files, in KiB,
+ *           and `exec_maps` the number of such mappings: 0 and 0 in the mode aot) |
+ *           renderer 3d NAME | renderer 2d (after `stats`: who draws for the guest) |
  *           exit CODE | error TEXT
- * The shared memory is a Screen (unkernel_host.c): a header page, then the pixels.
+ * The shared memory: cleverbox_frames.h.
  */
+#include "cleverbox_frames.h"
 #define main unkernel_host_main
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-function"
@@ -26,9 +39,19 @@
 #pragma clang diagnostic pop
 #undef main
 
+#include "cleverbox_audit.h"
+#include "cleverbox_frames.h" /* its second part */
+#include "cleverbox_control.h"
+#if defined(CLEVERBOX_AOT)
+#define MODE "aot"
+static int aot_module_open(Module *m);
+#else
+#define MODE "wasm"
+#define CLEVERBOX_AOT 0
+#endif
+
 enum { NEXT_EXIT, NEXT_RESTORE, NEXT_QUIT };
 
-static int control = -1;
 static RunOptions opt = {.prompt = " # ", .mem_mib = 256, .cpus = 1, .interactive = 1, .display_w = 640, .display_h = 480};
 static Disk disks[MAX_DISKS];
 static Module module;
@@ -42,18 +65,6 @@ static double created;
 static int have_snap, saving, next_action, booted;
 static double asked;
 static char save_to[PATH_MAX];
-
-static void __attribute__((format(printf, 1, 2))) say(const char *fmt, ...) {
-    char b[512];
-    va_list ap;
-    va_start(ap, fmt);
-    int n = vsnprintf(b, sizeof b - 1, fmt, ap);
-    va_end(ap);
-    if (n < 0) return;
-    if (n > (int)sizeof b - 2) n = sizeof b - 2;
-    b[n++] = '\n';
-    write_all(control, b, (size_t)n);
-}
 
 static void *drop_thread(void *arg) {
     snapshot_free(arg);
@@ -83,7 +94,10 @@ static int detached(void *(*fn)(void *), void *arg) {
 static void note(Sandbox *sb, int what, int error) {
     switch (what) {
     case NOTE_PROMPT: say("prompt %.3f", sb->t_prompt - sb->t_enter); break;
-    case NOTE_SCREEN: say("fb %u %u %u", opt.screen->width, opt.screen->width ? opt.screen->height : 0, opt.screen->stride); break;
+    case NOTE_SCREEN:
+        if (frames_drawn && !opt.screen->width) frames_publish(); /* the picture ends without a frame */
+        say("fb %u %u %u", opt.screen->width, opt.screen->width ? opt.screen->height : 0, opt.screen->stride);
+        break;
     case NOTE_PICTURE: say("picture %.1f", now_ms() - created); break;
     case NOTE_TOUCH: say("touch %.1f", sb->dev.touch_ms); break;
     case NOTE_INPUT: say("input %u", sb->dev.s.input_open); break;
@@ -115,22 +129,12 @@ static void note(Sandbox *sb, int what, int error) {
     }
 }
 
-/* A command in an Android guest. */
+/* A command in the guest. */
 static void exec_output(Sandbox *sb, uint32_t id, const uint8_t *p, size_t n) {
-    static const char digits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     (void)sb;
     for (size_t k; n; p += k, n -= k) {
         char b[401];
-        size_t at = 0;
-        k = n < 300 ? n : 300;
-        for (size_t i = 0; i < k; i += 3) {
-            uint32_t x = (uint32_t)p[i] << 16 | (i + 1 < k ? (uint32_t)p[i + 1] << 8 : 0) | (i + 2 < k ? p[i + 2] : 0);
-            b[at++] = digits[x >> 18];
-            b[at++] = digits[x >> 12 & 63];
-            b[at++] = i + 1 < k ? digits[x >> 6 & 63] : '=';
-            b[at++] = i + 2 < k ? digits[x & 63] : '=';
-        }
-        b[at] = 0;
+        base64(p, k = n < 300 ? n : 300, b);
         say("out %u %s", id, b);
     }
 }
@@ -141,11 +145,15 @@ static void exec_done(Sandbox *sb, uint32_t id, int status, const char *error) {
 
 static void stats(void) {
     const Devices *d = &live->dev;
+    ExecAudit x = exec_audit();
     const WdStats *w = d->gl && d->gl->v ? wd_stats(d->gl->v) : NULL;
     say("stats pictures %llu rss %.1f footprint %.1f gl_load %.1f gl_jit %.1f gl_open %.1f gl_restore %.1f gl_save %.1f commands %llu calls %llu "
-        "blocks %llu block_bytes %llu", (unsigned long long)d->flushes, peak_rss_mib(), footprint_mib(), w ? w->load_ms : 0, w ? w->jit_ms : 0,
+        "blocks %llu block_bytes %llu exec_maps %u exec_pages %llu", (unsigned long long)d->flushes, peak_rss_mib(), footprint_mib(), w ? w->load_ms : 0, w ? w->jit_ms : 0,
         w ? w->gl_ms : 0, w ? w->restore_ms : 0, w ? w->save_ms : 0, w ? (unsigned long long)w->commands : 0,
-        w ? (unsigned long long)w->gl_calls : 0, (unsigned long long)d->blocks, (unsigned long long)d->block_bytes);
+        w ? (unsigned long long)w->gl_calls : 0, (unsigned long long)d->blocks, (unsigned long long)d->block_bytes,
+        x.maps, (unsigned long long)x.bytes >> 10);
+    if (w && w->renderer[0] && !d->gl->dead) say("renderer 3d %s", w->renderer);
+    else say("renderer 2d");
 }
 
 /* End the running machine; main() goes on with `action`. With the lock. */
@@ -216,12 +224,14 @@ static void *reader(void *arg) {
 
 static int usage_error(const char *why) {
     fprintf(stderr, "cleverbox-linux: %s\nusage: cleverbox-linux KERNEL.wasm --control FD [--shm FD] [--cpus N] [--mem MIB] "
-            "[--display WxH] [--disk FILE[:cow]]... [--virgl FILE] [--append STR] [--prompt STR] [--restore FILE] [--cache-dir DIR]\n", why);
+            "[--display WxH] [--disk FILE[:cow]]... [--virgl FILE] [--append STR] [--prompt STR] [--restore FILE] [--cache-dir DIR] "
+            "[--mode wasm|sfi|aot] [--smp 0|1] [--net 0|1]\n", why);
     return 2;
 }
 
 int main(int argc, char **argv) {
-    int shm = -1;
+    int shm = -1, smp = -1;
+    const char *mode = MODE;
     const char *append = "", *restore = NULL, *cache = NULL;
     for (int i = 2; i < argc; i += 2) {
         const char *a = argv[i], *value = i + 1 < argc ? argv[i + 1] : NULL;
@@ -234,6 +244,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--append")) append = value;
         else if (!strcmp(a, "--prompt")) opt.prompt = value;
         else if (!strcmp(a, "--restore")) restore = value;
+        else if (!strcmp(a, "--mode")) mode = value;
+        else if (!strcmp(a, "--smp")) smp = atoi(value) != 0;
+        else if (!strcmp(a, "--net")) opt.net = atoi(value) != 0;
         else if (!strcmp(a, "--cache-dir")) cache = value;
         else if (!strcmp(a, "--display")) { if (display_size(value, &opt)) return usage_error("a display is at most 3840x3840"); }
         else if (!strcmp(a, "--disk")) {
@@ -244,6 +257,11 @@ int main(int argc, char **argv) {
     }
     if (argc < 2 || control < 0) return usage_error("no kernel or control channel");
     if (opt.mem_mib < 64 || opt.mem_mib > 4095 || opt.cpus < 1 || opt.cpus > MAX_CPUS) return usage_error("memory is 64 to 4095 MiB, CPUs are 1 to 16");
+    if (CLEVERBOX_AOT ? strcmp(mode, "aot") != 0 : strcmp(mode, "wasm") && strcmp(mode, "sfi"))
+        return usage_error(CLEVERBOX_AOT ? "this binary has the mode aot only" : "the mode is wasm or sfi (cleverbox-aot and cleverbox-hv have the others)");
+    opt.exec_mode = strcmp(mode, "sfi") ? "wasm" : "arm64-sfi";
+    if (smp < 0) smp = opt.cpus > 1;
+    if (opt.cpus > 1 && !smp) return usage_error("several CPUs need --smp 1");
     signal(SIGPIPE, SIG_IGN);
     us_thread_setup("main");
     opt.disks = disks;
@@ -251,14 +269,20 @@ int main(int argc, char **argv) {
     opt.exec_output = exec_output;
     opt.exec_done = exec_done;
     if (shm >= 0) {
-        void *m = mmap(NULL, SCREEN_OFFSET + SCREEN_MAX_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, shm, 0);
-        if (m == MAP_FAILED) return usage_error("cannot map the shared memory");
-        opt.screen = m;
-        opt.screen->magic = SCREEN_MAGIC;
+        if (!(opt.screen = frames_open(shm))) return usage_error("cannot map the shared memory");
     } else
         opt.display_w = 0;
 
-    if (module_open(&module, argv[1], opt.cpus > 1, cache, 0)) { say("error the kernel was rejected"); return 1; }
+#if CLEVERBOX_AOT
+    (void)cache;
+    (void)module_open;
+    if (aot_module_open(&module)) {
+#else
+    if (module_open(&module, argv[1], smp, cache, 0)) {
+#endif
+        say("error the kernel was rejected");
+        return 1;
+    }
     char cmdline[sizeof module.h.cmdline + 1024];
     if (snprintf(cmdline, sizeof cmdline, "%s%s%s%s", module.h.cmdline, opt.cpus > 1 ? " kw.smp=boot" : "", *append ? " " : "",
                  append) >= (int)sizeof cmdline)

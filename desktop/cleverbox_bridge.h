@@ -86,6 +86,8 @@ void cb_module_info(const CbModule *m, CbModuleInfo *out);
 typedef struct CbScreen CbScreen;
 CbScreen *cb_screen_create(CbGpu *g, void *pixels, uint64_t bytes);
 int cb_screen_draw(CbScreen *s, uint32_t w, uint32_t h, uint32_t stride);   /* 0: one frame presented */
+/* The same for a picture that begins at byte `at` of the region. */
+int cb_screen_draw_at(CbScreen *s, uint64_t at, uint32_t w, uint32_t h, uint32_t stride);
 void cb_screen_free(CbScreen *s);
 
 #ifdef __cplusplus

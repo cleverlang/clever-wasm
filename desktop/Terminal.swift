@@ -10,7 +10,7 @@ struct Cell: Equatable {
 
 enum Palette {
     static let foreground: UInt32 = 0xD6DEEB
-    static let background: UInt32 = 0x0B0E14
+    static let background: UInt32 = 0x0B0D11
     static let base: [UInt32] = [0x1B2028, 0xF07178, 0x7FD88F, 0xFFCB6B, 0x6CB6FF, 0xC792EA, 0x5CD3E0, 0xC8D0DA,
                                  0x5C6773, 0xFF8B92, 0xA5E8B0, 0xFFE08A, 0x9CD0FF, 0xDDB0F6, 0x8FE6EF, 0xFFFFFF]
     static func indexed(_ i: Int) -> UInt32 {
@@ -27,7 +27,7 @@ struct TerminalScreen {
     private(set) var grid: [[Cell]]
     private(set) var history: [[Cell]] = []
     private(set) var row = 0, col = 0
-    private(set) var cursorVisible = true, applicationKeys = false
+    private(set) var cursorVisible = true, applicationKeys = false, bracketedPaste = false
     private var pen = Cell(), saved = (0, 0, Cell()), top = 0, bottom: Int, wrapPending = false
     private var other: (grid: [[Cell]], row: Int, col: Int)?
     private var state = State.ground, params: [Int] = [], digits = false, prefix: UInt8 = 0
@@ -208,6 +208,7 @@ struct TerminalScreen {
         switch p {
         case 1: applicationKeys = on
         case 25: cursorVisible = on
+        case 2004: bracketedPaste = on
         case 47, 1047, 1049:
             if on, other == nil {
                 other = (grid, row, col)
@@ -271,7 +272,7 @@ final class TerminalView: NSView {
     var onResize: ((Int, Int) -> Void)?
     private let font = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
     private let boldFont = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .semibold)
-    private let inset = NSSize(width: 10, height: 8)
+    private let inset = NSSize(width: 14, height: 12)
     private var back = 0, anchor: (Int, Int)?, head: (Int, Int)?
     private lazy var cell = NSSize(width: ("W" as NSString).size(withAttributes: [.font: font]).width, height: ceil(font.ascender - font.descender + 3))
 
@@ -366,7 +367,9 @@ final class TerminalView: NSView {
         NSPasteboard.general.setString(out.joined(separator: "\n"), forType: .string)
     }
     @objc func paste(_ sender: Any?) {
-        if let s = NSPasteboard.general.string(forType: .string) { onInput?(Array(s.replacingOccurrences(of: "\n", with: "\r").utf8)) }
+        guard let text = NSPasteboard.general.string(forType: .string) else { return }
+        let s = text.replacingOccurrences(of: "\r\n", with: "\r").replacingOccurrences(of: "\n", with: "\r").replacingOccurrences(of: "\u{1B}", with: "")
+        onInput?(Array((screen.bracketedPaste ? "\u{1B}[200~" + s + "\u{1B}[201~" : s).utf8))
     }
 
     override func keyDown(with e: NSEvent) {
