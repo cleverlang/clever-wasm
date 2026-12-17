@@ -70,7 +70,7 @@ private fun irParamType(w: &Slice<U32>, canon: U64, mask: U64, k: U64): U64 {
   if (k < 8u64 && jFpBit(mask, k)) { IR_TY_I32 } else { IR_TY_VOID }
 }
 
-private fun irResType(w: &Slice<U32>, canon: U64, k: U64): U64 {
+fun irResType(w: &Slice<U32>, canon: U64, k: U64): U64 {
   val res = jResultMask(w, canon)
   if (k < 8u64 && jFpBit(res, k)) {
     return if (jFpBit(res, k +% 8u64)) { IR_TY_F64 } else { IR_TY_F32 }
@@ -255,7 +255,7 @@ private fun irDiscover(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &
       val i = st.codeLen -% k -% 1u64
       val pc = st.codeStart +% i
       val op = jInsnW0(vm, pc) & 255u64
-      if (op == 0x10u64 && earliest <= pc) {
+      if ((op == 0x10u64 || op == 0x11u64) && earliest <= pc) {
         jwWrite(w, IRW_BCBLK +% i, jwRead(w, IRW_BCBLK +% i) | 0x2_0000u64)
       }
       val t = irBackTarget(vm, pc, op)
@@ -722,7 +722,17 @@ private fun irLower(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut
         val child = ir.nBlocks
         val locals = ir.nVars
         if (level == 0u64) { hot = (jwRead(w, IRW_BCBLK +% i) & 0x2_0000u64) != 0u64 }
-        if (!indirect && ir.regionEnd == 0u64 && irCheckInline(vm, w, st, ir, x, cp, cr, level, curH, hot)) {
+        // A hot call_indirect through an immutable table whose signature
+        // has one slot inlines that slot's small body behind an index
+        // guard; every other index takes the checked call (ir_interproc.clvr).
+        val guards = if (indirect && hot && ir.regionEnd == 0u64) { ipGuardCount(st, word, x) } else { 0u64 }
+        val callee = if (guards == 1u64) { ipFunc(st, x, 0u64) } else { x }
+        val slotK = if (ipInlineSlot(guards, ipBodyLen(vm, callee)) &&
+                        irCheckInline(vm, w, st, ir, callee, cp, cr, level, curH, hot)) { 0u64 } else { IP_MAX_GUARDS }
+        val idxVar = base +% d +% cp
+        val callInfo = x | (cr << (16u64 & 63u64)) | ((curH -% st.nLocals) << (20u64 & 63u64)) | (level << (30u64 & 63u64))
+        if (slotK < IP_MAX_GUARDS ||
+            (!indirect && ir.regionEnd == 0u64 && irCheckInline(vm, w, st, ir, x, cp, cr, level, curH, hot))) {
           val slot = level *% 16u64
           frames[slot & 63u64] = cs
           frames[(slot +% 1u64) & 63u64] = len
@@ -737,8 +747,8 @@ private fun irLower(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut
           frames[(slot +% 10u64) & 63u64] = cr
           irFlush(w, ir, b, stack, base, 0u64, d)
           irFlush(w, ir, b, stack, locals, d, cp)
-          val desc = vmGet(vm, OFF_FUNCS +% x *% 2u64)
-          val nl = (vmGet(vm, OFF_FUNCS +% x *% 2u64 +% 1u64) >> (32u64 & 63u64)) & IR_NONE
+          val desc = vmGet(vm, OFF_FUNCS +% callee *% 2u64)
+          val nl = (vmGet(vm, OFF_FUNCS +% callee *% 2u64 +% 1u64) >> (32u64 & 63u64)) & IR_NONE
           for (k in 0u64 until 64u64) {
             if (k >= nl) { break }
             if (k >= cp) {
@@ -748,7 +758,8 @@ private fun irLower(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut
             }
           }
           nTouched = irFlushLocals(w, ir, b, locVal, locDirty, touched, nTouched)
-          irJump(w, ir, b, child)
+          val fallback = if (indirect) { ipGuardEntry(w, st, ir, b, top, idxVar, x, slotK, child) } else { IR_NO_BLK }
+          if (!indirect) { irJump(w, ir, b, child) }
           cs = desc & 0xFFFF_FFFFu64
           len = (desc >> (32u64 & 63u64)) -% cs
           map = IRW_GVN -% IRW_BCBLK +% level *% 256u64
@@ -762,6 +773,11 @@ private fun irLower(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut
           rb = ir.nVars -% cr
           irSetBlockStart(w, ret, ir.nVars)
           irSetBlockPos(w, ret, rb)
+          if (indirect) {
+            for (k in 0u64 until 4u64) { ir.globalWritten[k & 3u64] = 0xFFFF_FFFF_FFFF_FFFFu64 }
+            ipEmitFallback(w, ir, fallback, x, cp, cr, callInfo, locals, idxVar, rb, ret)
+            if (ir.failed != 0u64) { return false }
+          }
         } else {
           val summary = jSummary(x)
           for (k in 0u64 until 4u64) {
