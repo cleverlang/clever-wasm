@@ -629,6 +629,12 @@ private fun irSimplify(w: &mut Slice<U32>, ir: &mut IrState, i: U64, narrow: Boo
   if ((c == 0x71u64 || c == 0x72u64) && irFoldConstRange(w, ir, i, c, a, b)) { return }
   val known = irOp(w, b) == IR_CONST
   if (known && irOp(w, a) == IR_CONST) { irMakeConst(w, i, irEval(c, irImm(w, a), irImm(w, b))); return }
+  if (op == IR_CMP && a == b) {
+    // Only integer comparisons reach here. The producer still has
+    // its own trap and side-effect flags when the last use goes away.
+    irMakeConst(w, i, irEval(c, 0u64, 0u64))
+    return
+  }
   if (op != IR_BINOP) { return }
   val wide = irTy(w, i) == IR_TY_I64
   val code = if (wide) { c -% 0x12u64 } else { c }
@@ -3249,6 +3255,37 @@ fun irBoolFold(w: &mut Slice<U32>, ir: &mut IrState): Bool {
   folded
 }
 
+// Discarding the upper half commutes with addition and shifts. Match
+// before the last DCE to share a scaled index among independent LEAs
+// without retaining a separate shifted value for each address.
+private fun irWrapAddress(w: &mut Slice<U32>, ir: &IrState) {
+  for (i in 0u64 until IR_MAX_INSTS) {
+    if (i >= ir.nInsts) { break }
+    if (irOp(w, i) == IR_UNOP && irC(w, i) == 0xA7u64 && (irAFlags(w, i) & IRA_DEAD) == 0u64) {
+      val sum = irA(w, i)
+      if (irOp(w, sum) == IR_BINOP && irC(w, sum) == 0x7Cu64 && irBlock(w, sum) == irBlock(w, i)) {
+        var x = irA(w, sum)
+        var y = irB(w, sum)
+        if (irOp(w, y) == IR_CONST || (irOp(w, x) == IR_BINOP && irC(w, x) == 0x86u64)) {
+          val tmp = y
+          y = x
+          x = tmp
+        }
+        var scale = 0u64
+        if (irOp(w, y) == IR_BINOP && irC(w, y) == 0x86u64 && irOp(w, irB(w, y)) == IR_CONST) {
+          val n = irImmLo(w, irB(w, y)) & 63u64
+          if (n <= 3u64) { scale = n; y = irA(w, y) }
+        }
+        irSetOp(w, i, IR_BINOP)
+        irSetC(w, i, IR_LEA32)
+        irSetImm(w, i, scale)
+        irSetA(w, i, x)
+        irSetB(w, i, y)
+      }
+    }
+  }
+}
+
 fun irOptimizeFunc(work: &mut Slice<U32>, st: &JitState, ir: &mut IrState) {
   if (ir.failed != 0u64 || ir.nBlocks == 0u64) { return }
   // MOVSX makes a narrow extraction cheap on x86. ARM can fold
@@ -3293,6 +3330,7 @@ fun irOptimizeFunc(work: &mut Slice<U32>, st: &JitState, ir: &mut IrState) {
     if (ir.failed != 0u64) { return }
   }
   if (irIfConvert(work, ir) && ir.failed == 0u64) { irFoldAndSimplify(work, ir, narrow) }
+  if (ir.targetX86) { irWrapAddress(work, ir) }
   irDCE(work, ir)
   // Threading newly empty arms can remove the last use of a condition.
   if (ir.nInsts <= IR_EXPAND_LIMIT && irJumpThread(work, ir, true) && ir.failed == 0u64) { irDCE(work, ir) }

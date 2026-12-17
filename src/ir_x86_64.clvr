@@ -223,9 +223,10 @@ private fun irxCarryCond(w: &Slice<U32>, b: U64, c: U64): Bool {
 // adjacency through the optional extension and high arithmetic, so
 // no unrelated instruction can disturb the low word's carry flag.
 private fun irxFusePair(w: &mut Slice<U32>, b: U64, i: U64, hi: U64, cf: U64, ext: U64) {
-  if (irOp(w, cf) != IR_CMP || irOp(w, hi) != IR_BINOP || irC(w, hi) != irC(w, i) ||
-      !irxSingle(w, b, hi) || irNext(w, hi) != i || irNext(w, ext) != hi ||
-      (ext != cf && irNext(w, cf) != ext)) { return }
+  val direct = irNext(w, ext) == i
+  if (irOp(w, cf) != IR_CMP || (ext != cf && irNext(w, cf) != ext)) { return }
+  if (!direct && (irOp(w, hi) != IR_BINOP || irC(w, hi) != irC(w, i) ||
+      !irxSingle(w, b, hi) || irNext(w, hi) != i || irNext(w, ext) != hi)) { return }
   val lo = irPrev(w, cf)
   if (lo == IR_NONE || irOp(w, lo) != IR_BINOP || irC(w, lo) != irC(w, i) || irFused(w, lo) ||
       (irAFlags(w, lo) & IRA_CARRY_ADC) != 0u64) { return }
@@ -238,8 +239,10 @@ private fun irxFusePair(w: &mut Slice<U32>, b: U64, i: U64, hi: U64, cf: U64, ex
   } else if (x != irA(w, lo) || y != irB(w, lo)) { return }
   irSetAFlags(w, lo, irAFlags(w, lo) | IRA_SET_FLAGS)
   irSetAFlags(w, cf, irAFlags(w, cf) | IRA_CARRY_CSET)
-  irxMarkFused(w, hi)
-  irSetAFlags(w, i, irAFlags(w, i) | IRA_CARRY_ADC)
+  if (!direct) {
+    irxMarkFused(w, hi)
+    irSetAFlags(w, i, irAFlags(w, i) | IRA_CARRY_ADC)
+  }
 }
 
 // x + cond and x - cond become a compare plus ADC/SBB. For i64 the
@@ -559,6 +562,7 @@ private fun irxPassesThrough(w: &Slice<U32>, p: U64, h: U64): Bool {
 private fun irxScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U32, 512>, fp: Bool, vm: &Slice<U64>, sig: U64) {
   val caller = if (fp) { IRX_FCALLER } else { IRX_GCALLER }
   val saved = if (fp) { IRX_FSAVED } else { IRX_GSAVED }
+  var implicit = 0u64
   // Stable counting sort. Counts become insertion cursors, then bucket ends.
   for (k in 0u64 until IRS_SORT) {
     if (k > ir.nTotalOrd) { break }
@@ -567,6 +571,9 @@ private fun irxScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U32, 
   for (i in 0u64 until IR_MAX_INSTS) {
     if (i >= ir.nInsts) { break }
     if (irTy(w, i) != IR_TY_VOID && irFp(w, i) == fp && (irAFlags(w, i) & (IRA_DEAD | IRA_FUSED)) == 0u64) {
+      if (!fp && irOp(w, i) == IR_BINOP && irC(w, i) == IR_MULHS) {
+        implicit = (1u64 << XR_RAX) | (1u64 << XR_RDX)
+      }
       if (irOp(w, i) == IR_CONST && !irxKeepConst(w, i)) {
         irSetReg(w, i, IR_REG_REMAT)
       } else {
@@ -636,8 +643,20 @@ private fun irxScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U32, 
       }
     }
     if (free != 0u64) {
-      var r = irxHint(w, i, free, vm, sig)
-      if (r == IR_REG_NONE) { r = i64Ctz(if ((free & caller) != 0u64) { free & caller } else { free }) }
+      // Favor the implicit IMUL destinations for a signed product and
+      // give longer ranges other homes when there is room. Keep both
+      // registers available when avoiding them would require a spill.
+      var choices = free
+      if (implicit != 0u64) {
+        val hi = irOp(w, i) == IR_BINOP && irC(w, i) == IR_MULHS
+        val lo = irOp(w, i) == IR_BINOP && irC(w, i) == 0x7Eu64 && irNext(w, i) != IR_NONE &&
+          irOp(w, irNext(w, i)) == IR_BINOP && irC(w, irNext(w, i)) == IR_MULHS
+        val best = if (hi) { free & (1u64 << XR_RDX) } else if (lo) { free & (1u64 << XR_RAX) }
+                   else { free & (implicit ^ 0xFFFF_FFFFu64) }
+        if (best != 0u64) { choices = best }
+      }
+      var r = irxHint(w, i, choices, vm, sig)
+      if (r == IR_REG_NONE) { r = i64Ctz(if ((choices & caller) != 0u64) { choices & caller } else { choices }) }
       irSetReg(w, i, r)
       active[n & 31u64] = i.truncU16()
       n = n +% 1u64
@@ -1602,14 +1621,14 @@ private fun irxWordALU(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitSta
 // Two adjacent projections of one 64-bit multiply can share the full
 // product. Physical inputs remain live until the high half, so the
 // multiply can read both before installing either result.
-private fun irxProduct(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, i: U64, hi: U64): Bool {
+private fun irxProduct(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState, i: U64, hi: U64): Bool {
   if (hi == IR_NONE || irOp(w, hi) != IR_BINOP || (irC(w, hi) != IR_MULHU && irC(w, hi) != IR_MULHS) ||
-      irFused(w, i) || irFused(w, hi) || irReg(w, hi) >= 16u64 || irReg(w, i) >= 16u64 ||
+      irFused(w, i) || irFused(w, hi) || irReg(w, hi) >= 16u64 || irReg(w, i) == IR_REG_REMAT ||
       irReg(w, hi) == irReg(w, i)) { return false }
   val a = irA(w, i)
   val b = irB(w, i)
   if ((irA(w, hi) != a || irB(w, hi) != b) && (irA(w, hi) != b || irB(w, hi) != a)) { return false }
-  val dl = irReg(w, i)
+  val dl = if (irReg(w, i) == IR_REG_NONE) { XR_S1 } else { irReg(w, i) }
   val dh = irReg(w, hi)
   val ra = irxReadG(code, w, st, a, XR_S0)
   val rb = irxReadG(code, w, st, b, XR_S1)
@@ -1620,7 +1639,7 @@ private fun irxProduct(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, 
     } else {
       // Prefer a free scratch over changing the native stack pointer.
       val temp = if (ra != XR_S0) { XR_S0 } else { XR_S1 }
-      val push = keepD && temp == rb
+      val push = keepD && (temp == rb || temp == dl)
       if (push) { xPush(code, st, XR_RDX) }
       else if (keepD) { xMov64(code, st, temp, XR_RDX) }
       xMov64(code, st, XR_RDX, ra)
@@ -1648,10 +1667,28 @@ private fun irxProduct(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, 
     if (keepD) { xPop(code, st, XR_RDX) }
     if (keepA) { xPop(code, st, XR_RAX) }
   }
+  if (dl == XR_S1) {
+    irxMove(code, w, st, irxHome(w, i), dl, true)
+    irxSpillSet(w, st, irxHome(w, i), dl)
+  }
   true
 }
 
 private fun irxIntBinary(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, i: U64, d: U64) {
+  if (irC(w, i) == IR_LEA32) {
+    val a = irA(w, i)
+    val b = irB(w, i)
+    val shift = irImmLo(w, i)
+    val index = irxReadG(code, w, st, b, XR_S1)
+    if (irOp(w, a) == IR_CONST) {
+      if (shift == 0u64) { xLeaDisp(code, st, false, d, index, irImmLo(w, a)) }
+      else { xLeaScaled(code, st, false, d, index, shift, irImmLo(w, a)) }
+    } else {
+      val base = irxReadG(code, w, st, a, XR_S0)
+      xLeaSib(code, st, false, d, base, index, shift, 0u64)
+    }
+    return
+  }
   if ((irAFlags(w, i) & (IRA_SET_FLAGS | IRA_CARRY_ADC)) != 0u64) {
     irxWordALU(code, w, st, i, d)
     return
@@ -1700,7 +1737,7 @@ private fun irxIntBinary(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitS
     val x = if (onA) { b } else { a }
     // The compare reads its inputs before d is written. Neither a load nor
     // a register move disturbs CF.
-    val direct = irxCarry(code, w, st, c)
+    val direct = (irAFlags(w, c) & IRA_CARRY_CSET) != 0u64 || irxCarry(code, w, st, c)
     if (irReg(w, x) == IR_REG_REMAT && irOp(w, x) == IR_CONST) { xMovImmNoFlags(code, st, d, irImm(w, x) & irIntMask(wide)) }
     else { irxMove(code, w, st, d, irxHome(w, x), wide) }
     // add: ADC 0 or SBB -1. sub: SBB 0 or ADC -1.
