@@ -1,7 +1,7 @@
 /* clever-wasm x86_64 JIT: host runtime interface (Linux x86_64 / AMD Zen 5).
  *
  * The machine code is produced by the formally verified, zero-trap CleverLang compiler in
- * src/jit_x86_64.clvr (+ src/jit_cfg.clvr, src/jit_x86_64_api.clvr). This host maps a W^X
+ * src/ir_x86_64.clvr (+ src/jit_cfg.clvr, src/jit_x86_64_api.clvr). This host maps a W^X
  * region (RW during compilation, flipped to RX via mprotect before execution) and provides
  * four thunks into the verified CleverLang runtime (interpreter fallback, memory.grow,
  * memory.copy, memory.fill).

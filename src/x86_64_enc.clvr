@@ -1,30 +1,10 @@
 package clever_wasm
 
-// Formally verified x86_64 JIT for validated WebAssembly 2.0 (`@noabort(strict)`), targeting AMD Zen 5.
-//
-// Zero `unsafe`, zero heap allocation: machine code bytes are written into caller-supplied
-// `code: &mut Slice<U8>` (mapped RW by the host and flipped to RX via mprotect before entry),
-// and all bookkeeping lives in `work: &mut Slice<U32>` plus fixed-size `JitState` (shared with
-// `src/jit_cfg.clvr`).
-//
-// Internal ABI (SysV at host boundaries, see jit/x86_64_jit.h):
-//   rax(0), rdi(7), rsi(6), rdx(2), rcx(1), r8(8)  operand stack positions 0..5 & args/results 0..5
-//                                                  (args/results 6..7 pass via ctx->args/results[6..7])
-//   [r15 + 208..399]                              extended arguments 8..31
-//   Typed direct calls compact integers into the six operand GPRs and FP values into xmm0..7.
-//   xmm0..3                                       scalar operands and temporaries
-//   xmm4..9                                       volatile FP homes and scratch
-//   xmm10..15                                     preserved FP homes (low 128 bits)
-//   r9(9)                                          caller-saved local (leaf)
-//   r10(10), r11(11)                               scratch registers (never live across insns)
-//   rbx(3), rbp(5), r12(12), r13(13)               callee-saved locals & call-live operand spills
-//   r15(15) = CTX                                  host context (`CwJitCtx *`)
-//   r14(14) = MEMBASE                              linear memory base (`uint8_t *`)
-//   [r15 + 8] = MEMLIM, [r15 + 408] = DEPTH, [r15 + 416] = VFP
-
-// ---------------------------------------------------------------------------------------------
-// 1. Register, ABI & condition constants
-// ---------------------------------------------------------------------------------------------
+// x86-64 encodings for the SSA backend. Typed calls use rax, rdi,
+// rsi, rdx, rcx, r8 and xmm0..7. Additional values use the context.
+// r10, r11 and xmm9 are scratch. rbx, rbp, r12, r13 and xmm10..15 are
+// preserved by native callees. r14 holds linear memory and r15 points
+// to the instance context. Host boundaries follow the SysV convention.
 
 const XR_RAX: U64 = 0u64
 const XR_RCX: U64 = 1u64
@@ -48,8 +28,6 @@ const XCTX_VFP: U64 = 416u64
 
 const XJIT_NCANON: U64 = 6u64
 const XJIT_MAX_CODE_BYTES: U64 = 0x0800_0000u64 // 128 MiB, also bounded by code.len
-const XST_CONST_BASE: U64 = 0xFFFF_FFFEu64      // sentinel for constant-address store-to-load forwarding
-
 // x86_64 condition codes (for 0F 80+cc, 0F 40+cc, 0F 90+cc)
 const XC_O: U64 = 0x0u64
 const XC_NO: U64 = 0x1u64
@@ -74,9 +52,7 @@ inline fun xjitSavedReg(idx: U64): U64 =
   if (idx == 0u64) { XR_RBX } else if (idx == 1u64) { XR_RBP }
   else if (idx == 2u64) { XR_R12 } else { XR_R13 }
 
-// ---------------------------------------------------------------------------------------------
-// 2. Pure x86_64 encoding & displacement helpers (machine-checked in src/jit_x86_64_laws.clvr)
-// ---------------------------------------------------------------------------------------------
+// Pure x86_64 encoding & displacement helpers (machine-checked in src/jit_x86_64_laws.clvr)
 
 inline fun xjitRex(w: Bool, r: U64, x: U64, b: U64): U64 =
   0x40u64 | (if (w) { 8u64 } else { 0u64 }) | (((r >> 3u64) & 1u64) << 2u64) |
@@ -138,9 +114,7 @@ inline fun xjitCondFor(op: U64): U64 {
 inline fun xjitPow2MaskOk(d: U32): Bool = d != 0u32 && (d & (d -% 1u32)) == 0u32
 inline fun xjitPow2MaskOk64(d: U64): Bool = d != 0u64 && (d & (d -% 1u64)) == 0u64
 
-// ---------------------------------------------------------------------------------------------
-// 3. Low-level byte emission & patching (all bounds-guarded, zero traps)
-// ---------------------------------------------------------------------------------------------
+// Low-level byte emission & patching (all bounds-guarded, zero traps)
 
 fun xB(code: &mut Slice<U8>, st: &mut JitState, b: U64) {
   val at = st.pos
@@ -222,11 +196,6 @@ fun xEvexVrot(code: &mut Slice<U8>, st: &mut JitState, is256: Bool, is64: Bool,
   xVrotTail(code, st, is64, left, src, imm)
 }
 
-fun xEvexVrot512(code: &mut Slice<U8>, st: &mut JitState, is64: Bool, left: Bool, r: U64, imm: U64) {
-  xEvex512(code, st, is64, 0u64, 0u64, r, r, 1u64, 1u64)
-  xVrotTail(code, st, is64, left, r, imm)
-}
-
 // Full-vector tuple. Only mod=1 scales the displacement by 64.
 fun xEvexMemDisp64(code: &mut Slice<U8>, st: &mut JitState, reg: U64, base: U64, disp: U64) {
   val lo = base & 7u64
@@ -292,14 +261,6 @@ fun xHardPatchRel32(code: &mut Slice<U8>, st: &mut JitState, site: U64, target: 
   code[s3] = ((delta >> 24u64) & 0xFFu64).truncU8()
 }
 
-fun xPatchRecord(work: &mut Slice<U32>, st: &mut JitState, site: U64, kind: U64, target: U64) {
-  val k = st.nPatches
-  if (k >= JW_PATCH_CAP || !(jitPatchPackOk(kind, target) || (kind == JP_TAB32 && target < st.codeLen))) { st.fnFailed = 1u64; return }
-  jwWrite(work, JW_PATCH +% (k *% 2u64), site)
-  jwWrite(work, JW_PATCH +% (k *% 2u64) +% 1u64, jitPatchPack(kind, target))
-  st.nPatches = k +% 1u64
-}
-
 fun xPatchU32(code: &mut Slice<U8>, st: &mut JitState, site: U64, v: U64) {
   val s1 = site +% 1u64
   val s2 = site +% 2u64
@@ -318,55 +279,6 @@ fun xCallPatch(work: &mut Slice<U32>, st: &mut JitState, site: U64, callee: U64)
   jwWrite(work, JW_CALLP +% (k *% 2u64) +% 1u64, callee)
   st.nCallPatches = k +% 1u64
 }
-
-// x86 uses the shared state's four otherwise unused address-cache slots
-// as (index local, bound, kind). Kind 0 is empty, 1 constant, 2 signed exclusive local,
-// 3 unsigned exclusive local, 4 signed inclusive local.
-fun xForgetGuard(st: &mut JitState, x: U64) {
-  for (k in 0u64 until 4u64) {
-    if (st.baseLocal[k] == x || (st.baseAge[k] >= 2u64 && st.baseHi[k] == x)) { st.baseAge[k] = 0u64 }
-  }
-}
-
-// After constant allocation only slots 0..3 remain live. Each entry holds a local
-// in the low 32 bits and its GPR in the high half.
-inline fun xSpillEntry(st: &JitState, k: U64): U64 =
-  if (k < 2u64) { st.spillKey[k & 1u64] } else if (k < 4u64) { st.spillVal[k & 1u64] }
-  else { st.constVal[4u64 +% (k & 1u64)] }
-
-fun xSetSpillEntry(st: &mut JitState, k: U64, entry: U64) {
-  if (k < 2u64) { st.spillKey[k & 1u64] = entry } else if (k < 4u64) { st.spillVal[k & 1u64] = entry }
-  else { st.constVal[4u64 +% (k & 1u64)] = entry }
-}
-
-fun xForgetSpill(st: &mut JitState, x: U64) {
-  for (k in 0u64 until 6u64) {
-    if ((xSpillEntry(st, k) & 0xFFFF_FFFFu64) == x) { xSetSpillEntry(st, k, JNOLOCAL) }
-  }
-}
-
-fun xClearMemSt(st: &mut JitState) {
-  st.lastStLocal = JNOLOCAL
-  st.guardedAddrPos = JNOLOCAL
-}
-
-fun xClearAll(st: &mut JitState) {
-  for (k in 0u64 until 4u64) { st.baseAge[k] = 0u64 }
-  xClearValues(st)
-}
-
-private fun xClearValues(st: &mut JitState) {
-  xClearMemSt(st)
-  st.lastGlobIdx = JNOLOCAL
-  st.guardedSubPos = JNOLOCAL
-  for (k in 0u64 until 6u64) { xSetSpillEntry(st, k, JNOLOCAL) }
-  st.spillNext = 0u64
-  for (k in 0u64 until 8u64) { st.cacheKey[k] = 0u64 }
-}
-
-// ---------------------------------------------------------------------------------------------
-// 4. Core x86_64 instruction emitters
-// ---------------------------------------------------------------------------------------------
 
 fun xPush(code: &mut Slice<U8>, st: &mut JitState, r: U64) {
   if (r >= 8u64) { xB(code, st, 0x41u64) }
@@ -399,15 +311,9 @@ fun xMov32(code: &mut Slice<U8>, st: &mut JitState, d: U64, s: U64) {
 // mov d, imm (uses xor d32,d32 for 0, mov d32, imm32 for u32, movabs d64, imm64 otherwise)
 fun xMovImm(code: &mut Slice<U8>, st: &mut JitState, d: U64, v: U64) {
   if (v == 0u64) {
-    if (st.inIfConv != 0u64) {
-      xRex(code, st, false, 0u64, 0u64, d, false)
-      xB(code, st, 0xB8u64 | (d & 7u64))
-      xU32(code, st, 0u64)
-    } else {
-      xRex(code, st, false, d, 0u64, d, false)
-      xB(code, st, 0x31u64)
-      xB(code, st, xjitModRM(3u64, d, d))
-    }
+    xRex(code, st, false, d, 0u64, d, false)
+    xB(code, st, 0x31u64)
+    xB(code, st, xjitModRM(3u64, d, d))
   } else if ((v >> 32u64) == 0u64) {
     xRex(code, st, false, 0u64, 0u64, d, false)
     xB(code, st, 0xB8u64 | (d & 7u64))
@@ -520,20 +426,6 @@ fun xAluMI(code: &mut Slice<U8>, st: &mut JitState, is64: Bool, ext: U64, base: 
     xMemDisp(code, st, ext, base, disp)
     xU32(code, st, imm)
   }
-}
-
-fun xRotateSp(code: &mut Slice<U8>, st: &mut JitState, wide: Bool, ext: U64, disp: U64, count: U64) {
-  xRex(code, st, wide, ext, 0u64, XR_RSP, false)
-  xB(code, st, 0xC1u64)
-  xMemDisp(code, st, ext, XR_RSP, disp)
-  xB(code, st, count & (if (wide) { 63u64 } else { 31u64 }))
-}
-
-fun xMovMI32(code: &mut Slice<U8>, st: &mut JitState, base: U64, disp: U64, imm: U64) {
-  xRex(code, st, false, 0u64, 0u64, base, false)
-  xB(code, st, 0xC7u64)
-  xMemDisp(code, st, 0u64, base, disp)
-  xU32(code, st, imm)
 }
 
 fun xMovMI64(code: &mut Slice<U8>, st: &mut JitState, base: U64, disp: U64, imm: U64) {
@@ -680,15 +572,6 @@ fun xMul1(code: &mut Slice<U8>, st: &mut JitState, is64: Bool, signed: Bool, rm:
   xB(code, st, xjitModRM(3u64, if (signed) { 5u64 } else { 4u64 }, rm))
 }
 
-// Double-precision shift: shld (0F A4) / shrd (0F AC) dst, src, imm
-fun xShdImm(code: &mut Slice<U8>, st: &mut JitState, is64: Bool, right: Bool, dst: U64, src: U64, imm: U64) {
-  xRex(code, st, is64, src, 0u64, dst, false)
-  xB(code, st, 0x0Fu64)
-  xB(code, st, if (right) { 0xACu64 } else { 0xA4u64 })
-  xB(code, st, xjitModRM(3u64, src, dst))
-  xB(code, st, imm & (if (is64) { 63u64 } else { 31u64 }))
-}
-
 // movzx dst32, src8 / src16 (zero-extends to 64 bits)
 fun xMovzxR(code: &mut Slice<U8>, st: &mut JitState, width: U64, dst: U64, src: U64) {
   xRex(code, st, false, dst, 0u64, src, width == 1u64 && src >= 4u64)
@@ -741,24 +624,6 @@ fun xLd32Disp(code: &mut Slice<U8>, st: &mut JitState, dst: U64, base: U64, disp
   xRex(code, st, false, dst, 0u64, base, false)
   xB(code, st, 0x8Bu64)
   xMemDisp(code, st, dst, base, disp)
-}
-
-fun xSt32Disp(code: &mut Slice<U8>, st: &mut JitState, base: U64, disp: U64, src: U64) {
-  xRex(code, st, false, src, 0u64, base, false)
-  xB(code, st, 0x89u64)
-  xMemDisp(code, st, src, base, disp)
-}
-
-fun xLdSp32(code: &mut Slice<U8>, st: &mut JitState, dst: U64, slot: U64) {
-  xLd32Disp(code, st, dst, XR_RSP, slot *% 8u64)
-}
-
-fun xLdSp(code: &mut Slice<U8>, st: &mut JitState, dst: U64, slot: U64) {
-  xLd64(code, st, dst, XR_RSP, slot *% 8u64)
-}
-
-fun xStSp32(code: &mut Slice<U8>, st: &mut JitState, src: U64, slot: U64) {
-  xSt32Disp(code, st, XR_RSP, slot *% 8u64, src)
 }
 
 fun xStSp(code: &mut Slice<U8>, st: &mut JitState, src: U64, slot: U64) {
@@ -826,29 +691,6 @@ fun xCallMem(code: &mut Slice<U8>, st: &mut JitState, base: U64, disp: U64) {
   xRex(code, st, false, 0u64, 0u64, base, false)
   xB(code, st, 0xFFu64)
   xMemDisp(code, st, 2u64, base, disp)
-}
-
-fun xEmitJmpPatch(code: &mut Slice<U8>, work: &mut Slice<U32>, st: &mut JitState, kind: U64, target: U64) {
-  xClearAll(st)
-  val site = xJmpRel(code, st)
-  xPatchRecord(work, st, site, kind, target)
-}
-
-fun xEmitJccPatch(code: &mut Slice<U8>, work: &mut Slice<U32>, st: &mut JitState, cc: U64, kind: U64, target: U64) {
-  // A trap edge cannot rejoin the fallthrough. Local inequalities survive.
-  if (kind == JP_TRAP) { xClearValues(st) } else { xClearAll(st) }
-  val site = xJccRel(code, st, cc)
-  xPatchRecord(work, st, site, kind, target)
-}
-
-fun xTrapJcc(code: &mut Slice<U8>, work: &mut Slice<U32>, st: &mut JitState, cc: U64, trapCode: U64) {
-  xEmitJccPatch(code, work, st, cc, JP_TRAP, trapCode & 15u64)
-  st.trapUsed = st.trapUsed | (1u64 << (trapCode & 15u64))
-}
-
-fun xTrapJmp(code: &mut Slice<U8>, work: &mut Slice<U32>, st: &mut JitState, trapCode: U64) {
-  xEmitJmpPatch(code, work, st, JP_TRAP, trapCode & 15u64)
-  st.trapUsed = st.trapUsed | (1u64 << (trapCode & 15u64))
 }
 
 // The internal ABI preserves full low 128-bit lanes, including across SysV helpers.

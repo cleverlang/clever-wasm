@@ -1,7 +1,7 @@
 /* clever-wasm ARM64 JIT: host runtime interface (Apple Silicon macOS, Linux and Android AArch64).
  *
  * The machine code is produced by the formally verified, zero-trap CleverLang compiler in
- * src/jit_arm64.clvr (+ src/jit_cfg.clvr, src/jit_api.clvr). This host only maps the
+ * src/ir_arm64.clvr (+ src/jit_cfg.clvr, src/jit_api.clvr). This host only maps the
  * W^X region (MAP_JIT + pthread_jit_write_protect_np on Darwin; RW then mprotect R-X on
  * Linux/Android, never RWX), invalidates the icache, and
  * provides four thunks into the same CleverLang runtime (interpreter fallback, memory.grow,

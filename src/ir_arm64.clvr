@@ -59,8 +59,8 @@ private fun irPairSpill(code: &mut Slice<U32>, st: &mut JitState, opc: U64, r: U
   jPairMem(code, st, opc, r, JR_SP, slot, opc == JO_STR_X)
 }
 
-// Every i32 value is kept zero-extended in its X register (see Tier-1's
-// i64.extend_i32_u), so GPR copies of either width use the 64-bit MOV.
+// Every i32 value is zero-extended in its X register, so copies of
+// either width use the 64-bit MOV.
 // Apple cores eliminate MOV Xd, Xn at rename. MOV Wd, Wn costs an ALU
 // cycle of latency on every loop-carried phi copy.
 private fun irReadGlobal(code: &mut Slice<U32>, st: &mut JitState, g: U64,
@@ -926,8 +926,7 @@ private fun irFpImmediate(wide: Bool, bits: U64): Bool {
 // resolution the imm19 field holds a pool index. Oversize functions
 // and excess literals use the regular wide-move sequence.
 private fun irFpPoolLoad(code: &mut Slice<U32>, st: &mut JitState, wide: Bool, r: U64, bits: U64): Bool {
-  // Tier 2 bodies stay well inside LDR-literal reach; jFpPool still
-  // rejects (and Tier 1 recompiles) any site whose displacement does not fit.
+  // jFpPool checks the actual imm19 reach before linking a load.
   if (st.literalUses >= 256u64 || st.codeLen > IR_MAX_BC) { return false }
   var idx = st.literalCount
   for (k in 0u64 until 64u64) {
@@ -1974,7 +1973,6 @@ private fun irEmitPass(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Sli
   st.fastDelta = 0u64
   st.skipDepthUpdate = 0u64
   st.guardChildren = 0u64
-  st.nanReady = 0u64
   st.immValid = 0u64
   st.trapUsed = 0u64
   st.literalCount = 0u64
@@ -1990,7 +1988,6 @@ private fun irEmitPass(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Sli
   st.nSlots = if (ir.regionEnd != 0u64) { IR_FRAME_BASE +% st.maxH } else { ir.nSpills }
   st.hasCalls = ir.hasCalls
   st.leaf = if (ir.hasCalls == 0u64) { 1u64 } else { 0u64 }
-  st.hasTailCall = 0u64
   // Pre-scan residual calls to guard fast-entry leaf callees in the prologue
   // and elide JCTX_DEPTH updates when every call is a top-level fast leaf.
   var hasFast = false
@@ -2029,11 +2026,6 @@ private fun irEmitPass(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Sli
     st.savedRegs = st.savedRegs | (1u64 << (rec & 63u64))
     st.skipDepthUpdate = 1u64
   }
-  // Share the ABI tail with Tier 1. Its patch and cold queues stay empty.
-  st.nPatches = 0u64
-  st.nSlow = 0u64
-  st.nanCount = 0u64
-  jwWrite(work, JW_COLD, 0u64)
   val paramSig = jParamFp(work, vmBuf, st.curFn)
   val resSig = jResSig(work, vmBuf, st.curFn)
   if (ir.regionStart == 0u64) { irPrologue(code, work, st, ir, paramSig) }
@@ -2122,9 +2114,7 @@ private fun irEmitPass(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Sli
   }
   if (ir.regionEnd != 0u64) { return (true, false) }
   st.callerRegMask = ir.usedCallerGpr
-  st.baseClobber = 0u64
   st.fpCallerMask = (ir.usedCallerFpr & 0xFFFF_0000u64) | (if (ir.explicitSimd) { 0xFC00_0000u64 } else { 0u64 })
-  st.inlineRegs = 0u64
   if (ir.inlined == 0u64) { st.maxH = ir.maxH }
   for (k in 0u64 until 4u64) { st.globalWritten[k & 3u64] = ir.globalWritten[k & 3u64] }
   jPublishLeaf(work, st, st.curFn)
@@ -2399,14 +2389,14 @@ private fun armIfConvert(w: &mut Slice<U32>, ir: &mut IrState) {
 }
 
 @noabort(strict)
-fun irCompileFnArm64(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState, f: U64, hasSimd: Bool): Bool {
+fun irCompileFnArm64(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState, f: U64): Bool {
   var ir = irInitState()
   if (st.curFn != f) { return false }
   // Do not duplicate a recursive body into its own call sites.
   // Scope the builder's no-inline bit to this function's IR construction.
   val flags = st.funcNative[f & 32767u64]
   if (st.hasCalls != 0u64) { st.funcNative[f & 32767u64] = flags | 2u8 }
-  val built = irBuildFunc(vmBuf, work, st, ir, hasSimd)
+  val built = irBuildFunc(vmBuf, work, st, ir)
   st.funcNative[f & 32767u64] = flags
   if (!built) { return irRegionsArm64(code, work, vmBuf, st, ir) }
   irOptimizeFunc(work, st, ir)

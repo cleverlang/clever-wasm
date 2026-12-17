@@ -1,38 +1,18 @@
 package clever_wasm
 
-// Formally verified Apple Silicon ARM64 JIT for validated WebAssembly 2.0 (`@noabort(strict)`).
+// AArch64 encodings for the SSA backend. The emitter writes into the
+// host's bounded code buffer and keeps its bookkeeping in work.
 //
-// Zero `unsafe`, zero heap allocation: every machine word is written into the caller-supplied
-// `code: &mut Slice<U32>` buffer (the host maps it MAP_JIT and flips W^X around the call), and all
-// bookkeeping lives in a bounded `work: &mut Slice<U32>` workspace plus fixed-size records.
-//
-// Input is the interpreter's own flat bytecode (`vmBuf`, produced by `vmLoad`, which only runs after
-// `validateModule` succeeded), so the JIT and the verified interpreter share one lowering and one
-// source of truth. `src/jit_cfg.clvr` recomputes exact operand-stack heights by dataflow and rejects
-// any inconsistent function, which then runs in the interpreter (per-function fallback).
-//
-// Native ABI (JIT-internal, see `jit/arm64_jit.h` for the host side):
-//   x0..x7   arguments / results, x0..x3 dynamically allocated to operands
-//   x4..x14  caller-saved local homes, invariant values and inline temporaries
-//   x15,x16,x17  scratch (x29/x30 keep their AAPCS64 frame-record roles)
-//   x18      never touched (Apple platform register)
-//   x19..x26 and x29 callee-saved homes (x26 reserved when global zero is pinned)
-//   x27 MEMBASE linear memory base
-//   x28 CTX    host context (`CwJitCtx`)
-//   v0..v7     FP operands and temporaries, canonicalized at control-flow joins
-//   v8..v15    FP locals/constants (callee-saved low 64 bits)
-//   v16..v31   FP locals/constants (caller-saved), spare v30/v31 cache quiet NaNs
-
-// ---------------------------------------------------------------------------------------------
-// 1. Register & ABI constants
-// ---------------------------------------------------------------------------------------------
+// The internal ABI uses x0..x7 and v0..v7 for parameters and results,
+// with overflow in the per-instance context. x15..x17 are scratch,
+// x18 is reserved by the platform. x19..x26 and d8..d15 are preserved
+// across calls. x26 may hold the first global. x27 holds linear memory
+// and x28 points to the instance context.
 
 const JR_CTX: U64 = 28u64
 const JR_MEMBASE: U64 = 27u64
 const JR_GLOB0: U64 = 26u64
 const JR_MEMLIM: U64 = 26u64
-const JR_VFP: U64 = 25u64
-const JR_DEPTH: U64 = 24u64
 const JR_S0: U64 = 16u64
 const JR_S1: U64 = 17u64
 const JR_S2: U64 = 15u64
@@ -65,10 +45,10 @@ const JIT_VSTACK_CAP: U64 = 16384u64
 const JIT_MAX_FUNCS: U64 = 32768u64
 
 // Per-function capacities (larger functions fall back to the interpreter, exactly).
-const JIT_MAX_LOCALS: U64 = 1024u64     // locals incl. params (localHome/localSlot arrays)
-const JIT_MAX_DEPTH: U64 = 256u64       // operand-stack depth (virtual stack arrays)
+const JIT_MAX_LOCALS: U64 = 1024u64     // locals including parameters
+const JIT_MAX_DEPTH: U64 = 256u64       // maximum stack depth above the locals
 const JIT_MAX_FN_INSNS: U64 = 131072u64 // bytecode instructions per function
-const JIT_MAX_SLOTS: U64 = 512u64       // 8-byte native frame slots per function (4 KiB)
+const JIT_MAX_SLOTS: U64 = 512u64       // reference frame size for the slot laws
 const JIT_MAX_ARGS: U64 = 8u64          // register-passed params / results in x0..x7
 const JIT_MAX_PARAMS: U64 = 64u64       // total supported function params (8 GP and 8 FP registers, then JCTX_XARGS)
 const JIT_NCANON: U64 = 4u64
@@ -80,10 +60,12 @@ const JIT_MAX_CODE_WORDS: U64 = 0x0400_0000u64
 const JW_CALLP: U64 = 0u64              // global call-site patches: (codeOffset, callee)
 const JW_CALLP_CAP: U64 = 262144u64
 const JW_INFO: U64 = 524288u64          // per-instruction height | REACHED | JOIN
+// The workspace laws also check the reference label and patch layout.
+// SSA columns starting at IRW_META now own this range.
 const JW_LABEL: U64 = 655360u64         // per-instruction native label offset
 const JW_PATCH: U64 = 786432u64         // per-function patches: (codeOffset, kind << 24 | target)
 const JW_PATCH_CAP: U64 = 131072u64
-const JW_SLOW: U64 = 2097152u64         // per-function slow bounds stubs: (siteOffset, reg | width << 8)
+const JW_SLOW: U64 = 2097152u64         // typed x86 entry offsets and module facts
 const JW_SLOW_CAP: U64 = 32768u64
 // Only used for a function split into SSA regions. Stores one label or
 // the head of a forward-reference chain for each bytecode position.
@@ -92,8 +74,6 @@ const JW_WORDS: U64 = JW_REGION +% JIT_MAX_FN_INSNS
 
 const JI_HMASK: U64 = 0xFFFFu64
 const JI_REACHED: U64 = 0x1_0000u64
-const JI_COLD_CALL: U64 = 0x10_0000u64
-const JI_INLINE: U64 = 0x8_0000u64
 const JI_MULTI_PRED: U64 = 0x4_0000u64
 const JI_JOIN: U64 = 0x2_0000u64
 
@@ -103,21 +83,6 @@ const JP_TRAP: U64 = 1u64
 const JP_EPI: U64 = 2u64
 const JP_FALLBACK: U64 = 3u64
 const JP_TAB32: U64 = 5u64
-const JP_DONE: U64 = 4u64
-
-// Virtual operand-stack entry kinds
-// Deferred arithmetic captures only register-resident local homes. The low
-// five bits name Rn, the next six Rm or a shift amount, bit 11 is the width,
-// and bits 12..13 encode LSL, LSR, ASR or ROR.
-const K_GLOBAL: U8 = 7u8  // invariant global register vv[p]
-const K_MUL: U8 = 5u8
-const K_ROT: U8 = 6u8
-const K_REG: U8 = 4u8     // materialized in register vv[p]
-const K_HOME: U8 = 0u8    // canonical at a label or in its operand frame slot
-const K_CONST: U8 = 1u8   // constant bits in vv[p] (i32 zero-extended)
-const K_LOCAL: U8 = 2u8   // equals local vv[p] (not yet copied)
-const K_SPILL: U8 = 3u8   // saved in a register or frame slot across a call (p < 8)
-
 // Local homes
 const LH_MEM: U8 = 0xFEu8
 const LH_NONE: U8 = 0xFFu8
@@ -136,9 +101,7 @@ const JC_LT: U64 = 11u64
 const JC_GT: U64 = 12u64
 const JC_LE: U64 = 13u64
 
-// ---------------------------------------------------------------------------------------------
-// 2. Opcode bases (32-bit forms; `jitSf` ORs in the 64-bit `sf` bit)
-// ---------------------------------------------------------------------------------------------
+// Opcode bases (32-bit forms; `jitSf` ORs in the 64-bit `sf` bit)
 
 const JO_ADD_R: U64 = 0x0B00_0000u64
 const JO_ADC: U64 = 0x1A00_0000u64
@@ -213,7 +176,6 @@ const JO_LDRSBX_R: U64 = 0x38A0_6800u64
 const JO_LDRSHW_R: U64 = 0x78E0_6800u64
 const JO_LDRSHX_R: U64 = 0x78A0_6800u64
 const JO_LDRSW_R: U64 = 0xB8A0_6800u64
-const JO_LDRX_R_LSL3: U64 = 0xF860_7800u64
 // Register pairs (signed scaled imm7)
 const JO_STP_W: U64 = 0x2900_0000u64
 const JO_LDP_W: U64 = 0x2940_0000u64
@@ -231,7 +193,6 @@ const JO_BR: U64 = 0xD61F_0000u64
 const JO_BLR: U64 = 0xD63F_0000u64
 const JO_RET: U64 = 0xD65F_03C0u64
 const JO_ADR: U64 = 0x1000_0000u64
-const JO_BRK: U64 = 0xD420_0000u64
 // AdvSIMD popcount sequence
 const JO_FMOV_D_X: U64 = 0x9E67_0000u64
 const JO_FMOV_S_W: U64 = 0x1E27_0000u64
@@ -250,9 +211,7 @@ const JO_STR_Q: U64 = 0x3D80_0000u64
 const JO_INS_S: U64 = 0x4E04_1C00u64
 const JO_UMOV_S: U64 = 0x0E04_3C00u64
 
-// ---------------------------------------------------------------------------------------------
-// 3. Pure instruction encoders (machine-checked in src/jit_laws.clvr)
-// ---------------------------------------------------------------------------------------------
+// Pure instruction encoders (machine-checked in src/jit_laws.clvr)
 
 inline fun jitSf(is64: Bool): U64 = if (is64) { 0x8000_0000u64 } else { 0u64 }
 
@@ -386,9 +345,7 @@ inline fun jitImm12Ok(v: U64): Bool =
 // imm12 field for a value accepted by jitImm12Ok (shifted form when v >= 4096).
 inline fun jitImmField(v: U64): U64 = if (v < 4096u64) { v } else { v >> 12u64 }
 
-// ---------------------------------------------------------------------------------------------
-// 4. PC-relative branch patching (CVE-2026-115893 defense: never truncate a displacement)
-// ---------------------------------------------------------------------------------------------
+// PC-relative branch patching (CVE-2026-115893 defense: never truncate a displacement)
 
 // Branch class of a placeholder/patched word: 1 = B/BL (imm26), 2 = B.cond/CBZ/CBNZ (imm19),
 // 3 = TBZ/TBNZ (imm14), 0 = not a PC-relative branch.
@@ -457,9 +414,7 @@ inline fun jitSlowWidth(info: U64): U64 = (info >> 8u64) & 15u64
 // The slow stub's exact limit adjustment: MEMLIM + (8 - width).
 inline fun jitSlowAddImm(width: U64): U64 = (8u64 -% width) & 7u64
 
-// ---------------------------------------------------------------------------------------------
-// 6. br_table clamp (CVE-2026-115893 defense) and division guards
-// ---------------------------------------------------------------------------------------------
+// br_table clamp (CVE-2026-115893 defense) and division guards
 
 // `cmp sel, N; csel idx, sel, N, lo`: the jump-table index is always <= N (the default entry).
 inline fun jitBrTableIndex(sel: U32, n: U32): U32 = if (sel < n) { sel } else { n }
