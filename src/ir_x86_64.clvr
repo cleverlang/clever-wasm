@@ -3058,6 +3058,7 @@ private fun irxTable(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState
   xJmpReg(code, st, XR_S1)
   val table = st.pos
   xPatchRel32(code, st, site, table)
+  var defAt = ITD_UNSET
   // Allocation weights are dead. Only initialize labels this table reads.
   jwWrite(w, IRW_GVN +% irSucc(w, b, n), 0u64)
   for (k in 0u64 until 2048u64) {
@@ -3083,10 +3084,35 @@ private fun irxTable(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState
         jwWrite(w, IRW_GVN +% s, target)
         irxJumpEdge(code, w, st, ir, b, s, IR_NO_BLK)
       }
-      if (k == n) { xPatchRel32(code, st, def, target) }
+      if (k == n) { xPatchRel32(code, st, def, target); defAt = target }
       else { xPatchU32(code, st, table +% k *% 4u64, target -% table) }
     }
   }
+  itdNoteTable(w, ir, b, table, defAt)
+}
+
+// A copy of the dispatch block b jumps through the table b emitted
+// earlier in this pass: the same bounds test, its own indirect jump.
+// False, emitting nothing, when there is no such table.
+private fun irxSharedTable(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, b: U64): Bool {
+  val (table, defAt) = itdTableOf(w, ir, b)
+  val n = irSucc1(w, b) -% 1u64
+  if (table == ITD_UNSET || table >= st.pos || n <= 4u64 || n > 2048u64) { return false }
+  val guard = irIndexLimit(w, irCondVal(w, b)) >= n
+  if (guard && (defAt == ITD_UNSET || defAt >= st.pos)) { return false }
+  val r = irxReadG(code, w, st, irCondVal(w, b), XR_S0)
+  if (guard) {
+    xAluRI(code, st, false, 7u64, r, n)
+    val def = xJccRel(code, st, XC_AE)
+    xPatchRel32(code, st, def, defAt)
+  }
+  xMov32(code, st, XR_S0, r)
+  val site = xLeaRip(code, st, XR_S1)
+  xMovsxdSib(code, st, XR_S0, XR_S1, XR_S0, 2u64, 0u64)
+  xAluRR(code, st, true, 1u64, XR_S1, XR_S0)
+  xJmpReg(code, st, XR_S1)
+  xPatchRel32(code, st, site, table)
+  true
 }
 
 // A taken loop exit can require parallel phi copies. Keep the
@@ -3369,6 +3395,51 @@ private fun irxAlignLoop(code: &mut Slice<U8>, st: &mut JitState, vector: Bool) 
 }
 
 @noabort(strict)
+private fun irxBlockBody(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState,
+                         ir: &mut IrState, leaf: &mut Array<U64, 2048>, b: U64, ranges: U64) {
+  var i = irFirst(work, b)
+  for (j in 0u64 until IR_MAX_INSTS) {
+    if (i == IR_NONE || st.fnFailed != 0u64 || st.failed != 0u64) { break }
+    if (irOp(work, i) == IR_BINOP && irC(work, i) == 0x7Eu64 &&
+        irxProduct(code, work, st, i, irNext(work, i))) {
+      i = irNext(work, i)
+    } else {
+      irxEmitInst(code, work, vmBuf, st, ir, i, leaf)
+      if (ranges != 0u64 && irIsCall(irOp(work, i))) { irxRangeInit(code, st, ranges) }
+    }
+    i = irNext(work, i)
+  }
+}
+
+// Replay the dispatch chain headed by h at the end of b, in place of
+// b's jump to it (`irMarkTailDup`). The jump's own phi moves come first.
+// Each copied block starts with no flag or spill reuse, under its own
+// label position, which is restored after: a branch recorded for a
+// later patch still reaches the original block.
+private fun irxTailCopy(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState,
+                        ir: &mut IrState, leaf: &mut Array<U64, 2048>, b: U64, h: U64, fall: U64,
+                        resSig: U64, ranges: U64) {
+  irxJumpEdge(code, work, st, ir, b, h, h)
+  var d = h
+  for (k in 0u64 until ITD_MAX_CHAIN) {
+    if (d >= ir.nBlocks || st.fnFailed != 0u64 || st.failed != 0u64) { break }
+    val label = irBlockPos(work, d)
+    irSetBlockPos(work, d, st.pos)
+    jwWrite(work, IRX_FLAGS_VAL, IR_NONE)
+    jwWrite(work, IRX_SPILL_LOC, IR_NONE)
+    irxBlockBody(code, work, vmBuf, st, ir, leaf, d, ranges)
+    val next = if (irTermKind(work, d) == TERM_BR_TAB) { IR_NO_BLK } else { itdNext(work, ir, d) }
+    if (st.fnFailed != 0u64 || st.failed != 0u64 || irTermKind(work, d) != TERM_BR_TAB || !irxSharedTable(code, work, st, ir, d)) {
+      irxTerm(code, work, st, ir, d, if (next == IR_NO_BLK) { fall } else { next }, resSig)
+    }
+    irSetBlockPos(work, d, label)
+    if (next == IR_NO_BLK) { break }
+    d = next
+  }
+  jwWrite(work, IRX_FLAGS_VAL, IR_NONE)
+  jwWrite(work, IRX_SPILL_LOC, IR_NONE)
+}
+
 fun irxEmit(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState,
             ir: &mut IrState, leaf: &mut Array<U64, 2048>, sig: U64): Bool {
   if (st.failed != 0u64 || ir.failed != 0u64 || ir.maxH > JIT_VSTACK_CAP || ir.inlineDepth > JIT_CSTACK_CAP) { return false }
@@ -3387,6 +3458,7 @@ fun irxEmit(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st:
   ir.nPatches = 0u64
   for (tc in 0u64 until 16u64) { st.trapOff[tc & 15u64] = 0u64 }
   val resSig = jResSig(work, vmBuf, st.curFn) & 255u64
+  itdResetTables(work, ir)
   jwWrite(work, IRX_EDGE_COUNT, 0u64)
   jwWrite(work, IRX_FLAGS_VAL, IR_NONE)
   jwWrite(work, IRX_SPILL_LOC, IR_NONE)
@@ -3413,20 +3485,11 @@ fun irxEmit(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st:
     // Other edges reach the label with their own flags and registers.
     jwWrite(work, IRX_FLAGS_VAL, IR_NONE)
     jwWrite(work, IRX_SPILL_LOC, IR_NONE)
-    var i = irFirst(work, b)
-    for (j in 0u64 until IR_MAX_INSTS) {
-      if (i == IR_NONE || st.fnFailed != 0u64 || st.failed != 0u64) { break }
-      if (irOp(work, i) == IR_BINOP && irC(work, i) == 0x7Eu64 &&
-          irxProduct(code, work, st, i, irNext(work, i))) {
-        i = irNext(work, i)
-      } else {
-        irxEmitInst(code, work, vmBuf, st, ir, i, leaf)
-        if (ranges != 0u64 && irIsCall(irOp(work, i))) { irxRangeInit(code, st, ranges) }
-      }
-      i = irNext(work, i)
-    }
+    irxBlockBody(code, work, vmBuf, st, ir, leaf, b, ranges)
     val fall = if (idx +% 1u64 < ir.nBlocks) { irBcBlk(work, idx +% 1u64) } else { IR_NO_BLK }
-    irxTerm(code, work, st, ir, b, fall, resSig)
+    if (irTermKind(work, b) == TERM_JMP && irTailDupAt(work, ir, b, irSucc0(work, b), fall)) {
+      irxTailCopy(code, work, vmBuf, st, ir, leaf, b, irSucc0(work, b), fall, resSig, ranges)
+    } else { irxTerm(code, work, st, ir, b, fall, resSig) }
   }
   if (st.failed == 0u64 && st.fnFailed == 0u64) {
     if (ir.regionStart == 0u64) {
@@ -3552,6 +3615,7 @@ fun irCompileFnX64(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U6
   if (ir.failed != 0u64 || !irxRegAlloc(work, vmBuf, sig, ir)) { return irxRegions(code, work, vmBuf, st, ir, leaf, sig) }
   irVectorTemps(work, ir, true)
   irFinishLayout(work, ir)
+  irMarkTailDup(work, ir)
   val start = st.pos
   val calls = st.nCallPatches
   if (ir.failed == 0u64 && irxEmit(code, work, vmBuf, st, ir, leaf, sig)) {
