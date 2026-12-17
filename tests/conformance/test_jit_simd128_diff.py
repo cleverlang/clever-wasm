@@ -924,6 +924,22 @@ def suite_state(run, tally):
     """Interactions the fuzzer found: a v128 in a pinned global, and NaNs that x86_64 canonicalises
     late, next to values held in scratch registers."""
     nan = {"f32x4": 0xFFC00001_7FA00000_FFFFFFFF_7F800001, "f64x2": 0xFFF8000000000001_7FF0000000000001}
+    # Only the mask changes. The third operand must keep the bitselect
+    # inside the loop even when the first two operands can be hoisted.
+    for op in ("v128.bitselect", "i8x16.relaxed_laneselect"):
+        m = Module()
+        m.func("main", ["v128", "v128", "i32"], ["v128"], ["v128"],
+               f"loop - local.get 0 local.get 1 local.get 2 i32x4.splat {op} local.set 3 "
+               "local.get 2 i32.const 1 i32.sub local.tee 2 br_if 0 end local.get 3")
+        calls = [("main", [M64, M64, 0, 0, n], None) for n in (1, 3, 10, 255)]
+        tally.add("state", run.run(m, calls, f"mask_loop_{op}"))
+    # A two-constant scalar comparison needs an additional FP temporary.
+    # Both halves of the surrounding live vector must survive it.
+    m = Module()
+    m.func("main", ["i32"], ["v128"], ["v128"],
+           "local.get 0 i32x4.splat local.set 1 f64.const 1 f64.const 2 f64.lt "
+           "if - local.get 1 return end v128.const 0")
+    tally.add("state", run.run(m, [("main", [v], None) for v in (3, 0x80000000, M32)], "live_vector"))
     # The i32 is in slot four. Counting logical parameters would instead
     # truncate the low word of the second vector, loaded from a global.
     for indirect in (False, True):

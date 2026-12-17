@@ -15,14 +15,14 @@ private inline fun irUnary(op: U64): Bool =
 private inline fun irDoubleWord(op: U64): Bool = op >= 0xE3u64 && op <= 0xE6u64
 
 private inline fun irSupported(op: U64): Bool =
-  irIsTerm(op) || irDoubleWord(op) || op == OP_BULK.toU64() || op == 0x10u64 || op == 0x11u64 || op == 0x1Au64 || op == 0x1Bu64 ||
+  irIsTerm(op) || irDoubleWord(op) || op == OP_SIMD.toU64() || op == OP_BULK.toU64() || op == 0x10u64 || op == 0x11u64 || op == 0x1Au64 || op == 0x1Bu64 ||
   (op >= 0x20u64 && op <= 0x24u64) || (op >= 0x28u64 && op <= 0x40u64) || op == 0xF2u64 || op == 0xF3u64 ||
   (op >= 0x41u64 && op <= 0xC4u64) || (op >= 0xF5u64 && op <= 0xFCu64)
 
 // Calls and terminators check their variable arity separately. Reject a
 // stale height before reading an uninitialized operand as an instruction.
 private inline fun irRequiredDepth(op: U64): U64 {
-  if (op == OP_BULK.toU64()) { return 0u64 }
+  if (op == OP_SIMD.toU64() || op == OP_BULK.toU64()) { return 0u64 }
   if (irDoubleWord(op)) { return if (op <= 0xE4u64) { 4u64 } else { 2u64 } }
   if (op == 0x1Bu64 || op == 0xF2u64 || op == 0xF3u64) { return 3u64 }
   if ((op >= 0x36u64 && op <= 0x3Eu64) || (op >= 0x45u64 && op < 0xF0u64 && !irUnary(op))) { return 2u64 }
@@ -237,7 +237,8 @@ private fun irDiscover(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &
       val x = jInsnW1(vm, pc)
       if (x >= st.nLocals) { return false }
       val t = insnAux1(word).toU64() & 255u64
-      if (t >= 0x7Cu64 && t <= 0x7Fu64) { ir.varTy[x & 511u64] = (128u64 -% t).truncU8() }
+      if (t == 0x7Bu64) { ir.varTy[x & 511u64] = IR_TY_I64.truncU8() }
+      else if (t >= 0x7Cu64 && t <= 0x7Fu64) { ir.varTy[x & 511u64] = (128u64 -% t).truncU8() }
     }
     val info = jwRead(w, JW_INFO +% i)
     if ((info & JI_REACHED) == 0u64) {
@@ -351,12 +352,13 @@ private fun irCheckInline(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir
     if (!hot && st.nCanon != JIT_NCANON && (op == 0x0Cu64 || op == 0x0Du64) && x <= pc) { return false }
     // An inlined call_indirect stays a call. Each copy only multiplies
     // clobbers of both caller-saved banks, so keep such helpers out of line.
-    if (!irSupported(op) || op == OP_BULK.toU64() || op == 0x11u64 ||
+    if (!irSupported(op) || op == OP_SIMD.toU64() || op == OP_BULK.toU64() || op == 0x11u64 ||
         (depth == 3u64 && (op == 0x10u64 || op == 0x40u64 || op == 0xF2u64 || op == 0xF3u64))) { return false }
     if (op >= 0x20u64 && op <= 0x22u64) {
       if (x >= base) { return false }
       val ty = insnAux1(word).toU64() & 255u64
-      if (ty >= 124u64 && ty <= 127u64) { ir.varTy[(ir.nVars +% x) & 511u64] = (128u64 -% ty).truncU8() }
+      if (ty == 123u64) { ir.varTy[(ir.nVars +% x) & 511u64] = IR_TY_I64.truncU8() }
+      else if (ty >= 124u64 && ty <= 127u64) { ir.varTy[(ir.nVars +% x) & 511u64] = (128u64 -% ty).truncU8() }
     }
     val prev = info[i & 255u64].toU64()
     if (fall || prev != 0u64) {
@@ -836,6 +838,8 @@ private fun irLower(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut
           irEmit(w, ir, b, if (op == 0xF2u64) { IR_MEM_COPY } else { IR_MEM_FILL },
                  IR_TY_VOID, flags, stack[d & 511u64], left, top, 0u64)
         }
+      } else if (op == OP_SIMD.toU64()) {
+        d = irLowerSimd(vm, w, ir, b, pc, stack, d)
       } else if (op == OP_BULK.toU64()) {
         val start = vmGet(vm, HDR_DATA)
         if (x > 0xFFFF_FFFFu64 || start >= vm.len) { return false }
@@ -1344,9 +1348,21 @@ private fun irInfer(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut
       if (op == IR_SELECT) { irEquate(w, i, irB(w, i)); irConstrain(w, c, IR_TY_I32) }
     } else if ((op == IR_VSET || op == IR_FRAME_WRITE) && c < st.nLocals) {
       irConstrain(w, a, ir.varTy[c & 1023u64].toU64())
+    } else if (op == IR_QJOIN) {
+      irConstrain(w, a, IR_TY_I64)
+      irConstrain(w, irB(w, i), IR_TY_I64)
+    } else if (irQOp(op)) {
+      val kind = irQKind(w, i)
+      val sub = irQSub(w, i)
+      if (kind >= SK_LOAD && kind <= SK_STORELANE) { irConstrain(w, a, IR_TY_I32) }
+      else if (kind == SK_SPLAT) { irConstrain(w, a, irQLaneType(sub)) }
+      else if (kind == SK_REPLACE) { irConstrain(w, irB(w, i), irQLaneType(sub)) }
+      else if (kind == SK_SHIFT) { irConstrain(w, irB(w, i), IR_TY_I32) }
+      else if (sub == SIMD_SELECT2.toU64()) { irConstrain(w, c, IR_TY_I32) }
     } else if (op == IR_GGET || op == IR_GSET) {
       val x = if (op == IR_GGET) { i } else { a }
-      irTypeConstraint(w, seen, irImmLo(w, i) & 511u64, x)
+      if (irImmLo(w, i) >= st.nGlobals) { irConstrain(w, x, IR_TY_I64) }
+      else { irTypeConstraint(w, seen, irImmLo(w, i) & 511u64, x) }
     } else if (op == IR_MEM_GROW || irBulk(op)) {
       irConstrain(w, a, IR_TY_I32)
       if (irBulk(op)) { irConstrain(w, irB(w, i), IR_TY_I32); irConstrain(w, c, IR_TY_I32) }
@@ -1458,6 +1474,7 @@ private fun irReset(vmBuf: &Slice<U64>, st: &JitState, ir: &mut IrState) {
   ir.tailKind = 0u64
   ir.regionStart = 0u64
   ir.regionEnd = 0u64
+  ir.explicitSimd = false
 }
 
 // A full graph may exhaust the U16 namespace even after constant sharing.
@@ -1485,7 +1502,8 @@ fun irBeginRegions(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut 
       val x = jInsnW1(vm, pc)
       if (x >= st.nLocals) { return false }
       val t = insnAux1(word).toU64() & 255u64
-      if (t >= 0x7Cu64 && t <= 0x7Fu64) { ir.varTy[x & 1023u64] = (128u64 -% t).truncU8() }
+      if (t == 0x7Bu64) { ir.varTy[x & 1023u64] = IR_TY_I64.truncU8() }
+      else if (t >= 0x7Cu64 && t <= 0x7Fu64) { ir.varTy[x & 1023u64] = (128u64 -% t).truncU8() }
     }
   }
   true
@@ -1517,7 +1535,8 @@ fun irBuildRegion(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut I
     }
   }
   irInfer(vm, w, st, ir)
-  true
+  if (ir.explicitSimd) { irJoinVectors(w, ir) }
+  ir.failed == 0u64
 }
 
 fun irRegionsBound(w: &Slice<U32>, st: &JitState): Bool {
@@ -1542,11 +1561,12 @@ fun irBuildFunc(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &JitState, ir: &m
   for (k in 0u64 until 16u64) { ir.selects[k] = IR_NO_BLK }
   ir.nVars = st.nLocals +% st.maxDepth
   if (!irDiscover(vmBuf, work, st, ir) || !irLower(vmBuf, work, st, ir) || !irDominators(work, ir) ||
-      !irExpandLoops(work, ir) || (hasSimd && !irVectorCoverage(vmBuf, work, st)) || !irPlace(work, ir) || !irRename(work, ir)) {
+      (!ir.explicitSimd && !irExpandLoops(work, ir)) || (hasSimd && !irVectorCoverage(vmBuf, work, st)) || !irPlace(work, ir) || !irRename(work, ir)) {
     ir.failed = 1u64
     return false
   }
   irFlatten(work, ir)
   irInfer(vmBuf, work, st, ir)
-  true
+  if (ir.explicitSimd) { irJoinVectors(work, ir) }
+  ir.failed == 0u64
 }

@@ -1,0 +1,161 @@
+package clever_wasm
+
+// Decoded Wasm represents each v128 as two scalar words, including
+// locals, block parameters and call results. Give each native operation
+// one typed SSA result, with explicit bit projections at these boundaries.
+// A projection and its inverse disappear during SSA construction.
+inline fun irQ(w: &Slice<U32>, i: U64): Bool = irTy(w, i) == IR_TY_V128
+inline fun irQOp(op: U64): Bool = op >= IR_SIMD1 && op <= IR_SIMD3
+inline fun irQSub(w: &Slice<U32>, i: U64): U64 = irImmHi(w, i) & IR_NONE
+inline fun irQLane(w: &Slice<U32>, i: U64): U64 = (irImmHi(w, i) >> 16u64) & 255u64
+inline fun irQKind(w: &Slice<U32>, i: U64): U32 = (irImmHi(w, i) >> 24u64).truncU32()
+
+inline fun irQLaneType(sub: U64): U64 {
+  if (sub == 19u64 || sub == 31u64 || sub == 32u64) { IR_TY_F32 }
+  else if (sub == 20u64 || sub == 33u64 || sub == 34u64) { IR_TY_F64 }
+  else if (sub == 18u64 || sub == 29u64 || sub == 30u64) { IR_TY_I64 }
+  else { IR_TY_I32 }
+}
+
+private inline fun irQWhole(w: &Slice<U32>, lo: U64, hi: U64): U64 =
+  if (irOp(w, lo) == IR_QPART && irOp(w, hi) == IR_QPART &&
+      irC(w, lo) == 0u64 && irC(w, hi) == 1u64 && irA(w, lo) == irA(w, hi)) { irA(w, lo) }
+  else { IR_NONE }
+
+private fun irQJoin(w: &mut Slice<U32>, ir: &mut IrState, b: U64, lo: U64, hi: U64): U64 {
+  val whole = irQWhole(w, lo, hi)
+  if (whole != IR_NONE) { return whole }
+  irEmit(w, ir, b, IR_QJOIN, IR_TY_V128, IR_PURE, lo, hi, IR_NONE, 0u64)
+}
+
+private fun irQRead(w: &mut Slice<U32>, ir: &mut IrState, b: U64, stack: &Array<U64, 512>, p: U64): U64 =
+  irQJoin(w, ir, b, stack[p & 511u64], stack[(p +% 1u64) & 511u64])
+
+fun irLowerSimd(vm: &Slice<U64>, w: &mut Slice<U32>, ir: &mut IrState, b: U64, pc: U64,
+                stack: &mut Array<U64, 512>, d: U64): U64 {
+  val word = jInsnW0(vm, pc)
+  val (pops, pushes) = vsArity(word)
+  if (pops == 0u64 || pops > d) { ir.failed = 1u64; return d }
+  val p = d -% pops
+  val raw = vsSub(word)
+  val sub = if (relaxedIs(raw) && relaxedKind(raw) == RLX_STRICT) { relaxedStrict(raw) } else { raw }
+  val kind = if (sub < 256u32) { simdKind(sub) } else { 0u32 }
+  val mem = kind >= SK_LOAD && kind <= SK_STORELANE
+  val input = mem || kind == SK_SPLAT
+  val a = if (input) { stack[p & 511u64] } else { irQRead(w, ir, b, stack, p) }
+  var r = IR_NONE
+  var c = IR_NONE
+  if (kind == SK_REPLACE || kind == SK_SHIFT) { r = stack[(p +% 2u64) & 511u64] }
+  else if (mem && pops == 3u64) { r = irQRead(w, ir, b, stack, p +% 1u64) }
+  else if (pops >= 4u64) {
+    r = irQRead(w, ir, b, stack, p +% 2u64)
+    if (raw == SIMD_SELECT2) { c = stack[(p +% 4u64) & 511u64] }
+    else if (pops == 6u64 && kind != SK_SHUFFLE) { c = irQRead(w, ir, b, stack, p +% 4u64) }
+  }
+  // The decoder materializes a shuffle mask in the two preceding
+  // i64.const words. Keep a PC, so selectors can read all 128 bits even
+  // across a region cut, without allocating two GPRs for the mask.
+  if (kind == SK_SHUFFLE && (pc < 2u64 || (jInsnW0(vm, pc -% 1u64) & 255u64) != 0x42u64 ||
+      (jInsnW0(vm, pc -% 2u64) & 255u64) != 0x42u64)) { ir.failed = 1u64; return d }
+  val off = if (kind == SK_SHUFFLE) { pc } else { jInsnW1(vm, pc) }
+  if (off > 0xFFFF_FFFFu64) { ir.failed = 1u64; return d }
+  val bits = sub.toU64() | ((vsLane(word) & 255u64) << 16u64) | (kind.toU64() << 24u64)
+  val flags = if (!mem) { IR_PURE } else if (pushes == 0u64) { IR_MEM_WRITE | IR_TRAP } else { IR_MEM_READ | IR_TRAP }
+  val ty = if (pushes == 0u64) { IR_TY_VOID } else if (pushes == 2u64) { IR_TY_V128 }
+           else if (kind == SK_EXTRACT) { irQLaneType(sub.toU64()) } else { IR_TY_I32 }
+  val op = if (r == IR_NONE) { IR_SIMD1 } else if (c == IR_NONE) { IR_SIMD2 } else { IR_SIMD3 }
+  ir.explicitSimd = true
+  val v = irEmit(w, ir, b, op, ty, flags, a, r, c, off | (bits << 32u64))
+  if (pushes == 1u64) { stack[p & 511u64] = v }
+  else if (pushes == 2u64) {
+    stack[p & 511u64] = irEmit(w, ir, b, IR_QPART, IR_TY_I64, IR_PURE, v, IR_NONE, 0u64, 0u64)
+    stack[(p +% 1u64) & 511u64] = irEmit(w, ir, b, IR_QPART, IR_TY_I64, IR_PURE, v, IR_NONE, 1u64, 0u64)
+  }
+  p +% pushes
+}
+
+// Distribute a join over two scalar phis with identical predecessors.
+// This also handles cycles. Cache the result before visiting its inputs
+// so a loop-carried value never gets a second phi for the same pair.
+private fun irQPhi(w: &mut Slice<U32>, ir: &mut IrState, lo: U64, hi: U64): U64 {
+  val b = irBlock(w, lo)
+  val n = irC(w, lo)
+  if (irBlock(w, hi) != b || irC(w, hi) != n || lo == hi || n == 0u64) { return IR_NONE }
+  val cached = irScratch(w, lo)
+  if (cached != IR_NONE) { return if ((cached & IR_NONE) == hi) { cached >> 16u64 } else { IR_NONE } }
+  if (ir.nArgs +% n >= IR_MAX_ARGS || ir.nInsts +% n +% 1u64 >= IR_MAX_INSTS) { return IR_NONE }
+  val l = irImmLo(w, lo)
+  val h = irImmLo(w, hi)
+  for (k in 0u64 until IR_MAX_BLOCKS) {
+    if (k >= n) { break }
+    if ((irArg(w, l +% k) >> 16u64) != (irArg(w, h +% k) >> 16u64)) { return IR_NONE }
+  }
+  val at = irReserveArgs(ir, n)
+  val phi = irEmit(w, ir, b, IR_PHI, IR_TY_V128, 0u64, IR_NONE, IR_NONE, n, at)
+  if (ir.failed != 0u64) { return IR_NONE }
+  irSetScratch(w, lo, irPair(hi, phi))
+  irUnlinkInst(w, phi)
+  irInsertBefore(w, b, irFirst(w, b), phi)
+  for (k in 0u64 until IR_MAX_BLOCKS) {
+    if (k >= n) { break }
+    val x = irArg(w, l +% k)
+    val pred = x >> 16u64
+    val v = irQJoin(w, ir, pred, x & IR_NONE, irArg(w, h +% k) & IR_NONE)
+    irSetArg(w, at +% k, irPair(v, pred))
+  }
+  phi
+}
+
+fun irJoinVectors(w: &mut Slice<U32>, ir: &mut IrState) {
+  if (!ir.explicitSimd) { return }
+  for (i in 0u64 until IR_MAX_INSTS) {
+    if (i >= ir.nInsts) { break }
+    if (irOp(w, i) == IR_PHI) { irSetScratch(w, i, IR_NONE) }
+  }
+  for (i in 0u64 until IR_MAX_INSTS) {
+    if (i >= ir.nInsts || ir.failed != 0u64) { break }
+    if (irOp(w, i) == IR_QJOIN) {
+      val a = irA(w, i)
+      val b = irB(w, i)
+      var v = irQWhole(w, a, b)
+      if (v == IR_NONE && ir.nVars *% 3u64 <= IR_MAX_VARS *% 2u64 && irOp(w, a) == IR_PHI && irOp(w, b) == IR_PHI) { v = irQPhi(w, ir, a, b) }
+      if (v != IR_NONE) { irReplace(w, i, v) }
+    }
+  }
+  irFlatten(w, ir)
+  for (i in 0u64 until IR_MAX_INSTS) {
+    if (i >= ir.nInsts) { break }
+    if (irOp(w, i) == IR_QPART && irOp(w, irA(w, i)) == IR_QJOIN) {
+      val v = irA(w, i)
+      irReplace(w, i, if (irC(w, i) == 0u64) { irA(w, v) } else { irB(w, v) })
+    }
+  }
+  irFlatten(w, ir)
+}
+
+// A vector interval occupies a pair of 8-byte spill words. Keep the
+// same alignment for a scalar reusing its home, so a parallel copy can
+// never overwrite half of another input before its turn.
+fun irQSlot(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U32, 512>, i: U64): Bool {
+  val start = irStartOrd(w, i)
+  var s = ir.nSpills
+  for (j in 0u64 until 240u64) {
+    val k = j *% 2u64
+    if (k >= ir.nSpills) { break }
+    if (ends[k & 511u64].toU64() < start) { s = k; break }
+  }
+  if (s >= IR_FRAME_BASE) { return false }
+  if (s == ir.nSpills) { ir.nSpills = s +% 2u64 }
+  irSetSpill(w, i, s)
+  ends[s & 511u64] = irEndOrd(w, i).truncU32()
+  true
+}
+
+fun irQCycle(w: &Slice<U32>, n: U64, head: U64): Bool {
+  for (k in 0u64 until IR_MAX_VARS) {
+    if (k >= n) { break }
+    val pair = irScratch(w, k)
+    if (pair != IR_COPY_DONE && irCopySrc(pair) == head && (pair & IR_COPY_Q) != 0u64) { return true }
+  }
+  false
+}
