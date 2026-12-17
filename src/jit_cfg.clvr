@@ -39,7 +39,7 @@ inline fun jitInfoLatch(inf: U64): U64 = (inf >> JI_LATCH_SHIFT) & JI_LATCH_MAX
 inline fun jitInfoPack(join: Bool, h: U64): U64 = (if (join) { JI_JOIN } else { 0u64 }) | JI_REACHED | h
 inline fun jitInfoHeight(inf: U64): U64 = inf & JI_HMASK
 
-private fun jcTarget(work: &mut Slice<U32>, st: &mut JitState, i: U64, t: U64, h: U64): Bool {
+private fun jcTarget(work: &mut Slice<U32>, st: &mut JitState, i: U64, t: U64, h: U64, ssa: Bool): Bool {
   if (t < st.codeStart || h > JI_HMASK) { return false }
   val ti = t -% st.codeStart
   if (ti >= st.codeLen) { return false }
@@ -50,6 +50,7 @@ private fun jcTarget(work: &mut Slice<U32>, st: &mut JitState, i: U64, t: U64, h
     return false
   }
   jwWrite(work, JW_INFO +% ti, jitInfoPack(true, h) | (if ((inf & JI_REACHED) != 0u64) { JI_MULTI_PRED } else { 0u64 }))
+  if (ssa) { return true }
   if (ti > i) {
     val at = JW_PATCH +% JIT_MAX_FN_INSNS +% i
     if (ti > jwRead(work, at)) { jwWrite(work, at, ti) }
@@ -79,8 +80,9 @@ private fun jImmInsnCount(v: U64): U64 {
 }
 
 // Analyze function `f`. On success fills JW_INFO for the function and st.{codeStart, codeLen,
-// nParams, nLocals, nResults, leaf, maxH, maxDepth, localW}; JW_LABEL is left zeroed.
-fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: U64): Bool {
+// nParams, nLocals, nResults, leaf, maxH, maxDepth, localW}. SSA computes
+// its own intervals, weights and register choices after building the graph.
+fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: U64, ssa: Bool): Bool {
   val fw0 = vmGet(vmBuf, OFF_FUNCS +% (f *% 2u64))
   val fw1 = vmGet(vmBuf, OFF_FUNCS +% (f *% 2u64) +% 1u64)
   val cs = fw0 & 0xFFFF_FFFFu64
@@ -109,12 +111,18 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
   st.codeLen = len
   for (i in 0u64 until JIT_MAX_FN_INSNS) {
     if (i >= len) { break }
-    jwWrite(work, JW_PATCH +% i, 0u64)
-    jwWrite(work, JW_PATCH +% JIT_MAX_FN_INSNS +% i, 0u64)
     jwWrite(work, JW_INFO +% i, 0u64)
-    jwWrite(work, JW_LABEL +% i, 0u64)
+    if (!ssa) {
+      jwWrite(work, JW_PATCH +% i, 0u64)
+      jwWrite(work, JW_PATCH +% JIT_MAX_FN_INSNS +% i, 0u64)
+      jwWrite(work, JW_LABEL +% i, 0u64)
+    }
   }
-  for (x in 0u64 until JIT_MAX_LOCALS) { st.localW[x & 1023u64] = 0u32 }
+  for (x in 0u64 until JIT_MAX_LOCALS) {
+    if (x >= nLocals) { break }
+    st.localW[x & 1023u64] = 0u32
+  }
+  var helper = false
   val brLen = vmGet(vmBuf, HDR_BRTAB_LEN)
   val base = nLocals
   var h = nLocals
@@ -144,6 +152,11 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
       val a2 = (w0 >> 24u64) & 0xFFFFu64
       val a3 = (w0 >> 40u64) & 0xFF_FFFFu64
       var term = false
+      if (ssa) {
+        if (op >= 0x20u64 && op <= 0x22u64) { st.localW[w1 & 1023u64] = 1u32 }
+        if (op == 0x40u64 || op == 0xF2u64 || op == 0xF3u64) { helper = true }
+        if (op == OP_SIMD.toU64() || ((op == 0x23u64 || op == 0x24u64) && w1 >= st.nGlobals)) { return false }
+      }
       if (op == 0x00u64) {
         term = true
       } else if (op == 0x0Cu64 || op == 0x0Du64) {
@@ -152,7 +165,7 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
           h = h -% 1u64
         }
         if (a2 < base || a1 > h || a2 +% a1 > h) { return false }
-        if (!jcTarget(work, st, i, w1, a2 +% a1)) { return false }
+        if (!jcTarget(work, st, i, w1, a2 +% a1, ssa)) { return false }
         term = op == 0x0Cu64
       } else if (op == 0x0Eu64) {
         if (h < base +% 1u64) { return false }
@@ -164,7 +177,7 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
           val ar = (ent >> 32u64) & 0xFFFFu64
           val th = (ent >> 48u64) & 0xFFFFu64
           if (th < base || ar > h || th +% ar > h) { return false }
-          if (!jcTarget(work, st, i, ent & 0xFFFF_FFFFu64, th +% ar)) { return false }
+          if (!jcTarget(work, st, i, ent & 0xFFFF_FFFFu64, th +% ar, ssa)) { return false }
         }
         term = true
       } else if (op == 0x0Fu64 || op == 0xF4u64) {
@@ -221,12 +234,12 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
         if (h < base +% 2u64) { return false }
         h = h -% 1u64
       } else if (op == 0xF0u64) {
-        if (!jcTarget(work, st, i, w1, h)) { return false }
+        if (!jcTarget(work, st, i, w1, h, ssa)) { return false }
         term = true
       } else if (op == 0xF1u64) {
         if (h < base +% 1u64) { return false }
         h = h -% 1u64
-        if (!jcTarget(work, st, i, w1, h)) { return false }
+        if (!jcTarget(work, st, i, w1, h, ssa)) { return false }
       } else if (op == 0xE3u64 || op == 0xE4u64) {
         // Wasm 3.0 i64.add128 / i64.sub128: [i64 x4] -> [i64 i64]
         if (h < base +% 4u64) { return false }
@@ -250,6 +263,12 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
       if (h > JIT_VSTACK_CAP || h -% base > JIT_MAX_DEPTH) { return false }
       fall = !term
     }
+  }
+  if (ssa) {
+    st.maxH = maxH
+    st.maxDepth = maxH -% nLocals
+    st.leaf = if (st.hasCalls == 0u64 && !helper) { 1u64 } else { 0u64 }
+    return true
   }
   // Loop nesting depth per instruction (prefix sums of the back-edge ranges) weights local & constant uses.
   // Also compute per-local live intervals [first, last], Single-Basic-Block Temporary status (mustZero=0),
