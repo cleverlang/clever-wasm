@@ -23,15 +23,79 @@ export fun clever_wasm_jit_compile(bytes: &Slice<U8>, vmBuf: &Slice<U64>, code: 
 @noabort(strict)
 export fun clever_wasm_jit_compile_cpu(bytes: &Slice<U8>, vmBuf: &Slice<U64>, code: &mut Slice<U32>,
                                        meta: &mut Slice<U32>, work: &mut Slice<U32>, features: U32): U32 {
-  jwWrite(work, JW_ARM_FEATURES, features.toU64() & 1u64)
   val v = validateModule(bytes)
   if (v != WASM_OK) { return v }
+  clever_wasm_jit_compile_loaded(vmBuf, code, meta, work, features)
+}
+
+// The same without the validation gate, for a host that has just had `vmBuf` filled by
+// clever_wasm_load, which validates the module before it writes any bytecode. Every entry
+// below has this precondition too. Compilation stays total and in bounds on any input.
+@noabort(strict)
+export fun clever_wasm_jit_compile_loaded(vmBuf: &Slice<U64>, code: &mut Slice<U32>, meta: &mut Slice<U32>,
+                                          work: &mut Slice<U32>, features: U32): U32 {
+  jwWrite(work, JW_ARM_FEATURES, features.toU64() & 1u64)
   val r = jitCompileModule(vmBuf, code, meta, work)
-  if (r != WASM_OK) {
-    jwWrite(meta, 0u64, r.toU64())
-    return r
-  }
-  WASM_OK
+  if (r != WASM_OK) { jwWrite(meta, 0u64, r.toU64()) }
+  r
+}
+
+// Lazy compilation. The prepared image is complete: every function has a stub that calls
+// CwJitCtx.reserved[2] on its first call. `meta` and `work` belong to the image from then on.
+@noabort(strict)
+export fun clever_wasm_jit_prepare_lazy(bytes: &Slice<U8>, vmBuf: &Slice<U64>, code: &mut Slice<U32>,
+                                        meta: &mut Slice<U32>, work: &mut Slice<U32>, features: U32): U32 {
+  val v = validateModule(bytes)
+  if (v != WASM_OK) { return v }
+  clever_wasm_jit_prepare_loaded(vmBuf, code, meta, work, features, 1u32)
+}
+
+// `lazy` = 0 prepares for the parallel driver instead: no stubs and no trampoline yet.
+@noabort(strict)
+export fun clever_wasm_jit_prepare_loaded(vmBuf: &Slice<U64>, code: &mut Slice<U32>, meta: &mut Slice<U32>,
+                                          work: &mut Slice<U32>, features: U32, lazy: U32): U32 {
+  jwWrite(work, JW_ARM_FEATURES, features.toU64() & 1u64)
+  val r = jitPrepareModule(vmBuf, code, meta, work, lazy != 0u32)
+  if (r != WASM_OK) { jwWrite(meta, 0u64, r.toU64()) }
+  r
+}
+
+// Compile one function of a lazy image, unless it is compiled already. `vmBuf` is any
+// instance of the module. Returns its entry word, or zero when the code buffer is full or
+// `mode` (J_ONE_*) leaves the function for later. Nothing refers to the new code yet.
+@noabort(strict)
+export fun clever_wasm_jit_compile_one(vmBuf: &Slice<U64>, code: &mut Slice<U32>, work: &mut Slice<U32>,
+                                       funcIdx: U32, mode: U32): U32 =
+  jitCompileOne(vmBuf, code, work, funcIdx.toU64(), mode.toU64())
+
+// Redirect the stub, the table slot and the recorded calls of a function compiled by
+// clever_wasm_jit_compile_one, and describe it in `meta`. Returns 1 on success.
+@noabort(strict)
+export fun clever_wasm_jit_publish_one(vmBuf: &Slice<U64>, code: &mut Slice<U32>, meta: &mut Slice<U32>,
+                                       work: &Slice<U32>, funcIdx: U32): U32 =
+  if (jitPublishOne(vmBuf, code, meta, work, funcIdx.toU64())) { 1u32 } else { 0u32 }
+
+// Parallel compilation (src/arm64_fn.clvr). Each thread owns `work` and the segment
+// [pos, code.len) of the code buffer.
+@noabort(strict)
+export fun clever_wasm_jit_compile_range(vmBuf: &Slice<U64>, code: &mut Slice<U32>, work: &mut Slice<U32>,
+                                         lo: U32, hi: U32, wave: U32, pos: U32): U32 =
+  (jitCompileRange(vmBuf, code, work, lo.toU64(), hi.toU64(), wave.toU64(), pos.toU64()) & 0xFFFF_FFFFu64).truncU32()
+
+@noabort(strict)
+export fun clever_wasm_jit_merge(dst: &mut Slice<U32>, src: &Slice<U32>): U32 =
+  (jitMergeState(dst, src) & 0xFFFF_FFFFu64).truncU32()
+
+@noabort(strict)
+export fun clever_wasm_jit_link(code: &mut Slice<U32>, work: &Slice<U32>): U32 =
+  if (jitLinkCalls(code, work)) { 1u32 } else { 0u32 }
+
+@noabort(strict)
+export fun clever_wasm_jit_finish(vmBuf: &Slice<U64>, code: &mut Slice<U32>, meta: &mut Slice<U32>,
+                                  work: &mut Slice<U32>, pos: U32): U32 {
+  val r = jitFinishModule(vmBuf, code, meta, work, pos.toU64())
+  if (r != WASM_OK) { jwWrite(meta, 0u64, r.toU64()) }
+  r
 }
 
 // The JIT's exact per-call interpreter fallback: run `funcIdx` as if called from an interpreter

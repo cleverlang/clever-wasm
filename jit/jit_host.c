@@ -18,6 +18,7 @@
 
 #if defined(__APPLE__) && defined(__aarch64__)
 #define CW_HOST_DARWIN 1
+#include <stdatomic.h>
 #include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
@@ -292,25 +293,474 @@ uint32_t cw_jit_arm_features(void) {
 #endif
 }
 
-int cw_jit_image_build(CwJitImage *img, const uint8_t *wasm, size_t len, const uint64_t *vm, uint64_t vm_words) {
+static uint32_t *work_map(void) {
+    void *p = mmap(NULL, CW_JIT_WORK_WORDS * sizeof(uint32_t), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    return p == MAP_FAILED ? NULL : p;
+}
+
+static void work_unmap(uint32_t *work) {
+    if (work) munmap(work, CW_JIT_WORK_WORDS * sizeof(uint32_t));
+}
+
+/* ---- when and on which thread to compile ----
+ *
+ * The modes are described in arm64_jit.h. Every mode runs the same per-function compiler,
+ * jCompileFunction in src/arm64_fn.clvr. All compiler state is in `work`; the host provides
+ * the memory, the threads and the cache maintenance. */
+#define CW_CTX_LAZY 2u /* CwJitCtx.reserved[]: the compiler behind lazy stubs (see CW_CTX_IMAGE) */
+#define HDR_CODE_LEN 10u
+#define CODE_LIMIT_WORDS (1u << 25) /* 128 MiB: every branch between two functions reaches */
+
+static long env_long(const char *name, long fallback) {
+    const char *s = getenv(name);
+    char *end;
+    long v = s && *s ? strtol(s, &end, 10) : fallback;
+    return s && *s && *end ? fallback : v;
+}
+
+/* Larger modules are always compiled eagerly. The one there is, the kernel of
+ * jit/unkernel_host.c, has its code copied to a file right after cw_jit_compile, and would
+ * need a cw_jit_finish before that. */
+#define LAZY_FUNCS 8192u
+
+static int lazy_mode(const uint64_t *vm) {
+#if CW_HOST_DARWIN
+    return vm[HDR_NUM_FUNCS] <= LAZY_FUNCS && env_long("CW_JIT_LAZY", 0) > 0 && env_long("CW_JIT_EAGER", 0) <= 0;
+#else
+    (void)vm;
+    return 0;
+#endif
+}
+
+#define MAX_THREADS 16u
+#define THREAD_FUNCS 64u   /* a smaller module compiles serially ... */
+#define THREAD_INSNS 4096u /* ... and each thread needs this much bytecode to be worth starting */
+#define PARALLEL_WAVES 5u  /* the last wave only emits interpreter entries */
+
+static unsigned compile_threads(const uint64_t *vm) {
+    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    long n = env_long("CW_JIT_THREADS", cpus < 8 ? cpus : 8);
+    if (n > (long)MAX_THREADS) n = MAX_THREADS;
+    if (env_long("CW_JIT_FORCE_THREADS", 0) > 0) return n < 2 ? 2u : (unsigned)n;
+    if (vm[HDR_NUM_FUNCS] < THREAD_FUNCS) return 1;
+    if ((uint64_t)(n < 1 ? 1 : n) > vm[HDR_CODE_LEN] / THREAD_INSNS) n = (long)(vm[HDR_CODE_LEN] / THREAD_INSNS);
+    return n < 1 ? 1u : (unsigned)n;
+}
+
+typedef struct {
+    uint32_t *code, *meta, *work;
+    size_t words;
+    const uint64_t *vm;
+    uint64_t vm_words;
+    int published; /* the instruction caches already hold the code */
+} Build;
+
+/* ---- parallel ----
+ *
+ * The functions are compiled in the same waves as serially: leaves, whose summaries the
+ * callers use, then the rest, then single-call functions that did not move into their
+ * caller. Within a wave the threads take chunks of functions. Each writes to its own work
+ * arena and to segments of the one code mapping that it claims as it goes, so code is
+ * written once, at its final address. At each barrier the results are merged into the
+ * module's work arena, from which every thread updates its own. */
+
+typedef struct { uint32_t lo, hi; uint64_t insns; } Chunk;
+typedef struct { uint32_t at, end; } Span;
+typedef struct Team Team;
+
+typedef struct {
+    Team *team;
+    uint32_t *work;
+    Span seg;   /* the segment being filled, from its first free word */
+    Span *done; /* code written: to be made visible to instruction fetch */
+    uint32_t ndone;
+    pthread_t thread;
+} Worker;
+
+struct Team {
+    const Build *b;
+    Worker w[MAX_THREADS];
+    unsigned n, wave;
+    Chunk *chunks;
+    uint32_t nchunks, seg_words;
+    _Atomic uint32_t next_chunk;
+    _Atomic int failed;
+    void (*job)(Worker *);
+    pthread_mutex_t lock; /* the fields below */
+    pthread_cond_t start, done;
+    unsigned round, running;
+    uint32_t next_word; /* first word of the mapping in no segment */
+    Span *pool;         /* space left over in earlier segments */
+    uint32_t npool;
+};
+
+#define MAX_SPANS 16384u
+#define SEGMENT_NEED(insns) ((insns) * 3u + 512u)   /* jRangeNeed */
+#define SEGMENT_AMPLE(insns) ((insns) * 3u + 8192u) /* jRangeAmple */
+
+static uint64_t fn_insns(const uint64_t *vm, uint32_t f) {
+    uint64_t range = vm[OFF_FUNCS + 2u * f];
+    return (range >> 32) - (range & 0xffffffffu);
+}
+
+/* Give back what is left of the current segment. With t->lock held. */
+static void release_segment(Worker *w) {
+    Team *t = w->team;
+    if (w->seg.end == t->next_word) t->next_word = w->seg.at;
+    else if (w->seg.end - w->seg.at >= SEGMENT_NEED(0) && t->npool < MAX_SPANS) t->pool[t->npool++] = w->seg;
+    w->seg = (Span){0, 0};
+}
+
+/* Move on to the tightest segment with `need` words, or a new one of at least `size`. */
+static int take_segment(Worker *w, uint64_t need, uint64_t size) {
+    Team *t = w->team;
+    int rc = 0;
+    pthread_mutex_lock(&t->lock);
+    release_segment(w);
+    uint32_t best = t->npool;
+    for (uint32_t i = 0; i < t->npool; i++) {
+        uint32_t room = t->pool[i].end - t->pool[i].at;
+        if (room >= need && (best == t->npool || room < t->pool[best].end - t->pool[best].at)) best = i;
+    }
+    if (best < t->npool) {
+        w->seg = t->pool[best];
+        t->pool[best] = t->pool[--t->npool];
+    } else {
+        if (size < t->seg_words) size = t->seg_words;
+        if (size > t->b->words - t->next_word) rc = -1;
+        else {
+            w->seg = (Span){t->next_word, t->next_word + (uint32_t)size};
+            t->next_word = w->seg.end;
+        }
+    }
+    pthread_mutex_unlock(&t->lock);
+    return rc;
+}
+
+static void compile_chunks(Worker *w) {
+    Team *t = w->team;
+    const Build *b = t->b;
+    clever_wasm_jit_merge(w->work, CW_JIT_WORK_WORDS, b->work, CW_JIT_WORK_WORDS);
+    for (uint32_t i; (i = atomic_fetch_add_explicit(&t->next_chunk, 1, memory_order_relaxed)) < t->nchunks;) {
+        uint32_t lo = t->chunks[i].lo, hi = t->chunks[i].hi;
+        while (lo < hi && !atomic_load_explicit(&t->failed, memory_order_relaxed)) {
+            uint32_t f = clever_wasm_jit_compile_range(b->vm, b->vm_words, b->code, w->seg.end, w->work,
+                                                       CW_JIT_WORK_WORDS, lo, hi, t->wave, w->seg.at);
+            uint32_t at = w->seg.at, pos = w->work[CW_JW_POS];
+            if (pos > at) {
+                if (w->ndone && w->done[w->ndone - 1].end == at) w->done[w->ndone - 1].end = pos;
+                else if (w->ndone < MAX_SPANS) w->done[w->ndone++] = (Span){at, pos};
+                else atomic_store_explicit(&t->failed, 1, memory_order_relaxed);
+                w->seg.at = pos;
+            }
+            if (f >= hi) break;
+            /* `f` did not fit. A function that fails with ample space is left to the last, serial
+             * pass. One that fails with the space it usually takes gets an ample segment. */
+            uint64_t insns = fn_insns(b->vm, f), room = w->seg.end - w->seg.at, ample = SEGMENT_AMPLE(insns);
+            lo = room >= ample ? f + 1 : f;
+            if (room < ample && take_segment(w, room >= SEGMENT_NEED(insns) ? ample : SEGMENT_NEED(insns), ample))
+                atomic_store_explicit(&t->failed, 1, memory_order_relaxed);
+        }
+    }
+    pthread_mutex_lock(&t->lock);
+    release_segment(w);
+    pthread_mutex_unlock(&t->lock);
+}
+
+/* All entries are final. Bind this thread's calls, then publish its code. */
+static void link_code(Worker *w) {
+    const Build *b = w->team->b;
+    clever_wasm_jit_merge(w->work, CW_JIT_WORK_WORDS, b->work, CW_JIT_WORK_WORDS);
+    if (!clever_wasm_jit_link(b->code, b->words, w->work, CW_JIT_WORK_WORDS))
+        atomic_store_explicit(&w->team->failed, 1, memory_order_relaxed);
+#if CW_HOST_DARWIN
+    for (uint32_t i = 0; i < w->ndone; i++)
+        sys_icache_invalidate(b->code + w->done[i].at, (size_t)(w->done[i].end - w->done[i].at) * 4u);
+#endif
+}
+
+static void *team_thread(void *arg) {
+    Worker *w = arg;
+    Team *t = w->team;
+    code_write_begin();
+    for (unsigned seen = 0;;) {
+        pthread_mutex_lock(&t->lock);
+        while (t->round == seen) pthread_cond_wait(&t->start, &t->lock);
+        seen = t->round;
+        void (*job)(Worker *) = t->job;
+        pthread_mutex_unlock(&t->lock);
+        if (job) job(w);
+        pthread_mutex_lock(&t->lock);
+        if (--t->running == 0) pthread_cond_signal(&t->done);
+        pthread_mutex_unlock(&t->lock);
+        if (!job) return NULL;
+    }
+}
+
+/* Run `job` on every thread, this one included. NULL ends the other threads. */
+static void team_run(Team *t, void (*job)(Worker *)) {
+    pthread_mutex_lock(&t->lock);
+    t->job = job;
+    t->running = t->n - 1;
+    t->round++;
+    pthread_cond_broadcast(&t->start);
+    pthread_mutex_unlock(&t->lock);
+    if (job) job(&t->w[0]);
+    pthread_mutex_lock(&t->lock);
+    while (t->running) pthread_cond_wait(&t->done, &t->lock);
+    pthread_mutex_unlock(&t->lock);
+}
+
+static int chunk_order(const void *a, const void *b) {
+    uint64_t x = ((const Chunk *)a)->insns, y = ((const Chunk *)b)->insns;
+    return x < y ? 1 : x > y ? -1 : 0;
+}
+
+/* Split the functions without an entry, the heaviest chunks first. Returns their bytecode size. */
+static uint64_t make_chunks(Team *t) {
+    const Build *b = t->b;
+    uint32_t n = (uint32_t)b->vm[HDR_NUM_FUNCS];
+    uint64_t total = 0, sum = 0;
+    for (uint32_t f = 0; f < n; f++)
+        if (!b->work[CW_JW_ENTRY + f]) total += fn_insns(b->vm, f);
+    uint64_t target = total / (t->n * 16u) + 1;
+    t->nchunks = 0;
+    for (uint32_t f = 0, lo = 0; f < n; f++) {
+        if (!b->work[CW_JW_ENTRY + f]) sum += fn_insns(b->vm, f);
+        if (sum < target && f + 1 < n) continue;
+        if (sum) t->chunks[t->nchunks++] = (Chunk){lo, f + 1, sum};
+        lo = f + 1;
+        sum = 0;
+    }
+    qsort(t->chunks, t->nchunks, sizeof *t->chunks, chunk_order);
+    atomic_store_explicit(&t->next_chunk, 0, memory_order_relaxed);
+    return total;
+}
+
+static uint32_t merge_team(Team *t) {
+    uint32_t left = 0;
+    for (unsigned i = 0; i < t->n; i++)
+        left = clever_wasm_jit_merge(t->b->work, CW_JIT_WORK_WORDS, t->w[i].work, CW_JIT_WORK_WORDS);
+    return left;
+}
+
+static int team_start(Team *t, const Build *b, unsigned threads) {
+    t->b = b;
+    pthread_mutex_init(&t->lock, NULL);
+    pthread_cond_init(&t->start, NULL);
+    pthread_cond_init(&t->done, NULL);
+    t->chunks = malloc(b->vm[HDR_NUM_FUNCS] * sizeof *t->chunks);
+    t->pool = malloc(MAX_SPANS * sizeof *t->pool);
+    if (!t->chunks || !t->pool) return -1;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 4u << 20);
+    for (; t->n < threads; t->n++) {
+        Worker *w = &t->w[t->n];
+        w->team = t;
+        w->work = work_map();
+        w->done = malloc(MAX_SPANS * sizeof *w->done);
+        if (!w->work || !w->done) break;
+        memcpy(w->work + CW_JIT_TYPE_BASE, b->work + CW_JIT_TYPE_BASE, 2560u * sizeof(uint32_t));
+        memcpy(w->work + CW_JW_COLD, b->work + CW_JW_COLD, (CW_JW_ENTRY - CW_JW_COLD) * sizeof(uint32_t));
+        if (t->n && pthread_create(&w->thread, &attr, team_thread, w)) break;
+    }
+    pthread_attr_destroy(&attr);
+    return t->n ? 0 : -1;
+}
+
+static void team_stop(Team *t) {
+    if (t->n > 1) team_run(t, NULL);
+    for (unsigned i = 1; i < t->n; i++) pthread_join(t->w[i].thread, NULL);
+    for (unsigned i = 0; i < MAX_THREADS; i++) { /* the last one may be half made */
+        work_unmap(t->w[i].work);
+        free(t->w[i].done);
+    }
+    free(t->chunks);
+    free(t->pool);
+    pthread_mutex_destroy(&t->lock);
+    pthread_cond_destroy(&t->start);
+    pthread_cond_destroy(&t->done);
+}
+
+static uint32_t build_parallel(Build *b, unsigned threads) {
+    uint32_t rc = clever_wasm_jit_prepare_loaded(b->vm, b->vm_words, b->code, b->words, b->meta, CW_JIT_META_WORDS,
+                                                 b->work, CW_JIT_WORK_WORDS, cw_jit_arm_features(), 0);
+    if (rc) return rc;
+    uint32_t first = (b->work[CW_JW_POS] + 31u) & ~31u, last = 0, left = 1;
+    Team *t = calloc(1, sizeof *t);
+    if (!t) return 22u;
+    t->next_word = first;
+    if (team_start(t, b, threads)) atomic_store(&t->failed, 1);
+    for (t->wave = 0; t->wave < PARALLEL_WAVES && left && !atomic_load(&t->failed); t->wave++) {
+        uint64_t insns = make_chunks(t);
+        if (!t->wave) {
+            uint64_t words = insns * 2 / (t->n * 8u);
+            t->seg_words = words < 8192 ? 8192 : words > 65536 ? 65536 : (uint32_t)words;
+        } else if (t->wave > 1 && insns < THREAD_INSNS && !env_long("CW_JIT_FORCE_THREADS", 0)) break; /* quicker serially */
+        team_run(t, compile_chunks);
+        left = merge_team(t);
+    }
+    if (atomic_load(&t->failed)) rc = 25u;
+    else {
+        last = t->next_word;
+        rc = clever_wasm_jit_finish(b->vm, b->vm_words, b->code, b->words, b->meta, CW_JIT_META_WORDS,
+                                    b->work, CW_JIT_WORK_WORDS, last);
+    }
+    if (!rc) {
+        team_run(t, link_code);
+        if (!clever_wasm_jit_link(b->code, b->words, b->work, CW_JIT_WORK_WORDS) || atomic_load(&t->failed)) rc = 25u;
+    }
+#if CW_HOST_DARWIN
+    if (!rc) {
+        sys_icache_invalidate(b->code, first * 4u);
+        sys_icache_invalidate(b->code + last, (size_t)(b->meta[CW_META_WORDS] - last) * 4u);
+        b->published = 1;
+    }
+#endif
+    team_stop(t);
+    free(t);
+    return rc;
+}
+
+static uint32_t build_eager(Build *b, unsigned threads) {
+    /* A module that cannot run natively says so before any thread starts (24). Anything else
+     * that goes wrong in parallel is a lack of memory, which the serial build may survive. */
+    uint32_t rc = threads > 1 ? build_parallel(b, threads) : 25u;
+    if (rc != 25u && rc != 22u) return rc;
+    return clever_wasm_jit_compile_loaded(b->vm, b->vm_words, b->code, b->words, b->meta, CW_JIT_META_WORDS,
+                                          b->work, CW_JIT_WORK_WORDS, cw_jit_arm_features());
+}
+
+/* ---- lazy ----
+ *
+ * One lock for all images: first calls are rare, and they share one stack. The compiler needs
+ * about 600 KiB of it, while a lazy stub may run on a small fiber or deep in a Wasm stack. */
+
+enum { LAZY_DEMAND, LAZY_DEFER, LAZY_REST }; /* J_ONE_* */
+
+#define LAZY_STACK (2u << 20)
+
+static pthread_mutex_t lazy_lock = PTHREAD_MUTEX_INITIALIZER;
+
+typedef struct {
+    CwJitImage *img;
+    const uint64_t *vm;
+    uint64_t vm_words;
+    uint32_t f, mode;
+} LazyJob;
+
+static void flush_words(const uint32_t *code, uint32_t at, uint32_t n) {
+#if CW_HOST_DARWIN
+    sys_icache_invalidate((void *)(uintptr_t)(code + at), (size_t)n * 4u);
+#else
+    (void)code, (void)at, (void)n;
+#endif
+}
+
+static void lazy_job(void *arg) {
+    const LazyJob *job = arg;
+    CwJitImage *img = job->img;
+    uint32_t *work = img->work, before = work[CW_JW_POS];
+    size_t words = img->code_bytes / 4u;
+    code_write_begin();
+    uint32_t entry = clever_wasm_jit_compile_one(job->vm, job->vm_words, img->code, words, work, CW_JIT_WORK_WORDS,
+                                                 job->f, job->mode);
+    if (entry) {
+        /* The code has to be visible before the first branch to it is. */
+        flush_words(img->code, before, work[CW_JW_POS] - before);
+        uint32_t stub = img->meta[CW_META_ENTRY(job->f)];
+        clever_wasm_jit_publish_one(job->vm, job->vm_words, img->code, words, img->meta, CW_JIT_META_WORDS, work,
+                                    CW_JIT_WORK_WORDS, job->f);
+        flush_words(img->code, stub, 1);
+        flush_words(img->code, img->meta[CW_META_FUNCTAB] + job->f, 1);
+        for (uint32_t k = work[CW_JW_WAITING + job->f]; k; k = work[2u * k - 1u]) flush_words(img->code, work[2u * k - 2u], 1);
+    }
+    code_write_end();
+}
+
+static __attribute__((noinline)) void on_stack(void (*fn)(void *), void *arg, void *top) {
+    __asm__ volatile("mov x19, sp\n\tmov sp, %[top]\n\tmov x0, %[arg]\n\tblr %[fn]\n\tmov sp, x19"
+                     :
+                     : [top] "r"(top), [arg] "r"(arg), [fn] "r"(fn)
+                     : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14",
+                       "x15", "x16", "x17", "x19", "x30", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v16", "v17",
+                       "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31",
+                       "cc", "memory");
+}
+
+/* With lazy_lock held. */
+static int lazy_run(LazyJob *job) {
+    static uint8_t *stack;
+    if (!stack) {
+        void *p = mmap(NULL, LAZY_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p == MAP_FAILED || mprotect(p, (size_t)sysconf(_SC_PAGESIZE), PROT_NONE)) return -1;
+        stack = p;
+    }
+    on_stack(lazy_job, job, stack + LAZY_STACK);
+    return 0;
+}
+
+/* Returns the entry of `f`, or zero if it has none because the code space is used up. */
+static uint32_t lazy_compile(const CwJitImage *image, const uint64_t *vm, uint64_t vm_words, uint32_t f, uint32_t mode) {
+    CwJitImage *img = (CwJitImage *)(uintptr_t)image;
+    LazyJob job = {img, vm, vm_words, f, mode};
+    pthread_mutex_lock(&lazy_lock);
+    /* Another thread may have been first. */
+    if (img->meta[CW_META_FLAGS(f)] & CW_FLAG_LAZY && img->work) lazy_run(&job);
+    uint32_t entry = img->meta[CW_META_FLAGS(f)] & CW_FLAG_LAZY ? 0 : img->meta[CW_META_ENTRY(f)];
+    pthread_mutex_unlock(&lazy_lock);
+    return entry;
+}
+
+static uint32_t lazy_finish(const CwJitImage *image, const uint64_t *vm, uint64_t vm_words) {
+    CwJitImage *img = (CwJitImage *)(uintptr_t)image;
+    uint32_t rc = 0;
+    for (uint32_t mode = LAZY_DEFER; img->work && mode <= LAZY_REST; mode++)
+        for (uint32_t f = 0; f < img->meta[CW_META_NFUNCS]; f++)
+            if (img->meta[CW_META_FLAGS(f)] & CW_FLAG_LAZY && !lazy_compile(img, vm, vm_words, f, mode) && mode == LAZY_REST)
+                rc = 25u;
+    pthread_mutex_lock(&lazy_lock);
+    if (!rc) {
+        work_unmap(img->work);
+        img->work = NULL;
+    }
+    pthread_mutex_unlock(&lazy_lock);
+    return rc;
+}
+
+/* Called by a lazy stub, through JIT code that keeps the arguments of the pending call. */
+static uint64_t h_lazy(CwJitCtx *ctx, uint32_t f) {
+    const CwJitImage *img = (const CwJitImage *)(uintptr_t)ctx->reserved[CW_CTX_IMAGE];
+    uint32_t entry = lazy_compile(img, ctx_vm(ctx), ctx->vm_words, f, LAZY_DEMAND);
+    return entry ? (uintptr_t)(img->code + entry) : 0;
+}
+
+/* `vm` was filled by the verified loader from these validated bytes. */
+int cw_jit_image_build_loaded(CwJitImage *img, const uint8_t *wasm, size_t len, const uint64_t *vm, uint64_t vm_words) {
     size_t words = (len >= (1u << 20)) ? (1u << 25) : CW_JIT_DEFAULT_CODE_WORDS;
+    int lazy = vm_words >= OFF_FUNCS && lazy_mode(vm);
+    unsigned threads = lazy || vm_words < OFF_FUNCS ? 1u : compile_threads(vm);
+    /* Segments of a parallel build leave gaps. They cost address space only. */
+    if (threads > 1) words = 1u << 25;
     size_t bytes = words * 4u;
     void *map = code_map(bytes);
     if (map == MAP_FAILED) {
         img->status = 22u;
         return -1;
     }
-    const size_t work_bytes = CW_JIT_WORK_WORDS * sizeof(uint32_t);
-    uint32_t *work = mmap(NULL, work_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (work == MAP_FAILED) {
+    uint32_t *work = work_map();
+    if (!work) {
         munmap(map, bytes);
         img->status = 22u;
         return -1;
     }
     fp_types(wasm, len, work + CW_JIT_TYPE_BASE, img->narrow);
+    Build b = {.code = map, .words = words, .meta = img->meta, .work = work, .vm = vm, .vm_words = vm_words};
     code_write_begin();
-    uint32_t rc = clever_wasm_jit_compile_cpu(wasm, len, vm, vm_words, (uint32_t *)map, words, img->meta,
-                                              CW_JIT_META_WORDS, work, CW_JIT_WORK_WORDS, cw_jit_arm_features());
+    uint32_t rc = lazy ? clever_wasm_jit_prepare_loaded(vm, vm_words, map, words, img->meta, CW_JIT_META_WORDS, work,
+                                                        CW_JIT_WORK_WORDS, cw_jit_arm_features(), 1)
+                       : build_eager(&b, threads);
     code_write_end();
     if (!rc) {
         for (uint32_t f = 0; f < img->meta[CW_META_NFUNCS] && f < CW_JIT_MAX_FUNCS; ++f) {
@@ -321,15 +771,18 @@ int cw_jit_image_build(CwJitImage *img, const uint8_t *wasm, size_t len, const u
             img->fp_params[f] = sig;
         }
     }
-    munmap(work, work_bytes);
+    if (lazy && !rc) img->work = work;
+    else work_unmap(work);
     img->status = rc;
     if (rc != 0) {
         munmap(map, bytes);
         return -1;
     }
     size_t used = (size_t)img->meta[CW_META_WORDS] * 4u;
-    if (used > bytes || code_publish(map, bytes, used)) {
+    if (used > bytes || (!b.published && code_publish(map, bytes, used))) {
         munmap(map, bytes);
+        work_unmap(img->work);
+        img->work = NULL;
         img->status = 22u;
         return -1;
     }
@@ -338,9 +791,16 @@ int cw_jit_image_build(CwJitImage *img, const uint8_t *wasm, size_t len, const u
     return 0;
 }
 
+int cw_jit_image_build(CwJitImage *img, const uint8_t *wasm, size_t len, const uint64_t *vm, uint64_t vm_words) {
+    if ((img->status = clever_wasm_validate(wasm, len))) return -1;
+    return cw_jit_image_build_loaded(img, wasm, len, vm, vm_words);
+}
+
 void cw_jit_image_free(CwJitImage *img) {
     if (img->code) munmap(img->code, img->code_bytes);
     img->code = NULL;
+    work_unmap(img->work);
+    img->work = NULL;
 }
 
 /* ---- instances ---- */
@@ -418,6 +878,7 @@ int cw_jit_init(CwJit *j, uint64_t vm_words, uint64_t mem_len) {
     j->ctx->h_copy = (void *)h_copy;
     j->ctx->h_fill = (void *)h_fill;
     j->ctx->h_host_call = no_host_fn;
+    j->ctx->reserved[CW_CTX_LAZY] = (uintptr_t)h_lazy;
     j->ctx->reserved[0] = 0; /* active PROT_READ|PROT_WRITE bytes */
 #if CW_HOST_LINUX
     j->ctx->interp_mem = interp_mem;
@@ -483,6 +944,9 @@ static int load_zero_backed(CwJit *j, const uint8_t *wasm, size_t len) {
             minimum = p;
             if (!read_uleb(&p, next, &pages) || (uint64_t)pages * WASM_PAGE > j->mem_len) return 0;
             after = p;
+            uint32_t maximum = pages;
+            if (minimum[-1] && !read_uleb(&p, next, &maximum)) return 0;
+            if (pages > maximum) return 0;
         } else if (id == 11) {
             data = p;
             data_end = next;
@@ -495,10 +959,14 @@ static int load_zero_backed(CwJit *j, const uint8_t *wasm, size_t len) {
     if (!hi) lo = 0;
     lo -= lo % WASM_PAGE;
     hi = (hi + WASM_PAGE - 1) / WASM_PAGE * WASM_PAGE;
-    if (limit - (hi - lo) <= len || clever_wasm_validate(wasm, len)) return 0;
+    if (limit - (hi - lo) <= len) return 0;
 
-    /* The original is validated first. The verified loader validates the
-     * private view again. Compilation and caching always use original bytes. */
+    /* The verified loader validates the private view, which differs from the
+     * original in two kinds of immediates only: the memory minimum, checked
+     * above against its maximum, and nonnegative i32.const data offsets. Both
+     * were decoded within the LEB limits. So the original is valid exactly
+     * when the view is, and any failure takes the ordinary path, which
+     * validates the original. Compilation and caching use original bytes. */
     uint8_t *copy = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (copy == MAP_FAILED) return 0;
     memcpy(copy, wasm, len);
@@ -518,10 +986,15 @@ static int load_zero_backed(CwJit *j, const uint8_t *wasm, size_t len) {
 
 uint32_t cw_jit_load(CwJit *j, const uint8_t *wasm, size_t len) {
     if (j->mem_len > 0) mprotect(j->mem, (size_t)j->mem_len, PROT_READ | PROT_WRITE);
+    j->loaded = NULL;
     int sparse = load_zero_backed(j, wasm, len);
     j->fresh = 0;
     uint32_t rc = sparse ? 0 : clever_wasm_load(wasm, len, j->vm, j->vm_words, j->mem, j->mem_len);
     rc = finish_imports(j->ctx, j->vm, rc, j->ctx->results, 8);
+    if (!rc) {
+        j->loaded = wasm;
+        j->loaded_len = len;
+    }
     uint64_t active = (rc == 0) ? j->vm[HDR_MEM_PAGES] * WASM_PAGE : 0;
     if (active > j->mem_len) active = j->mem_len;
     if (j->mem_len > active) mprotect(j->mem + active, (size_t)(j->mem_len - active), PROT_NONE);
@@ -555,7 +1028,8 @@ uint32_t cw_jit_compile(CwJit *j, const uint8_t *wasm, size_t len) {
         cw_jit_cache_release(j->image);
         j->image = NULL;
     }
-    const CwJitImage *img = cw_jit_cache_get(wasm, len, j->vm, j->vm_words);
+    int loaded = wasm && j->loaded == wasm && j->loaded_len == len;
+    const CwJitImage *img = (loaded ? cw_jit_cache_get_loaded : cw_jit_cache_get)(wasm, len, j->vm, j->vm_words);
     if (!img) return 22u;
     if (img->status != 0) {
         uint32_t st = img->status;
@@ -598,6 +1072,7 @@ void cw_jit_reset(CwJit *j) {
         mprotect(j->mem, (size_t)active, PROT_NONE);
     }
     ctx->reserved[0] = 0;
+    j->loaded = NULL;
     j->init_begin = j->init_end = 0;
     /* Keep the context page. Discard the remainder without faulting in unused pages. */
     size_t page = (size_t)sysconf(_SC_PAGESIZE);
@@ -625,7 +1100,11 @@ void cw_jit_reset(CwJit *j) {
 int cw_jit_native(const CwJit *j, uint32_t func) {
     const CwJitImage *img = j->image;
     if (!img || func >= img->meta[CW_META_NFUNCS]) return 0;
-    return (img->meta[CW_META_FLAGS(func)] & CW_FLAG_NATIVE) != 0;
+    return (img->meta[CW_META_FLAGS(func)] & (CW_FLAG_NATIVE | CW_FLAG_LAZY)) != 0;
+}
+
+uint32_t cw_jit_finish(CwJit *j) {
+    return j->image ? lazy_finish(j->image, j->vm, j->vm_words) : 0;
 }
 
 static __attribute__((noinline)) uint32_t cw_jit_call_slow(
@@ -752,6 +1231,7 @@ int cw_jit_prepare(const CwJit *j, uint32_t func, CwJitFn *out) {
     if (img && func < img->meta[CW_META_NFUNCS]) {
         uint32_t flags = img->meta[CW_META_FLAGS(func)];
         out->native = flags & CW_FLAG_NATIVE;
+        out->lazy = (flags & CW_FLAG_LAZY) != 0;
         /* The interpreter preserves all 64 bits of raw local.get arguments.
          * Send noncanonical narrow values through that path. */
         out->i32_mask = (flags >> 24) | img->narrow[sig & 511u];
@@ -764,14 +1244,22 @@ int cw_jit_prepare(const CwJit *j, uint32_t func, CwJitFn *out) {
     return 0;
 }
 
-static __attribute__((noinline)) uint32_t call_prepared(CwJit *j, const CwJitFn *fn, const uint64_t *args,
+static __attribute__((noinline)) uint32_t call_prepared(CwJit *j, CwJitFn *fn, const uint64_t *args,
                                                         uint32_t nargs, uint64_t *results, uint32_t *nresults) {
-    if (fn->entry && nargs == fn->nparams && canonical(args, nargs, fn->i32_mask))
+    if (fn->entry && nargs == fn->nparams && canonical(args, nargs, fn->i32_mask)) {
+        if (__builtin_expect(fn->lazy, 0)) {
+            /* Without code space the stub stays, and reports that. */
+            lazy_compile(j->image, j->vm, j->vm_words, fn->func, LAZY_DEMAND);
+            if (cw_jit_prepare(j, fn->func, fn)) return 22u;
+            fn->lazy = 0;
+            return cw_jit_call_fn(j, fn, args, nargs, results, nresults);
+        }
         return enter(j, fn->entry, args, nargs, results, fn->nresults, nresults, fn->fp_results, fn->fp_params);
+    }
     return cw_jit_call_slow(j, fn->func, args, nargs, 0, results, nresults);
 }
 
-uint32_t cw_jit_call_fn(CwJit *j, const CwJitFn *fn, const uint64_t *args, uint32_t nargs,
+uint32_t cw_jit_call_fn(CwJit *j, CwJitFn *fn, const uint64_t *args, uint32_t nargs,
                         uint64_t *results, uint32_t *nresults) {
     if (!fn->direct || nargs != fn->nparams) return call_prepared(j, fn, args, nargs, results, nresults);
     /* A pure leaf always returns one value, so publish the count first: only `results` then

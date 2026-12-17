@@ -485,19 +485,161 @@ private fun jScanModule(vmBuf: &Slice<U64>, st: &mut JitState) {
   }
 }
 
-// Compile every function of the loaded module. Returns WASM_OK or an ERR_* code; meta layout:
-//   [0] status  [1] code words  [2] nFuncs  [3] native functions  [4] trampoline  [5] function table
-//   [6] trap exit  [7] direct-entry trampoline
-//   [8 + f] entry word offset of f      [8 + JIT_MAX_FUNCS + f] flags: native | nParams << 8 | nResults << 16
-fun jitCompileModule(vmBuf: &Slice<U64>, code: &mut Slice<U32>, meta: &mut Slice<U32>, work: &mut Slice<U32>): U32 {
-  if (work.len < JW_WORDS || meta.len < 8u64 +% (2u64 *% JIT_MAX_FUNCS) || code.len < 4096u64) { return ERR_WORKSPACE_TOO_SMALL }
-  if (vmBuf.len < VM_MIN_WORDS || vmGet(vmBuf, HDR_MAGIC) != VM_MAGIC) { return ERR_BAD_FUNC_INDEX }
+// ---------------------------------------------------------------------
+// Module orchestration
+//
+// Three drivers share the per-function compiler (jCompileFunction) and the
+// pieces below, so every mode emits the same kind of code:
+//
+//   serial    jitCompileModule        all functions, in waves
+//   lazy      jitPrepareModule        stubs; jitCompileOne + jitPublishOne on first call
+//   parallel  jitPrepareModule        jitCompileRange on several threads, each with its
+//                                     own work arena and code segments; jitMergeState at
+//                                     each barrier; jitLinkCalls; jitFinishModule
+//
+// Between calls the module state lives in `work`, above the area the
+// serial driver uses. Mirrored in jit/arm64_jit.h (CW_JW_*).
+const JW_SAVE: U64 = JW_COLD +% 4096u64
+const JW_SV_POS: U64 = JW_SAVE
+const JW_SV_CALLS: U64 = JW_SAVE +% 1u64
+const JW_SV_SAVED: U64 = JW_SAVE +% 2u64       // union of preserved GPRs in use
+const JW_SV_PAIRS: U64 = JW_SAVE +% 3u64       // most preserved FP pairs in use
+const JW_SV_FUNCS: U64 = JW_SAVE +% 4u64
+const JW_SV_GLOBALS: U64 = JW_SAVE +% 5u64
+const JW_SV_TABLE: U64 = JW_SAVE +% 6u64
+const JW_SV_FUNCTAB: U64 = JW_SAVE +% 7u64
+const JW_SV_FALLBACK: U64 = JW_SAVE +% 8u64
+const JW_SV_TRAP: U64 = JW_SAVE +% 9u64
+const JW_SV_DN: U64 = JW_SAVE +% 10u64
+const JW_SV_PIN: U64 = JW_SAVE +% 11u64
+const JW_SV_MUTABLE: U64 = JW_SAVE +% 12u64
+const JW_SV_ENTER: U64 = JW_SAVE +% 13u64      // preamble branch to the trampoline
+const JW_SV_STUBS: U64 = JW_SAVE +% 14u64      // first lazy stub, zero in the other modes
+const JW_SV_CODE: U64 = JW_SAVE +% 15u64       // bytecode length of the scanned module
+const JW_SV_IMPORTS: U64 = JW_SAVE +% 16u64
+const JW_SV_DEVIRT: U64 = JW_SAVE +% 64u64     // 512 slots, 512 functions
+const JW_SV_IP: U64 = JW_SAVE +% 1088u64
+const JW_SV_SETS: U64 = JW_SAVE +% 3136u64     // calledOnce, calledMore, moved, pending
+const JW_ENTRY: U64 = JW_SAVE +% 8192u64       // entry by function, zero until compiled
+const JW_NATIVE: U64 = JW_ENTRY +% JIT_MAX_FUNCS
+// Lazy only. Calls to a function that is not compiled yet: 1 + the index of the
+// last one in JW_CALLP, whose second word links to the one before.
+const JW_WAITING: U64 = JW_NATIVE +% JIT_MAX_FUNCS
+const JW_SAVE_END: U64 = JW_WAITING +% JIT_MAX_FUNCS
+
+// b .+4 (later: b entry); movz w17, #f; b trampoline. The first word is a branch
+// from the start because the architecture lets a running thread observe the
+// replacement of one branch by another.
+const J_LAZY_WORDS: U64 = 3u64
+// CW_FLAG_LAZY in meta: the entry is still a lazy stub.
+const J_META_LAZY: U64 = 32u64
+// CwJitCtx.reserved[2]: compiles a function on its first call.
+const JCTX_H_LAZY: U64 = 216u64
+
+private inline fun jLazyStub(stubs: U64, imports: U64, f: U64): U64 = stubs +% (f -% imports) *% J_LAZY_WORDS
+
+private fun jSaveSet(work: &mut Slice<U32>, at: U64, set: &Array<U64, 512>) {
+  for (k in 0u64 until 512u64) {
+    jwWrite(work, at +% 2u64 *% k, set[k])
+    jwWrite(work, at +% 2u64 *% k +% 1u64, set[k] >> 32u64)
+  }
+}
+
+private fun jLoadSet(work: &Slice<U32>, at: U64, set: &mut Array<U64, 512>) {
+  for (k in 0u64 until 512u64) {
+    set[k] = jwRead(work, at +% 2u64 *% k) | (jwRead(work, at +% 2u64 *% k +% 1u64) << 32u64)
+  }
+}
+
+// What compiling a function can change, besides its own entry.
+private fun jSaveProgress(work: &mut Slice<U32>, st: &JitState) {
+  jwWrite(work, JW_SV_POS, st.pos)
+  jwWrite(work, JW_SV_CALLS, st.nCallPatches)
+  jSaveSet(work, JW_SV_SETS +% 2048u64, st.moved)
+  jSaveSet(work, JW_SV_SETS +% 3072u64, st.pending)
+}
+
+private fun jSaveEntry(work: &mut Slice<U32>, st: &JitState, f: U64) {
+  jwWrite(work, JW_ENTRY +% (f & 32767u64), st.funcEntry[f & 32767u64])
+  jwWrite(work, JW_NATIVE +% (f & 32767u64), st.funcNative[f & 32767u64].toU64())
+}
+
+private fun jSaveState(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &JitState) {
+  jSaveProgress(work, st)
+  jwWrite(work, JW_SV_SAVED, 0u64)
+  jwWrite(work, JW_SV_PAIRS, 0u64)
+  jwWrite(work, JW_SV_FUNCS, st.nFuncs)
+  jwWrite(work, JW_SV_GLOBALS, st.nGlobals)
+  jwWrite(work, JW_SV_TABLE, st.tableLim)
+  jwWrite(work, JW_SV_FUNCTAB, st.functab)
+  jwWrite(work, JW_SV_FALLBACK, st.commonFb)
+  jwWrite(work, JW_SV_TRAP, st.trapExit)
+  jwWrite(work, JW_SV_DN, st.needsDN)
+  jwWrite(work, JW_SV_PIN, st.pinGlobal0)
+  jwWrite(work, JW_SV_MUTABLE, st.mutableTable)
+  jwWrite(work, JW_SV_CODE, vmGet(vmBuf, HDR_CODE_LEN))
+  jwWrite(work, JW_SV_IMPORTS, vmGet(vmBuf, HDR_NUM_IMPORTED_FUNCS))
+  for (k in 0u64 until 512u64) {
+    jwWrite(work, JW_SV_DEVIRT +% k, st.devirtIdx[k].toU64())
+    jwWrite(work, JW_SV_DEVIRT +% 512u64 +% k, st.devirtFn[k].toU64())
+  }
+  for (k in 0u64 until 2048u64) { jwWrite(work, JW_SV_IP +% k, st.ipSlots[k].toU64()) }
+  jSaveSet(work, JW_SV_SETS, st.calledOnce)
+  jSaveSet(work, JW_SV_SETS +% 1024u64, st.calledMore)
+  for (f in 0u64 until JIT_MAX_FUNCS) {
+    if (f >= st.nFuncs) { break }
+    jSaveEntry(work, st, f)
+    jwWrite(work, JW_WAITING +% f, 0u64)
+  }
+}
+
+private fun jLoadState(work: &Slice<U32>, st: &mut JitState) {
+  st.pos = jwRead(work, JW_SV_POS)
+  st.nCallPatches = jwRead(work, JW_SV_CALLS)
+  st.nFuncs = jwRead(work, JW_SV_FUNCS)
+  st.nGlobals = jwRead(work, JW_SV_GLOBALS)
+  st.tableLim = jwRead(work, JW_SV_TABLE)
+  st.functab = jwRead(work, JW_SV_FUNCTAB)
+  st.commonFb = jwRead(work, JW_SV_FALLBACK)
+  st.trapExit = jwRead(work, JW_SV_TRAP)
+  st.needsDN = jwRead(work, JW_SV_DN)
+  st.pinGlobal0 = jwRead(work, JW_SV_PIN)
+  st.mutableTable = jwRead(work, JW_SV_MUTABLE)
+  for (k in 0u64 until 512u64) {
+    st.devirtIdx[k] = jwRead(work, JW_SV_DEVIRT +% k).truncU32()
+    st.devirtFn[k] = jwRead(work, JW_SV_DEVIRT +% 512u64 +% k).truncU32()
+  }
+  for (k in 0u64 until 2048u64) { st.ipSlots[k] = jwRead(work, JW_SV_IP +% k).truncU32() }
+  jLoadSet(work, JW_SV_SETS, st.calledOnce)
+  jLoadSet(work, JW_SV_SETS +% 1024u64, st.calledMore)
+  jLoadSet(work, JW_SV_SETS +% 2048u64, st.moved)
+  jLoadSet(work, JW_SV_SETS +% 3072u64, st.pending)
+  for (f in 0u64 until JIT_MAX_FUNCS) {
+    if (f >= st.nFuncs) { break }
+    st.funcEntry[f] = jwRead(work, JW_ENTRY +% f)
+    st.funcNative[f] = (jwRead(work, JW_NATIVE +% f) & 255u64).truncU8()
+  }
+}
+
+// The caller must pass the instance of the module that was prepared. A
+// different one is refused rather than compiled against foreign facts.
+private fun jSameModule(vmBuf: &Slice<U64>, work: &Slice<U32>): Bool =
+  work.len >= JW_SAVE_END && vmBuf.len >= VM_MIN_WORDS && vmGet(vmBuf, HDR_MAGIC) == VM_MAGIC &&
+    jwRead(work, JW_SV_FUNCS) == vmGet(vmBuf, HDR_NUM_FUNCS) && jwRead(work, JW_SV_FUNCS) <= JIT_MAX_FUNCS &&
+    jwRead(work, JW_SV_CODE) == vmGet(vmBuf, HDR_CODE_LEN) &&
+    jwRead(work, JW_SV_IMPORTS) == vmGet(vmBuf, HDR_NUM_IMPORTED_FUNCS)
+
+// Check the workspaces, scan the module and emit the shared code. Returns
+// the status and the position of the preamble's branch to the trampoline.
+private fun jModuleBegin(vmBuf: &Slice<U64>, code: &mut Slice<U32>, meta: &Slice<U32>, work: &mut Slice<U32>,
+                         st: &mut JitState): (U32, U64) {
+  if (work.len < JW_WORDS || meta.len < 8u64 +% (2u64 *% JIT_MAX_FUNCS) || code.len < 4096u64) { return (ERR_WORKSPACE_TOO_SMALL, 0u64) }
+  if (vmBuf.len < VM_MIN_WORDS || vmGet(vmBuf, HDR_MAGIC) != VM_MAGIC) { return (ERR_BAD_FUNC_INDEX, 0u64) }
   val nFuncs = vmGet(vmBuf, HDR_NUM_FUNCS)
-  if (nFuncs > JIT_MAX_FUNCS) { return ERR_UNSUPPORTED_RUNTIME }
+  if (nFuncs > JIT_MAX_FUNCS) { return (ERR_UNSUPPORTED_RUNTIME, 0u64) }
   // Wasm 3.0 multi-memory / memory64 modules (OP_MEMX bytecode, partitioned `mem`) run in the
   // verified interpreter: the native code assumes one i32 memory at the base of `mem`.
-  if (vmMemExtended(vmBuf)) { return ERR_UNSUPPORTED_RUNTIME }
-  var st = jitInitState()
+  if (vmMemExtended(vmBuf)) { return (ERR_UNSUPPORTED_RUNTIME, 0u64) }
   st.nFuncs = nFuncs
   st.nGlobals = vmGet(vmBuf, HDR_NUM_GLOBALS)
   val tl = vmGet(vmBuf, HDR_TABLE_LEN)
@@ -510,87 +652,451 @@ fun jitCompileModule(vmBuf: &Slice<U64>, code: &mut Slice<U32>, meta: &mut Slice
   jLeafFallback(code, st, false)
   jwWrite(work, JW_COLD +% 2u64, st.pos)
   jLeafFallback(code, st, true)
+  for (f in 0u64 until JIT_MAX_FUNCS) {
+    if (f >= nFuncs) { break }
+    jwWrite(work, jSummary(f), 0u64)
+    jwWrite(work, jSummary(f) +% 9u64, 0u64)
+  }
+  jEmitImports(code, work, vmBuf, st)
+  (WASM_OK, enterAt)
+}
+
+// Imports come first, so they are in reach of the short branches of their stubs.
+private fun jEmitImports(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState) {
   val imports = vmGet(vmBuf, HDR_NUM_IMPORTED_FUNCS)
-  var saved = 0u64
-  var pairs = 0u64
+  for (f in 0u64 until JIT_MAX_FUNCS) {
+    if (f >= imports || f >= st.nFuncs || st.failed != 0u64) { break }
+    val sig = vmGet(vmBuf, OFF_FUNCS +% (f *% 2u64) +% 1u64)
+    val np = (sig >> 16u64) & 65535u64
+    val nr = sig >> 48u64
+    if (np <= JIT_MAX_PARAMS && nr <= JIT_MAX_ARGS) {
+      // Align hot indirect branch targets to a 32-byte fetch block.
+      for (pad in 0u64 until 7u64) {
+        if ((st.pos & 7u64) == 0u64) { break }
+        jEmit(code, st, 0xD503_201Fu64)
+      }
+      st.funcEntry[f & 32767u64] = st.pos
+      st.funcNative[f & 32767u64] = 1u8
+      jEmitImportStub(code, st, f, np, nr, jParamFp(work, vmBuf, f), jParamF64(work, vmBuf, f), jResSig(work, vmBuf, f))
+    } else { jCompileFunction(code, work, vmBuf, st, f, 0u64) }
+  }
+}
+
+// The argument and result registers that any entry from the host can need:
+// most parameters, most results, and the FP registers of both.
+private fun jModuleSig(vmBuf: &Slice<U64>, work: &Slice<U32>, nFuncs: U64): (U64, U64, U64) {
   var fp = 0u64
   var maxParams = 0u64
   var maxResults = 0u64
-  // Functions with a single call site come last: by then most have moved
-  // into their caller (spWave).
-  for (wave in 0u64 until SP_WAVES) {
-    for (f in 0u64 until JIT_MAX_FUNCS) {
-      if (f >= nFuncs || st.failed != 0u64) { break }
-      if (wave == 0u64) {
-        jwWrite(work, jSummary(f), 0u64)
-        jwWrite(work, jSummary(f) +% 9u64, 0u64)
-      }
-      if ((wave == 0u64 || st.funcEntry[f & 32767u64] == 0u64) && spWave(vmBuf, st, f, wave)) {
-        val sig = vmGet(vmBuf, OFF_FUNCS +% (f *% 2u64) +% 1u64)
-        val np = (sig >> 16u64) & 65535u64
-        val nr = sig >> 48u64
-        if (np <= JIT_MAX_PARAMS) {
-          val nfp = jFpCount(jParamFp(work, vmBuf, f), np)
-          if (nfp >= 8u64) { fp = fp | 255u64 }
-          else if (nfp > 0u64) { fp = fp | ((1u64 << (nfp & 7u64)) -% 1u64) }
-        }
-        fp = fp | ((jResSig(work, vmBuf, f) & 255u64) << 8u64)
-        if (np > maxParams) { maxParams = np }
-        if (nr > maxResults) { maxResults = nr }
-        if (f < imports && np <= JIT_MAX_PARAMS && nr <= JIT_MAX_ARGS) {
-          // Align hot indirect branch targets to a 32-byte fetch block.
-          for (pad in 0u64 until 7u64) {
-            if ((st.pos & 7u64) == 0u64) { break }
-            jEmit(code, st, 0xD503_201Fu64)
-          }
-          st.funcEntry[f & 32767u64] = st.pos
-          st.funcNative[f & 32767u64] = 1u8
-          jEmitImportStub(code, st, f, np, nr, jParamFp(work, vmBuf, f), jParamF64(work, vmBuf, f), jResSig(work, vmBuf, f))
-        } else {
-          jCompileFunction(code, work, vmBuf, st, f, wave)
-          if (st.funcNative[f & 32767u64] != 0u8) {
-            saved = saved | st.savedRegs
-            // Recursive accumulator lowering also uses x19..x22 outside local allocation.
-            if (st.leaf == 0u64) { saved = saved | (15u64 << 19u64) }
-            if (st.fpPairs > pairs) { pairs = st.fpPairs }
-          }
-        }
-      }
-    }
-  }
-  val fastAt = st.pos
-  jHardPatch(code, st, enterAt, fastAt)
-  saved = saved | (st.pinGlobal0 << JR_GLOB0) | (1u64 << JR_LIMIT)
-  jEmitTrampoline(code, st, saved, pairs, maxParams, maxResults, fp)
-  if (st.failed != 0u64) { return ERR_OUT_BUF_TOO_SMALL }
-  for (k in 0u64 until JW_CALLP_CAP) {
-    if (k >= st.nCallPatches) { break }
-    val at = jwRead(work, JW_CALLP +% (k *% 2u64))
-    val raw = jwRead(work, JW_CALLP +% (k *% 2u64) +% 1u64)
-    val callee = raw & 32767u64
-    val delta = if ((raw & 0x8000_0000u64) != 0u64) {
-      (jwRead(work, jSummary(callee) +% 9u64) >> 16u64) & 255u64
-    } else { 0u64 }
-    jHardPatch(code, st, at, st.funcEntry[callee] +% delta)
-  }
-  var nNative = 0u64
   for (f in 0u64 until JIT_MAX_FUNCS) {
     if (f >= nFuncs) { break }
+    val sig = vmGet(vmBuf, OFF_FUNCS +% (f *% 2u64) +% 1u64)
+    val np = (sig >> 16u64) & 65535u64
+    val nr = sig >> 48u64
+    if (np <= JIT_MAX_PARAMS) {
+      val nfp = jFpCount(jParamFp(work, vmBuf, f), np)
+      if (nfp >= 8u64) { fp = fp | 255u64 }
+      else if (nfp > 0u64) { fp = fp | ((1u64 << (nfp & 7u64)) -% 1u64) }
+    }
+    fp = fp | ((jResSig(work, vmBuf, f) & 255u64) << 8u64)
+    if (np > maxParams) { maxParams = np }
+    if (nr > maxResults) { maxResults = nr }
+  }
+  (maxParams, maxResults, fp)
+}
+
+// Preserved GPRs a compiled function needs from the trampoline.
+private fun jUsedSaved(st: &JitState): U64 =
+  // Recursive accumulator lowering also uses x19..x22 outside local allocation.
+  if (st.leaf == 0u64) { st.savedRegs | (15u64 << 19u64) } else { st.savedRegs }
+
+// The trampoline behind the preamble. Returns its position.
+private fun jModuleEntry(code: &mut Slice<U32>, work: &Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState,
+                         enterAt: U64, saved: U64, pairs: U64): U64 {
+  val fastAt = st.pos
+  jHardPatch(code, st, enterAt, fastAt)
+  val (np, nr, fp) = jModuleSig(vmBuf, work, st.nFuncs)
+  jEmitTrampoline(code, st, saved | (st.pinGlobal0 << JR_GLOB0) | (1u64 << JR_LIMIT), pairs, np, nr, fp)
+  fastAt
+}
+
+private fun jWriteFlags(vmBuf: &Slice<U64>, meta: &mut Slice<U32>, f: U64, entry: U64, native: U64) {
+  val fw1 = vmGet(vmBuf, OFF_FUNCS +% (f *% 2u64) +% 1u64)
+  jwWrite(meta, 8u64 +% f, entry)
+  jwWrite(meta, 8u64 +% JIT_MAX_FUNCS +% f, jitFuncFlags(vmBuf, fw1, native & 1u64) | spMetaPure(native))
+}
+
+// Point the function table at every entry and describe the module.
+private fun jModuleEnd(code: &mut Slice<U32>, meta: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState, fastAt: U64): U32 {
+  var nNative = 0u64
+  for (f in 0u64 until JIT_MAX_FUNCS) {
+    if (f >= st.nFuncs) { break }
+    val native = st.funcNative[f & 32767u64].toU64()
     jHardPatch(code, st, st.functab +% f, st.funcEntry[f & 32767u64])
-    val fw1 = vmGet(vmBuf, OFF_FUNCS +% (f *% 2u64) +% 1u64)
-    val native = st.funcNative[f & 32767u64].toU64() & 1u64
-    nNative = nNative +% native
-    jwWrite(meta, 8u64 +% f, st.funcEntry[f & 32767u64])
-    jwWrite(meta, 8u64 +% JIT_MAX_FUNCS +% f, jitFuncFlags(vmBuf, fw1, native) | spMetaPure(st.funcNative[f & 32767u64].toU64()))
+    nNative = nNative +% (native & 1u64)
+    jWriteFlags(vmBuf, meta, f, st.funcEntry[f & 32767u64], native)
   }
   if (st.failed != 0u64) { return ERR_OUT_BUF_TOO_SMALL }
   jwWrite(meta, 0u64, 0u64)
   jwWrite(meta, 1u64, st.pos)
-  jwWrite(meta, 2u64, nFuncs)
+  jwWrite(meta, 2u64, st.nFuncs)
   jwWrite(meta, 3u64, nNative)
   jwWrite(meta, 4u64, 0u64)
   jwWrite(meta, 5u64, st.functab)
   jwWrite(meta, 6u64, st.trapExit)
   jwWrite(meta, 7u64, fastAt)
   WASM_OK
+}
+
+// Compile, in wave order, every function that has no entry yet. Functions with a
+// single call site come last: by then most have moved into their caller (spWave).
+private fun jCompileWaves(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState,
+                          saved0: U64, pairs0: U64): (U64, U64) {
+  var saved = saved0
+  var pairs = pairs0
+  for (wave in 0u64 until SP_WAVES) {
+    for (f in 0u64 until JIT_MAX_FUNCS) {
+      if (f >= st.nFuncs || st.failed != 0u64) { break }
+      if (st.funcEntry[f & 32767u64] == 0u64 && spWave(vmBuf, st, f, wave)) {
+        jCompileFunction(code, work, vmBuf, st, f, wave)
+        if (st.funcNative[f & 32767u64] != 0u8) {
+          saved = saved | jUsedSaved(st)
+          if (st.fpPairs > pairs) { pairs = st.fpPairs }
+        }
+      }
+    }
+  }
+  (saved, pairs)
+}
+
+// Bind a recorded call to its callee's entry, past its guard where the caller checked it.
+private inline fun jCallDelta(work: &Slice<U32>, raw: U64): U64 =
+  if ((raw & 0x8000_0000u64) != 0u64) { (jwRead(work, jSummary(raw & 32767u64) +% 9u64) >> 16u64) & 255u64 } else { 0u64 }
+
+// Compile every function of the loaded module. Returns WASM_OK or an ERR_* code; meta layout:
+//   [0] status  [1] code words  [2] nFuncs  [3] native functions  [4] trampoline  [5] function table
+//   [6] trap exit  [7] direct-entry trampoline
+//   [8 + f] entry word offset of f      [8 + JIT_MAX_FUNCS + f] flags: native | nParams << 8 | nResults << 16
+fun jitCompileModule(vmBuf: &Slice<U64>, code: &mut Slice<U32>, meta: &mut Slice<U32>, work: &mut Slice<U32>): U32 {
+  var st = jitInitState()
+  val (rc, enterAt) = jModuleBegin(vmBuf, code, meta, work, st)
+  if (rc != WASM_OK) { return rc }
+  val (saved, pairs) = jCompileWaves(code, work, vmBuf, st, 0u64, 0u64)
+  val fastAt = jModuleEntry(code, work, vmBuf, st, enterAt, saved, pairs)
+  if (st.failed != 0u64) { return ERR_OUT_BUF_TOO_SMALL }
+  for (k in 0u64 until JW_CALLP_CAP) {
+    if (k >= st.nCallPatches) { break }
+    val raw = jwRead(work, JW_CALLP +% (k *% 2u64) +% 1u64)
+    jHardPatch(code, st, jwRead(work, JW_CALLP +% (k *% 2u64)), st.funcEntry[raw & 32767u64] +% jCallDelta(work, raw))
+  }
+  jModuleEnd(code, meta, vmBuf, st, fastAt)
+}
+
+// Every GPR and FP pair a function may preserve. The trampoline of a lazy
+// module is emitted before any function is, and runs once per host call.
+const J_ALL_SAVED: U64 = 0x27F8_0000u64
+
+// The first call of a function: x17 = its index. The helper compiles it and
+// returns its entry, or zero when the code space is exhausted. A call edge
+// keeps its arguments in x0..x7, d0..d7 and the context. The caller saved
+// everything else that the callee may change, as for any unknown callee.
+private fun jEmitLazyTrampoline(code: &mut Slice<U32>, st: &mut JitState) {
+  jAddImm(code, st, true, true, JR_SP, JR_SP, 144u64)
+  for (k in 0u64 until 4u64) {
+    val r = 2u64 *% k
+    jEmit(code, st, jitEncPair(JO_STP_X, r, r +% 1u64, JR_SP, r))
+    jEmit(code, st, jitEncPair(0x6D00_0000u64, r, r +% 1u64, JR_SP, 8u64 +% r))
+  }
+  jEmit(code, st, jitEncPair(JO_STP_X, 29u64, 30u64, JR_SP, 16u64))
+  jEmit(code, st, jitEncRRR(JO_ORR_R, false, 1u64, JR_ZR, JR_S1, 0u64, 0u64))
+  jMov(code, st, 0u64, JR_CTX)
+  if (st.needsDN != 0u64) {
+    jLdrCtx(code, st, JR_S1, JCTX_ENTRY_SP)
+    jEmit(code, st, jitEncLdStImm(JO_LDR_X, JR_S1, JR_S1, 0u64))
+    jEmit(code, st, JS_RESTORE_FPCR)
+  }
+  jLdrCtx(code, st, JR_S0, JCTX_H_LAZY)
+  jEmit(code, st, jitEncBlr(JR_S0))
+  if (st.needsDN != 0u64) {
+    jEmit(code, st, JS_READ_FPCR)
+    jEmit(code, st, JS_SET_DN)
+    jEmit(code, st, JS_WRITE_DN)
+  }
+  jMov(code, st, JR_S0, 0u64)
+  for (k in 0u64 until 4u64) {
+    val r = 2u64 *% k
+    jEmit(code, st, jitEncPair(JO_LDP_X, r, r +% 1u64, JR_SP, r))
+    jEmit(code, st, jitEncPair(0x6D40_0000u64, r, r +% 1u64, JR_SP, 8u64 +% r))
+  }
+  jEmit(code, st, jitEncPair(JO_LDP_X, 29u64, 30u64, JR_SP, 16u64))
+  jAddImm(code, st, false, true, JR_SP, JR_SP, 144u64)
+  jEmit(code, st, jitEncCbz(false, true, JR_S0))
+  jHardPatch(code, st, st.pos -% 1u64, st.pos +% 1u64)
+  jEmit(code, st, 0xD61F_0000u64 | (JR_S0 << 5u64)) // br x16
+  jEmit(code, st, jitEncMovWide(JO_MOVZ, false, 0u64, ERR_OUT_BUF_TOO_SMALL.toU64(), 0u64))
+  jEmit(code, st, JO_B)
+  jHardPatch(code, st, st.pos -% 1u64, st.trapExit)
+}
+
+// One stub per defined function. Its entry, its table slot and, until
+// jitPublishOne, every direct call to it lead there.
+private fun jEmitLazyStubs(code: &mut Slice<U32>, meta: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState, tramp: U64) {
+  for (f in vmGet(vmBuf, HDR_NUM_IMPORTED_FUNCS) until JIT_MAX_FUNCS) {
+    if (f >= st.nFuncs || st.failed != 0u64) { break }
+    val at = st.pos
+    jEmit(code, st, JO_B | 1u64)
+    jEmit(code, st, jitEncMovWide(JO_MOVZ, false, JR_S1, f, 0u64))
+    jEmit(code, st, JO_B)
+    jHardPatch(code, st, at +% 2u64, tramp)
+    jHardPatch(code, st, st.functab +% f, at)
+    jWriteFlags(vmBuf, meta, f, at, 0u64)
+    val flags = 8u64 +% JIT_MAX_FUNCS +% f
+    jwWrite(meta, flags, jwRead(meta, flags) | J_META_LAZY)
+  }
+}
+
+// Scan the module and emit all shared code. For `lazy` that is a complete image
+// whose functions compile on their first call. Otherwise the ranges follow.
+fun jitPrepareModule(vmBuf: &Slice<U64>, code: &mut Slice<U32>, meta: &mut Slice<U32>, work: &mut Slice<U32>, lazy: Bool): U32 {
+  if (work.len < JW_SAVE_END) { return ERR_WORKSPACE_TOO_SMALL }
+  var st = jitInitState()
+  val (rc, enterAt) = jModuleBegin(vmBuf, code, meta, work, st)
+  if (rc != WASM_OK) { return rc }
+  jwWrite(work, JW_SV_ENTER, enterAt)
+  jwWrite(work, JW_SV_STUBS, 0u64)
+  if (lazy) {
+    val fastAt = jModuleEntry(code, work, vmBuf, st, enterAt, J_ALL_SAVED, 4u64)
+    val tramp = st.pos
+    jEmitLazyTrampoline(code, st)
+    jwWrite(work, JW_SV_STUBS, st.pos)
+    var native = 0u64
+    for (f in 0u64 until JIT_MAX_FUNCS) {
+      if (f >= st.nFuncs) { break }
+      if (st.funcEntry[f] != 0u64) {
+        jHardPatch(code, st, st.functab +% f, st.funcEntry[f])
+        jWriteFlags(vmBuf, meta, f, st.funcEntry[f], st.funcNative[f].toU64())
+        native = native +% (st.funcNative[f].toU64() & 1u64)
+      }
+    }
+    jEmitLazyStubs(code, meta, vmBuf, st, tramp)
+    jwWrite(meta, 0u64, 0u64)
+    jwWrite(meta, 1u64, st.pos)
+    jwWrite(meta, 2u64, st.nFuncs)
+    jwWrite(meta, 3u64, native)
+    jwWrite(meta, 4u64, 0u64)
+    jwWrite(meta, 5u64, st.functab)
+    jwWrite(meta, 6u64, st.trapExit)
+    jwWrite(meta, 7u64, fastAt)
+  }
+  if (st.failed != 0u64) { return ERR_OUT_BUF_TOO_SMALL }
+  jSaveState(vmBuf, work, st)
+  WASM_OK
+}
+
+// How jitCompileOne treats a function whose only call site can absorb it.
+const J_ONE_DEMAND: U64 = 0u64    // a caller is waiting: always compile
+const J_ONE_DEFER: U64 = 1u64     // leave it for later
+const J_ONE_REST: U64 = 2u64      // it moved: only its interpreter entry is needed
+
+// Lazy: compile function f at the end of the code. Returns its entry, or zero
+// when nothing was compiled. No existing code refers to it before jitPublishOne,
+// so the host can make it visible to instruction fetch first.
+fun jitCompileOne(vmBuf: &Slice<U64>, code: &mut Slice<U32>, work: &mut Slice<U32>, f: U64, mode: U64): U32 {
+  if (!jSameModule(vmBuf, work)) { return 0u32 }
+  val stubs = jwRead(work, JW_SV_STUBS)
+  val imports = jwRead(work, JW_SV_IMPORTS)
+  if (stubs == 0u64 || f >= jwRead(work, JW_SV_FUNCS)) { return 0u32 }
+  val done = jwRead(work, JW_ENTRY +% f)
+  if (done != 0u64) { return done.truncU32() }
+  var st = jitInitState()
+  jLoadState(work, st)
+  if (mode == J_ONE_DEMAND) { jMarkPending(st, f) }
+  if (mode == J_ONE_DEFER && spOnceFn(vmBuf, st, f) && !spBit(st.pending, f)) { return 0u32 }
+  val first = st.nCallPatches
+  jCompileFunction(code, work, vmBuf, st, f, 1u64)
+  val entry = st.funcEntry[f & 32767u64]
+  for (k in first until JW_CALLP_CAP) {
+    if (k >= st.nCallPatches || st.failed != 0u64) { break }
+    val link = JW_CALLP +% (k *% 2u64) +% 1u64
+    val callee = jwRead(work, link) & 32767u64
+    if (callee == f) { jHardPatch(code, st, jwRead(work, link -% 1u64), entry) }
+    else { jHardPatch(code, st, jwRead(work, link -% 1u64), jLazyStub(stubs, imports, callee)) }
+  }
+  if (st.failed != 0u64 || entry == 0u64) { return 0u32 }
+  // Nothing can fail from here on. A recursive call stays in no list.
+  for (k in first until JW_CALLP_CAP) {
+    if (k >= st.nCallPatches) { break }
+    val link = JW_CALLP +% (k *% 2u64) +% 1u64
+    val callee = jwRead(work, link) & 32767u64
+    if (callee != f) {
+      jwWrite(work, link, jwRead(work, JW_WAITING +% callee))
+      jwWrite(work, JW_WAITING +% callee, k +% 1u64)
+    }
+  }
+  jSaveEntry(work, st, f)
+  jSaveProgress(work, st)
+  (entry & 0xFFFF_FFFFu64).truncU32()
+}
+
+// Lazy: send the stub, the table slot and every recorded call of the compiled
+// function f straight to its entry. Each write replaces one branch by another.
+// The list of recorded calls stays in place for the host's cache maintenance.
+fun jitPublishOne(vmBuf: &Slice<U64>, code: &mut Slice<U32>, meta: &mut Slice<U32>, work: &Slice<U32>, f: U64): Bool {
+  if (!jSameModule(vmBuf, work) || f >= jwRead(work, JW_SV_FUNCS)) { return false }
+  val entry = jwRead(work, JW_ENTRY +% f)
+  val stubs = jwRead(work, JW_SV_STUBS)
+  val imports = jwRead(work, JW_SV_IMPORTS)
+  if (entry == 0u64 || stubs == 0u64 || f < imports) { return false }
+  var ok = jRebind(code, jLazyStub(stubs, imports, f), entry) && jRebind(code, jwRead(work, JW_SV_FUNCTAB) +% f, entry)
+  var k = jwRead(work, JW_WAITING +% f)
+  for (i in 0u64 until JW_CALLP_CAP) {
+    if (k == 0u64 || k > JW_CALLP_CAP) { break }
+    val link = JW_CALLP +% ((k -% 1u64) *% 2u64) +% 1u64
+    ok = jRebind(code, jwRead(work, link -% 1u64), entry) && ok
+    k = jwRead(work, link)
+  }
+  val native = jwRead(work, JW_NATIVE +% f)
+  jWriteFlags(vmBuf, meta, f, entry, native)
+  jwWrite(meta, 1u64, jwRead(work, JW_SV_POS))
+  jwWrite(meta, 3u64, jwRead(meta, 3u64) +% (native & 1u64))
+  ok
+}
+
+private fun jRebind(code: &mut Slice<U32>, at: U64, target: U64): Bool {
+  if (at >= code.len || target == 0u64) { return false }
+  val old = code[at].toU64()
+  if (!jitPatchFits(old, target -% at)) { return false }
+  code[at] = (jitPatchField(old, target -% at) & 0xFFFF_FFFFu64).truncU32()
+  true
+}
+
+// Space a function must find in a partly used segment before it is tried
+// there, and the space below which its failure may be the segment's fault.
+// Of 19,005 functions in the wasm.fyi corpora 0.8% need more than the first
+// and none more than 3 words per instruction plus 4096. Mirrored in
+// jit/jit_host.c.
+inline fun jRangeNeed(len: U64): U64 = len *% 3u64 +% 512u64
+inline fun jRangeAmple(len: U64): U64 = len *% 3u64 +% 8192u64
+
+// Whether a body has a call, which keeps it out of the leaf wave.
+private fun jHasCall(vmBuf: &Slice<U64>, range: U64): Bool {
+  for (pc in (range & 0xFFFF_FFFFu64) until (range >> 32u64)) {
+    val op = jInsnW0(vmBuf, pc) & 255u64
+    if (op == 0x10u64 || op == 0x11u64) { return true }
+  }
+  false
+}
+
+// Parallel: compile the functions of [lo, hi) that belong to `wave` at `pos` in the
+// segment that ends at code.len. Returns the first function not handled: hi, or one
+// that needs more space than the segment has left. JW_SV_POS is the new position.
+// Reads and writes no state but `work` and the segment.
+fun jitCompileRange(vmBuf: &Slice<U64>, code: &mut Slice<U32>, work: &mut Slice<U32>, lo: U64, hi: U64, wave: U64,
+                    pos: U64): U64 {
+  if (!jSameModule(vmBuf, work)) { return hi }
+  var st = jitInitState()
+  jLoadState(work, st)
+  st.pos = pos
+  var next = lo
+  var saved = jwRead(work, JW_SV_SAVED)
+  var pairs = jwRead(work, JW_SV_PAIRS)
+  for (f in lo until JIT_MAX_FUNCS) {
+    next = f
+    if (f >= hi || f >= st.nFuncs) { break }
+    val range = vmGet(vmBuf, OFF_FUNCS +% 2u64 *% f)
+    if (st.funcEntry[f] == 0u64 && spWave(vmBuf, st, f, wave) && (wave != 0u64 || !jHasCall(vmBuf, range))) {
+      val len = (range >> 32u64) -% (range & 0xFFFF_FFFFu64)
+      val at = st.pos
+      val calls = st.nCallPatches
+      val room = if (at < code.len) { code.len -% at } else { 0u64 }
+      if (room < jRangeNeed(len)) { break }
+      jCompileFunction(code, work, vmBuf, st, f, wave)
+      val stubbed = st.funcEntry[f] != 0u64 && (st.funcNative[f] & 1u8) == 0u8
+      if (st.failed != 0u64 || (stubbed && room < jRangeAmple(len))) {
+        st.pos = at
+        st.nCallPatches = calls
+        st.funcEntry[f] = 0u64
+        st.funcNative[f] = 0u8
+        st.failed = 0u64
+        break
+      }
+      if (st.funcEntry[f] != 0u64) {
+        jSaveEntry(work, st, f)
+        if (st.funcNative[f] != 0u8) {
+          saved = saved | jUsedSaved(st)
+          if (st.fpPairs > pairs) { pairs = st.fpPairs }
+        }
+      }
+    }
+    next = f +% 1u64
+  }
+  jSaveProgress(work, st)
+  jwWrite(work, JW_SV_SAVED, saved)
+  jwWrite(work, JW_SV_PAIRS, pairs)
+  next
+}
+
+// Parallel: add to `dst` every function compiled in `src`, with its summary, and
+// join the module facts. Returns how many functions of `dst` still have no entry
+// and belong to a later wave.
+fun jitMergeState(dst: &mut Slice<U32>, src: &Slice<U32>): U64 {
+  if (dst.len < JW_SAVE_END || src.len < JW_SAVE_END) { return 0u64 }
+  var left = 0u64
+  val nFuncs = jwRead(src, JW_SV_FUNCS)
+  for (k in 0u64 until 2048u64) {
+    val at = JW_SV_SETS +% 2048u64 +% k
+    jwWrite(dst, at, jwRead(dst, at) | jwRead(src, at))
+  }
+  for (f in 0u64 until JIT_MAX_FUNCS) {
+    if (f >= nFuncs) { break }
+    if (jwRead(dst, JW_ENTRY +% f) == 0u64) {
+      val entry = jwRead(src, JW_ENTRY +% f)
+      if (entry != 0u64) {
+        jwWrite(dst, JW_ENTRY +% f, entry)
+        jwWrite(dst, JW_NATIVE +% f, jwRead(src, JW_NATIVE +% f))
+        for (k in 0u64 until 10u64) { jwWrite(dst, jSummary(f) +% k, jwRead(src, jSummary(f) +% k)) }
+      } else {
+        val word = JW_SV_SETS +% 2u64 *% (f >> 6u64) +% ((f >> 5u64) & 1u64)
+        val bit = 1u64 << (f & 31u64)
+        val moved = (jwRead(dst, word +% 2048u64) & bit) != 0u64
+        val pending = (jwRead(dst, word +% 3072u64) & bit) != 0u64
+        if (!spStubOnly(moved, pending)) { left = left +% 1u64 }
+      }
+    }
+  }
+  jwWrite(dst, JW_SV_SAVED, jwRead(dst, JW_SV_SAVED) | jwRead(src, JW_SV_SAVED))
+  if (jwRead(src, JW_SV_PAIRS) > jwRead(dst, JW_SV_PAIRS)) { jwWrite(dst, JW_SV_PAIRS, jwRead(src, JW_SV_PAIRS)) }
+  left
+}
+
+// Parallel: bind every call recorded in `work` once all entries are known.
+fun jitLinkCalls(code: &mut Slice<U32>, work: &Slice<U32>): Bool {
+  var ok = true
+  val calls = jwRead(work, JW_SV_CALLS)
+  for (k in 0u64 until JW_CALLP_CAP) {
+    if (k >= calls) { break }
+    val raw = jwRead(work, JW_CALLP +% (k *% 2u64) +% 1u64)
+    val entry = jwRead(work, JW_ENTRY +% (raw & 32767u64))
+    if (entry == 0u64) { ok = false }
+    else { ok = jRebind(code, jwRead(work, JW_CALLP +% (k *% 2u64)), entry +% jCallDelta(work, raw)) && ok }
+  }
+  ok
+}
+
+// Parallel: compile at `pos` whatever the ranges left over, then complete the image.
+// The calls recorded in each work arena still have to be linked.
+fun jitFinishModule(vmBuf: &Slice<U64>, code: &mut Slice<U32>, meta: &mut Slice<U32>, work: &mut Slice<U32>, pos: U64): U32 {
+  if (!jSameModule(vmBuf, work) || meta.len < 8u64 +% (2u64 *% JIT_MAX_FUNCS)) { return ERR_WORKSPACE_TOO_SMALL }
+  var st = jitInitState()
+  jLoadState(work, st)
+  st.pos = pos
+  val (saved, pairs) = jCompileWaves(code, work, vmBuf, st, jwRead(work, JW_SV_SAVED), jwRead(work, JW_SV_PAIRS))
+  val fastAt = jModuleEntry(code, work, vmBuf, st, jwRead(work, JW_SV_ENTER), saved, pairs)
+  if (st.failed != 0u64) { return ERR_OUT_BUF_TOO_SMALL }
+  for (f in 0u64 until JIT_MAX_FUNCS) {
+    if (f >= st.nFuncs) { break }
+    jSaveEntry(work, st, f)
+  }
+  jSaveProgress(work, st)
+  jModuleEnd(code, meta, vmBuf, st, fastAt)
 }
