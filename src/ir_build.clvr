@@ -12,14 +12,17 @@ private inline fun irUnary(op: U64): Bool =
   (op >= 0x99u64 && op <= 0x9Fu64) || (op >= 0xA7u64 && op <= 0xC4u64) ||
   (op >= 0xF5u64 && op <= 0xFCu64)
 
+private inline fun irDoubleWord(op: U64): Bool = op >= 0xE3u64 && op <= 0xE6u64
+
 private inline fun irSupported(op: U64): Bool =
-  irIsTerm(op) || op == 0x10u64 || op == 0x11u64 || op == 0x1Au64 || op == 0x1Bu64 ||
+  irIsTerm(op) || irDoubleWord(op) || op == 0x10u64 || op == 0x11u64 || op == 0x1Au64 || op == 0x1Bu64 ||
   (op >= 0x20u64 && op <= 0x24u64) || (op >= 0x28u64 && op <= 0x40u64) || op == 0xF2u64 || op == 0xF3u64 ||
   (op >= 0x41u64 && op <= 0xC4u64) || (op >= 0xF5u64 && op <= 0xFCu64)
 
 // Calls and terminators check their variable arity separately. Reject a
 // stale height before reading an uninitialized operand as an instruction.
 private inline fun irRequiredDepth(op: U64): U64 {
+  if (irDoubleWord(op)) { return if (op <= 0xE4u64) { 4u64 } else { 2u64 } }
   if (op == 0x1Bu64 || op == 0xF2u64 || op == 0xF3u64) { return 3u64 }
   if ((op >= 0x36u64 && op <= 0x3Eu64) || (op >= 0x45u64 && op < 0xF0u64 && !irUnary(op))) { return 2u64 }
   if (op == 0x40u64 || op == 0x1Au64 || op == 0x21u64 || op == 0x22u64 || op == 0x24u64 ||
@@ -38,6 +41,7 @@ private fun irResultType(op: U64): U64 {
 }
 
 private fun irInputType(op: U64): U64 {
+  if (op == IR_MULHU || op == IR_MULHS) { return IR_TY_I64 }
   if (op >= 0x36u64 && op <= 0x39u64) { return op -% 0x35u64 }
   if (op <= 0x3Bu64) { return IR_TY_I32 }
   if (op <= 0x3Eu64) { return IR_TY_I64 }
@@ -409,6 +413,7 @@ private fun irCheckInline(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir
         if (h < base +% pop || ((op == 0x23u64 || op == 0x24u64) && x >= st.nGlobals) ||
             (op >= 0x28u64 && op <= 0x3Eu64 && x > 0xFFFF_FFFFu64)) { return false }
         h = h -% pop
+        if (irDoubleWord(op)) { h = h +% 1u64 }
         if (op != 0x1Au64 && op != 0x21u64 && op != 0x24u64 && !(op >= 0x36u64 && op <= 0x3Eu64) &&
             op != 0xF2u64 && op != 0xF3u64) { h = h +% 1u64 }
       }
@@ -820,6 +825,28 @@ private fun irLower(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut
           irEmit(w, ir, b, if (op == 0xF2u64) { IR_MEM_COPY } else { IR_MEM_FILL },
                  IR_TY_VOID, flags, stack[d & 511u64], left, top, 0u64)
         }
+      } else if (irDoubleWord(op)) {
+        // Keep the two results independently optimizable. The compare
+        // carries the low word's carry or borrow into the high word.
+        d = d -% irRequiredDepth(op)
+        val a = stack[d & 511u64]
+        if (op <= 0xE4u64) {
+          val sub = op == 0xE4u64
+          val calc = if (sub) { 0x7Du64 } else { 0x7Cu64 }
+          val ah = stack[(d +% 1u64) & 511u64]
+          val lo = irEmit(w, ir, b, IR_BINOP, IR_TY_I64, IR_PURE, a, left, calc, 0u64)
+          val cf = irEmit(w, ir, b, IR_CMP, IR_TY_I32, IR_PURE, if (sub) { a } else { lo },
+                          if (sub) { left } else { a }, 0x54u64, 0u64)
+          val carry = irEmit(w, ir, b, IR_UNOP, IR_TY_I64, IR_PURE, cf, IR_NONE, 0xADu64, 0u64)
+          val hi = irEmit(w, ir, b, IR_BINOP, IR_TY_I64, IR_PURE, ah, top, calc, 0u64)
+          stack[d & 511u64] = lo
+          push = irEmit(w, ir, b, IR_BINOP, IR_TY_I64, IR_PURE, hi, carry, calc, 0u64)
+        } else {
+          stack[d & 511u64] = irEmit(w, ir, b, IR_BINOP, IR_TY_I64, IR_PURE, a, top, 0x7Eu64, 0u64)
+          push = irEmit(w, ir, b, IR_BINOP, IR_TY_I64, IR_PURE, a, top,
+                        if (op == 0xE5u64) { IR_MULHS } else { IR_MULHU }, 0u64)
+        }
+        d = d +% 1u64
       } else if (op <= 0x44u64) {
         val bits = if (op == 0x41u64 || op == 0x43u64) { x & 0xFFFF_FFFFu64 } else { x }
         push = if (st.codeLen > IR_MAX_INSTS) { irEntryConst(w, ir, irResultType(op), bits) }
