@@ -1757,6 +1757,12 @@ private fun irxIntBinary(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitS
     b = tmp
   }
   if (irFused(w, b) && irOp(w, b) == IR_BINOP) {
+    // ANDN reads its non-inverted source straight from a frame slot.
+    if (k == 7u64 && irxInSlot(w, st, a)) {
+      val inv = irxReadG(code, w, st, irA(w, b), XR_S1)
+      xAndnMemDisp(code, st, wide, d, inv, XR_RSP, irSpill(w, a) *% 8u64)
+      return
+    }
     val lhs = irxReadG(code, w, st, a, XR_S0)
     val rhs = irxReadG(code, w, st, irA(w, b), XR_S1)
     if (k == 7u64) { xAndn(code, st, wide, d, rhs, lhs) }
@@ -1777,12 +1783,12 @@ private fun irxIntBinary(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitS
   }
   val imm = irImm(w, b)
   val constant = irOp(w, b) == IR_CONST
-  if (k >= 13u64 && constant && irReg(w, a) == IR_REG_NONE) {
+  if (k >= 13u64 && constant && irxInSlot(w, st, a)) {
     val mask = irIntSize(wide) -% 1u64
     irxRorxMemDisp(code, st, wide, d, XR_RSP, irSpill(w, a) *% 8u64, (if (k == 13u64) { 0u64 -% imm } else { imm }) & mask)
     return
   }
-  if (k == 2u64 && constant && (!wide || xjitDisp32Fits(imm)) && irReg(w, a) == IR_REG_NONE) {
+  if (k == 2u64 && constant && (!wide || xjitDisp32Fits(imm)) && irxInSlot(w, st, a)) {
     irxImulRMIDisp(code, st, wide, d, XR_RSP, irSpill(w, a) *% 8u64, imm)
     return
   }
@@ -2856,6 +2862,48 @@ private fun irxLookup(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitStat
   if (irFp(w, i)) { xVmovGpr(code, st, irWide(w, i), true, d, reg) }
 }
 
+// A GPR operand whose interval ends at i. Linear scan, the split copies
+// and recovered homes all reserve a register through the last read of its
+// occupant, so after this read nothing else holds the register.
+private inline fun irxDiesAt(w: &Slice<U32>, v: U64, i: U64): Bool =
+  v < IR_MAX_INSTS && irReg(w, v) < 16u64 && !irFp(w, v) && !irFused(w, v) &&
+    (irAFlags(w, v) & (IRA_DEAD | IRA_PINNED | IRA_CALL_SAVE | IRA_COLD_INPUT)) == 0u64 &&
+    irEndOrd(w, v) == irOrd(w, i)
+
+// Whether one of the three instructions after i reads it.
+private fun irxReadSoon(w: &Slice<U32>, i: U64): Bool {
+  var n = irNext(w, i)
+  for (k in 0u64 until 3u64) {
+    if (n == IR_NONE) { return false }
+    val op = irOp(w, n)
+    if ((irHasA(op) && irA(w, n) == i) || (irHasB(op) && irB(w, n) == i) || (irHasC(op) && irC(w, n) == i)) { return true }
+    n = irNext(w, n)
+  }
+  false
+}
+
+// The register that computes a spilled integer ALU result before the slot
+// store: the home of a left operand that dies here (or of a dying right
+// operand of a commutative op, which irxIntBinary then swaps to the left),
+// so `mov r11, a; op r11, b; mov [slot], r11` becomes `op a, b; mov [slot], a`.
+// Division, implicit-register products, flag fusion and cold blocks keep r11.
+// So does a result read within the next three instructions: the slot cache
+// hands it over in r11 for free, while another register would cost a copy.
+private fun irxSpilledDest(w: &Slice<U32>, i: U64): U64 {
+  if (irOp(w, i) != IR_BINOP || irFp(w, i) || (irBFlags(w, irBlock(w, i)) & IRB_COLD) != 0u64 ||
+      (irAFlags(w, i) & (IRA_SET_FLAGS | IRA_CARRY_ADC | IRA_CARRY_CSET)) != 0u64 ||
+      irxReadSoon(w, i)) { return XR_S1 }
+  val c = irC(w, i)
+  if (c == IR_LEA32 || c == IR_MULHS || c == IR_MULHU) { return XR_S1 }
+  val k = irBinKind(w, i)
+  val a = irA(w, i)
+  val b = irB(w, i)
+  if ((k >= 3u64 && k <= 6u64) || k > 14u64 || irxFusedCond(w, a) || irxFusedCond(w, b)) { return XR_S1 }
+  if (irxDiesAt(w, a, i)) { return irReg(w, a) }
+  if (irxComm(k) && irxDiesAt(w, b, i)) { return irReg(w, b) }
+  XR_S1
+}
+
 private fun irxEmitInst(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState, ir: &mut IrState, i: U64, leaf: &Array<U64, 2048>) {
   val op = irOp(w, i)
   if (op == IR_PHI || op == IR_PARAM || op == IR_CALL_RES || irFused(w, i)) { return }
@@ -2900,7 +2948,7 @@ private fun irxEmitInst(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64
   val r = irReg(w, i)
   if (r == IR_REG_REMAT) { return }
   val fp = irFp(w, i)
-  val d = if (r < 32u64) { r } else if (fp) { IRX_FP_SCRATCH } else { XR_S1 }
+  val d = if (r < 32u64) { r } else if (fp) { IRX_FP_SCRATCH } else { irxSpilledDest(w, i) }
   if (fp && r == IR_REG_NONE) { st.fpPairs = st.fpPairs | 0x200u64 }
   val c = irC(w, i)
   if (op == IR_BITSET) { irxMember(code, w, st, i, d) }

@@ -5220,6 +5220,48 @@ def adv_simd_crypto():
     return f'(module (memory 1) (data (i32.const 0) "{data}") ' + " ".join(funcs) + ")", calls
 
 
+def adv_lane_pressure():
+    """Keccak-f-shaped rounds over 25 i64 (and i32) lanes in locals: far more live values than
+    registers, so ALU results and inputs sit in frame slots. Covers ANDN with a spilled
+    non-inverted (or inverted, or both) input, constant rotates of spilled values, and spilled
+    results whose register operand dies at the operation."""
+    funcs, calls = [], []
+    rot = [0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43, 25, 39, 41, 45, 15, 21, 8, 18, 2, 61, 56, 14]
+    for ty in ("i64", "i32"):
+        width = 64 if ty == "i64" else 32
+        load = f"{ty}.load"
+        size = 8 if ty == "i64" else 4
+        body = [f"local.get 0 {load} offset={k * size} local.set {k + 2}" for k in range(25)]
+        rnd = []
+        for x in range(5):  # theta parities into locals 27..31
+            rnd.append(f"local.get {x + 2} local.get {x + 7} {ty}.xor local.get {x + 12} {ty}.xor "
+                       f"local.get {x + 17} {ty}.xor local.get {x + 22} {ty}.xor local.set {x + 27}")
+        for x in range(5):
+            d = (f"local.get {(x + 4) % 5 + 27} local.get {(x + 1) % 5 + 27} {ty}.const 1 {ty}.rotl {ty}.xor")
+            for y in range(5):
+                k = x + 5 * y
+                rnd.append(f"local.get {k + 2} {d} {ty}.xor {ty}.const {rot[k] % width} {ty}.rotl local.set {k + 2}")
+        for y in range(5):  # chi: a ^ (~b & c), in place through 5 temporaries
+            for x in range(5):
+                rnd.append(f"local.get {5 * y + x + 2} local.set {x + 27}")
+            for x in range(5):
+                rnd.append(f"local.get {x + 27} local.get {(x + 1) % 5 + 27} {ty}.const -1 {ty}.xor "
+                           f"local.get {(x + 2) % 5 + 27} {ty}.and {ty}.xor local.set {5 * y + x + 2}")
+        rnd.append(f"local.get 2 local.get 1 {'i64.extend_i32_u' if ty == 'i64' else ''} {ty}.xor local.set 2")
+        out = [f"local.get 0 local.get {k + 2} {ty}.store offset={k * size + 256}" for k in range(25)]
+        name = f"lanes_{ty}"
+        funcs.append(f'''(func (export "{name}") (param i32 i32) (result {ty}) (local {" ".join([ty] * 30)})
+            {" ".join(body)}
+            block $done loop $l
+              local.get 1 i32.eqz br_if $done
+              {" ".join(rnd)}
+              local.get 1 i32.const 1 i32.sub local.set 1 br $l end end
+            {" ".join(out)} local.get 2 local.get 14 {ty}.xor local.get 26 {ty}.add)''')
+        calls.extend((name, [q, n], None) for q in (0, 8, 40) for n in (0, 1, 2, 24))
+    data = "".join("\\%02x" % ((i * 0x6b + (i >> 2) * 0x3d + 0x11) & 255) for i in range(256))
+    return f'(module (memory 1) (data (i32.const 0) "{data}") ' + " ".join(funcs) + ")", calls
+
+
 # Reduced (wasm-tools shrink) from libsodium's sodium_ip2bin on "2::e": an outer loop header reads a
 # preheader reload of a spilled invariant, while an inner loop laid out after every back edge of
 # the outer one reuses that register. Its reload copy must span the whole natural loop.
@@ -6500,7 +6542,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None, groups=""
                              ("ir_long_edges", adv_ir_long_edges, True),
                              ("frame_restore", adv_frame_restore, True), ("cinc_wrap", adv_cinc_wrap, True),
                              ("const_uses", adv_const_uses, True),
-                             ("dispatch_data", adv_dispatch_data, True), ("simd_crypto", adv_simd_crypto, True), ("reload_reach", adv_reload_reach, True),
+                             ("dispatch_data", adv_dispatch_data, True), ("simd_crypto", adv_simd_crypto, True), ("lane_pressure", adv_lane_pressure, True), ("reload_reach", adv_reload_reach, True),
                              ("unswitch", adv_unswitch, True), ("multi_acc", adv_multi_acc, True),
                              ("host_iv", adv_host_iv, True), ("host_iv_bounded", adv_host_iv_bounded, True), ("dominating_access", adv_dominating_access, True),
                              ("flag_reuse", adv_flag_reuse, True), ("bytevec", adv_bytevec, True), ("f64_lanes", adv_f64_lanes, True),
