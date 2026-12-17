@@ -31,6 +31,7 @@
 #define HDR_LAST_NRES 13u
 #define CW_JIT_XARGS 1
 #include "jit_host_imports.h"
+#include "jit_host_fast_call.h"
 
 static uint64_t *ctx_vm(CwJitCtx *ctx) { return (uint64_t *)(void *)ctx + CW_JIT_CTX_WORDS; }
 
@@ -273,6 +274,7 @@ int cw_jit_init(CwJit *j, uint64_t vm_words, uint64_t mem_len) {
     j->ctx->h_grow = (void *)h_grow;
     j->ctx->h_copy = (void *)h_copy;
     j->ctx->h_fill = (void *)h_fill;
+    j->ctx->h_host_call = no_host_fn;
     return 0;
 }
 
@@ -570,6 +572,7 @@ int cw_jit_prepare(const CwJit *j, uint32_t func, CwJitFn *out) {
         out->i32_mask = (flags >> 24) | img->narrow[sig & 511u];
         if (np <= CW_JIT_MAX_PARAMS && nr <= 8 && np == ((flags >> 8) & 255) && nr == ((flags >> 16) & 255))
             out->entry = img->code + img->meta[CW_META_ENTRY(func)];
+        out->direct = j->mem_len & (WASM_PAGE - 1u) ? NULL : cw_pure_entry(flags, np, nr, out->entry);
     }
     return 0;
 }
@@ -608,8 +611,8 @@ call_fn_wide(CwJit *j, const CwJitFn *fn, const uint64_t *args, uint32_t nargs,
     return rc;
 }
 
-uint32_t cw_jit_call_fn(CwJit *j, const CwJitFn *fn, const uint64_t *args, uint32_t nargs,
-                        uint64_t *results, uint32_t *nresults) {
+static __attribute__((noinline)) uint32_t call_prepared(CwJit *j, const CwJitFn *fn, const uint64_t *args,
+                                                        uint32_t nargs, uint64_t *results, uint32_t *nresults) {
     uint32_t np = fn->nparams, nr = fn->nresults;
     if (__builtin_expect(!fn->entry || nargs != np || (j->mem_len & (WASM_PAGE - 1u)), 0))
         return call_slow(j, fn->func, args, nargs, 0, results, nresults);
@@ -640,6 +643,17 @@ uint32_t cw_jit_call_fn(CwJit *j, const CwJitFn *fn, const uint64_t *args, uint3
         j->vm[HDR_LAST_NRES] = nr;
     }
     return rc;
+}
+
+uint32_t cw_jit_call_fn(CwJit *j, const CwJitFn *fn, const uint64_t *args, uint32_t nargs,
+                        uint64_t *results, uint32_t *nresults) {
+    if (!fn->direct || nargs != fn->nparams || !results || !cw_pure_ok(fn, args, nargs))
+        return call_prepared(j, fn, args, nargs, results, nresults);
+    /* A pure leaf always returns one value. It has no floating point and reads no MXCSR. */
+    if (nresults) *nresults = 1;
+    j->vm[HDR_LAST_NRES] = 1;
+    results[0] = nargs == 1u ? cw_pure_enter1(fn->direct, args[0]) : cw_pure_many(fn, args, nargs);
+    return 0;
 }
 
 uint32_t cw_jit_call(CwJit *j, uint32_t func, const uint64_t *args, uint32_t nargs,

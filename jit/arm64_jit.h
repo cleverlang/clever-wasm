@@ -66,7 +66,7 @@ typedef struct CwJitCtx {
     uint64_t args[8];     /*  64  */
     uint64_t results[8];  /* 128  */
     uint64_t vm_words;    /* 192  interpreter vmBuf length (words)                  */
-    uint64_t reserved[36];
+    uint64_t reserved[36]; /* [0] active memory bytes; [1] the image last entered (trap routing) */
     uint8_t *interp_mem;  /* 488  writable alias for interpreter growth (Darwin: lazy mach_vm_remap; Linux: memfd view) */
     CwHostFn h_host_call;
     void *host_ud;
@@ -147,7 +147,8 @@ typedef struct {
     uint64_t i32_mask;
     uint32_t func, nparams, nresults, native, fp_results;
     uint64_t fp_params;
-    void *entry; /* NULL when there is no callable JIT entry */
+    void *entry;        /* NULL when there is no callable JIT entry */
+    const void *direct; /* entry of a pure leaf as a C function, or NULL */
 } CwJitFn;
 
 int cw_jit_prepare(const CwJit *j, uint32_t func, CwJitFn *out);
