@@ -1159,6 +1159,58 @@ const ARM_STACK_BIAS: U64 = 32767u64 -% JIT_VSTACK_CAP
 const ARM_REC_REG: U64 = IR_MAX_INSTS +% 2050u64
 const ARM_REC_FRAME: U64 = ARM_REC_REG +% 1u64
 const ARM_REC_BODY: U64 = ARM_REC_REG +% 2u64
+const ARM_REC_EXIT: U64 = ARM_REC_REG +% 3u64
+
+// An entry edge which only returns the first integer argument already
+// has its result in the ABI return register. Check the child's budget
+// first, even on this edge. A stack trap takes priority over the guard.
+private fun armIdentityEdge(w: &Slice<U32>, b: U64, sig: U64): Bool {
+  if (irTermKind(w, b) != TERM_RET || irSucc1(w, b) != 1u64) { return false }
+  var i = irFirst(w, b)
+  for (k in 0u64 until 16u64) {
+    if (i == IR_NONE) { break }
+    if (irOp(w, i) != IR_PHI) { return false }
+    i = irNext(w, i)
+  }
+  if (i != IR_NONE) { return false }
+  var v = irArg(w, irSucc0(w, b))
+  if (irOp(w, v) == IR_PHI && irBlock(w, v) == b) {
+    val p = v
+    v = IR_NONE
+    for (k in 0u64 until IR_MAX_BLOCKS) {
+      if (k >= irC(w, p)) { break }
+      val a = irArg(w, irImmLo(w, p) +% k)
+      if ((a >> 16u64) == 0u64) { v = a & IR_NONE; break }
+    }
+  }
+  v != IR_NONE && irOp(w, v) == IR_PARAM && irAbiParam(sig, irImmLo(w, v)) == 0u64
+}
+
+private fun armEntryExit(w: &Slice<U32>, sig: U64): U64 {
+  if (irTermKind(w, 0u64) != TERM_BR_IF) { return 0u64 }
+  val test = irCondVal(w, 0u64)
+  if (irOp(w, test) != IR_CMP) { return 0u64 }
+  val v = irA(w, test)
+  val c = irB(w, test)
+  val op = irC(w, test)
+  if (irOp(w, v) != IR_PARAM || irOp(w, c) != IR_CONST || irImm(w, c) >= 4096u64 ||
+      !((op >= 0x46u64 && op <= 0x4Fu64) || (op >= 0x51u64 && op <= 0x5Au64))) { return 0u64 }
+  val reg = irAbiParam(sig, irImmLo(w, v))
+  if (reg >= 8u64) { return 0u64 }
+  var i = irFirst(w, 0u64)
+  for (k in 0u64 until 32u64) {
+    if (i == IR_NONE) { break }
+    if (i != test && irOp(w, i) != IR_CONST && irOp(w, i) != IR_PARAM) { return 0u64 }
+    i = irNext(w, i)
+  }
+  if (i != IR_NONE) { return 0u64 }
+  var cc = jitCondFor(op)
+  if (!armIdentityEdge(w, irSucc1(w, 0u64), sig)) {
+    if (!armIdentityEdge(w, irSucc0(w, 0u64), sig)) { return 0u64 }
+    cc = jitInvertCond(cc)
+  }
+  jitEncAddSubImm(JO_SUBS_I, irWide(w, v), JR_ZR, reg, irImm(w, c), false) | (cc << 32u64)
+}
 
 private fun armRecursiveReg(w: &Slice<U32>, st: &JitState, ir: &IrState): U64 {
   if (ir.hasCalls == 0u64 || ir.inlined != 0u64 || ir.tailKind != 0u64 ||
@@ -1210,9 +1262,16 @@ private fun armSelfCall(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitS
   } else {
     jEmit(code, st, jitPatchField(jitEncBcond(JC_EQ), 3u64))
     irBranch(code, w, st, ir, JO_BL, JP_FALLBACK, 1u64)
-    jEmit(code, st, jitPatchField(JO_B, 2u64))
+    val done = st.pos
+    jEmit(code, st, JO_B)
+    val guard = irScratch(w, ARM_REC_EXIT)
+    if (guard != 0u64) {
+      jEmit(code, st, guard)
+      jEmit(code, st, jitPatchField(jitEncBcond(irScratch(w, ARM_REC_EXIT +% 1u64)), 2u64))
+    }
     jEmit(code, st, JO_BL)
     jPatchAt(code, st, st.pos -% 1u64, irScratch(w, ARM_REC_FRAME))
+    jPatchAt(code, st, done, st.pos)
   }
 }
 
@@ -1871,6 +1930,9 @@ private fun irPrologue(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitSt
     jMovImm(code, st, JR_S2, ARM_DEPTH_BIAS | ((ARM_STACK_BIAS +% ir.maxH) << 16u64))
     jEmit(code, st, jitEncRRR(JO_ADD_R, false, JR_S0, JR_S0, JR_S2, 0u64, 0u64))
     irSetScratch(w, ARM_REC_FRAME, st.pos)
+    val guard = armEntryExit(w, paramSig)
+    irSetScratch(w, ARM_REC_EXIT, guard & 0xFFFF_FFFFu64)
+    irSetScratch(w, ARM_REC_EXIT +% 1u64, guard >> 32u64)
   }
   jFrame(code, st, false)
   if (rec != 0u64) {

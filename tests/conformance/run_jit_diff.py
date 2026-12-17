@@ -4037,6 +4037,30 @@ def adv_ir_regions():
                                              else (0, 0x80000000, 0x7fa12345, M32))]
 
 
+def adv_guarded_recursion():
+    """Early identity returns still consume depth and value-stack budget."""
+    funcs, calls = [], []
+    for name, count, cmp, arms in (
+        ("short", 0, "lt_u", True), ("inverted", 0, "ge_u", False), ("deep", 20, "lt_u", True)
+    ):
+        locals_ = "(local " + "i32 " * count + ")" if count else ""
+        call = (f"local.get 0 local.get 1 i32.const 1 i32.sub call ${name} "
+                "i32.const 3 i32.add")
+        yes, no = ("local.get 0", call) if arms else (call, "local.get 0")
+        funcs.append(f"""(func ${name} (export "{name}") (param i32 i32) (result i32) {locals_}
+            local.get 1 i32.const 1 i32.{cmp}
+            if (result i32) {yes} else {no} end)""")
+        for n in (0, 1, 2, 5, 743, 744, 745, 1022, 1023, 1024, 1025):
+            calls.append((name, [M32 - 3, n], None))
+    # A side effect on the apparently trivial edge must not be skipped.
+    funcs.append("""(func $observed (export "observed") (param i32) (result i32)
+        local.get 0 i32.const 7 i32.le_u if (result i32)
+          i32.const 0 local.get 0 i32.store local.get 0
+        else local.get 0 i32.const 1 i32.sub call $observed i32.const 1 i32.add end)""")
+    calls.extend(("observed", [n], None) for n in (5, 12, 1028))
+    return "(module (memory 1) " + " ".join(funcs) + ")", calls
+
+
 def adv_ir_tail():
     """Parallel parameters, local resets, stack traps and modular accumulators."""
     funcs = ['''(func $swap (export "swap") (param i32 i32 i32) (result i32) (local i32)
@@ -4293,6 +4317,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("ir_vectors", adv_ir_vectors, True), ("ir_regions", adv_ir_regions, True),
                              ("ir_groups", adv_ir_groups, True), ("ir_nan_bits", adv_ir_nan_bits, True),
                              ("fp_paths", adv_fp_paths, True),
+                             ("guarded_recursion", adv_guarded_recursion, True),
                              ("ir_tail", adv_ir_tail, True), ("ir_memory_edges", adv_ir_memory_edges, True),
                              ("ir_loops", adv_ir_loops, True), ("ir_arena", adv_ir_arena, True),
                              ("ir_positions", adv_ir_positions, True),
