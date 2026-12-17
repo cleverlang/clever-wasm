@@ -85,7 +85,9 @@ private fun ivAvxFolds(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, 
     val r = v.fp[(v.regs +% k) & 15u64]
     val slot = v.base +% i64Popcnt(v.saves) +% k
     if (phase == 2u64 && ivOp(f) == 0x6Au64) { ivAvxHorizontal(code, st, full, r) }
-    if (phase == 2u64 && ivOp(f) != 0x6Au64) {
+    if (phase == 2u64 && ivOp(f) != 0x6Au64 && irxHasRange(w)) {
+      irxRange(code, st, wide, true, 0u64, r, if (wide) { 16u64 } else { 17u64 }, r)
+    } else if (phase == 2u64 && ivOp(f) != 0x6Au64) {
       xVexRR(code, st, false, 1u64, if (wide) { 1u64 } else { 0u64 }, 0x2Eu64, r, 0u64, r)
       val ordered = xJccRel(code, st, 11u64)
       xMovImm(code, st, XR_S0, if (wide) { F64_CANON_NAN } else { F32_CANON_NAN.toU64() })
@@ -96,8 +98,10 @@ private fun ivAvxFolds(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, 
       if (phase == 0u64) {
         val arg = ivArg(w, i, src -% 8u64)
         irxMove(code, w, st, slot, irxHome(w, arg), wide)
-      } else if (phase == 1u64) { irxMove(code, w, st, r +% 32u64, slot, wide) }
-      else if (ivOp(f) == 0x6Au64) {
+      } else if (phase == 1u64) {
+        val arg = ivArg(w, i, src -% 8u64)
+        irxMove(code, w, st, r +% 32u64, ivHome(v, irxHome(w, arg)), wide)
+      } else if (ivOp(f) == 0x6Au64) {
         xVmovGpr(code, st, false, false, r, XR_S0)
         irxMove(code, w, st, slot, XR_S0, true)
       } else { irxMove(code, w, st, slot, r +% 32u64, true) }
@@ -331,8 +335,8 @@ private fun ivAvxDisjoint(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitStat
 // After phi simplification both endpoints may be literal constants.
 // Specialize short, fully guarded prefixes without a second counted
 // loop. Keep a bound on replicated DAG nodes and on emitted bytes.
-private fun ivAvxFixedBytes(w: &Slice<U32>, v: &IvRun, i: U64, full: Bool, tail: Bool): U64 {
-  if (v.mode >= IV_BUNDLE || !full || !tail) { return 0u64 }
+private fun ivAvxFixedExtent(w: &Slice<U32>, v: &IvRun, i: U64, full: Bool, tail: Bool): U64 {
+  if (v.mode < IV_AFFINE && (!full || !tail)) { return 0u64 }
   val down = (v.mode & 2u64) != 0u64
   val a = ivArg(w, i, if (down) { 0u64 } else { 1u64 })
   val b = ivArg(w, i, if (down) { 1u64 } else { 0u64 })
@@ -341,12 +345,26 @@ private fun ivAvxFixedBytes(w: &Slice<U32>, v: &IvRun, i: U64, full: Bool, tail:
   val start = irImmLo(w, b)
   if ((v.mode & 1u64) != 0u64 && end <= start) { return 0u64 }
   val span = (end -% start -% (if (v.inclusive) { 0u64 } else { 1u64 })) & 0xFFFF_FFFFu64
+  if (v.mode >= IV_AFFINE) {
+    var groups = i64DivUVal(span, ivFold(w, v, 3u64))
+    if ((v.shift & 1u64) != 0u64) { groups = groups & 0xFFFF_FFFEu64 }
+    val lanes = groups *% v.shift
+    if (lanes > 32u64 || lanes *% v.nodes > 256u64) { return 0u64 }
+    return groups
+  }
   val bytes = (span >> (v.step & 63u64)) << (v.shift & 63u64)
   val copies = (bytes +% 63u64) >> 6u64
   if (bytes < 16u64 || copies > 4u64 || copies *% v.nodes > 64u64) { 0u64 } else { bytes }
 }
 
 private fun ivAvxShort(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, v: &IvRun, bytes: U64) {
+  if (v.mode >= IV_AFFINE) {
+    for (q in 0u64 until 16u64) {
+      if (q *% 2u64 >= bytes *% v.shift) { break }
+      ivAvxBody(code, w, st, v, false, q *% 16u64, false, false)
+    }
+    return
+  }
   for (k in 0u64 until 4u64) {
     val off = k *% 64u64
     if (off >= bytes) { break }
@@ -450,7 +468,7 @@ fun ivAvx(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, i: U64, d: U6
   if (v.folds != 0u64 || v.numeric != 0u64) { st.fpPairs = st.fpPairs | 0x200u64 }
   ivAvxSave(code, w, st, v, false)
   ivAvxFolds(code, w, st, v, i, 0u64, full)
-  val fixed = ivAvxFixedBytes(w, v, i, full, tail)
+  val fixed = ivAvxFixedExtent(w, v, i, full, tail)
   if (fixed != 0u64) { xMovImm(code, st, bytes, fixed) }
   else {
     val down = (v.mode & 2u64) != 0u64
@@ -497,7 +515,10 @@ fun ivAvx(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, i: U64, d: U6
     val x = ivHome(v, irxHome(w, ivArg(w, i, 2u64 +% k)))
     irxMove(code, w, st, p, x, false)
     if (off != 0u64) { xAluRI(code, st, true, 0u64, p, off) }
-    if (affine) { ivAvxEnd(code, w, st, v, k, bytes, 8u64) }
+    if (fixed != 0u64 && affine) {
+      val size = if (jFpBit(v.moving, k)) { ivPitch(w, v, k) *% fixed *% v.shift } else { 8u64 }
+      xLeaDisp(code, st, true, XR_S0, p, size -% 8u64)
+    } else if (affine) { ivAvxEnd(code, w, st, v, k, bytes, 8u64) }
     else if (jFpBit(v.moving, k)) { xLeaSib(code, st, true, XR_S0, p, bytes, 0u64, 0u64 -% 8u64) }
     else { xLeaDisp(code, st, true, XR_S0, p, v.width -% 8u64) }
     // MEMLIM is the signed length minus eight. Both effective
@@ -506,7 +527,16 @@ fun ivAvx(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, i: U64, d: U6
     slow[n & 63u64] = xJccRel(code, st, XC_G)
     n = n +% 1u64
     if (affine && v.writes != 0u64 && k != 0u64) {
-      slow[n & 63u64] = ivAvxDisjoint(code, w, st, v, k, bytes)
+      if (fixed == 0u64) { slow[n & 63u64] = ivAvxDisjoint(code, w, st, v, k, bytes) }
+      else {
+        val dims = fixed *% v.shift
+        val dest = if (jFpBit(v.moving, 0u64)) { ivPitch(w, v, 0u64) *% dims } else { 8u64 }
+        val size = if (jFpBit(v.moving, k)) { ivPitch(w, v, k) *% dims } else { 8u64 }
+        xLeaDisp(code, st, true, XR_S0, v.gp[0], dest -% 1u64)
+        xAluRR(code, st, true, 0x29u64, XR_S0, p)
+        xAluRI(code, st, true, 7u64, XR_S0, size +% dest -% 1u64)
+        slow[n & 63u64] = xJccRel(code, st, XC_B)
+      }
       n = n +% 1u64
     }
     for (j in 0u64 until k) {
