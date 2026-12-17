@@ -1,0 +1,533 @@
+package clever_wasm
+
+// Laws for Track T5 (src/ir_vec_ext.clvr):
+//  * the x86_64 byte-loop prefix (ibAvx): VPMOVMSKB + TZCNT lane-index
+//    soundness for 16- and 32-byte steps, the complemented match mask,
+//    the returned distance, the block count against the NEON reference,
+//    the memory clamp, the VPMINUB / VPMAXUB / VPSUBB range tests, the
+//    literal pool and the VPSHUFB nibble table;
+//  * ternary and rotate fusion: EOR3 / BCAX / RAX1 / XAR, VPTERNLOGD
+//    truth tables for every destructive operand order, REV32 / REV64
+//    rotations, SHL + SRI and packed add lanes;
+//  * constant-address cell promotion: access opcodes, cell disjointness
+//    and in-bounds cells.
+
+// ---------------------------------------------------------------------
+// Lane models. Lane j of a mask is the byte 0xFF iff bit j of m is set;
+// 8-byte quarters, lane 0 in the low byte.
+
+inline fun velLaneByte(m: U64, j: U64): U64 =
+  if (((m >> (j & 63u64)) & 1u64) != 0u64) { 0xFFu64 << ((8u64 *% (j & 7u64)) & 63u64) } else { 0u64 }
+
+inline fun velLanes(m: U64, first: U64): U64 =
+  velLaneByte(m, first) | velLaneByte(m, first +% 1u64) | velLaneByte(m, first +% 2u64) | velLaneByte(m, first +% 3u64) |
+  velLaneByte(m, first +% 4u64) | velLaneByte(m, first +% 5u64) | velLaneByte(m, first +% 6u64) | velLaneByte(m, first +% 7u64)
+
+inline fun velByte(x: U64, j: U64): U64 = (x >> ((8u64 *% (j & 7u64)) & 63u64)) & 255u64
+
+// VPMOVMSKB of one quarter: bit j is bit 7 of byte j.
+inline fun velMsb(x: U64, j: U64): U64 = (velByte(x, j) >> 7u64) << (j & 7u64)
+inline fun velMovmsk8(x: U64): U64 =
+  velMsb(x, 0u64) | velMsb(x, 1u64) | velMsb(x, 2u64) | velMsb(x, 3u64) |
+  velMsb(x, 4u64) | velMsb(x, 5u64) | velMsb(x, 6u64) | velMsb(x, 7u64)
+
+// VPCMPEQB of one quarter.
+inline fun velEqLane(x: U64, y: U64, j: U64): U64 =
+  if (velByte(x, j) == velByte(y, j)) { 0xFFu64 << ((8u64 *% (j & 7u64)) & 63u64) } else { 0u64 }
+inline fun velCmpeq8(x: U64, y: U64): U64 =
+  velEqLane(x, y, 0u64) | velEqLane(x, y, 1u64) | velEqLane(x, y, 2u64) | velEqLane(x, y, 3u64) |
+  velEqLane(x, y, 4u64) | velEqLane(x, y, 5u64) | velEqLane(x, y, 6u64) | velEqLane(x, y, 7u64)
+
+// VPMINUB / VPMAXUB on one byte.
+inline fun velMinU8(x: U64, y: U64): U64 = if (x <= y) { x } else { y }
+inline fun velMaxU8(x: U64, y: U64): U64 = if (x >= y) { x } else { y }
+
+// The block count of the NEON prefix (ib_blocks_* laws in
+// src/ir_bytevec_laws.clvr): (iterations - 1) / 16, 0 for one iteration.
+inline fun velBlocksRef(form: U64, s0: U32, e0: U32): U64 {
+  val s = s0.toU64()
+  val e = e0.toU64()
+  val strict = ((e -% s -% 1u64) & 0xFFFF_FFFFu64) >> 4u64
+  val loose = ((e -% s) & 0xFFFF_FFFFu64) >> 4u64
+  if (form == IB_NE) { strict }
+  else if (form == IB_LTU) { if (e > s) { strict } else { 0u64 } }
+  else if (form == IB_LTS) { if (i32GtS(e0, s0) == 1u32) { strict } else { 0u64 } }
+  else if (form == IB_LEU) { if (e >= s) { loose } else { 0u64 } }
+  else if (i32GeS(e0, s0) == 1u32) { loose } else { 0u64 }
+}
+
+// ibAvx: cnt = start s, S0 = end e; CMP S0, cnt and the early exit of
+// each form (JBE, JLE, JB, JL); SUB, SUB 1 for the strict forms, then
+// SHR 4, all 32-bit. The slow path counts as 0 blocks.
+inline fun velBlocksX86(form: U64, s0: U32, e0: U32): U64 {
+  val s = s0.toU64()
+  val e = e0.toU64()
+  val stop = if (form == IB_NE) { false } else if (form == IB_LTU) { e <= s }
+             else if (form == IB_LTS) { i32LeS(e0, s0) == 1u32 } else if (form == IB_LEU) { e < s }
+             else { i32LtS(e0, s0) == 1u32 }
+  val adj = if (form == IB_NE || form == IB_LTU || form == IB_LTS) { 1u64 } else { 0u64 }
+  if (stop) { 0u64 } else { ((e -% s -% adj) & 0xFFFF_FFFFu64) >> 4u64 }
+}
+
+// veRange with the constants ibAvx loads for one run: k0 is hi for a
+// range starting at 0, lo otherwise; k1 = hi - lo for a middle range.
+inline fun velRange(v: U64, lo: U64, hi: U64): Bool {
+  val k0 = if (lo == 0u64 && lo != hi) { hi } else { lo }
+  val k1 = (hi -% lo) & 255u64
+  if (lo == hi) { v == k0 }
+  else if (lo == 0u64) { velMinU8(v, k0) == v }
+  else if (hi == 255u64) { velMaxU8(v, k0) == v }
+  else {
+    val e0 = (v -% k0) & 255u64
+    velMinU8(e0, k1) == e0
+  }
+}
+
+// One 8-byte word of the literal pool: bytes 8 half .. 8 half + 7 of row
+// `high` of the nibble table, as ibAvx emits it.
+inline fun velPoolByte(e0: U64, e1: U64, e2: U64, e3: U64, high: Bool, half: U64, byte: U64): U64 =
+  (ibRow(e0, e1, e2, e3, 8u64 *% half +% byte, high) & 255u64) << ((8u64 *% byte) & 63u64)
+inline fun velPoolWord(e0: U64, e1: U64, e2: U64, e3: U64, high: Bool, half: U64): U64 =
+  velPoolByte(e0, e1, e2, e3, high, half, 0u64) | velPoolByte(e0, e1, e2, e3, high, half, 1u64) |
+  velPoolByte(e0, e1, e2, e3, high, half, 2u64) | velPoolByte(e0, e1, e2, e3, high, half, 3u64) |
+  velPoolByte(e0, e1, e2, e3, high, half, 4u64) | velPoolByte(e0, e1, e2, e3, high, half, 5u64) |
+  velPoolByte(e0, e1, e2, e3, high, half, 6u64) | velPoolByte(e0, e1, e2, e3, high, half, 7u64)
+
+// VPSHUFB on a 16-byte table held as two words: index bit 7 gives 0,
+// otherwise byte (idx & 15).
+inline fun velShufb(lo: U64, hi: U64, idx: U64): U64 =
+  if ((idx & 128u64) != 0u64) { 0u64 } else if ((idx & 8u64) == 0u64) { velByte(lo, idx & 7u64) } else { velByte(hi, idx & 7u64) }
+
+// VPTERNLOGD: bit i of the result is bit (4 x_i + 2 y_i + z_i) of imm.
+inline fun velMinterm(imm: U64, k: U64, x: U64, y: U64, z: U64): U64 =
+  if (((imm >> (k & 7u64)) & 1u64) == 0u64) { 0u64 }
+  else {
+    (if ((k & 4u64) != 0u64) { x } else { ~x }) & (if ((k & 2u64) != 0u64) { y } else { ~y }) &
+      (if ((k & 1u64) != 0u64) { z } else { ~z })
+  }
+inline fun velTern(imm: U64, x: U64, y: U64, z: U64): U64 =
+  velMinterm(imm, 0u64, x, y, z) | velMinterm(imm, 1u64, x, y, z) | velMinterm(imm, 2u64, x, y, z) |
+  velMinterm(imm, 3u64, x, y, z) | velMinterm(imm, 4u64, x, y, z) | velMinterm(imm, 5u64, x, y, z) |
+  velMinterm(imm, 6u64, x, y, z) | velMinterm(imm, 7u64, x, y, z)
+
+// 32-bit lanes of a 64-bit word.
+inline fun velLo(x: U64): U32 = (x & 0xFFFF_FFFFu64).truncU32()
+inline fun velHi(x: U64): U32 = (x >> 32u64).truncU32()
+inline fun velJoin(lo: U32, hi: U32): U64 = lo.toU64() | (hi.toU64() << 32u64)
+
+// ---------------------------------------------------------------------
+// VPMOVMSKB + TZCNT.
+
+// A PCMPEQB / range mask has one bit per lane in the VPMOVMSKB word,
+// in lane order, for an XMM (16 lanes) ...
+law ve_movmsk_lanes16(m0: U16):
+  {
+    val m = m0.toU64()
+    (velMovmsk8(velLanes(m, 0u64)) | (velMovmsk8(velLanes(m, 8u64)) << 8u64)) == m
+  }
+  proof by bv
+
+// ... and a YMM (32 lanes).
+law ve_movmsk_lanes32(m0: U32):
+  {
+    val m = m0.toU64()
+    (velMovmsk8(velLanes(m, 0u64)) | (velMovmsk8(velLanes(m, 8u64)) << 8u64) |
+      (velMovmsk8(velLanes(m, 16u64)) << 16u64) | (velMovmsk8(velLanes(m, 24u64)) << 24u64)) == m
+  }
+  proof by bv
+
+// VPCMPEQB then VPMOVMSKB: bit j says byte j of both inputs is equal.
+law ve_cmpeq_movmsk(x: U64, y: U64, j0: U8):
+  {
+    val j = j0.toU64() & 7u64
+    (((velMovmsk8(velCmpeq8(x, y)) >> j) & 1u64) == 1u64) == (velByte(x, j) == velByte(y, j))
+  }
+  proof by bv
+
+// TZCNT of a nonzero mask is the lowest set lane, below 32.
+law ve_tzcnt_first(m0: U32):
+  {
+    val m = m0.toU64()
+    val k = i64Ctz(m)
+    m == 0u64 || (k < 32u64 && ((m >> k) & 1u64) == 1u64 && (m & ((1u64 << k) -% 1u64)) == 0u64)
+  }
+  proof by bv
+
+// A 32-byte step finds the lane two 16-byte steps would find in order:
+// the first block's lowest lane, else 16 plus the second block's.
+law ve_pair_first(m0: U16, m1: U16):
+  {
+    val a = m0.toU64()
+    val b = m1.toU64()
+    val m = a | (b << 16u64)
+    (m == 0u64) == (a == 0u64 && b == 0u64) &&
+      (m == 0u64 || i64Ctz(m) == (if (a != 0u64) { i64Ctz(a) } else { 16u64 +% i64Ctz(b) }))
+  }
+  proof by bv
+
+// Leaving at the first differing byte of a 32-byte step: NOT of the
+// equal mask has bit j iff lane j differs, and is zero iff none does.
+law ve_match_not32(e0: U32, j0: U8):
+  {
+    val e = e0.toU64()
+    val j = j0.toU64() & 31u64
+    val x = (~e) & 0xFFFF_FFFFu64
+    (x == 0u64) == (e == 0xFFFF_FFFFu64) && (((x >> j) & 1u64) == 1u64) == (((e >> j) & 1u64) == 0u64)
+  }
+  proof by bv
+
+// For a 16-byte step XOR 0xFFFF does the same and leaves lanes 16 and
+// up clear, so TZCNT never reports a lane past the block.
+law ve_match_xor16(e0: U16, j0: U8):
+  {
+    val e = e0.toU64()
+    val j = j0.toU64() & 15u64
+    val x = e ^ 0xFFFFu64
+    x < 65536u64 && (x == 0u64) == (e == 0xFFFFu64) &&
+      (((x >> j) & 1u64) == 1u64) == (((e >> j) & 1u64) == 0u64)
+  }
+  proof by bv
+
+// ---------------------------------------------------------------------
+// Steps and the returned distance. n blocks (16 bytes each) are allowed.
+// Pair steps run while two or more remain; one 16-byte step takes an odd
+// last block.
+
+// A lane found by pair step p (blocks 2p and 2p + 1) is byte 16 b + l of
+// block b = 2p + lane / 16, within the n allowed blocks.
+law ve_found_pair(n0: U32, p0: U32, lane0: U8):
+  {
+    val n = n0.toU64() & 0x0FFF_FFFFu64
+    val p = p0.toU64() & 0x07FF_FFFFu64
+    val lane = lane0.toU64() & 31u64
+    val dist = 32u64 *% p +% lane
+    2u64 *% p +% 2u64 > n ||
+      (dist < 16u64 *% n && dist == 16u64 *% (2u64 *% p +% (lane >> 4u64)) +% (lane & 15u64))
+  }
+  proof by bv
+
+// The single step runs on block n - 1 after n / 2 pair steps.
+law ve_found_single(n0: U32, lane0: U8):
+  {
+    val n = n0.toU64() & 0x0FFF_FFFFu64
+    val lane = lane0.toU64() & 15u64
+    val dist = 32u64 *% (n >> 1u64) +% lane
+    (n & 1u64) == 0u64 || (dist < 16u64 *% n && dist == 16u64 *% (n -% 1u64) +% lane)
+  }
+  proof by bv
+
+// With every block clear the pointer advanced 32 per pair and 16 for the
+// odd block: the distance is exactly 16 n bytes.
+law ve_all_clear(n0: U32):
+  {
+    val n = n0.toU64() & 0x0FFF_FFFFu64
+    32u64 *% (n >> 1u64) +% 16u64 *% (n & 1u64) == 16u64 *% n
+  }
+  proof by bv
+
+// The x86 block count equals the NEON prefix's for every bound form.
+law ve_blocks_x86(form0: U8, s: U32, e: U32):
+  {
+    val form = form0.toU64()
+    form > IB_LES || velBlocksX86(form, s, e) == velBlocksRef(form, s, e)
+  }
+  proof by bv
+
+// The memory clamp. S1 = MEMLIM + 8 is the memory length (at most 2^32
+// bytes); a stream starts at g + off (zero-extended i32 address plus the
+// load offset, in 64 bits). SUB + JBE takes the slow path when nothing
+// is left, SHR 4 and CMOVA keep min(n, available blocks). Every byte the
+// prefix reads is in bounds, and it is the byte the scalar i32 address
+// of the same iteration (which wraps at 2^32) would read.
+law ve_clamp_reads(g0: U32, off0: U32, bytes: U64, n0: U32, j: U64):
+  {
+    val g = g0.toU64()
+    val off = off0.toU64()
+    val start = g +% off
+    val left = bytes -% start
+    val avail = left >> 4u64
+    val n = if (n0.toU64() > avail) { avail } else { n0.toU64() }
+    bytes > 0x1_0000_0000u64 || bytes <= start || j >= 16u64 *% n ||
+      (start +% j < bytes && ((g +% j) & 0xFFFF_FFFFu64) +% off == start +% j)
+  }
+  proof by bv
+
+// ---------------------------------------------------------------------
+// Lane predicates.
+
+// [0, hi]: VPMINUB v, hi equals v.
+law ve_range_from0(v0: U8, hi0: U8):
+  {
+    val v = v0.toU64()
+    val hi = hi0.toU64()
+    (velMinU8(v, hi) == v) == (v <= hi)
+  }
+  proof by bv
+
+// [lo, 255]: VPMAXUB v, lo equals v.
+law ve_range_to255(v0: U8, lo0: U8):
+  {
+    val v = v0.toU64()
+    val lo = lo0.toU64()
+    (velMaxU8(v, lo) == v) == (lo <= v)
+  }
+  proof by bv
+
+// [lo, hi]: VPSUBB lo, then VPMINUB with hi - lo leaves it unchanged.
+law ve_range_mid(v0: U8, lo0: U8, hi0: U8):
+  {
+    val v = v0.toU64()
+    val lo = lo0.toU64()
+    val hi = hi0.toU64()
+    val e = (v -% lo) & 255u64
+    lo > hi || (velMinU8(e, hi -% lo) == e) == (lo <= v && v <= hi)
+  }
+  proof by bv
+
+// The whole run test as emitted: the literal chosen for each case and
+// veRange's case order give exactly lo <= v <= hi, and the second
+// literal (hi - lo) is loaded exactly for runs ibRunMid counts twice.
+law ve_range_plan(v0: U8, lo0: U8, hi0: U8):
+  {
+    val v = v0.toU64()
+    val lo = lo0.toU64()
+    val hi = hi0.toU64()
+    val runs = (lo | (hi << 8u64)) << 8u64
+    lo > hi || (velRange(v, lo, hi) == (lo <= v && v <= hi) &&
+                ibRunMid(runs, 0u64) == (lo != hi && lo != 0u64 && hi != 255u64))
+  }
+  proof by bv
+
+// VPSRLW 4 then VPAND 0x0F gives each byte its own high nibble.
+law ve_srlw_nibble(word0: U16, b0: U8):
+  {
+    val word = word0.toU64()
+    val b = (b0.toU64() & 1u64) *% 8u64
+    (((word >> 4u64) >> b) & 15u64) == (((word >> b) & 255u64) >> 4u64)
+  }
+  proof by bv
+
+// The literal pool holds byte lo of each table row at pool word lo / 8,
+// byte lo % 8.
+law ve_pool_rows(e0: U64, e1: U64, e2: U64, e3: U64, lo0: U8, high: Bool):
+  {
+    val lo = lo0.toU64() & 15u64
+    velByte(velPoolWord(e0, e1, e2, e3, high, lo >> 3u64), lo & 7u64) == (ibRow(e0, e1, e2, e3, lo, high) & 255u64)
+  }
+  proof by bv
+
+// The nibble table lane: VPAND 0x0F, VPSHUFB of both rows, VPBLENDVB on
+// the byte's sign, VPSHUFB of the bit row (two copies of
+// 0x8040201008040201) by the high nibble, VPAND. The result is nonzero
+// iff the byte is in the set, so VPCMPEQB with zero is the complement.
+law ve_table_lane(e0: U64, e1: U64, e2: U64, e3: U64, v0: U8):
+  {
+    val v = v0.toU64()
+    val idx = v & 15u64
+    val row0 = velShufb(velPoolWord(e0, e1, e2, e3, false, 0u64), velPoolWord(e0, e1, e2, e3, false, 1u64), idx)
+    val row1 = velShufb(velPoolWord(e0, e1, e2, e3, true, 0u64), velPoolWord(e0, e1, e2, e3, true, 1u64), idx)
+    val row = if (v >= 128u64) { row1 } else { row0 }
+    val bits = velShufb(0x8040_2010_0804_0201u64, 0x8040_2010_0804_0201u64, (v >> 4u64) & 15u64)
+    ((row & bits) != 0u64) == ibSetHas(e0, e1, e2, e3, v)
+  }
+  proof by bv
+
+// ---------------------------------------------------------------------
+// Ternary fusion.
+
+// The table constants: dst 0xF0, vvvv 0xCC, rm 0xAA select the three
+// inputs.
+law ve_tern_columns(x: U64, y: U64, z: U64):
+  velTern(0xF0u64, x, y, z) == x && velTern(0xCCu64, x, y, z) == y && velTern(0xAAu64, x, y, z) == z
+  proof by bv
+
+// xor3 with a, b or c already in the destination register.
+law ve_tern_xor3_a(a: U64, b: U64, c: U64):
+  velTern(veTernImm(VE_Q_XOR3, 0u64), a, b, c) == a ^ b ^ c
+  proof by bv
+
+law ve_tern_xor3_b(a: U64, b: U64, c: U64):
+  velTern(veTernImm(VE_Q_XOR3, 1u64), b, a, c) == a ^ b ^ c
+  proof by bv
+
+law ve_tern_xor3_c(a: U64, b: U64, c: U64):
+  velTern(veTernImm(VE_Q_XOR3, 2u64), c, a, b) == a ^ b ^ c
+  proof by bv
+
+// bcax a ^ (b & ~c) in each order.
+law ve_tern_bcax_a(a: U64, b: U64, c: U64):
+  velTern(veTernImm(VE_Q_BCAX, 0u64), a, b, c) == a ^ (b & ~c)
+  proof by bv
+
+law ve_tern_bcax_b(a: U64, b: U64, c: U64):
+  velTern(veTernImm(VE_Q_BCAX, 1u64), b, a, c) == a ^ (b & ~c)
+  proof by bv
+
+law ve_tern_bcax_c(a: U64, b: U64, c: U64):
+  velTern(veTernImm(VE_Q_BCAX, 2u64), c, a, b) == a ^ (b & ~c)
+  proof by bv
+
+// The tables are the familiar bytes, and the SHA-256 Ch / Maj and
+// bitselect tables are single VPTERNLOGD immediates as well.
+law ve_tern_tables(a: U64, b: U64, c: U64):
+  veTernImm(VE_Q_XOR3, 0u64) == 0x96u64 && veTernImm(VE_Q_BCAX, 0u64) == 0xB4u64 &&
+  velTern(0xCAu64, a, b, c) == ((a & b) ^ (~a & c)) &&
+  velTern(0xE8u64, a, b, c) == ((a & b) ^ (a & c) ^ (b & c))
+  proof by bv
+
+// The rewrites of irQCrypto / veQCrypto with the Arm instruction
+// semantics: EOR3 Vn ^ Vm ^ Va, BCAX Vn ^ (Vm & ~Va), RAX1 Vn ^ rol(Vm, 1)
+// and XAR rotr(Vn ^ Vm, imm6); v128.andnot is x & ~y.
+law ve_crypto_rewrites(x: U64, p: U64, q: U64, n0: U8):
+  {
+    val n = 1u64 +% (n0.toU64() % 63u64)
+    (x ^ (p ^ q)) == ((x ^ p) ^ q) && (x ^ (p & ~q)) == (x ^ (p & (q ^ 0xFFFF_FFFF_FFFF_FFFFu64))) &&
+      (x ^ i64Rotl(p, 1u64)) == (x ^ ((p << 1u64) | (p >> 63u64))) &&
+      i64Rotl(p ^ q, n) == i64Rotr(p ^ q, (64u64 -% n) & 63u64)
+  }
+  proof by bv
+
+// XAR as veArmQ encodes it: the immediate field is 64 - n and rotating
+// right by it is rotl64 by n; the register fields are d, n, m.
+law ve_xar_lowering(a: U64, b: U64, n0: U8, d0: U8, r0: U8, m0: U8):
+  {
+    val n = 1u64 +% (n0.toU64() % 63u64)
+    val d = d0.toU64() & 31u64
+    val r = r0.toU64() & 31u64
+    val m = m0.toU64() & 31u64
+    val e = veXar(d, r, m, 64u64 -% n)
+    i64Rotr(a ^ b, (e >> 10u64) & 63u64) == i64Rotl(a ^ b, n) &&
+      (e & 31u64) == d && ((e >> 5u64) & 31u64) == r && ((e >> 16u64) & 31u64) == m &&
+      (e & 0xFFE0_0000u64) == 0xCE80_0000u64
+  }
+  proof by bv
+
+// REV32 .8H swaps the halfwords of each 32-bit lane: rotl32 by 16.
+law ve_rev32_rotl16(x: U64):
+  {
+    val swapped = ((x & 0x0000_FFFF_0000_FFFFu64) << 16u64) | ((x >> 16u64) & 0x0000_FFFF_0000_FFFFu64)
+    swapped == velJoin(i32Rotl(velLo(x), 16u32), i32Rotl(velHi(x), 16u32))
+  }
+  proof by bv
+
+// REV64 .4S swaps the words of each 64-bit lane: rotl64 by 32.
+law ve_rev64_rotl32(x: U64):
+  ((x << 32u64) | (x >> 32u64)) == i64Rotl(x, 32u64)
+  proof by bv
+
+law ve_arm_encodings():
+  veXar(1u64, 2u64, 3u64, 5u64) == 0xCE83_1441u64 && veRev32H(1u64, 2u64) == 0x6E60_0841u64 &&
+  veRev64S(1u64, 2u64) == 0x4EA0_0841u64
+  proof by bv
+
+// ---------------------------------------------------------------------
+// Four-wide lanes (two 32-bit lanes per word).
+
+// SHL #n then SRI #(32 - n) rotates every 32-bit lane left by n.
+law ve_rotl32_lanes(x: U64, n0: U8):
+  {
+    val n = 1u64 +% (n0.toU64() % 31u64)
+    val s = 32u64 -% n
+    val laneMask = 0xFFFF_FFFFu64
+    val shl = velJoin(((velLo(x).toU64() << n) & laneMask).truncU32(), ((velHi(x).toU64() << n) & laneMask).truncU32())
+    val keep = laneMask ^ (laneMask >> s)
+    val sri = velJoin(((velLo(shl).toU64() & keep) | (velLo(x).toU64() >> s)).truncU32(),
+                      ((velHi(shl).toU64() & keep) | (velHi(x).toU64() >> s)).truncU32())
+    sri == velJoin(i32Rotl(velLo(x), n.truncU32()), i32Rotl(velHi(x), n.truncU32()))
+  }
+  proof by bv
+
+// A packed lane add carries nothing across lanes: it is i32.add per lane.
+law ve_add32_lanes(x: U64, y: U64):
+  {
+    val m = 0x7FFF_FFFF_7FFF_FFFFu64
+    val packed = ((x & m) +% (y & m)) ^ ((x ^ y) & 0x8000_0000_8000_0000u64)
+    packed == velJoin(velLo(x) +% velLo(y), velHi(x) +% velHi(y))
+  }
+  proof by bv
+
+// Lane-wise xor of a quarter-round step and its rotation commute with
+// lane extraction (VEOR / VPXORD then SHL + SRI).
+law ve_xor_rotl_lanes(x: U64, y: U64, n0: U8):
+  {
+    val n = (1u64 +% (n0.toU64() % 31u64)).truncU32()
+    val v = x ^ y
+    velJoin(i32Rotl(velLo(v), n), i32Rotl(velHi(v), n)) ==
+      velJoin(i32Rotl(velLo(x) ^ velLo(y), n), i32Rotl(velHi(x) ^ velHi(y), n))
+  }
+  proof by bv
+
+// ---------------------------------------------------------------------
+// Constant-address cells.
+
+// Each full-width load has the store of the same width and type, and the
+// write-back opcode inverts to the load opcode.
+law ve_cell_ops(op0: U8):
+  {
+    val op = op0.toU64()
+    val w0 = pcWidth(op)
+    val t0 = pcType(op)
+    val w1 = pcWidth(pcStoreOp(op))
+    val t1 = pcType(pcStoreOp(op))
+    op < 0x28u64 || op > 0x2Bu64 ||
+      (pcStoreOp(op) == op +% 14u64 && pcLoadOp(pcStoreOp(op)) == op && pcStoreOp(pcStoreOp(op)) == pcStoreOp(op) &&
+       w0 == w1 && t0 == t1 && (w0 == 4u64 || w0 == 8u64))
+  }
+  proof by bv
+
+// pcOverlap is exactly "some byte lies in both cells" (with t = the
+// larger start as the witness), so accepted cells never share a byte.
+law ve_cells_disjoint(a0: U32, b0: U32, wa8: Bool, wb8: Bool, t: U64):
+  {
+    val a = a0.toU64()
+    val b = b0.toU64()
+    val wa = if (wa8) { 8u64 } else { 4u64 }
+    val wb = if (wb8) { 8u64 } else { 4u64 }
+    val both = a <= t && t < a +% wa && b <= t && t < b +% wb
+    val w = if (a >= b) { a } else { b }
+    (!pcOverlap(a, wa, b, wb) && !both) ||
+      (pcOverlap(a, wa, b, wb) && a <= w && w < a +% wa && b <= w && w < b +% wb)
+  }
+  proof by bv
+
+// A cell with at + width <= minBytes (at most 2^32) can be loaded in the
+// preheader and stored on every exit: each byte is in bounds and its
+// i32 address does not wrap.
+law ve_cell_inbounds(at0: U32, w8: Bool, minBytes: U64, t0: U8):
+  {
+    val at = at0.toU64()
+    val width = if (w8) { 8u64 } else { 4u64 }
+    val t = t0.toU64() % width
+    minBytes > 0x1_0000_0000u64 || at +% width > minBytes ||
+      (at +% t < minBytes && ((at +% t) & 0xFFFF_FFFFu64) == at +% t)
+  }
+  proof by bv
+
+// ---------------------------------------------------------------------
+// Flattened loops: the simulated trip count is the closed form of the
+// usual shapes, including a counter that wraps, and 0 past 16 trips.
+
+// i = 0; do { ... i += 4 } while (i < end) runs end / 4 times.
+law ve_flat_trips_up(k0: U8):
+  {
+    val k = 2u64 +% (k0.toU64() % 20u64)
+    val end = (4u64 *% k).truncU32()
+    flTrips(0u32, 4u32, 0x49u64, end, true) == (if (k <= FL_MAX_TRIPS) { k } else { 0u64 })
+  }
+  proof by bv
+
+// i = 4k; do { ... i -= 4 } while (i > 0), as an exit on i <= 0 (succ0).
+law ve_flat_trips_down(k0: U8):
+  {
+    val k = 2u64 +% (k0.toU64() % 20u64)
+    val start = (4u64 *% k).truncU32()
+    flTrips(start, 0xFFFF_FFFCu32, 0x4Bu64, 0u32, true) == (if (k <= FL_MAX_TRIPS) { k } else { 0u64 }) &&
+      flTrips(start, 0xFFFF_FFFCu32, 0x4Du64, 0u32, false) == (if (k <= FL_MAX_TRIPS) { k } else { 0u64 })
+  }
+  proof by bv
+
+// A counter that wraps through zero and a never-ending NE test.
+law ve_flat_trips_wrap():
+  flTrips(0xFFFF_FFF0u32, 4u32, 0x47u64, 0u32, true) == 4u64 && flTrips(3u32, 2u32, 0x47u64, 8u32, true) == 0u64 &&
+  flTrips(0x7FFF_FFF8u32, 1u32, 0x48u64, 0x8000_0000u32, true) == 1u64
+  proof by bv

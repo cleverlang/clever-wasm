@@ -5427,6 +5427,239 @@ def adv_f64_lanes():
     return mod, calls
 
 
+def adv_vec_ext():
+    """Track T5 (src/ir_vec_ext.clvr). SIMD128 crypto: rotl64(a ^ b, n) for every n (XAR), rotations by
+    half the lane (REV32 / REV64), xor3 and bcax in every operand position under register pressure
+    (VPTERNLOGD), producers with a second user. Promoted cells: ChaCha-like quarter rounds on
+    constant addresses, exits through br_table and to traps, f32 / f64 NaN payload cells, nested
+    loops, cells past the minimum memory, loops that also touch other memory (not promoted).
+    Byte scans that start at every offset 0..66 and end at every lane of the first blocks, and that
+    run into the end of the 64 KiB page. Strict IEEE lanes of adjacent f32 / f64 stores (no FMA)."""
+    import struct as _st
+    rng = random.Random(0x7E5)
+    funcs, calls = [], []
+    # --- SIMD128 crypto ---------------------------------------------------------------
+    a, b, c, e = ["local.get 0 v128.load offset=" + str(16 * i) for i in range(4)]
+    for n in range(1, 64):
+        name = f"xar_{n}"
+        funcs.append(f"""(func (export "{name}") (param i32) (local v128)
+            i32.const 1024 {a} {b} v128.xor local.tee 1 i32.const {n} i64x2.shl local.get 1 i32.const {64 - n} i64x2.shr_u v128.or v128.store)""")
+        calls.extend((name, [p], None) for p in (0, 3, 16, 65488, 65500))
+    for n in (8, 16, 24, 7):
+        name = f"rot32_{n}"
+        funcs.append(f"""(func (export "{name}") (param i32) (local v128)
+            i32.const 1024 {a} local.tee 1 i32.const {n} i32x4.shl local.get 1 i32.const {32 - n} i32x4.shr_u v128.or v128.store)""")
+        calls.extend((name, [p], None) for p in (0, 5, 48))
+    for n in (32, 31, 33):
+        name = f"rot64_{n}"
+        funcs.append(f"""(func (export "{name}") (param i32) (local v128)
+            i32.const 1024 {a} local.tee 1 i32.const {n} i64x2.shl local.get 1 i32.const {64 - n} i64x2.shr_u v128.or v128.store)""")
+        calls.extend((name, [p], None) for p in (0, 5, 48))
+    # the xor has a second user: no XAR
+    funcs.append(f"""(func (export "xar_shared") (param i32) (local v128)
+        i32.const 1024 {a} {b} v128.xor local.tee 1 i32.const 14 i64x2.shl local.get 1 i32.const 50 i64x2.shr_u v128.or v128.store
+        i32.const 1040 local.get 1 v128.store)""")
+    calls.extend(("xar_shared", [p], None) for p in (0, 9, 32))
+    # xor3 / bcax with every operand order, and with three more live vectors so the destination
+    # register can be any operand or none of them
+    for sn, (inner_op, outer_op) in {"x3": ("v128.xor", "v128.xor"), "bc": ("v128.andnot", "v128.xor")}.items():
+        for k, (x, y, z) in enumerate(((a, b, c), (b, c, a), (c, a, b), (a, a, b), (b, a, a))):
+            for side in (0, 1):
+                name = f"tern_{sn}_{k}_{side}"
+                inner = f"{y} {z} {inner_op}"
+                body = f"{inner} {x}" if side else f"{x} {inner}"
+                funcs.append(f"""(func (export "{name}") (param i32) (local v128 v128 v128)
+                    {a} local.set 1 {b} local.set 2 {c} local.set 3
+                    i32.const 1024 {body} {outer_op} v128.store
+                    i32.const 1040 local.get 1 local.get 2 v128.xor local.get 3 v128.xor v128.store)""")
+                calls.extend((name, [p], None) for p in (0, 1, 17, 65488))
+        for k, (x, y, z) in enumerate(((1, 2, 3), (2, 3, 1), (3, 1, 2), (1, 1, 2))):
+            name = f"tern_{sn}_live_{k}"
+            funcs.append(f"""(func (export "{name}") (param i32) (local v128 v128 v128)
+                {a} local.set 1 {b} local.set 2 {c} local.set 3
+                i32.const 1024 local.get {x} local.get {y} local.get {z} {inner_op} {outer_op} v128.store
+                i32.const 1040 local.get 3 v128.store i32.const 1056 local.get 2 v128.store
+                i32.const 1072 local.get 1 v128.store)""")
+            calls.extend((name, [p], None) for p in (0, 2, 40))
+    # Keccak-like chi row a ^ (~b & c) on five lanes, then theta and rho steps
+    funcs.append(f"""(func (export "keccak_row") (param i32) (local v128 v128 v128 v128 v128)
+        {a} local.set 1 {b} local.set 2 {c} local.set 3 {e} local.set 4 local.get 0 v128.load offset=64 local.set 5
+        i32.const 1024 local.get 1 local.get 3 local.get 2 v128.andnot v128.xor v128.store
+        i32.const 1040 local.get 2 local.get 4 local.get 3 v128.andnot v128.xor v128.store
+        i32.const 1056 local.get 3 local.get 5 local.get 4 v128.andnot v128.xor v128.store
+        i32.const 1072 local.get 4 local.get 1 local.get 5 v128.andnot v128.xor v128.store
+        i32.const 1088 local.get 5 local.get 2 local.get 1 v128.andnot v128.xor v128.store
+        i32.const 1104 local.get 1 local.get 2 local.get 3 v128.xor v128.xor
+          local.get 4 local.get 5 v128.xor local.tee 5 i32.const 1 i64x2.shl local.get 5 i32.const 63 i64x2.shr_u v128.or v128.xor
+          local.tee 5 i32.const 44 i64x2.shl local.get 5 i32.const 20 i64x2.shr_u v128.or v128.store)""")
+    calls.extend(("keccak_row", [p], None) for p in (0, 7, 33, 65456, 65500))
+    # --- promoted cells -----------------------------------------------------------------
+    def ld(k): return f"(i32.load (i32.const {64 + 4 * k}))"
+    def st(k, v): return f"(i32.store (i32.const {64 + 4 * k}) {v})"
+    def qr(x, y, z, w_):
+        out = []
+        for (p_, q_, r_, n) in ((x, y, w_, 16), (z, w_, y, 12), (x, y, w_, 8), (z, w_, y, 7)):
+            out.append(st(p_, f"(i32.add {ld(p_)} {ld(q_)})"))
+            out.append(st(r_, f"(i32.rotl (i32.xor {ld(r_)} {ld(p_)}) (i32.const {n}))"))
+        return " ".join(out)
+    rounds = " ".join(qr(i, 4 + i, 8 + i, 12 + i) for i in range(4)) + " " + \
+        " ".join(qr(i, 4 + (i + 1) % 4, 8 + (i + 2) % 4, 12 + (i + 3) % 4) for i in range(4))
+    funcs.append(f"""(func (export "cells_chacha") (param $n i32) (result i32) (local $i i32)
+        (block $out (loop $top
+          (br_if $out (i32.ge_u (local.get $i) (local.get $n)))
+          {rounds}
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $top)))
+        (i32.xor (i32.load (i32.const 64)) (i32.load (i32.const 124))))""")
+    calls.extend(("cells_chacha", [n], None) for n in (0, 1, 2, 3, 10, 37))
+    # exits through br_table (one arm traps), i32 / f32 / f64 / i64 cells with NaN payloads
+    funcs.append("""(func (export "cells_exits") (param $n i32) (param $k i32) (result i32) (local $i i32)
+        (block $t (block $b (block $a
+          (loop $top
+            (i32.store (i32.const 200) (i32.add (i32.load (i32.const 200)) (i32.const 3)))
+            (f32.store (i32.const 204) (f32.neg (f32.load (i32.const 204))))
+            (f64.store (i32.const 208) (f64.abs (f64.load (i32.const 208))))
+            (i64.store (i32.const 216) (i64.rotl (i64.load (i32.const 216)) (i64.const 5)))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br_if $top (i32.lt_u (local.get $i) (local.get $n))))
+          (br_table $a $b $t (local.get $k)))
+          (return (i32.add (i32.load (i32.const 200)) (i32.load (i32.const 204)))))
+        (return (i32.wrap_i64 (i64.add (i64.load (i32.const 216)) (i64.load (i32.const 208))))))
+      unreachable)""")
+    calls.extend(("cells_exits", [n, k], None) for n in (0, 1, 2, 5, 33) for k in (0, 1, 2, 7))
+    # nested loops: the inner loop's cells are promoted; the outer loop also writes other memory
+    funcs.append("""(func (export "cells_nested") (param $n i32) (param $p i32) (result i32) (local $i i32) (local $j i32)
+        (loop $outer
+          (local.set $j (i32.const 0))
+          (loop $inner
+            (i64.store (i32.const 232) (i64.add (i64.load (i32.const 232)) (i64.load (i32.const 240))))
+            (i64.store (i32.const 240) (i64.xor (i64.load (i32.const 240)) (i64.shl (i64.load (i32.const 232)) (i64.const 3))))
+            (local.set $j (i32.add (local.get $j) (i32.const 1)))
+            (br_if $inner (i32.lt_u (local.get $j) (i32.const 5))))
+          (i32.store8 (i32.add (local.get $p) (local.get $i)) (i32.wrap_i64 (i64.load (i32.const 232))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $outer (i32.lt_u (local.get $i) (local.get $n))))
+        (i32.wrap_i64 (i64.load (i32.const 240))))""")
+    calls.extend(("cells_nested", [n, p], None) for n in (1, 2, 9) for p in (228, 236, 300, 65535))
+    # a dynamic store may hit a cell: not promoted, still exact
+    funcs.append("""(func (export "cells_alias") (param $n i32) (param $p i32) (result i32) (local $i i32)
+        (loop $top
+          (i32.store (i32.const 256) (i32.add (i32.load (i32.const 256)) (i32.const 1)))
+          (i32.store (local.get $p) (i32.mul (i32.load (i32.const 256)) (i32.const 7)))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $top (i32.lt_u (local.get $i) (local.get $n))))
+        (i32.load (i32.const 256)))""")
+    calls.extend(("cells_alias", [n, p], None) for n in (1, 4) for p in (252, 254, 256, 258, 260, 65533))
+    # cells at the end of the minimum memory, and one past it (valid only after a grow)
+    funcs.append("""(func (export "cells_edge") (param $n i32) (param $g i32) (result i32) (local $i i32)
+        (if (local.get $g) (then (drop (memory.grow (i32.const 1)))))
+        (loop $top
+          (i32.store (i32.const 65532) (i32.add (i32.load (i32.const 65532)) (i32.const 1)))
+          (i32.store (i32.const 65536) (i32.add (i32.load (i32.const 65536)) (i32.const 2)))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $top (i32.lt_u (local.get $i) (local.get $n))))
+        (i32.load (i32.const 65532)))""")
+    calls.extend(("cells_edge", [n, g], None) for n in (1, 3) for g in (0, 1))
+    # --- byte scans at every start offset 0..66 ------------------------------------------
+    for fn, mark, pred in (("scan_at", 35, "(i32.eq (i32.load8_u (local.get $p)) (i32.const 35))"),
+                           ("range_at", 47, "(i32.ge_u (i32.sub (i32.load8_u (local.get $p)) (i32.const 97)) (i32.const 26))")):
+        funcs.append(f"""(func (export "{fn}") (param $p i32) (param $end i32) (param $hit i32) (result i32)
+            (if (i32.lt_u (local.get $hit) (i32.const 65536)) (then (i32.store8 (local.get $hit) (i32.const {mark}))))
+            (block $out
+              (br_if $out (i32.ge_u (local.get $p) (local.get $end)))
+              (loop $top
+                (br_if $out {pred})
+                (local.set $p (i32.add (local.get $p) (i32.const 1)))
+                (br_if $top (i32.lt_u (local.get $p) (local.get $end)))))
+            (if (i32.lt_u (local.get $hit) (i32.const 65536)) (then (i32.store8 (local.get $hit) (i32.const 97))))
+            (local.get $p))""")
+        for off in range(67):
+            p = 2048 + off
+            for hit in (p, p + 1, p + 15, p + 16, p + 31, p + 32, p + 33, p + 47, p + 64, p + 66, 1 << 20):
+                calls.append((fn, [p, p + 100, hit], None))
+            calls.append((fn, [p, p + off, 1 << 20], None))
+        for p in range(65536 - 70, 65536, 3):
+            for end in (65536, 65537, 65600):
+                calls.append((fn, [p, end, 1 << 20], None))
+                calls.append((fn, [p, end, 65535], None))
+    # --- strict IEEE lanes ---------------------------------------------------------------
+    specials64 = [0x7FF8000000000000, 0x7FF0000000000001, 0xFFF8000000000123, 0x0, 0x8000000000000000,
+                  0x7FF0000000000000, 0xFFF0000000000000, 0x1, 0x000FFFFFFFFFFFFF, 0x3FF0000000000000,
+                  0x7FEFFFFFFFFFFFFF, 0x3CB0000000000000, 0xBFF0000000000001, 0x4340000000000000]
+    specials32 = [0x7FC00000, 0x7F800001, 0xFFC00123, 0x0, 0x80000000, 0x7F800000, 0xFF800000, 0x1,
+                  0x007FFFFF, 0x3F800000, 0x7F7FFFFF, 0x33800000, 0xBF800001, 0x4B000000]
+    v64 = specials64 + [rng.getrandbits(64) for _ in range(18)]
+    v32 = specials32 + [rng.getrandbits(32) for _ in range(50)]
+    raw64 = "".join(f"\\{x:02x}" for v in v64 for x in _st.pack("<Q", v))
+    raw32 = "".join(f"\\{x:02x}" for v in v32 for x in _st.pack("<I", v))
+    for ty, width, count in (("f64", 8, 2), ("f32", 4, 4)):
+        def A(k): return f"({ty}.load offset={width * k} (local.get $a))"
+        def B(k): return f"({ty}.load offset={width * k} (local.get $b))"
+        for name, expr in (("muladd", lambda k: f"({ty}.add ({ty}.mul {A(k)} {B(k)}) {A(k)})"),
+                           ("subdiv", lambda k: f"({ty}.div ({ty}.sub {A(k)} {B(k)}) {B(k)})"),
+                           ("minmax", lambda k: f"({ty}.min ({ty}.max {A(k)} {B(k)}) {A(k)})"),
+                           ("neg", lambda k: f"({ty}.mul ({ty}.neg {A(k)}) ({ty}.abs {B(k)}))")):
+            stores = " ".join(f"({ty}.store offset={width * k} (local.get $o) {expr(k)})" for k in range(count))
+            funcs.append(f"""(func (export "ieee_{ty}_{name}") (param $o i32) (param $a i32) (param $b i32) {stores})""")
+            src, n = (4096, len(v64)) if ty == "f64" else (6144, len(v32))
+            for k in range(0, n - 4, 3):
+                a_ = src + width * k
+                b_ = src + width * ((k * 7 + 5) % (n - 4))
+                for o in (12288, a_, a_ + width, b_ - width, 65536 - 16, 65536 - 8):
+                    calls.append((f"ieee_{ty}_{name}", [o, a_, b_], None))
+    # --- tiny counted loops, flattened when they run 2..16 times ------------------------
+    forms = [("lt_u", 0, 4, 64), ("lt_u", 0, 4, 68), ("lt_u", 0, 1, 16), ("lt_u", 0, 1, 17), ("lt_s", -8, 1, 8),
+             ("lt_s", 0x7FFFFFF8, 1, -0x80000000), ("ne", 0, 4, 64), ("ne", 0xFFFFFFF0, 4, 0), ("ne", 0, 4, 68), ("ne", 3, 2, 9),
+             ("le_u", 0, 3, 45), ("le_s", -5, 2, 5), ("gt_u", 64, -4, 0), ("gt_s", 6, -1, -6), ("ge_u", 40, -8, 8),
+             ("ge_s", 3, -1, -12), ("eq", 0, 1, 1), ("lt_u", 10, 1, 5), ("lt_u", 0, 0x40000000, 0xC0000000)]
+    for k, (cmp, start, step, end) in enumerate(forms):
+        name = f"flat_{k}"
+        funcs.append(f"""(func (export "{name}") (param $p i32) (param $t i32) (result i32) (local $i i32) (local $h i32)
+            (local.set $i (i32.const {start}))
+            (loop $top
+              (local.set $h (i32.xor (i32.rotl (local.get $h) (i32.const 5)) (i32.load8_u (i32.add (local.get $p) (i32.and (local.get $i) (i32.const 255))))))
+              (i32.store8 offset=1024 (i32.and (local.get $i) (i32.const 1023)) (local.get $h))
+              (if (i32.eq (local.get $i) (local.get $t)) (then (drop (i32.div_u (local.get $h) (i32.const 0)))))
+              (br_if $top (i32.{cmp} (local.tee $i (i32.add (local.get $i) (i32.const {step}))) (i32.const {end}))))
+            (i32.add (local.get $h) (local.get $i)))""")
+        calls.extend((name, [p, t], None) for p in (0, 7, 65530) for t in (-1, start, start + step, start + 3 * step))
+    # the test reads the counter through a later local.get; the counter is read after its update
+    funcs.append("""(func (export "flat_reread") (param $p i32) (result i32) (local $i i32) (local $s i32)
+        (local.set $i (i32.const 0))
+        (loop $top
+          (local.set $s (i32.add (local.get $s) (i32.load offset=64 (i32.shl (local.get $i) (i32.const 2)))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (i32.store offset=2048 (i32.shl (local.get $i) (i32.const 2)) (i32.add (local.get $s) (local.get $p)))
+          (br_if $top (i32.lt_u (local.get $i) (i32.const 12))))
+        (local.get $s))""")
+    calls.extend(("flat_reread", [p], None) for p in (0, 5, 1 << 31))
+    # the chacha20 block shape: copy, rounds on cells, feed-forward
+    funcs.append(f"""(func (export "flat_chacha") (param $blocks i32) (result i32) (local $b i32) (local $r i32) (local $i i32) (local $h i32)
+        (loop $next
+          (i32.store (i32.const 48) (i32.add (local.get $b) (i32.const 1)))
+          (local.set $i (i32.const 0))
+          (loop $copy
+            (i32.store offset=128 (local.get $i) (i32.load (local.get $i)))
+            (br_if $copy (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 4))) (i32.const 64))))
+          (local.set $r (i32.const 0))
+          (loop $double
+            {rounds.replace("(i32.const 6", "(i32.const 19").replace("(i32.const 7", "(i32.const 20").replace("(i32.const 8", "(i32.const 21").replace("(i32.const 9", "(i32.const 22").replace("(i32.const 10", "(i32.const 23").replace("(i32.const 11", "(i32.const 24").replace("(i32.const 12", "(i32.const 25")}
+            (br_if $double (i32.lt_u (local.tee $r (i32.add (local.get $r) (i32.const 1))) (i32.const 3))))
+          (local.set $i (i32.const 0))
+          (loop $out
+            (local.set $h (i32.xor (i32.rotl (local.get $h) (i32.const 5))
+              (i32.add (i32.load (local.get $i)) (i32.load offset=128 (local.get $i)))))
+            (br_if $out (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 4))) (i32.const 64))))
+          (br_if $next (i32.lt_u (local.tee $b (i32.add (local.get $b) (i32.const 1))) (local.get $blocks))))
+        (local.get $h))""")
+    calls.extend(("flat_chacha", [n], None) for n in (1, 2, 5))
+    head = "".join(f"\\{(i * 37 + 11) & 255:02x}" for i in range(192))
+    mod = f"""(module (memory 1) (data (i32.const 0) "{head}")
+      (data (i32.const 2048) "{'a' * 3000}") (data (i32.const 62000) "{'b' * 3536}")
+      (data (i32.const 4096) "{raw64}") (data (i32.const 6144) "{raw32}") {" ".join(funcs)})"""
+    return mod, calls
+
+
 def adv_bytevec():
     """Byte scan and compare loops with a NEON prefix (src/ir_bytevec.clvr): every bound form,
     single / multiple / range / table / runtime (atom) byte sets, signed and i64 loads, load offsets,
@@ -5645,7 +5878,8 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None, groups=""
                              ("dispatch_data", adv_dispatch_data, True), ("simd_crypto", adv_simd_crypto, True),
                              ("unswitch", adv_unswitch, True), ("multi_acc", adv_multi_acc, True),
                              ("host_iv", adv_host_iv, True), ("host_iv_bounded", adv_host_iv_bounded, True), ("dominating_access", adv_dominating_access, True),
-                             ("flag_reuse", adv_flag_reuse, True), ("bytevec", adv_bytevec, True), ("f64_lanes", adv_f64_lanes, True)):
+                             ("flag_reuse", adv_flag_reuse, True), ("bytevec", adv_bytevec, True), ("f64_lanes", adv_f64_lanes, True),
+                             ("vec_ext", adv_vec_ext, True)):
         if groups and name not in groups.split(","):
             continue
         wat, calls = fn()

@@ -41,12 +41,13 @@ private fun pcInit(): PcLoop =
          0u64, [0u64; 16], [0u64; 16], [0u64; 16], [false; 16], [false; 16], [0u64; 16])
 
 // Full-width accesses only: (width, value type) of a load or store opcode.
-inline fun pcAccess(op: U64): (U64, U64) =
-  if (op == 0x28u64 || op == 0x36u64) { (4u64, IR_TY_I32) }
-  else if (op == 0x29u64 || op == 0x37u64) { (8u64, IR_TY_I64) }
-  else if (op == 0x2Au64 || op == 0x38u64) { (4u64, IR_TY_F32) }
-  else if (op == 0x2Bu64 || op == 0x39u64) { (8u64, IR_TY_F64) }
-  else { (0u64, 0u64) }
+inline fun pcWidth(op: U64): U64 =
+  if (op == 0x28u64 || op == 0x36u64 || op == 0x2Au64 || op == 0x38u64) { 4u64 }
+  else if (op == 0x29u64 || op == 0x37u64 || op == 0x2Bu64 || op == 0x39u64) { 8u64 } else { 0u64 }
+inline fun pcType(op: U64): U64 =
+  if (op == 0x28u64 || op == 0x36u64) { IR_TY_I32 } else if (op == 0x29u64 || op == 0x37u64) { IR_TY_I64 }
+  else if (op == 0x2Au64 || op == 0x38u64) { IR_TY_F32 } else if (op == 0x2Bu64 || op == 0x39u64) { IR_TY_F64 } else { 0u64 }
+inline fun pcAccess(op: U64): (U64, U64) = (pcWidth(op), pcType(op))
 
 // Two byte intervals [a, a + wa) and [b, b + wb) are either the same
 // cell or disjoint (`pc_cells_disjoint`).
@@ -799,4 +800,268 @@ fun ibAvx(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, i: U64, d: U6
   xVzeroupper(code, st)
   veSave(code, w, st, v, true)
   xMov32(code, st, d, XR_S1)
+}
+
+// ---------------------------------------------------------------------
+// 3. Ternary and rotate fusion of explicit SIMD128 code.
+//
+// irQCrypto (src/ir_simd.clvr) forms EOR3, BCAX and RAX1 on ARM64 with
+// FEAT_SHA3. veQCrypto adds, after it:
+//  * ARM64 (FEAT_SHA3): rotl64(a ^ b, n) as XAR Vd.2D, Vn.2D, Vm.2D,
+//    #(64 - n), the Keccak theta/rho step and the BLAKE2b G rotations;
+//  * x86_64 (AVX-512 VL): a ^ (b ^ c) and a ^ (b & ~c) as one VPTERNLOGD
+//    whose truth table veTernImm computes from the operand order the
+//    destructive encoding forces;
+// and the emitters lower rotations by half the lane width as a single
+// REV32 .8H (rotl32 by 16) or REV64 .4S (rotl64 by 32) on ARM64.
+// Every fusion consumes only a single-use producer in the same block,
+// so no other instruction observes the removed intermediate value.
+
+const VE_Q_XOR3: U64 = 0x210u64
+const VE_Q_BCAX: U64 = 0x211u64
+const VE_Q_XAR: U64 = 0x212u64
+
+// The truth-table byte of f(a, b, c) for VPTERNLOGD: bit 4x + 2y + z
+// of the immediate is f on the bits x (dst), y (vvvv), z (rm). Each
+// argument is the canonical column of the slot that operand occupies:
+// 0xF0 for dst, 0xCC for vvvv, 0xAA for rm.
+inline fun veTernTable(sub: U64, a: U64, b: U64, c: U64): U64 =
+  if (sub == VE_Q_XOR3) { (a ^ b ^ c) & 255u64 } else { (a ^ (b & (255u64 ^ c))) & 255u64 }
+
+// The operands a, b, c of the fused function sit in the slots x, y, z
+// given by `order`: 0 for a,b,c; 1 for b,a,c (dst = b); 2 for c,a,b
+// (dst = c).
+inline fun veTernImm(sub: U64, order: U64): U64 =
+  if (order == 0u64) { veTernTable(sub, 0xF0u64, 0xCCu64, 0xAAu64) }
+  else if (order == 1u64) { veTernTable(sub, 0xCCu64, 0xF0u64, 0xAAu64) }
+  else { veTernTable(sub, 0xCCu64, 0xAAu64, 0xF0u64) }
+
+// XAR Vd.2D, Vn.2D, Vm.2D, #imm6: rotr(n ^ m, imm6) in each lane.
+inline fun veXar(d: U64, n: U64, m: U64, imm: U64): U64 =
+  0xCE80_0000u64 | ((m & 31u64) << 16u64) | ((imm & 63u64) << 10u64) | ((n & 31u64) << 5u64) | (d & 31u64)
+// REV32 Vd.8H, Vn.8H and REV64 Vd.4S.
+inline fun veRev32H(d: U64, n: U64): U64 = 0x6E60_0800u64 | ((n & 31u64) << 5u64) | (d & 31u64)
+inline fun veRev64S(d: U64, n: U64): U64 = 0x4EA0_0800u64 | ((n & 31u64) << 5u64) | (d & 31u64)
+
+private inline fun veQSingle(w: &Slice<U32>, v: U64, b: U64): Bool =
+  irUses(w, v) == 1u64 && irBlock(w, v) == b && (irAFlags(w, v) & IRA_DEAD) == 0u64
+
+fun veQCrypto(w: &mut Slice<U32>, ir: &IrState): Bool {
+  val arm = !ir.targetX86 && jwRead(w, JW_ARM_FEATURES) == 1u64
+  val evex = ir.targetX86 && jwRead(w, JW_TYPES_END +% 1u64) != 0u64
+  if (!arm && !evex) { return false }
+  var changed = false
+  for (k in 0u64 until IR_MAX_INSTS) {
+    if (k >= ir.nInsts) { break }
+    val i = ir.nInsts -% 1u64 -% k
+    val b = irBlock(w, i)
+    if ((irAFlags(w, i) & IRA_DEAD) != 0u64) {}
+    else if (arm && irOp(w, i) == IR_SIMD1 && irQSub(w, i) == IR_Q_ROL64) {
+      val v = irA(w, i)
+      if (irOp(w, v) == IR_SIMD2 && irQSub(w, v) == 81u64 && veQSingle(w, v, b)) {
+        irSetOp(w, i, IR_SIMD2)
+        irSetA(w, i, irA(w, v))
+        irSetB(w, i, irB(w, v))
+        irSetImmHi(w, i, VE_Q_XAR)
+        changed = true
+      }
+    } else if (evex && irOp(w, i) == IR_SIMD2 && irQSub(w, i) == 81u64) {
+      for (side in 0u64 until 2u64) {
+        val v = if (side == 0u64) { irB(w, i) } else { irA(w, i) }
+        val x = if (side == 0u64) { irA(w, i) } else { irB(w, i) }
+        val sub = irQSub(w, v)
+        if (irOp(w, v) == IR_SIMD2 && (sub == 81u64 || sub == 79u64) && veQSingle(w, v, b)) {
+          irSetOp(w, i, IR_SIMD3)
+          irSetA(w, i, x)
+          irSetB(w, i, irA(w, v))
+          irSetC(w, i, irB(w, v))
+          irSetImmHi(w, i, if (sub == 81u64) { VE_Q_XOR3 } else { VE_Q_BCAX })
+          changed = true
+          break
+        }
+      }
+    }
+  }
+  changed
+}
+
+// ARM64 emitter hooks. XAR rotates right: rotl by n is rotr by 64 - n.
+fun veArmQ(code: &mut Slice<U32>, st: &mut JitState, sub: U64, n: U64, d: U64, a: U64, b: U64): Bool {
+  if (sub == VE_Q_XAR) { jEmit(code, st, veXar(d, a, b, 64u64 -% n)); return true }
+  if (sub == IR_Q_ROL32 && n == 16u64) { jEmit(code, st, veRev32H(d, a)); return true }
+  if (sub == IR_Q_ROL64 && n == 32u64) { jEmit(code, st, veRev64S(d, a)); return true }
+  false
+}
+
+// VPTERNLOGD xmm d, y, z, imm8 (EVEX.128.66.0F3A.W0 25 /r ib).
+private fun veTernlog(code: &mut Slice<U8>, st: &mut JitState, d: U64, y: U64, z: U64, imm: U64) {
+  xEvex128(code, st, false, d, 0u64, z, y, 3u64, 1u64)
+  xB(code, st, 0x25u64)
+  xB(code, st, xjitModRM(3u64, d, z))
+  xB(code, st, imm)
+}
+
+// x86_64 emitter hook: d = f(a, b, c). The destination is also the
+// first source, so pick the operand already in d, or copy a there.
+fun veX86Tern(code: &mut Slice<U8>, st: &mut JitState, sub: U64, d: U64, a: U64, b: U64, c: U64) {
+  if (d == a || (d != b && d != c)) {
+    if (d != a) { xAvxRR(code, st, false, 1u64, 1u64, 0x6Fu64, d, 0u64, a) }
+    veTernlog(code, st, d, b, c, veTernImm(sub, 0u64))
+  } else if (d == b) { veTernlog(code, st, d, a, c, veTernImm(sub, 1u64)) }
+  else { veTernlog(code, st, d, a, b, veTernImm(sub, 2u64)) }
+}
+
+// ---------------------------------------------------------------------
+// 4. Full unrolling of tiny counted loops (`irFlattenLoops`, before SSA).
+//
+// A single-block loop whose i32 counter starts at a constant, steps by a
+// constant and is compared with a constant runs a trip count known at
+// compile time. With at most 16 trips and a small body the loop becomes
+// that many copies of its block in a chain. Before SSA every value that
+// crosses the block boundary goes through a slot, so the copies execute
+// exactly the instructions of the original iterations, in order, traps
+// and calls included; only the final latch test is replaced by a jump to
+// the exit. Afterwards the counter, the addresses and the latch tests of
+// every copy are constants: constant-address cells (section 1), store
+// to load forwarding and block packing (src/ir_slp.clvr) see them.
+
+const FL_MAX_TRIPS: U64 = 16u64
+const FL_MAX_INSTS: U64 = 160u64
+
+// The i32 compare c (0x46 eq .. 0x4F ge_u) of x and y.
+inline fun flCmp32(c: U64, x: U32, y: U32): Bool =
+  if (c == 0x46u64) { x == y } else if (c == 0x47u64) { x != y }
+  else if (c == 0x48u64) { i32LtS(x, y) == 1u32 } else if (c == 0x49u64) { x < y }
+  else if (c == 0x4Au64) { i32GtS(x, y) == 1u32 } else if (c == 0x4Bu64) { x > y }
+  else if (c == 0x4Cu64) { i32LeS(x, y) == 1u32 } else if (c == 0x4Du64) { x <= y }
+  else if (c == 0x4Eu64) { i32GeS(x, y) == 1u32 } else { x >= y }
+
+// Iterations of a do-while loop entered with counter `start`, adding
+// `step` before the test `next c end`, continuing while the test equals
+// `back`; 0 when it runs more than FL_MAX_TRIPS times.
+// After t updates the counter is start + t * step (mod 2^32).
+inline fun flGoes(start: U32, step: U32, c: U64, end: U32, back: Bool, t: U32): Bool =
+  flCmp32(c, start +% t *% step, end) == back
+inline fun flTrips(start: U32, step: U32, c: U64, end: U32, back: Bool): U64 =
+  if (!flGoes(start, step, c, end, back, 1u32)) { 1u64 } else
+  if (!flGoes(start, step, c, end, back, 2u32)) { 2u64 } else
+  if (!flGoes(start, step, c, end, back, 3u32)) { 3u64 } else
+  if (!flGoes(start, step, c, end, back, 4u32)) { 4u64 } else
+  if (!flGoes(start, step, c, end, back, 5u32)) { 5u64 } else
+  if (!flGoes(start, step, c, end, back, 6u32)) { 6u64 } else
+  if (!flGoes(start, step, c, end, back, 7u32)) { 7u64 } else
+  if (!flGoes(start, step, c, end, back, 8u32)) { 8u64 } else
+  if (!flGoes(start, step, c, end, back, 9u32)) { 9u64 } else
+  if (!flGoes(start, step, c, end, back, 10u32)) { 10u64 } else
+  if (!flGoes(start, step, c, end, back, 11u32)) { 11u64 } else
+  if (!flGoes(start, step, c, end, back, 12u32)) { 12u64 } else
+  if (!flGoes(start, step, c, end, back, 13u32)) { 13u64 } else
+  if (!flGoes(start, step, c, end, back, 14u32)) { 14u64 } else
+  if (!flGoes(start, step, c, end, back, 15u32)) { 15u64 } else
+  if (!flGoes(start, step, c, end, back, 16u32)) { 16u64 } else { 0u64 }
+
+// The last write of slot s in block b, when its value is an i32 constant.
+private fun flEntry(w: &Slice<U32>, b: U64, s: U64): (Bool, U64) {
+  var found = false
+  var value = 0u64
+  var i = irFirst(w, b)
+  for (q in 0u64 until IR_MAX_INSTS) {
+    if (i == IR_NONE) { break }
+    if (irOp(w, i) == IR_VSET && irC(w, i) == s) {
+      val x = irA(w, i)
+      found = irOp(w, x) == IR_CONST && irTy(w, x) == IR_TY_I32
+      value = if (found) { irImm(w, x) & 0xFFFF_FFFFu64 } else { 0u64 }
+    }
+    i = irNext(w, i)
+  }
+  (found, value)
+}
+
+// The trip count of single-block loop h, or 0.
+private fun flCount(w: &Slice<U32>, ir: &IrState, h: U64): U64 {
+  if (irTermKind(w, h) != TERM_BR_IF) { return 0u64 }
+  val back = irSucc1(w, h) == h
+  if (back == (irSucc0(w, h) == h)) { return 0u64 }
+  // Exactly one entry edge, from a block other than h.
+  var entry = IR_NO_BLK
+  var e = irPredHead(w, h)
+  for (k in 0u64 until 8u64) {
+    if (e == IR_NONE) { break }
+    val p = irPredBlk(w, e)
+    if (p != h) {
+      if (entry != IR_NO_BLK) { return 0u64 }
+      entry = p
+    }
+    e = irNextEdge(w, e)
+  }
+  if (e != IR_NONE || entry == IR_NO_BLK) { return 0u64 }
+  val cond = irCondVal(w, h)
+  if (irOp(w, cond) != IR_CMP || irTy(w, irA(w, cond)) != IR_TY_I32 || irOp(w, irB(w, cond)) != IR_CONST) { return 0u64 }
+  // The counter: one write per iteration, next = VGET + constant, read
+  // by the test either directly or through a later VGET.
+  var counter = IR_NONE
+  var next = IR_NONE
+  var size = 0u64
+  var i = irFirst(w, h)
+  for (q in 0u64 until IR_MAX_INSTS) {
+    if (i == IR_NONE) { break }
+    size = size +% 1u64
+    if (irOp(w, i) == IR_VSET) {
+      val x = irA(w, i)
+      if (x == irA(w, cond) || (irOp(w, irA(w, cond)) == IR_VGET && irC(w, irA(w, cond)) == irC(w, i))) {
+        if (counter != IR_NONE || irOp(w, x) != IR_BINOP || irC(w, x) != 0x6Au64 ||
+            irOp(w, irB(w, x)) != IR_CONST || irOp(w, irA(w, x)) != IR_VGET || irC(w, irA(w, x)) != irC(w, i)) { return 0u64 }
+        counter = irC(w, i)
+        next = x
+      }
+    }
+    i = irNext(w, i)
+  }
+  if (counter == IR_NONE || size > FL_MAX_INSTS) { return 0u64 }
+  // No other write of the counter, the VGET feeding next comes before the
+  // write, and a VGET read by the test comes after it.
+  var written = false
+  i = irFirst(w, h)
+  for (q in 0u64 until IR_MAX_INSTS) {
+    if (i == IR_NONE) { break }
+    if (irOp(w, i) == IR_VSET && irC(w, i) == counter) {
+      if (irA(w, i) != next) { return 0u64 }
+      written = true
+    }
+    if (i == irA(w, next) && written) { return 0u64 }
+    if (i == irA(w, cond) && irOp(w, i) == IR_VGET && !written) { return 0u64 }
+    i = irNext(w, i)
+  }
+  val (known, start) = flEntry(w, entry, counter)
+  if (!known) { return 0u64 }
+  val trips = flTrips(start.truncU32(), irImm(w, irB(w, next)).truncU32(), irC(w, cond),
+                      irImm(w, irB(w, cond)).truncU32(), back)
+  if (trips < 2u64 || trips *% size > FL_MAX_INSTS) { 0u64 } else { trips }
+}
+
+fun irFlattenLoops(w: &mut Slice<U32>, ir: &mut IrState): Bool {
+  if (ir.nInsts +% 1024u64 > IR_EXPAND_LIMIT) { return false }
+  val original = ir.nBlocks
+  var changed = false
+  for (h in 0u64 until IR_MAX_BLOCKS) {
+    if (h >= original) { break }
+    val trips = flCount(w, ir, h)
+    if (trips != 0u64 && ir.nBlocks +% trips +% 32u64 <= IR_MAX_BLOCKS &&
+        ir.nInsts +% trips *% FL_MAX_INSTS +% 1024u64 <= IR_EXPAND_LIMIT) {
+      val exit = if (irSucc1(w, h) == h) { irSucc0(w, h) } else { irSucc1(w, h) }
+      var prev = h
+      for (t in 1u64 until FL_MAX_TRIPS) {
+        if (t >= trips) { break }
+        val copy = irNewBlock(w, ir)
+        irSetBlockStart(w, copy, irBlockStart(w, h))
+        irSetBlockPos(w, copy, irBlockPos(w, h))
+        irCloneTestedBlock(w, ir, h, copy)
+        irSetTerm(w, prev, TERM_JMP, IR_NONE, copy, IR_NO_BLK, 0u64)
+        prev = copy
+      }
+      irSetTerm(w, prev, TERM_JMP, IR_NONE, exit, IR_NO_BLK, 0u64)
+      changed = true
+    }
+  }
+  changed
 }
