@@ -955,6 +955,120 @@ private fun ivCommit(w: &mut Slice<U32>, ir: &mut IrState, h: U64, g: &IvGraph, 
   true
 }
 
+private fun ivByteBase(w: &Slice<U32>, v: U64, idx: U64): U64 {
+  if (irOp(w, v) != IR_BINOP || irC(w, v) != 0x6Au64) { return IR_NONE }
+  val base = if (irA(w, v) == idx) { irB(w, v) } else if (irB(w, v) == idx) { irA(w, v) } else { IR_NONE }
+  if (base == IR_NONE || base == idx || irOp(w, base) != IR_VGET) { return IR_NONE }
+  irC(w, base)
+}
+
+// A runtime step can select the direction of a copy. Build a prefix
+// consisting of whole cache lines from the traversal's starting end.
+// The ordinary two-stream checks prove that both linear spans are
+// contiguous, in bounds and disjoint before any store. A reverse prefix
+// can then run forward. Overlap, wrap and faults use the scalar loop.
+fun irByteCopyLoop(w: &mut Slice<U32>, ir: &mut IrState, h: U64): Bool {
+  if (ir.vectorHead > IR_NONE || h == 0u64 || ir.nInsts +% 64u64 > IR_EXPAND_LIMIT ||
+      ir.nBlocks +% 16u64 >= IR_MAX_BLOCKS || ir.nEdges +% 64u64 >= IR_MAX_EDGES ||
+      ir.nArgs +% 128u64 >= IR_MAX_ARGS) { return false }
+  var test = irCondVal(w, h)
+  var zero = irSucc0(w, h) == h
+  if (irOp(w, test) == IR_UNOP && irC(w, test) == 0x45u64) {
+    zero = !zero
+    test = irA(w, test)
+  }
+  if (irOp(w, test) != IR_CMP || irC(w, test) != (if (zero) { 0x46u64 } else { 0x47u64 })) { return false }
+  var load = IR_NONE
+  var store = IR_NONE
+  var set = IR_NONE
+  var i = irFirst(w, h)
+  for (k in 0u64 until 32u64) {
+    if (i == IR_NONE) { break }
+    val op = irOp(w, i)
+    if (op == IR_LOAD && load == IR_NONE && irImm(w, i) == 0u64 && (irC(w, i) == 0x2Cu64 || irC(w, i) == 0x2Du64)) { load = i }
+    else if (op == IR_STORE && store == IR_NONE && irImm(w, i) == 0u64 && irC(w, i) == 0x3Au64) { store = i }
+    else if (op == IR_VSET && set == IR_NONE) { set = i }
+    else if (op != IR_VGET && op != IR_CONST && op != IR_CMP &&
+             !(op == IR_BINOP && irC(w, i) == 0x6Au64) && !(op == IR_UNOP && irC(w, i) == 0x45u64)) { return false }
+    i = irNext(w, i)
+  }
+  if (i != IR_NONE || set == IR_NONE || load == IR_NONE || store == IR_NONE ||
+      irB(w, store) != load || !ivForwardLocals(w, h)) { return false }
+  val next = irA(w, set)
+  if (irOp(w, next) != IR_BINOP || irC(w, next) != 0x6Au64 ||
+      (irA(w, test) != next && irB(w, test) != next)) { return false }
+  val end = if (irA(w, test) == next) { irB(w, test) } else { irA(w, test) }
+  val idx = if (irC(w, irA(w, next)) == irC(w, set)) { irA(w, next) } else { irB(w, next) }
+  val delta = if (idx == irA(w, next)) { irB(w, next) } else { irA(w, next) }
+  if (irOp(w, idx) != IR_VGET || irC(w, idx) != irC(w, set) || irOp(w, end) != IR_VGET ||
+      irOp(w, delta) != IR_VGET || irC(w, delta) == irC(w, idx) || irC(w, end) == irC(w, idx)) { return false }
+  val src = ivByteBase(w, irA(w, load), idx)
+  val dst = ivByteBase(w, irA(w, store), idx)
+  if (src == IR_NONE || dst == IR_NONE) { return false }
+  val body = irNewBlock(w, ir)
+  irSetBlockStart(w, body, irBlockStart(w, h))
+  irSetBlockPos(w, body, irBlockPos(w, h))
+  val back = irSucc1(w, h) == h
+  val exit = if (back) { irSucc0(w, h) } else { irSucc1(w, h) }
+  irSetTerm(w, body, TERM_BR_IF, irCondVal(w, h), if (back) { exit } else { body }, if (back) { body } else { exit }, 0u64)
+  i = irFirst(w, h)
+  for (k in 0u64 until 32u64) {
+    if (i == IR_NONE) { break }
+    val after = irNext(w, i)
+    irUnlinkInst(w, i)
+    irAppendInst(w, body, i)
+    i = after
+  }
+  val start = irEmit(w, ir, h, IR_VGET, IR_TY_I32, 0u64, IR_NONE, IR_NONE, irC(w, idx), 0u64)
+  val limit = irEmit(w, ir, h, IR_VGET, IR_TY_I32, 0u64, IR_NONE, IR_NONE, irC(w, end), 0u64)
+  val step = irEmit(w, ir, h, IR_VGET, IR_TY_I32, 0u64, IR_NONE, IR_NONE, irC(w, delta), 0u64)
+  val a = irEmit(w, ir, h, IR_VGET, IR_TY_I32, 0u64, IR_NONE, IR_NONE, src, 0u64)
+  val b = irEmit(w, ir, h, IR_VGET, IR_TY_I32, 0u64, IR_NONE, IR_NONE, dst, 0u64)
+  val nil = irEmit(w, ir, h, IR_CONST, IR_TY_I32, IR_PURE, IR_NONE, IR_NONE, 0u64, 0u64)
+  val one = irEmit(w, ir, h, IR_CONST, IR_TY_I32, IR_PURE, IR_NONE, IR_NONE, 0u64, 1u64)
+  val two = irEmit(w, ir, h, IR_CONST, IR_TY_I32, IR_PURE, IR_NONE, IR_NONE, 0u64, 2u64)
+  val mask = irEmit(w, ir, h, IR_CONST, IR_TY_I32, IR_PURE, IR_NONE, IR_NONE, 0u64, 0xFFFF_FFC0u64)
+  val plus = irEmit(w, ir, h, IR_BINOP, IR_TY_I32, IR_PURE, step, one, 0x6Au64, 0u64)
+  val valid = irEmit(w, ir, h, IR_CMP, IR_TY_I32, IR_PURE, plus, two, 0x4Du64, 0u64)
+  // A zero step also yields zero distance, keeping the scalar loop.
+  val diff = irEmit(w, ir, h, IR_BINOP, IR_TY_I32, IR_PURE, limit, start, 0x6Bu64, 0u64)
+  val length = irEmit(w, ir, h, IR_BINOP, IR_TY_I32, IR_PURE, diff, step, 0x6Cu64, 0u64)
+  val rounded = irEmit(w, ir, h, IR_BINOP, IR_TY_I32, IR_PURE, length, mask, 0x71u64, 0u64)
+  val n = irEmit(w, ir, h, IR_SELECT, IR_TY_I32, IR_PURE, rounded, nil, valid, 0u64)
+  val reverse = irEmit(w, ir, h, IR_CMP, IR_TY_I32, IR_PURE, step, nil, 0x48u64, 0u64)
+  val adj = irEmit(w, ir, h, IR_BINOP, IR_TY_I32, IR_PURE, one, n, 0x6Bu64, 0u64)
+  val dist = irEmit(w, ir, h, IR_SELECT, IR_TY_I32, IR_PURE, adj, nil, reverse, 0u64)
+  val low = irEmit(w, ir, h, IR_BINOP, IR_TY_I32, IR_PURE, start, dist, 0x6Au64, 0u64)
+  val from = irEmit(w, ir, h, IR_BINOP, IR_TY_I32, IR_PURE, a, low, 0x6Au64, 0u64)
+  val to = irEmit(w, ir, h, IR_BINOP, IR_TY_I32, IR_PURE, b, low, 0x6Au64, 0u64)
+  val args = irReserveArgs(ir, 4u64 +% IV_OPS +% 1u64)
+  irSetArg(w, args, nil)
+  irSetArg(w, args +% 1u64, n)
+  irSetArg(w, args +% 2u64, from)
+  irSetArg(w, args +% 3u64, to)
+  val plan = args +% 4u64
+  var p = ivInitPlan()
+  p.count = 2u64
+  p.moving = 3u64
+  p.writes = 2u64
+  p.nodes = 1u64
+  p.regs = 1u64
+  p.key[1] = ivKey(IV_READ, 0u64, 0u64)
+  p.last[1] = 64u64
+  p.store[1] = 1u64
+  val run = irEmit(w, ir, h, IR_RUN, IR_TY_I32, IR_MEM_READ | IR_MEM_WRITE,
+                   IR_NONE, IR_NONE, 4u64, args | (plan << 32u64))
+  ivWritePlan(w, ir, ivKey(1u64, 0u64, 0u64) | (IV_INCLUSIVE << 24u64), p, run, plan)
+  val advance = irEmit(w, ir, h, IR_BINOP, IR_TY_I32, IR_PURE, step, run, 0x6Cu64, 0u64)
+  val result = irEmit(w, ir, h, IR_BINOP, IR_TY_I32, IR_PURE, start, advance, 0x6Au64, 0u64)
+  irEmit(w, ir, h, IR_VSET, IR_TY_VOID, 0u64, result, IR_NONE, irC(w, set), 0u64)
+  val active = irEmit(w, ir, h, IR_CMP, IR_TY_I32, IR_PURE, run, nil, 0x47u64, 0u64)
+  val equal = irEmit(w, ir, h, IR_CMP, IR_TY_I32, IR_PURE, result, limit, 0x46u64, 0u64)
+  val done = irEmit(w, ir, h, IR_BINOP, IR_TY_I32, IR_PURE, active, equal, 0x71u64, 0u64)
+  irSetTerm(w, h, TERM_BR_IF, done, body, exit, 0u64)
+  true
+}
+
 fun irVectorLoop(w: &mut Slice<U32>, ir: &mut IrState, h: U64, residual: U64, complete: Bool): Bool {
   if (ir.vectorHead > IR_NONE || ir.nInsts > IR_EXPAND_LIMIT || h == 0u64) { return false }
   val test = irCondVal(w, h)

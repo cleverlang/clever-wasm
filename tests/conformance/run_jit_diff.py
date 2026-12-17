@@ -3248,6 +3248,31 @@ def adv_ir_scaled():
     return '(module (memory 1) (data (i32.const 0) "\\03\\00\\10\\00") ' + " ".join(funcs) + ")", calls
 
 
+def adv_copy_direction():
+    """A dynamic step selects either traversal order. Retain overlapping byte dependencies."""
+    funcs, calls = [], []
+    for reverse in (False, True):
+        name = "cmp" if reverse else "inverted"
+        term = ("local.get 2 local.get 3 i32.ne" if reverse else
+                "local.get 3 local.get 2 i32.eq i32.eqz")
+        funcs.append(f"""(func (export "{name}") (param i32 i32 i32 i32 i32) (result i32)
+            loop
+              local.get 0 local.get 2 i32.add local.get 1 local.get 2 i32.add
+              i32.load8_u i32.store8
+              local.get 2 local.get 4 i32.add local.set 2
+              {term} br_if 0
+            end local.get 2)""")
+        for length in (1, 15, 63, 64, 65, 71, 127, 128, 129, 327):
+            for dst, src in ((2048, 16), (16, 2048), (9, 8), (8, 9), (8, 8),
+                             (65503, 8), (8, 65409), (M32 - 14, 8), (4, M32 - 14)):
+                for start, end, step in ((0, length, 1), (length - 1, M32, M32)):
+                    calls.append((name, [dst, src, start, end, step], None))
+        for start, end, step in ((0, 192, 2), (189, M32 - 2, M32 - 2), (M32 - 31, 32, 1)):
+            calls.append((name, [1088, 64, start, end, step], None))
+    payload = "".join(f"\\{(i * 19 + 5) & 255:02x}" for i in range(448))
+    return f'(module (memory 1) (data (i32.const 0) "{payload}") ' + " ".join(funcs) + ")", calls
+
+
 def adv_stride_guards():
     """Rotated fill loops, partial stores and wrapping runtime increments."""
     funcs, calls = [], []
@@ -4348,6 +4373,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("fp_paths", adv_fp_paths, True),
                              ("guarded_recursion", adv_guarded_recursion, True),
                              ("ir_tail", adv_ir_tail, True), ("ir_memory_edges", adv_ir_memory_edges, True),
+                             ("copy_direction", adv_copy_direction, True),
                              ("stride_guards", adv_stride_guards, True),
                              ("ir_loops", adv_ir_loops, True), ("ir_arena", adv_ir_arena, True),
                              ("ir_positions", adv_ir_positions, True),
