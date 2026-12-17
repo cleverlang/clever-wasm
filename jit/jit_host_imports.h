@@ -22,10 +22,10 @@ static uint32_t call_import(CwJitCtx *ctx, uint32_t f, uint64_t fp, uint64_t dep
     if (!ctx->h_host_call || nr > 8u) return 24u;
     if (np > 8u) {
 #ifdef CW_JIT_XARGS
-        if (np > 32u) return 24u;
-        uint64_t all[32];
+        if (np > CW_JIT_MAX_PARAMS) return 24u;
+        uint64_t all[CW_JIT_MAX_PARAMS];
         memcpy(all, ctx->args, sizeof ctx->args);
-        memcpy(all + 8, &ctx->reserved[1], (np - 8u) * sizeof(uint64_t));
+        memcpy(all + 8, ctx->xargs, (np - 8u) * sizeof(uint64_t));
         return ctx->h_host_call(ctx->host_ud, f, all, np, ctx->results, nr);
 #else
         return 24u;

@@ -232,6 +232,52 @@ def adv_memory():
     return wat, calls
 
 
+def adv_wide_params():
+    # Exercise both register banks, the overflow area and slot 32 at direct,
+    # indirect and host boundaries. Every slot influences the result in order.
+    signatures = [(9, ("f64",)), (32, ("i64", "f32", "f64")),
+                  (33, ("i32",)), (48, ("i64",)), (64, ("f64", "i64", "i32", "f32"))]
+    types, funcs, entries, calls = [], [], [], []
+    for index, (n, pattern) in enumerate(signatures):
+        tys = [pattern[k % len(pattern)] for k in range(n)]
+        name = f"wide{n}"
+        types.append(f'(type $t{n} (func (param {" ".join(tys)}) (result i64)))')
+        entries.append(f'${name}')
+        body = ["i64.const 0"]
+        for k, ty in enumerate(tys):
+            body.append(f"i64.const 7 i64.rotl local.get {k}")
+            if ty.startswith("f"):
+                body.append(f"i{ty[1:]}.reinterpret_{ty}")
+            if ty.endswith("32"):
+                body.append("i64.extend_i32_u")
+            body.append("i64.xor")
+        funcs.append(f'(func ${name} (export "{name}") (type $t{n}) {" ".join(body)})')
+        # Reversed values create register cycles and memory-to-memory moves.
+        args = " ".join(f"local.get {k}" for k in reversed(range(n)))
+        params = " ".join(reversed(tys))
+        for mode, target in (("direct", f"call ${name}"),
+                             ("indirect", f"i32.const {index} call_indirect (type $t{n})")):
+            funcs.append(f'(func (export "{mode}{n}") (param {params}) (result i64) {args} {target})')
+        for seed in (1, 7, 65535):
+            values = [((k + seed) * 0x9e3779b97f4a7c15) % (1 << int(ty[1:])) for k, ty in enumerate(tys)]
+            calls += [(name, values, "ok"), (f"direct{n}", values[::-1], "ok"),
+                      (f"indirect{n}", values[::-1], "ok")]
+    return (f'(module {" ".join(types)} (table {len(entries)} funcref) '
+            f'(elem (i32.const 0) {" ".join(entries)}) {" ".join(funcs)})'), calls
+
+
+def adv_wide_import():
+    # In-place expansion must read each argument before overwriting its slot.
+    tys = ["f32", "f64", "i64", "i32"] * 16
+    args = " ".join(f"local.get {k}" for k in range(len(tys)))
+    params = " ".join(tys)
+    wat = f"""(module
+      (import "test" "fold" (func $fold (param {params}) (result i64)))
+      (func (export "callback") (param {params}) (result i64) {args} call $fold))"""
+    return wat, [("callback", [((k + seed) * 0x123456789abcdef) % (1 << int(t[1:]))
+                              for k, t in enumerate(tys)], "ok") for seed in range(11)]
+
+
 def adv_numeric_params():
     # The same argument feeds arithmetic, raw stores and a bit-preserving
     # return. An accumulator may also leave a loop before any arithmetic.
@@ -4439,6 +4485,8 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("dot_stores", adv_dot_stores, True), ("vector_exit", adv_vector_exit, True),
                              ("index_limits", adv_index_limits, True),
                              ("ir_vectors", adv_ir_vectors, True), ("ir_regions", adv_ir_regions, True),
+                             ("wide_params", adv_wide_params, True),
+                             ("wide_import", adv_wide_import, True),
                              ("ir_frame_pressure", adv_ir_frame_pressure, True),
                              ("ir_groups", adv_ir_groups, True), ("ir_nan_bits", adv_ir_nan_bits, True),
                              ("fp_paths", adv_fp_paths, True),
@@ -4458,7 +4506,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
         wat, calls = fn()
         p = wat2wasm(wat, td, f"adv_{name}")
         tally.add("adversarial", run_batch(jit_test, p, calls, require_native=native,
-                                             global_callback=name == "pinned",
+                                             global_callback=name in ("pinned", "wide_import"),
                                              arithmetic_outputs=arithmetic_outputs if name in
                                              ("vectors", "dsp_tail", "ir_regions") else None), group=name)
 

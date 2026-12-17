@@ -59,7 +59,12 @@ typedef struct {
 static uint32_t global_callback(void *ud, uint32_t f, const uint64_t *args, uint32_t np,
                                 uint64_t *results, uint32_t nr) {
     CwJit *j = ud;
-    (void)results;
+    if (!f && np > 8 && nr == 1) {
+        uint64_t hash = 0;
+        for (uint32_t k = 0; k < np; ++k) hash = ((hash << 7) | (hash >> 57)) ^ args[k];
+        results[0] = hash;
+        return 0;
+    }
     if (f || np != 1 || nr || !j->vm[HDR_NUM_GLOBALS]) return 24u;
     j->vm[OFF_GLOBALS] ^= UINT64_C(0xfedcba9876543210);
     return args[0] ? 1u : 0u;
@@ -169,21 +174,21 @@ int main(int argc, char **argv) {
     }
     int worst = 0;
     if (!batch) {
-        uint64_t args[32] = {0};
+        uint64_t args[CW_JIT_MAX_PARAMS] = {0};
         uint32_t nargs = 0;
-        for (int i = a + 2; i < argc && nargs < 32; i++) args[nargs++] = strtoull(argv[i], NULL, 0);
+        for (int i = a + 2; i < argc && nargs < CW_JIT_MAX_PARAMS; i++) args[nargs++] = strtoull(argv[i], NULL, 0);
         worst = run_call(&ji, &jj, wasm, len, argv[a + 1], args, nargs, &o);
     } else {
         char line[4096];
         unsigned calls = 0, bad = 0;
         while (fgets(line, sizeof line, stdin)) {
-            char *tok[40];
+            char *tok[CW_JIT_MAX_PARAMS + 8];
             int nt = 0;
-            for (char *t = strtok(line, " \t\r\n"); t && nt < 40; t = strtok(NULL, " \t\r\n")) tok[nt++] = t;
+            for (char *t = strtok(line, " \t\r\n"); t && nt < (int)CW_JIT_MAX_PARAMS + 8; t = strtok(NULL, " \t\r\n")) tok[nt++] = t;
             if (nt == 0 || tok[0][0] == '#') continue;
-            uint64_t args[32] = {0};
+            uint64_t args[CW_JIT_MAX_PARAMS] = {0};
             uint32_t nargs = 0;
-            for (int i = 1; i < nt && nargs < 32; i++) args[nargs++] = strtoull(tok[i], NULL, 0);
+            for (int i = 1; i < nt && nargs < CW_JIT_MAX_PARAMS; i++) args[nargs++] = strtoull(tok[i], NULL, 0);
             int r = run_call(&ji, &jj, wasm, len, tok[0], args, nargs, &o);
             calls++;
             if (r) bad++;

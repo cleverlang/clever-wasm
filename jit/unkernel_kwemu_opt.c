@@ -3820,7 +3820,7 @@ static void sync_flags(Compiler *c) { /* what the raised instructions collected;
 static void table_entry(Opt *o, U index) {
     Compiler *c = o->c;
     W k = isk(o, index) ? o->n[index].imm : UINT64_MAX;
-    U base = (64 + TABLE) * 8;
+    U base = (CW_JIT_CTX_WORDS + TABLE) * 8;
     if (k < c->kw->limit) {
         U at = base + (U)k * 8;
         if (at >= 32760) emit(c, 0x91400210 | (at >> 12) << 10 | 28 << 5), at &= 4095;
@@ -3829,7 +3829,7 @@ static void table_entry(Opt *o, U index) {
         cmpimm(c, 16, c->kw->limit, 0);
         check(o, 3, 8);
         emit(c, rr(0x8b204c00, 16, 28, 16));
-        emit(c, 0xf9400000 | (64 + TABLE) << 10 | 16 << 5 | 16);
+        emit(c, 0xf9400000 | (CW_JIT_CTX_WORDS + TABLE) << 10 | 16 << 5 | 16);
     }
 }
 
@@ -3840,7 +3840,7 @@ static void function_entry(Opt *o) {
     check(o, 1, 9);
     cmpimm(c, 16, c->kw->j->image->meta[CW_META_NFUNCS], 0x80000000);
     check(o, 3, 8);
-    literal(c, 17, (64 + FUNCS + 1) * 8);
+    literal(c, 17, (CW_JIT_CTX_WORDS + FUNCS + 1) * 8);
     emit(c, rr(0x8b001000, 17, 17, 16));
     emit(c, rr(0x78606800, 17, 28, 17));
     if (c->canon < 4096)

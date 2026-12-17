@@ -113,11 +113,11 @@ static uint32_t h_call(uint32_t f, uint64_t fp, uint64_t depth, CwJitCtx *ctx) {
     uint32_t np = (uint32_t)((sig >> 16) & 0xFFFFu);
     if (f < vm[HDR_NUM_IMPORTED_FUNCS])
         return call_import(ctx, f, fp, depth, np, (uint32_t)(sig >> 48));
-    if (np > 32 || resize_mapping(ctx, ctx->mem_len)) return 22u;
-    uint64_t args[32], res[8] = {0};
+    if (np > CW_JIT_MAX_PARAMS || resize_mapping(ctx, ctx->mem_len)) return 22u;
+    uint64_t args[CW_JIT_MAX_PARAMS], res[8] = {0};
     memcpy(args, ctx->args, sizeof ctx->args);
-    if (np > 8) memcpy(args + 8, &ctx->reserved[1], (np - 8) * sizeof *args);
-    uint32_t rc = clever_wasm_jit_x86_64_interp_call(vm, ctx->vm_words, ctx->mem, ctx->mem_len, f, args, 32,
+    if (np > 8) memcpy(args + 8, ctx->xargs, (np - 8) * sizeof *args);
+    uint32_t rc = clever_wasm_jit_x86_64_interp_call(vm, ctx->vm_words, ctx->mem, ctx->mem_len, f, args, CW_JIT_MAX_PARAMS,
                                                      np, (uint32_t)fp, (uint32_t)depth, res, 8);
     rc = finish_imports(ctx, vm, rc, res, 8);
     uint64_t bytes = vm[HDR_MEM_PAGES] * WASM_PAGE;
@@ -179,54 +179,7 @@ static uint32_t h_fill(uint32_t d, uint32_t v, uint32_t n, CwJitCtx *ctx) {
 
 /* ---- image ---- */
 
-static int read_uleb(const uint8_t **p, const uint8_t *end, uint32_t *out) {
-    uint32_t n = 0;
-    for (unsigned shift = 0; shift <= 28 && *p < end; shift += 7) {
-        unsigned b = *(*p)++;
-        if (shift == 28 && b > 15) return 0;
-        n |= (b & 127u) << shift;
-        if (!(b & 128u)) {
-            *out = n;
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static void fp_types(const uint8_t *wasm, size_t len, uint32_t *types) {
-    if (len < 8) return;
-    const uint8_t *p = wasm + 8, *end = wasm + len;
-    while (p < end) {
-        unsigned id = *p++;
-        uint32_t size, count;
-        if (!read_uleb(&p, end, &size) || size > (size_t)(end - p)) return;
-        if (id == 0) { p += size; continue; }
-        if (id != 1) return;
-        end = p + size;
-        if (!read_uleb(&p, end, &count) || count > 512) return;
-        for (unsigned i = 0; i < count; ++i) {
-            if (p == end || *p++ != 0x60) return;
-            uint32_t mask = 0;
-            int small = 1;
-            for (unsigned part = 0; part < 2; ++part) {
-                uint32_t n;
-                if (!read_uleb(&p, end, &n) || n > (size_t)(end - p)) return;
-                /* The masks count 64-bit slots: a v128 (0x7b) is two integer slots. */
-                unsigned slot = 0;
-                for (uint32_t k = 0; small && k < n; ++k) {
-                    unsigned slots = p[k] == 0x7b ? 2u : 1u, bit = slot + 8 * part;
-                    if (slot + slots > 8) { small = 0; break; }
-                    if (p[k] == 0x7d || p[k] == 0x7c) mask |= 1u << bit;
-                    if (p[k] == 0x7c) mask |= 1u << (bit + 16);
-                    slot += slots;
-                }
-                p += n;
-            }
-            types[i] = small ? mask : 0;
-        }
-        return;
-    }
-}
+#include "jit_host_types.h"
 
 int cw_jit_image_build(CwJitImage *img, const uint8_t *wasm, size_t len, const uint64_t *vm, uint64_t vm_words) {
     /* Match the ARM64 reservation for large modules. Untouched pages
@@ -246,13 +199,12 @@ int cw_jit_image_build(CwJitImage *img, const uint8_t *wasm, size_t len, const u
         return -1;
     }
     nohugepage(work, work_bytes);
-    fp_types(wasm, len, work + CW_JIT_TYPE_BASE);
+    fp_types(wasm, len, work + CW_JIT_TYPE_BASE, img->narrow, 1);
     work[CW_JIT_AVX512] = __builtin_cpu_supports("avx512f") && !getenv("CW_JIT_NO_AVX512");
     work[CW_JIT_AVX512VL] = work[CW_JIT_AVX512] && __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512bw") &&
                             __builtin_cpu_supports("avx512dq") && !getenv("CW_JIT_NO_AVX512VL");
     uint32_t rc = clever_wasm_jit_x86_64_compile(wasm, len, vm, vm_words, (uint8_t *)map, bytes, img->meta,
                                                  CW_JIT_META_WORDS, work, CW_JIT_WORK_WORDS);
-    if (!rc) memcpy(img->narrow_args, work, img->meta[CW_META_NFUNCS] * sizeof *work);
     munmap(work, work_bytes);
     img->status = rc;
     if (rc != 0) {
@@ -615,8 +567,8 @@ int cw_jit_prepare(const CwJit *j, uint32_t func, CwJitFn *out) {
         out->tramp = img->code + img->meta[CW_META_FAST_TRAMPOLINE];
         out->need_csr = (flags & 8u) != 0u;
         out->fp_results = (np > 1u || nr > 1u || (flags & 6u)) ? 1u : 0u;
-        out->i32_mask = img->narrow_args[func];
-        if (np <= 32 && nr <= 8 && np == ((flags >> 8) & 255) && nr == ((flags >> 16) & 255))
+        out->i32_mask = (flags >> 24) | img->narrow[sig & 511u];
+        if (np <= CW_JIT_MAX_PARAMS && nr <= 8 && np == ((flags >> 8) & 255) && nr == ((flags >> 16) & 255))
             out->entry = img->code + img->meta[CW_META_ENTRY(func)];
     }
     return 0;
@@ -628,14 +580,14 @@ static __attribute__((noinline)) uint32_t
 call_fn_wide(CwJit *j, const CwJitFn *fn, const uint64_t *args, uint32_t nargs,
              uint64_t *results, uint32_t *nresults) {
     uint32_t np = fn->nparams, nr = fn->nresults;
-    for (uint32_t k = 0, mask = fn->i32_mask; mask && k < np; ++k, mask >>= 1)
+    for (uint64_t k = 0, mask = fn->i32_mask; mask && k < np; ++k, mask >>= 1)
         if ((mask & 1u) && (args[k] >> 32))
             return call_slow(j, fn->func, args, nargs, 0, results, nresults);
     CwJitCtx *ctx = j->ctx;
     uint32_t n0 = np > 8u ? 8u : np;
     for (uint32_t k = 0; k < n0; k++) ctx->args[k] = args[k];
     if (__builtin_expect(np > 8u, 0))
-        memcpy(&ctx->reserved[1], args + 8, (np - 8u) * sizeof(uint64_t));
+        memcpy(ctx->xargs, args + 8, (np - 8u) * sizeof(uint64_t));
     if (__builtin_expect(ctx->reserved[0] != j->vm[HDR_MEM_PAGES] * WASM_PAGE &&
                          restore_guard(ctx, 0), 0))
         return 22u;

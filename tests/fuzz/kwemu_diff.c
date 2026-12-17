@@ -107,10 +107,10 @@ static void setup(void) {
     if (code_ == MAP_FAILED || mem == MAP_FAILED || mprotect(mem, 1u << 30, PROT_READ | PROT_WRITE)) exit(2);
     image = calloc(1, sizeof *image);
     image->code = code_;
-    size_t words = FUNCS + 2 * NF + 16 + 64;
+    size_t words = FUNCS + 2 * NF + 16 + CW_JIT_CTX_WORDS;
     uint64_t *block = calloc(words + MAX_TABLE, 8);
     jit.ctx = (CwJitCtx *)block;
-    jit.vm = block + 64;
+    jit.vm = block + CW_JIT_CTX_WORDS;
     jit.mem = jit.ctx->mem = mem;
     jit.ctx->reserved[0] = 1u << 30;
     jit.ctx->reserved[KW_CTX_SLOTS_WORD] = (uintptr_t)slots_;

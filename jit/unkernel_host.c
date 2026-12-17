@@ -446,7 +446,7 @@ static const struct { const char *name; ImpKind kind; } import_table[] = {
 #define MAX_IMPORTS 256u
 #define NO_FUNC UINT32_MAX
 #define CACHE_MAGIC 0x31454843414b5543ull /* "CUKACHE1" */
-#define CACHE_ABI 1u
+#define CACHE_ABI 2u
 #define MAX_CPUS 16u
 
 /* First section of a cache file. Offsets are from the start of the file; each section is
@@ -1063,7 +1063,7 @@ typedef struct {
 } Snapshot;
 
 #define SNAP_MAGIC 0x3150414e534b5543ull /* "CUKSNAP1" */
-#define SNAP_VERSION 3u
+#define SNAP_VERSION 4u
 
 typedef struct {
     char *host, *guest;

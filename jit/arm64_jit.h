@@ -8,7 +8,7 @@
  * memory.copy, memory.fill).
  *
  * Instance memory layout: one block of CW_JIT_CTX_WORDS + vm_words uint64_t. The first
- * 512 bytes are the CwJitCtx (x28 in JIT code); the interpreter's vmBuf follows, so JIT
+ * 1024 bytes are the CwJitCtx (x28 in JIT code); the interpreter's vmBuf follows, so JIT
  * code reaches globals, the funcref table, function descriptors and the memory page count
  * with single `ldr [x28, #imm]` instructions, and the interpreter fallback shares them.
  */
@@ -22,7 +22,8 @@
 extern "C" {
 #endif
 
-#define CW_JIT_CTX_WORDS 64u
+#define CW_JIT_CTX_WORDS 128u
+#define CW_JIT_MAX_PARAMS 64u
 #define CW_JIT_MAX_FUNCS 32768u
 #define CW_JIT_META_WORDS (8u + 2u * CW_JIT_MAX_FUNCS)
 #define CW_JIT_TYPE_BASE 2293760u /* JW_WORDS in src/arm64_enc.clvr */
@@ -66,11 +67,13 @@ typedef struct CwJitCtx {
     uint8_t *interp_mem;  /* 488  writable alias for interpreter growth (Darwin: lazy mach_vm_remap; Linux: memfd view) */
     CwHostFn h_host_call;
     void *host_ud;
+    uint64_t xargs[CW_JIT_MAX_PARAMS]; /* 512  overflow slots or expanded import arguments */
 } CwJitCtx;
 
 _Static_assert(offsetof(CwJitCtx, h_host_call) == 496, "host callback");
 _Static_assert(offsetof(CwJitCtx, host_ud) == 504, "host data");
-_Static_assert(sizeof(CwJitCtx) == CW_JIT_CTX_WORDS * 8u, "vmBuf must start at ctx + 512");
+_Static_assert(offsetof(CwJitCtx, xargs) == 512, "JCTX_XARGS");
+_Static_assert(sizeof(CwJitCtx) == CW_JIT_CTX_WORDS * 8u, "vmBuf follows CwJitCtx");
 _Static_assert(__builtin_offsetof(CwJitCtx, mem) == 0, "JCTX_MEM");
 _Static_assert(__builtin_offsetof(CwJitCtx, memlim) == 8, "JCTX_MEMLIM");
 _Static_assert(__builtin_offsetof(CwJitCtx, mem_len) == 16, "JCTX_MEMLEN");
@@ -88,7 +91,9 @@ typedef struct CwJitImage {
     uint32_t *code;       /* W^X mapping (R-X except while compiling) */
     size_t code_bytes;
     uint32_t meta[CW_JIT_META_WORDS];
-    uint8_t fp_results[CW_JIT_MAX_FUNCS], fp_params[CW_JIT_MAX_FUNCS], f32_params[CW_JIT_MAX_FUNCS];
+    uint8_t fp_results[CW_JIT_MAX_FUNCS];
+    uint32_t fp_params[CW_JIT_MAX_FUNCS];
+    uint64_t narrow[512]; /* i32/f32 slots by canonical type */
     uint32_t status;      /* WASM_OK or the compile error */
     uint64_t hash;
     size_t wasm_len;
@@ -134,9 +139,10 @@ int cw_jit_native(const CwJit *j, uint32_t func);
 
 /* Prepared unmetered call. Preparation returns zero on success. Keep the
  * handle unchanged and use it only with the same instance until reset,
- * reload, recompilation or free. Wide signatures use the interpreter. */
+ * reload, recompilation or free. Signatures outside the native limits use the interpreter. */
 typedef struct {
-    uint32_t func, nparams, nresults, i32_mask, native, fp_results, fp_params;
+    uint64_t i32_mask;
+    uint32_t func, nparams, nresults, native, fp_results, fp_params;
     void *entry; /* NULL when there is no callable JIT entry */
 } CwJitFn;
 

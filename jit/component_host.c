@@ -1700,6 +1700,7 @@ static uint32_t call_module(Host *h, Group *g, uint32_t f, const uint64_t *args,
 #if defined(__x86_64__)
     j->ctx->entry_sp = outer.entry_sp;
     memcpy(j->ctx->args, outer.args, sizeof outer.args);
+    memcpy(j->ctx->xargs, outer.xargs, sizeof outer.xargs);
     memcpy(j->ctx->results, outer.results, sizeof outer.results);
     memcpy(j->ctx->reserved + 1, outer.reserved + 1, sizeof outer.reserved - sizeof outer.reserved[0]);
     j->ctx->depth = outer.depth;

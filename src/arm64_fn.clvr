@@ -1474,14 +1474,16 @@ fun jEmitTail(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, 
   }
 }
 
-// Interpreter fallback stub for function f (the whole call runs in the verified interpreter).
 // Expand in reverse order. Each compact source precedes or equals its
 // destination within the GP bank or the overflow area.
-fun jFallbackArgs(code: &mut Slice<U32>, st: &mut JitState, sig: U64, widths: U64) {
-  if (sig == 0u64) { return }
+// Wide imports need a contiguous C array. Interpreter entry instead
+// keeps the first eight raw arguments in registers for the common stub.
+private fun jExpandArgs(code: &mut Slice<U32>, st: &mut JitState, sig: U64, widths: U64,
+                        np: U64, contiguous: Bool) {
+  if (!contiguous && sig == 0u64) { return }
   for (i in 0u64 until JIT_MAX_PARAMS) {
-    if (i >= st.nParams) { break }
-    val k = st.nParams -% i -% 1u64
+    if (i >= np) { break }
+    val k = np -% i -% 1u64
     val loc = jArgLoc(sig, k)
     val d = if (k < 8u64) { k } else { JR_S0 }
     if (loc >= 8u64) {
@@ -1489,8 +1491,13 @@ fun jFallbackArgs(code: &mut Slice<U32>, st: &mut JitState, sig: U64, widths: U6
     } else if (jFpBit(sig, k)) {
       jEmit(code, st, jitEncFmovFromFp(jFpBit(widths, k), d, loc))
     } else { jMov(code, st, d, loc) }
-    if (k >= 8u64) { jStrCtx(code, st, d, JCTX_XARGS +% (k -% 8u64) *% 8u64) }
+    if (contiguous) { jStrCtx(code, st, d, JCTX_XARGS +% k *% 8u64) }
+    else if (k >= 8u64) { jStrCtx(code, st, d, JCTX_XARGS +% (k -% 8u64) *% 8u64) }
   }
+}
+
+fun jFallbackArgs(code: &mut Slice<U32>, st: &mut JitState, sig: U64, widths: U64) {
+  jExpandArgs(code, st, sig, widths, st.nParams, false)
 }
 
 // A summarized leaf can enter the interpreter near the value-stack limit.
@@ -1770,7 +1777,7 @@ private fun jCtxRegs(code: &mut Slice<U32>, st: &mut JitState, load: Bool, off: 
   }
 }
 
-private fun jEmitImportStub(code: &mut Slice<U32>, st: &mut JitState, f: U64, np: U64, nr: U64, sig: U64, res: U64) {
+private fun jEmitImportStub(code: &mut Slice<U32>, st: &mut JitState, f: U64, np: U64, nr: U64, sig: U64, widths: U64, res: U64) {
   val need = if (np > nr) { np } else { nr }
   jLdrDepth(code, st)
   jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_S0, JIT_CSTACK_CAP, false))
@@ -1780,7 +1787,9 @@ private fun jEmitImportStub(code: &mut Slice<U32>, st: &mut JitState, f: U64, np
   jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_S1, JIT_VSTACK_CAP >> 12u64, true))
   val stackAt = st.pos
   jEmit(code, st, jitEncBcond(JC_HI))
-  if (sig == 0u64) {
+  if (np > JIT_MAX_ARGS) {
+    jExpandArgs(code, st, sig, widths, np, true)
+  } else if (sig == 0u64) {
     jCtxRegs(code, st, false, JCTX_ARGS, np)
   } else {
     for (k in 0u64 until 8u64) {
@@ -1794,7 +1803,7 @@ private fun jEmitImportStub(code: &mut Slice<U32>, st: &mut JitState, f: U64, np
   val missingAt = st.pos
   jEmit(code, st, jitEncCbz(false, true, JR_S0))
   jEmit(code, st, jitEncMovWide(JO_MOVZ, false, 1u64, f, 0u64))
-  jAddImm(code, st, false, true, 2u64, JR_CTX, JCTX_ARGS)
+  jAddImm(code, st, false, true, 2u64, JR_CTX, if (np > JIT_MAX_ARGS) { JCTX_XARGS } else { JCTX_ARGS })
   jEmit(code, st, jitEncMovWide(JO_MOVZ, false, 3u64, np, 0u64))
   jAddImm(code, st, false, true, 4u64, JR_CTX, JCTX_RESULTS)
   jEmit(code, st, jitEncMovWide(JO_MOVZ, false, 5u64, nr, 0u64))
@@ -2037,7 +2046,7 @@ fun jitCompileModule(vmBuf: &Slice<U64>, code: &mut Slice<U32>, meta: &mut Slice
         val sig = vmGet(vmBuf, OFF_FUNCS +% (f *% 2u64) +% 1u64)
         val np = (sig >> 16u64) & 65535u64
         val nr = sig >> 48u64
-        if (np <= 8u64) {
+        if (np <= JIT_MAX_PARAMS) {
           val nfp = jFpCount(jParamFp(work, vmBuf, f), np)
           if (nfp >= 8u64) { fp = fp | 255u64 }
           else if (nfp > 0u64) { fp = fp | ((1u64 << (nfp & 7u64)) -% 1u64) }
@@ -2045,7 +2054,7 @@ fun jitCompileModule(vmBuf: &Slice<U64>, code: &mut Slice<U32>, meta: &mut Slice
         fp = fp | ((jResSig(work, vmBuf, f) & 255u64) << 8u64)
         if (np > maxParams) { maxParams = np }
         if (nr > maxResults) { maxResults = nr }
-        if (f < imports && np <= 8u64 && nr <= 8u64) {
+        if (f < imports && np <= JIT_MAX_PARAMS && nr <= JIT_MAX_ARGS) {
           // Align hot indirect branch targets to a 32-byte fetch block.
           for (pad in 0u64 until 7u64) {
             if ((st.pos & 7u64) == 0u64) { break }
@@ -2053,7 +2062,7 @@ fun jitCompileModule(vmBuf: &Slice<U64>, code: &mut Slice<U32>, meta: &mut Slice
           }
           st.funcEntry[f & 32767u64] = st.pos
           st.funcNative[f & 32767u64] = 1u8
-          jEmitImportStub(code, st, f, np, nr, jParamFp(work, vmBuf, f), jResSig(work, vmBuf, f))
+          jEmitImportStub(code, st, f, np, nr, jParamFp(work, vmBuf, f), jParamF64(work, vmBuf, f), jResSig(work, vmBuf, f))
         } else {
           jCompileFunction(code, work, vmBuf, st, f, wave)
           if (st.funcNative[f & 32767u64] != 0u8) {

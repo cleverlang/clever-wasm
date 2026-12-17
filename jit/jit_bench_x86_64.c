@@ -96,9 +96,9 @@ int main(int argc, char **argv) {
     const char *name = argv[a + 1];
     unsigned iters = (unsigned)strtoul(argv[a + 2], NULL, 0);
     if (!iters) iters = 1;
-    uint64_t args[32] = {0};
+    uint64_t args[CW_JIT_MAX_PARAMS] = {0};
     uint32_t nargs = 0;
-    for (int i = a + 3; i < argc && nargs < 32; i++) args[nargs++] = strtoull(argv[i], NULL, 0);
+    for (int i = a + 3; i < argc && nargs < CW_JIT_MAX_PARAMS; i++) args[nargs++] = strtoull(argv[i], NULL, 0);
     CwJit jj, ji;
     if (cw_jit_init(&jj, CW_JIT_DEFAULT_VM_WORDS, (128ull << 20)) ||
         cw_jit_init(&ji, CW_JIT_DEFAULT_VM_WORDS, (128ull << 20)))

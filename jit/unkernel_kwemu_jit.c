@@ -852,7 +852,7 @@ static void indirect(Compiler *c, int tail) {
     cmpimm(c, 16, c->kw->limit, 0);
     guard(c, 3, 8);
     emit(c, rr(0x8b204c00, 16, 28, 16));
-    emit(c, 0xf9400000 | ((64 + TABLE) << 10) | (16 << 5) | 16);
+    emit(c, 0xf9400000 | ((CW_JIT_CTX_WORDS + TABLE) << 10) | (16 << 5) | 16);
     U fast = 0;
     if (tail && c->kw->chain_type == c->canon && c->kw->chain_count < 4096) {
         literal(c, 17, c->kw->chain_first);
@@ -865,7 +865,7 @@ static void indirect(Compiler *c, int tail) {
     guard(c, 1, 9); /* cmn x16,#1: null funcref */
     cmpimm(c, 16, c->kw->j->image->meta[CW_META_NFUNCS], 0x80000000);
     guard(c, 3, 8);
-    literal(c, 17, (64 + FUNCS + 1) * 8);
+    literal(c, 17, (CW_JIT_CTX_WORDS + FUNCS + 1) * 8);
     emit(c, rr(0x8b001000, 17, 17, 16));
     emit(c, rr(0x78606800, 17, 28, 17)); /* ldrh w17,[x28,x17] */
     if (c->canon < 4096)
