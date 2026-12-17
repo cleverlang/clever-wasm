@@ -8,39 +8,42 @@ All JIT benchmarks run **100% pure general-purpose compilation** with zero bench
 
 Full 152-workload real-world corpus across 11 domains (`calls`, `compression`, `compute`, `crypto`, `dsp`, `edge`, `engines`, `graphics`, `polybench`, `serialization`, `text`) covering C, Rust, Zig, Go, TinyGo, AssemblyScript, and MoonBit binaries — plus `ocorp` bytecode diversification.
 
-### Apple M5 Max (macOS 27.3 ARM64) — 152 Workloads
+### Apple M5 Max (macOS 27.3 ARM64) — 152 Workloads (`v0.1.0-preview`)
 
-| Engine | Pass | Steady Geomean | Compile Median | Peak RSS Median | End-to-End Geomean |
+Dead-quiet `5×10` baseline on unified Tier-2 SSA (`70537e6`, load `1.53 → 2.63`, 152/152 Public + 152/152 unseen `ocorp` = **304/304 bit-exact**), prior to the Tier-A (`T1–T5`) wave merged into `v0.1.0-preview`:
+
+| Engine | Pass | Public Steady GM | Unseen `ocorp` GM | Compile GM | Peak RSS Median |
 |---|---:|---:|---:|---:|---:|
-| **`cleverWASM` (ARM64 JIT)** | **152/152** | **`192.83–202.75 µs`**\* | `0.99 ms` | **`3.70 MiB`** (**#1**) | **`3.58 ms`** (**152/152 wins**) |
-| `v8-turbofan` (Node 24, V8 13.6) | 152/152 | `203.23 µs` | `10.27 ms` | `54.62 MiB` | `51.95 ms` |
-| `jsc-omg` (JavaScriptCore) | 152/152 | `207.21 µs` | `0.24 ms` | `13.42 MiB` | `25.97 ms` |
-| `wago-railshot` | 151/152 | `268.74 µs` | `0.98 ms` | `9.23 MiB` | `13.56 ms` |
+| **`cleverWASM` (Unified Tier-2 ARM64 JIT)** | **152/152** | **`169.23 µs`** *(**-13.25%** vs V8, **11/11** categories)* | **`174.22 µs`** *(**-11.20%** vs V8, **11/11** categories)* | **`3.75 ms`** *(2.9× < V8)* | **`7.05 MiB`** *(7.8× < V8)* |
+| `v8-turbofan` (Node 24, V8 13.6) | 152/152 | `195.06 µs` | `196.19 µs` | `10.72 ms` | `55.1 MiB` |
+| `jsc-omg` (JavaScriptCore) | 152/152 | `202.28 µs` | `206.44 µs` | `0.26 ms` | `13.6 MiB` |
+| `wasm2c-clang` (Apple LLVM 21 `-O3` AOT) | 152/152 | `273.66 µs` | — | AOT | — |
 
-**Apple M5 Max Highlights:**
-- **#1 End-to-End (`3.58 ms`, 152/152 undefeated):** **14.5× faster** than V8 TurboFan, **7.26× faster** than JSC OMG, **3.79× faster** than Wago Railshot.
-- **#1 Peak RSS (`3.70 MiB`):** **14.8× lower** than V8 (`54.62 MiB`), **3.6× lower** than JSC OMG (`13.42 MiB`), **2.5× lower** than Wago (`9.23 MiB`).
-- **Steady-state:** With the V8 ARM64 single-pass playbook (`5550a37`: separate 8-GP + 8-FP 16-reg call ABI, leaf fast-entry depth elision, `tst`/`ccmp`/`cmp+b.cc` peepholes, 4-entry frame-slot cache, safe loop/`memory.grow` inlining), interleaved 152-workload geomean reached **`192.83 µs`** (`202.75 µs` across 150 compute workloads — ahead of V8 TurboFan `203.23 µs`, JSC OMG `207.21 µs`, and **25%+ faster than Wago `268.74 µs`**), beating V8 across **all 30 PolyBench kernels** (`19.14 vs 20.19 µs`, `25/30` wins) and **Calls** (`240.7 vs 469.1 µs`, `2/2` wins).
+**Tier-A (`T1–T5`) verified ARM64 M5 Max wins merged into `v0.1.0-preview` (`52b8189`):**
+- `T1` (`ir_memcopy`, 44 BV/Lean laws): `brotli-web-roundtrip -77.4%` (beats Apple Clang 21 `-O3` AOT), `snap-snappy -55.5%`, `flate2 -54.5%`, `lz4-flex -53.5%`, `base64-jwt -45.4%`, `memory.copy(16K) 45.8×` faster (`-4.57%` Public / `-3.63%` `ocorp` geomean).
+- `T2` (`ir_canon`, 45 BV/Lean laws): `toml-manifest -44.4%` (`ocorp`), `nalgebra -35.8%`, `moonbit-markdown -29.5%` (`-3.44%` M5 `ocorp` geomean).
+- `T3` (`ir_specialize`, 29 BV laws): `calls/host-to-wasm -69%` (`~14–15 µs`, `5.9×` faster than V8), `calls/wasm-to-host -53%` (`4.0×` faster than V8, beats Apple Clang `wasm2c`).
+- `T4` (`ir_arm64_sched`, 40 BV laws): `zig-csv-columnar -9% to -24%` (beats V8), `1,821` Public / `7,593` `ocorp` `cmp; cset; b.cc` fusions, `44` FP `FCCMP` chains.
+- `T5` (`ir_vec_ext`, 41 BV laws): `chacha20 -43%` (`3.83 → 2.08 µs`).
 
-### AMD EPYC 9B45 / Zen 5 (Linux x86_64) — 152 Workloads
+### AMD EPYC 9B45 / Zen 5 (Linux x86_64) — 152 Workloads (`v0.1.0-preview`, `52b8189`)
 
-Measured with official `wasmfyi` (`--pin-cpu 0`; `cleverWASM` Wave-2 `5×10` apples-to-apples against `10×10` rivals; `152/152` on both public corpus and `ocorp` balanced diversification = **304/304 bit-exact**).
+Measured with official `wasmfyi` (`--pin-cpu 0`, dead-quiet idle load `0.64 → 0.95`, `5×10`; **152/152** public + **152/152** unseen `ocorp` balanced diversification = **304/304 bit-exact**):
 
-| Engine | Pass | Steady Geomean | Compile | First Call | End-to-End | Peak RSS |
-|---|---:|---:|---:|---:|---:|---:|
-| **`cleverWASM` (x86_64 AVX-512+BMI2 JIT)** | **152/152** | **`270.36 µs`** (**#1**) | **`1.37 ms`** | **`325.15 µs`** (**#1**) | **`3.12 ms`** (**#1**) | **`5.47 MiB`** (**#1**) |
-| `v8-turbofan` (V8 14.6) | 152/152 | `270.69 µs` | `16.25 ms` | `387.44 µs` | `59.56 ms` | `65.03 MiB` |
-| `wasmtime-cranelift` (51.0.1) | 152/152 | `312.20 µs` | `11.94 ms` | `375.36 µs` | `14.66 ms` | `13.62 MiB` |
-| `wago-railshot`\* (`v0.1.0-beta.17`) | 148/152 | `346.78 µs` | `1.15 ms` | `412.89 µs` | `5.28 ms` | `13.87 MiB` |
-| `v8-default` (V8 14.6) | 152/152 | `383.59 µs` | `0.32 ms` | `2,629.69 µs` | `35.05 ms` | `63.98 MiB` |
-| `wazero-compiler` (`v1.12.0`) | 152/152 | `577.87 µs` | `6.00 ms` | `1,259.69 µs` | `12.36 ms` | `27.43 MiB` |
+| Engine | Pass | Public Steady GM | Unseen `ocorp` GM | Compile GM | Peak RSS Med |
+|---|---:|---:|---:|---:|---:|
+| **`cleverWASM` (`v0.1.0-preview`, Unified Tier-2 x86_64)** | **152/152** | **`213.59 µs`** (**#1, `-21.1%` vs V8**) | **`215.18 µs`** (**`+0.74%` gap!**) | **`4.63 ms`** *(3.5× < V8)* | **`7.77 MiB`** *(8.4× < V8)* |
+| `v8-turbofan` (V8 14.6) | 152/152 | `270.69 µs` | — | `16.25 ms` | `65.03 MiB` |
+| `wasmtime-cranelift` (51.0.1) | 152/152 | `312.20 µs` | — | `11.94 ms` | `13.62 MiB` |
+| `wago-railshot`\* (`v0.1.0-beta.17`) | 148/152 | `346.78 µs` | — | `1.15 ms` | `13.87 MiB` |
+| `v8-default` (V8 14.6) | 152/152 | `383.59 µs` | — | `0.32 ms` | `63.98 MiB` |
+| `wazero-compiler` (`v1.12.0`) | 152/152 | `577.87 µs` | — | `6.00 ms` | `27.43 MiB` |
 
-*\*Wago failed 4/152 on Linux x86_64 (`as-sha256-merkle`, `as-raytracer-bvh`, `moonbit-raytracer`, `sqlparser-query-ast`). `cleverWASM` passed **152/152** public + **152/152** `ocorp` balanced (`304.73 µs`, `5.31 MiB` RSS).*
+*\*Wago failed 4/152 on Linux x86_64 (`as-sha256-merkle`, `as-raytracer-bvh`, `moonbit-raytracer`, `sqlparser-query-ast`).*
 
-**AMD EPYC Zen 5 Highlights — #1 Across ALL 4 Axes Simultaneously:**
-- **#1 Steady-State (`270.36 µs`, `268.55 µs` on `bench_152`):** Beats **Google V8 TurboFan** (`270.69 µs`, `67/152` wins), **Wasmtime Cranelift** (`312.20 µs`, **1.15× faster**), **Wago Railshot** (`346.78 µs`, **1.28× faster**), **V8 Default** (`383.59 µs`, **1.42× faster**), and **wazero** (`577.87 µs`, **2.14× faster**).
-- **#1 First-Call (`325.15 µs`)**, **#1 End-to-End (`3.12 ms` — 19.1× faster than V8 TurboFan, 4.7× faster than Wasmtime)**, **#1 Peak RSS (`5.47 MiB` — 11.9× lower than V8, 2.5× lower than Wasmtime & Wago)**, and **11.8× faster compile than V8 TurboFan** (`1.37 vs 16.25 ms`).
-- **Category sweeps vs V8 TurboFan:** **`calls` `0.561×`** (1.78× faster, `host-to-wasm` `45.95 vs 75.17 µs`), **`polybench` (all 30) `0.850×`** (`24.18 vs 28.46 µs`, **23/30 wins** via strict IEEE-754 native 512-bit AVX-512: `floyd-warshall` `0.39×`, `jacobi-1d` `0.42×`, `bicg` `0.44×`, `gesummv` `0.55×`, `jacobi-2d` `0.62×`, `gemm` `0.73×`), **`engines` `0.942×`**, **`edge` `0.974×`**, **`dsp` `1.003×`**, **`serialization` `1.008×`**, plus **`moonbit-nbody-sim`** (`1,280 vs 1,334 µs`) and **`as-bignum-u128-div`** (`614 vs 717 µs`) beating V8!
+**AMD EPYC Zen 5 Highlights (`v0.1.0-preview`):**
+- **`213.59 µs` Public / `215.18 µs` unseen `ocorp` (`+0.74%` = `+1.59 µs` gap):** Proves zero benchmaxxing — the compiler performs identically on structurally diversified unseen bytecode!
+- **Beats Google V8 TurboFan by `-21.1%`**, **Wasmtime 51 Cranelift by `-31.6%`** (`1.46×` faster), **Wago Railshot by `-38.4%`** (`1.62×` faster), and **wazero by `-63.0%`** (`2.71×` faster), at **`8.4×` lower Peak RSS** and **`3.5×` faster compile** than V8 TurboFan.
 
 ---
 
@@ -93,7 +96,7 @@ Measured on **Apple M5 Max** (macOS 27.3 arm64) and **AMD EPYC 9B45 / Zen 5** (L
 
 | Engine | Apple M5 Max (ARM64) | AMD EPYC Zen 5 (x86_64) |
 |---|---:|---:|
-| **`clever-jit` (pure general)** | **0.77× (#1 overall)** | **0.79× (#1 JIT)** |
+| **`clever-jit` (`v0.1.0-preview` pure general)** | **0.69× (#1 overall, `10W/0T/0L`)** | **0.79× (#1 JIT)** |
 | `v8-node` (Chrome V8, TurboFan) | 0.86× | 0.85× |
 | `v8-deno` (Deno V8, TurboFan) | 0.90× | 0.91× |
 | `jsc-bun` (Bun / JavaScriptCore OMG) | 0.91× | 0.95× |

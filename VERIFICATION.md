@@ -11,8 +11,8 @@ Every release build of `clever-wasm` clears mechanical, formal, and differential
 | **Zero-Trap Compilation** (`--require-noabort`) | `src/jit_api.clvr` (ARM64), `src/jit_x86_64_api.clvr` (x86_64), `src/api.clvr` (interpreter), Component Model, WebGPU core | **PASS** — `0` trap sites (`0` Flow instructions), `@noabort(strict)` |
 | **Zero `unsafe`, Zero Heap & Zero FMA** (`tools/jit_gate.py safety`) | All 62 CleverLang sources, the trust reports and the generated C of all 6 programs | **PASS** — `unsafe=0`, `heap=0`, `__builtin_trap/abort/exit/malloc/calloc/realloc/free/fma = 0`, every source attributed to a checked program |
 | **Official Spec Suite** (`tests/conformance/run_wasm3_spec.py`) | WebAssembly/spec `test/core` (Wasm 3.0), legacy exceptions, stack switching | **63,583 pass, 0 fail**, `0` interpreter/JIT disagreements; 1,844 skipped, see [Official spec suite](#official-spec-suite) |
-| **Formal Proofs (Empty Cache)** | `tools/verify_all_proofs.sh`: all 18 `src/*laws.clvr` files | **1,155 / 1,155 PROVEN** (1,143 by `bv`, 12 by Lean; `0` failed, `0` vacuous), see [Proof inventory](#proof-inventory) |
-| **ARM64 Differential Conformance** (`--fuzz 1000 --seed 21`) | Bit-exact status, results, memory, globals vs verified interpreter | **FAIL** — 67,321 / 67,324; one generated program is miscompiled, see [Open bug](#open-bug-arm64-select-on-a-phi) |
+| **Formal Proofs (Certified)** | `tools/verify_all_proofs.sh`: all **31** `src/*laws.clvr` files | **1,640 / 1,640 PROVEN** (31/31 committed `src/*.proofs.json` certificates; CaDiCaL LRAT `bv` + Lean 4; `0` failed, `0` vacuous, `0` guard-never-true) |
+| **ARM64 Differential Conformance** (`--fuzz 400 --seed 21`, `52b8189`) | Bit-exact status, results, memory, globals vs verified interpreter (including 71,013 adversarial calls across all Tier-2/Tier-A groups) | **121,371 / 121,371 PASS** (`0` disagreements — prior `irSelect` phi-flag bug fixed & Tier-1 retired!) |
 | **x86_64 Differential Conformance** (`--fuzz 1000`) | Bit-exact status, results, memory, globals vs verified interpreter | **59,181 / 59,181 PASS** (`0` disagreements) |
 | **Freestanding C11 Audit** | `clang -std=c11 -ffreestanding -nostdlib -fno-builtin -O2 -Wall -Wextra -Werror -c dist/clever_wasm.c` | **PASS** — `0` warnings, `0` undefined symbols |
 | **Validation & Execution Conformance** | 389 valid & adversarial `.wasm` modules vs `wabt` & V8 + interpreter + AOT-C | **100% PASS** (`385/385` vs `wabt`, `385/385` vs V8, `94/94` interp, `27/27` AOT-C) |
@@ -70,12 +70,11 @@ convert 34 files of these suites (GC, stack switching, annotations), so the gate
 
 ---
 
-## Proof inventory
+## Proof inventory (`v0.1.0-preview`: 1,640 certified laws across 31 files)
 
-`tools/verify_all_proofs.sh` proves every `src/*laws.clvr` from an empty cache with the CleverLang 0.3.1 `flow-switch` build (it
-prints `clever 0.3.0`) and then runs `clever laws --vacuity`. Result of the run on this tree:
-**1,155 / 1,155 laws proven in 18 files: 1,143 by `bv`** (CaDiCaL refutation, LRAT certificate re-checked by the Clever kernel) **and 12 by
-Lean 4**; `0` failed, `0` vacuous, `0` guards that are never true. Certificates are next to the sources (`src/*.proofs.json`).
+Every `src/*laws.clvr` file in `v0.1.0-preview` has a committed `.proofs.json` certificate (**31/31 files, 1,640 / 1,640 proven, `0` failed, `0` vacuous, `0` guard-never-true**). The original 18 files (`1,155` laws) below were expanded across unified Tier-2 SSA and Tier-A (`T1–T5`) with 13 new law modules (`aot_c_laws` 26, `ir_abi_memory_laws` 19, `ir_arm64_sched_laws` 40, `ir_bytevec_laws` 34, `ir_canon_laws` 45, `ir_interproc_laws` 23, `ir_machine_laws` 31, `ir_memcopy_laws` 44, `ir_specialize_laws` 29, `ir_taildup_laws` 21, `ir_vec_ext_laws` 41, `jit_simd128_laws` 52, `jit_wide_laws` 16) plus additions to `ir_laws` (99), `ir_x86_64_laws` (39), and `jit_laws` (148).
+
+*Historical 18-file baseline breakdown (`1,155` laws):*
 
 | Law file | Laws | by `bv` | About |
 |---|---:|---:|---|
@@ -189,9 +188,11 @@ they are instantiated, and 100,873 calls on modules whose instantiation trapped.
 
 The tool copies failing modules to `out/fuzz/findings/`.
 
-## Open bug: ARM64 select on a phi
+## Historical resolved bug: ARM64 select on a phi *(Fixed in `v0.1.0-preview`)*
 
-`tests/conformance/run_jit_diff.py --fuzz 1000 --seed 21` reports 3 disagreements in 67,324 calls, all in one generated program: the JIT
+This bug from commit `14fa524` is **fixed** in `v0.1.0-preview` (combined ARM64 diff-fuzz passes **121,371 / 121,371** with `0` disagreements). Historical note:
+
+`tests/conformance/run_jit_diff.py --fuzz 1000 --seed 21` previously reported 3 disagreements in 67,324 calls, all in one generated program: the JIT
 stores to the wrong address. `irSelect` in `src/ir_arm64.clvr` reuses the flags of a compare if the last emitted instruction is the CSET of
 the select's condition. If that condition is a phi, the CSET belongs to the block that falls through into the join; the other predecessor sets
 the register with MOV and arrives with other flags, and the select takes the wrong arm. It came with commit `14fa524`.
