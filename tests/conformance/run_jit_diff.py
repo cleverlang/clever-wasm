@@ -5857,6 +5857,7 @@ def adv_vec_ext():
     mod = f"""(module (memory 1) (data (i32.const 0) "{head}")
       (data (i32.const 2048) "{'a' * 3000}") (data (i32.const 62000) "{'b' * 3536}")
       (data (i32.const 4096) "{raw64}") (data (i32.const 6144) "{raw32}") {" ".join(funcs)})"""
+    return mod, calls
 
 def adv_arm64_sched():
     """Branch layout and flags (src/ir_arm64_sched.clvr): loops whose latch carries copies that stay
