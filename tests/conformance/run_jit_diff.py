@@ -3343,6 +3343,48 @@ def adv_ir_arena():
           local.get 1))""", [("long", [3], "ok")] + [("joins", [x], "ok") for x in (0, 1, 2, 5, 8, M32)]
 
 
+def adv_ir_partitions():
+    # Cross the bytecode and block limits independently. Values on the
+    # operand stack must survive a cut even in a long straight-line body.
+    chain = "i64.const 19 i64.add " * 50000
+    diamonds = "local.get 0 if local.get 1 i32.const 1 i32.add local.set 1 end " * 4500
+    # The real backedge to pc 0 must bypass one-shot parameter setup.
+    # A late local and a call result have different types on either side
+    # of the branch. The branch table drops a live stack prefix.
+    wat = f"""(module (memory 1)
+      (func $next (param f64) (result f64) local.get 0 f64.const 1 f64.add)
+      (func (export "linear") (param i64 i64 i32) (result i64 i64)
+        local.get 0 local.get 1
+        block (param i64) (result i64)
+          local.get 2 br_if 0
+          {chain}
+        end)
+      (func (export "diamonds") (param i32) (result i32) (local i32)
+        {diamonds} local.get 1)
+      (func (export "slots") (param i32 i32 f64) (result i32 f64) (local {"i32 " * 1020} f64)
+        loop
+          local.get 1023 local.get 2 f64.add call $next local.set 1023
+          local.get 0 i32.const 1 i32.sub local.tee 0 br_if 0
+        end
+        block (result i32)
+          i64.const -1
+          block (result i32)
+            i32.const 17 local.get 1 br_table 0 1 0 1 1
+          end
+          local.set 4 drop local.get 4 i32.const 1 i32.add
+        end
+        local.get 1023)
+      (func (export "traps") (param i32) (result i32) (local {"i32 " * 480})
+        i32.const 4 local.get 0 i32.store
+        local.get 0 if local.get 0 i32.load return end i32.const 42))"""
+    calls = [("linear", [x, M64, cond], "ok") for x in (0, M64) for cond in (0, 1)]
+    calls += [("diamonds", [v], "ok") for v in (0, 1)]
+    calls += [("slots", [n, i, bits], "ok") for n in (1, 2, 8) for i in (0, 1, 2, M32)
+              for bits in (0x3FE0000000000000, 0x7FF0000000000001, 0x8000000000000000)]
+    calls += [("traps", [v], "ok" if v <= 65532 else 4) for v in (0, 4, 65532, 65533, M32)]
+    return wat, calls
+
+
 def adv_ir_positions():
     # Exceed 16-bit allocation positions (each block also needs an entry
     # and an exit) while keeping the instruction IDs representable.
@@ -4221,6 +4263,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("ir_tail", adv_ir_tail, True), ("ir_memory_edges", adv_ir_memory_edges, True),
                              ("ir_loops", adv_ir_loops, True), ("ir_arena", adv_ir_arena, True),
                              ("ir_positions", adv_ir_positions, True),
+                             ("ir_partitions", adv_ir_partitions, True),
                              ("ir_rebuild", adv_ir_rebuild, True),
                              ("ir_long_edges", adv_ir_long_edges, True),
                              ("frame_restore", adv_frame_restore, True), ("cinc_wrap", adv_cinc_wrap, True),

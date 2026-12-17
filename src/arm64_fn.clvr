@@ -478,6 +478,11 @@ private fun jFramePair(code: &mut Slice<U32>, st: &mut JitState, pop: Bool, a: U
   } else { jEmit(code, st, jitEncPair(JO_STP_X, a, b, JR_SP, slot)) }
 }
 
+private fun jFrameAdjust(code: &mut Slice<U32>, st: &mut JitState, sub: Bool, bytes: U64) {
+  if (bytes >= 4096u64) { jAddImm(code, st, sub, true, JR_SP, JR_SP, bytes & 0xFFFF_F000u64) }
+  if ((bytes & 4095u64) != 0u64) { jAddImm(code, st, sub, true, JR_SP, JR_SP, bytes & 4095u64) }
+}
+
 fun jFrame(code: &mut Slice<U32>, st: &mut JitState, pop: Bool) {
   val ns = jSavedCount(st)
   val saves = ((ns +% 1u64) >> 1u64) +% st.fpPairs +% st.hasTailCall +% (1u64 -% st.leaf)
@@ -486,7 +491,7 @@ fun jFrame(code: &mut Slice<U32>, st: &mut JitState, pop: Bool) {
   val split = fb +% bytes > 512u64
   val total = if (split) { bytes } else { fb +% bytes }
   var slot = if (split) { 0u64 } else { fb >> 3u64 }
-  if (pop && split) { jAddImm(code, st, false, true, JR_SP, JR_SP, fb) }
+  if (pop && split) { jFrameAdjust(code, st, false, fb) }
   if (!pop && total != 0u64) { jAddImm(code, st, true, true, JR_SP, JR_SP, total) }
   // Restores use single loads. Apple cores forward a GPR store to a later
   // single LDR of the same bytes at near-zero latency (memory renaming), but
@@ -519,7 +524,7 @@ fun jFrame(code: &mut Slice<U32>, st: &mut JitState, pop: Bool) {
     slot = slot +% 2u64
   }
   if (pop && total != 0u64) { jAddImm(code, st, false, true, JR_SP, JR_SP, total) }
-  if (!pop && split) { jAddImm(code, st, true, true, JR_SP, JR_SP, fb) }
+  if (!pop && split) { jFrameAdjust(code, st, true, fb) }
 }
 
 private fun jEmitPrologue(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState, inlined: Bool): U64 {
@@ -1358,7 +1363,7 @@ private fun jEmitBody(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slic
 }
 
 // Epilogue, out-of-line stubs, and local patch resolution.
-fun jEmitTail(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState) {
+fun jEmitTail(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState, entry: Bool) {
   // Table words initially hold their table base. The code arena is
   // bounded to 256 MiB, so every signed byte delta fits in 32 bits.
   for (k in 0u64 until JW_PATCH_CAP) {
@@ -1374,9 +1379,11 @@ fun jEmitTail(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, 
       jwWrite(work, idx +% 1u64, jitPatchPack(JP_DONE, 0u64))
     }
   }
-  st.epiOff = st.pos
-  jEmitEpilogue(code, st)
-  jEmitPanics(code, work, vmBuf, st)
+  if (entry) {
+    st.epiOff = st.pos
+    jEmitEpilogue(code, st)
+    jEmitPanics(code, work, vmBuf, st)
+  }
   // Unordered arithmetic results take a cold edge. The original FCMP
   // encodes both the register and precision of the result to replace.
   for (k in 0u64 until 256u64) {
@@ -1411,13 +1418,15 @@ fun jEmitTail(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, 
     jEmit(code, st, JO_B)
     jPatchAt(code, st, st.pos -% 1u64, site +% 1u64)
   }
-  st.fbOff = st.pos
-  jFallbackArgs(code, st, jParamFp(work, vmBuf, st.curFn), jParamF64(work, vmBuf, st.curFn))
-  jEmit(code, st, jitEncMovWide(JO_MOVZ, false, JR_S1, st.curFn & 0xFFFFu64, 0u64))
-  jEmit(code, st, JO_B)
-  val preserve = jwRead(work, JW_COLD +% (if (st.nResults > 4u64) { 2u64 } else { 1u64 }))
-  val fb = if (st.leaf != 0u64 && preserve != 0u64) { preserve } else { st.commonFb }
-  jPatchAt(code, st, st.pos -% 1u64, fb)
+  if (entry) {
+    st.fbOff = st.pos
+    jFallbackArgs(code, st, jParamFp(work, vmBuf, st.curFn), jParamF64(work, vmBuf, st.curFn))
+    jEmit(code, st, jitEncMovWide(JO_MOVZ, false, JR_S1, st.curFn & 0xFFFFu64, 0u64))
+    jEmit(code, st, JO_B)
+    val preserve = jwRead(work, JW_COLD +% (if (st.nResults > 4u64) { 2u64 } else { 1u64 }))
+    val fb = if (st.leaf != 0u64 && preserve != 0u64) { preserve } else { st.commonFb }
+    jPatchAt(code, st, st.pos -% 1u64, fb)
+  }
   for (tc in 1u64 until 16u64) {
     if (((st.trapUsed >> tc) & 1u64) != 0u64) {
       st.trapOff[tc & 15u64] = st.pos
@@ -1630,7 +1639,7 @@ private fun jCompileFunction(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf
   st.fuseLimit = 0u64
   if (jitAnalyze(vmBuf, work, st, f, true)) {
     if (wave == 0u64 && st.leaf == 0u64) { return }
-    if (st.codeLen <= IR_MAX_BC && st.nLocals +% st.maxDepth <= IR_MAX_VARS) {
+    if (st.codeLen <= JIT_MAX_FN_INSNS) {
       st.nIntParams = st.nParams -% jFpCount(jParamFp(work, vmBuf, f), st.nParams)
       if (irCompileFnArm64(code, work, vmBuf, st, f, false)) {
         st.funcEntry[f & 32767u64] = startPos
@@ -1716,7 +1725,7 @@ private fun jCompileFunction(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf
     val entry = st.pos
     val prefix = jEmitPrologue(code, work, vmBuf, st, inlined)
     jEmitBody(code, work, vmBuf, st, prefix)
-    if (st.fnFailed == 0u64 && st.failed == 0u64) { jEmitTail(code, work, vmBuf, st) }
+    if (st.fnFailed == 0u64 && st.failed == 0u64) { jEmitTail(code, work, vmBuf, st, true) }
     if (st.fnFailed != 0u64 || st.failed != 0u64) {
       ok = false
       st.pos = startPos
