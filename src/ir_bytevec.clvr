@@ -1,0 +1,1198 @@
+package clever_wasm
+
+// Byte-loop vectorization for ARM64 (NEON, 16 bytes per step).
+//
+// A candidate is a natural loop, before SSA, whose latch only advances
+// one or more induction slots by one and tests the bound slot against an
+// invariant end. Every other block of the loop is a pure decision on at
+// most one loaded byte (scan) or on two loaded bytes compared with each
+// other (match). The loop itself is not changed. Its entries go to a
+// scalar copy that runs the first iterations (all of them for short
+// loops, see ibCommit), so short scans never pay for the prefix. If the
+// loop continues, a prefix block runs whole 16-byte blocks of the
+// remaining iteration space and returns the number of bytes before the
+// first byte at which the loop could leave, which is the exact index of
+// that byte, or a multiple of 16 when no block contains one. It adds this
+// distance to every induction slot and enters the original loop, which
+// then executes at least one iteration and decides every exit, trap and
+// live-out value itself.
+//
+// Scan predicates are decided at compile time for all 256 byte values by
+// executing the loop's own decision blocks (`ibDecide`). Invariant slots
+// may only enter by equality with the loaded byte. The 256 results form
+// the exit set, matched by compares on at most four ranges or by a
+// nibble table lookup.
+//
+// The prefix reads only bytes that the loop itself would visit before
+// its bound and that lie inside linear memory, and it never reads shared
+// memory. The scalar loop handles the remaining iterations and every
+// byte at which the loop could leave.
+
+const IB_FMT: U64 = 64u64
+const IB_KIND_SCAN: U64 = 1u64
+const IB_KIND_MATCH: U64 = 2u64
+const IB_NE: U64 = 0u64
+const IB_LTU: U64 = 1u64
+const IB_LTS: U64 = 2u64
+const IB_LEU: U64 = 3u64
+const IB_LES: U64 = 4u64
+const IB_RUNS: U64 = 1u64
+const IB_TABLE: U64 = 2u64
+// Plan words after the common IR_RUN header (IV_HEADER).
+const IB_WORD_KIND: U64 = 9u64
+const IB_WORD_OFF: U64 = 10u64
+const IB_WORD_SET: U64 = 12u64
+const IB_WORD_RUNS: U64 = 20u64
+const IB_PLAN_WORDS: U64 = 23u64
+const IB_MAX_N: U64 = 96u64
+// Scalar iterations before the prefix is tried in a long loop, and the
+// longest loop (in iterations) that gets one scalar iteration instead.
+const IB_PEEL: U64 = 32u64
+const IB_SHORT: U64 = 32u64
+
+data IbLoop(
+  val h: U64, val l: U64, val n: U64, val members: Array<U64, 8>,
+  val moving: Array<U64, 4>, val nMoving: U64,
+  val boundSlot: U64, val cmp: U64, val endSlot: U64, val endConst: U64, val endIsConst: Bool,
+  val streams: U64, val sSlot: Array<U64, 2>, val sBaseKind: Array<U64, 2>, val sBase: Array<U64, 2>,
+  val sOff: Array<U64, 2>,
+  val kind: U64, val set: Array<U64, 4>, val atoms: U64, val atomSlot: Array<U64, 4>,
+  val atomKind: Array<U64, 4>, val polarity: U64, val exitEqual: Bool,
+  val written: Array<U64, 8>, val slotIx: Array<U8, 512>, val nWritten: U64,
+  val insts: Array<U64, 128>, val ents: Array<U64, 4>, val nEnts: U64, val endSide: U64
+)
+
+private fun ibInit(): IbLoop =
+  IbLoop(0u64, 0u64, 0u64, [IR_NO_BLK; 8], [IR_NONE; 4], 0u64,
+         IR_NONE, 0u64, IR_NONE, 0u64, false,
+         0u64, [IR_NONE; 2], [0u64; 2], [0u64; 2], [0u64; 2],
+         0u64, [0u64; 4], 0u64, [IR_NONE; 4], [0u64; 4], 0u64, false,
+         [0u64; 8], [0u8; 512], 0u64, [IR_NONE; 128], [IR_NO_BLK; 4], 0u64, 1u64)
+
+inline fun ibBit(set: &Array<U64, 8>, s: U64): Bool =
+  (set[(s >> 6u64) & 7u64] & (1u64 << (s & 63u64))) != 0u64
+
+private inline fun ibMember(lp: &IbLoop, b: U64): Bool {
+  for (k in 0u64 until 8u64) {
+    if (k >= lp.n) { break }
+    if (lp.members[k] == b) { return true }
+  }
+  false
+}
+
+private inline fun ibIsMoving(lp: &IbLoop, s: U64): Bool {
+  for (k in 0u64 until 4u64) {
+    if (k >= lp.nMoving) { break }
+    if (lp.moving[k] == s) { return true }
+  }
+  false
+}
+
+// Integer operators whose bit semantics `irEval` implements.
+inline fun ibInteger(op: U64): Bool =
+  (op >= 0x45u64 && op <= 0x5Au64) || (op >= 0x67u64 && op <= 0x6Cu64) ||
+  (op >= 0x71u64 && op <= 0x7Eu64) || (op >= 0x83u64 && op <= 0x8Au64) ||
+  op == 0xA7u64 || op == 0xACu64 || op == 0xADu64 || (op >= 0xC0u64 && op <= 0xC4u64)
+
+inline fun ibByteLoad(op: U64): Bool = op == 0x2Cu64 || op == 0x2Du64 || op == 0x30u64 || op == 0x31u64
+
+// The value a byte load produces for the byte b (i32 values zero-extended).
+inline fun ibExtend(op: U64, b: U64): U64 {
+  val x = b & 255u64
+  if (x < 128u64 || op == 0x2Du64 || op == 0x31u64) { x }
+  else if (op == 0x2Cu64) { x | 0xFFFF_FF00u64 } else { x | 0xFFFF_FFFF_FFFF_FF00u64 }
+}
+
+// Compare opcodes as "x OP y": swapped operands and negation.
+inline fun ibSwap(c: U64): U64 =
+  if (c == 0x48u64) { 0x4Au64 } else if (c == 0x4Au64) { 0x48u64 }
+  else if (c == 0x49u64) { 0x4Bu64 } else if (c == 0x4Bu64) { 0x49u64 }
+  else if (c == 0x4Cu64) { 0x4Eu64 } else if (c == 0x4Eu64) { 0x4Cu64 }
+  else if (c == 0x4Du64) { 0x4Fu64 } else if (c == 0x4Fu64) { 0x4Du64 } else { c }
+
+inline fun ibNegate(c: U64): U64 =
+  if (c == 0x46u64) { 0x47u64 } else if (c == 0x47u64) { 0x46u64 }
+  else if (c == 0x48u64) { 0x4Eu64 } else if (c == 0x4Eu64) { 0x48u64 }
+  else if (c == 0x49u64) { 0x4Fu64 } else if (c == 0x4Fu64) { 0x49u64 }
+  else if (c == 0x4Au64) { 0x4Cu64 } else if (c == 0x4Cu64) { 0x4Au64 }
+  else if (c == 0x4Bu64) { 0x4Du64 } else if (c == 0x4Du64) { 0x4Bu64 } else { c }
+
+// "Continue while next OP end", in the normal forms the prefix counts.
+inline fun ibBound(c: U64): U64 =
+  if (c == 0x47u64) { IB_NE } else if (c == 0x49u64) { IB_LTU } else if (c == 0x48u64) { IB_LTS }
+  else if (c == 0x4Du64) { IB_LEU } else if (c == 0x4Cu64) { IB_LES } else { IR_NONE }
+
+// Collect the loop of back edge l -> h: h, then every block that reaches
+// l without passing through h. All of them are dominated by h, at most
+// four blocks outside the loop enter it (all at h), and no other block
+// branches back to h.
+private fun ibMembers(w: &Slice<U32>, ir: &IrState, lp: &mut IbLoop): Bool {
+  val h = lp.h
+  lp.members[0] = h
+  lp.n = 1u64
+  if (lp.l != h) {
+    lp.members[1] = lp.l
+    lp.n = 2u64
+  }
+  var entries = 0u64
+  for (j in 0u64 until 8u64) {
+    if (j >= lp.n) { break }
+    val b = lp.members[j & 7u64]
+    var e = irPredHead(w, b)
+    for (k in 0u64 until 16u64) {
+      if (e == IR_NONE) { break }
+      val p = irPredBlk(w, e)
+      if (b == h) {
+        if (p != lp.l) {
+          if (irDominates(w, ir, h, p)) { return false }
+          var seen = false
+          for (q in 0u64 until 4u64) {
+            if (q < lp.nEnts && lp.ents[q] == p) { seen = true }
+          }
+          if (!seen) {
+            if (lp.nEnts >= 4u64) { return false }
+            lp.ents[lp.nEnts & 3u64] = p
+            lp.nEnts = lp.nEnts +% 1u64
+          }
+          entries = entries +% 1u64
+        }
+      } else if (!irDominates(w, ir, h, p)) { return false }
+      else if (!ibMember(lp, p)) {
+        if (lp.n >= 8u64) { return false }
+        lp.members[lp.n & 7u64] = p
+        lp.n = lp.n +% 1u64
+      }
+      e = irNextEdge(w, e)
+    }
+    if (e != IR_NONE) { return false }
+  }
+  if (entries == 0u64 || lp.nEnts == 0u64) { return false }
+  for (j in 0u64 until 8u64) {
+    if (j >= lp.n) { break }
+    val b = lp.members[j & 7u64]
+    val t = irTermKind(w, b)
+    if (t != TERM_JMP && t != TERM_BR_IF && (t != TERM_BR_TAB || b == lp.l)) { return false }
+    for (k in 0u64 until 64u64) {
+      if (k >= irSuccCount(w, b)) { break }
+      if (k == 63u64) { return false }
+      val s = irSucc(w, b, k)
+      if ((s == h && b != lp.l) || (b == lp.l && s != h && ibMember(lp, s))) { return false }
+    }
+  }
+  true
+}
+
+// The latch: VGET, CONST, `s + 1` updates written back to s, and one
+// compare of an update with an invariant that decides the back edge.
+private fun ibLatch(w: &mut Slice<U32>, lp: &mut IbLoop): Bool {
+  val l = lp.l
+  // Tags: 1 VGET s at iteration start, 2 update of s, 3 constant,
+  // 4 VGET of a slot the loop never writes, 5 compare. Data: the slot.
+  var tag = [0u64; 32]
+  var tagData = [0u64; 32]
+  var setVal = [0u64; 4]
+  var i = irFirst(w, l)
+  var n = 0u64
+  for (k in 1u64 until 32u64) {
+    if (i == IR_NONE) { break }
+    irSetScratch(w, i, k)
+    lp.insts[k & 127u64] = i
+    val op = irOp(w, i)
+    if (op == IR_VGET) {
+      val s = irC(w, i)
+      if (s >= 512u64) { return false }
+      var fwd = 0u64
+      for (m in 0u64 until 4u64) {
+        if (m >= lp.nMoving) { break }
+        if (lp.moving[m] == s) { fwd = setVal[m] }
+      }
+      if (fwd != 0u64) { tag[k] = tag[fwd & 31u64]; tagData[k] = tagData[fwd & 31u64] }
+      else if (ibBit(lp.written, s)) { tag[k] = 1u64; tagData[k] = s }
+      else { tag[k] = 4u64; tagData[k] = s }
+    } else if (op == IR_CONST) {
+      tag[k] = 3u64
+      tagData[k] = irImm(w, i)
+    } else if (op == IR_BINOP && irC(w, i) == 0x6Au64 && irTy(w, i) == IR_TY_I32) {
+      val a = irScratch(w, irA(w, i))
+      val b = irScratch(w, irB(w, i))
+      if (a == 0u64 || b == 0u64 || a >= k || b >= k ||
+          lp.insts[a & 127u64] != irA(w, i) || lp.insts[b & 127u64] != irB(w, i)) { return false }
+      val x = a & 31u64
+      val y = b & 31u64
+      if (tag[x] == 1u64 && tag[y] == 3u64 && (tagData[y] & 0xFFFF_FFFFu64) == 1u64) { tag[k] = 2u64; tagData[k] = tagData[x] }
+      else if (tag[y] == 1u64 && tag[x] == 3u64 && (tagData[x] & 0xFFFF_FFFFu64) == 1u64) { tag[k] = 2u64; tagData[k] = tagData[y] }
+      else { return false }
+    } else if (op == IR_CMP) {
+      tag[k] = 5u64
+    } else if (op == IR_VSET) {
+      val s = irC(w, i)
+      val a = irScratch(w, irA(w, i))
+      if (a == 0u64 || a >= k || lp.insts[a & 127u64] != irA(w, i) || tag[a & 31u64] != 2u64 ||
+          tagData[a & 31u64] != s || ibIsMoving(lp, s) || lp.nMoving >= 4u64) { return false }
+      lp.moving[lp.nMoving & 3u64] = s
+      setVal[lp.nMoving & 3u64] = a
+      lp.nMoving = lp.nMoving +% 1u64
+    } else { return false }
+    n = k
+    i = irNext(w, i)
+  }
+  if (i != IR_NONE || lp.nMoving == 0u64) { return false }
+  // Every update must be written back, and every written slot of the
+  // latch must be an induction slot.
+  for (k in 1u64 until 32u64) {
+    if (k > n) { break }
+    if (tag[k] == 2u64 && !ibIsMoving(lp, tagData[k])) { return false }
+  }
+  if (irTermKind(w, l) != TERM_BR_IF) { return false }
+  val cond = irCondVal(w, l)
+  val ck = irScratch(w, cond)
+  if (ck == 0u64 || ck > n || lp.insts[ck & 127u64] != cond || tag[ck & 31u64] != 5u64 ||
+      irTy(w, irA(w, cond)) != IR_TY_I32) { return false }
+  val a = irScratch(w, irA(w, cond)) & 31u64
+  val b = irScratch(w, irB(w, cond)) & 31u64
+  if (lp.insts[a] != irA(w, cond) || lp.insts[b] != irB(w, cond)) { return false }
+  var c = irC(w, cond)
+  var next = a
+  var end = b
+  lp.endSide = 1u64
+  if (tag[b] == 2u64) {
+    next = b
+    end = a
+    c = ibSwap(c)
+    lp.endSide = 0u64
+  }
+  if (tag[next] != 2u64 || (tag[end] != 3u64 && tag[end] != 4u64)) { return false }
+  // The edge to the header is taken on a nonzero condition iff it is succ1.
+  if (irSucc0(w, l) == lp.h) { c = ibNegate(c) }
+  val bound = ibBound(c)
+  if (bound == IR_NONE) { return false }
+  lp.cmp = bound
+  lp.boundSlot = tagData[next]
+  lp.endIsConst = tag[end] == 3u64
+  lp.endSlot = tagData[end]
+  lp.endConst = tagData[end] & 0xFFFF_FFFFu64
+  true
+}
+
+// Stream address: (moving slot, base kind, base). Base kinds: 0 none,
+// 1 invariant slot, 2 constant. A failure returns slot IR_NONE.
+private fun ibAddress(w: &Slice<U32>, lp: &IbLoop, a: U64): (U64, U64, U64) {
+  if (irTy(w, a) != IR_TY_I32) { return (IR_NONE, 0u64, 0u64) }
+  if (irOp(w, a) == IR_VGET && ibIsMoving(lp, irC(w, a))) { return (irC(w, a), 0u64, 0u64) }
+  if (irOp(w, a) != IR_BINOP || irC(w, a) != 0x6Au64) { return (IR_NONE, 0u64, 0u64) }
+  for (side in 0u64 until 2u64) {
+    val x = if (side == 0u64) { irA(w, a) } else { irB(w, a) }
+    val y = if (side == 0u64) { irB(w, a) } else { irA(w, a) }
+    if (irOp(w, x) == IR_VGET && ibIsMoving(lp, irC(w, x))) {
+      if (irOp(w, y) == IR_CONST) { return (irC(w, x), 2u64, irImm(w, y) & 0xFFFF_FFFFu64) }
+      if (irOp(w, y) == IR_VGET && irC(w, y) < 512u64 && !ibBit(lp.written, irC(w, y))) {
+        return (irC(w, x), 1u64, irC(w, y))
+      }
+    }
+  }
+  (IR_NONE, 0u64, 0u64)
+}
+
+private fun ibStream(w: &Slice<U32>, lp: &mut IbLoop, load: U64): U64 {
+  val (s, kind, base) = ibAddress(w, lp, irA(w, load))
+  val off = irImm(w, load)
+  if (s == IR_NONE || off > 0xFFFF_FFFFu64 || irB(w, load) != 0u64) { return IR_NONE }
+  for (k in 0u64 until 2u64) {
+    if (k >= lp.streams) { break }
+    if (lp.sSlot[k] == s && lp.sBaseKind[k] == kind && lp.sBase[k] == base && lp.sOff[k] == off) { return k }
+  }
+  if (lp.streams >= 2u64) { return IR_NONE }
+  val k = lp.streams & 1u64
+  lp.sSlot[k] = s
+  lp.sBaseKind[k] = kind
+  lp.sBase[k] = base
+  lp.sOff[k] = off
+  lp.streams = lp.streams +% 1u64
+  k
+}
+
+// Number every instruction of the decision blocks, check their kinds and
+// collect the byte streams and the slots they write.
+private fun ibScan(w: &mut Slice<U32>, lp: &mut IbLoop): Bool {
+  var n = 0u64
+  for (j in 0u64 until 8u64) {
+    if (j >= lp.n) { break }
+    val b = lp.members[j & 7u64]
+    if (b != lp.l) {
+      var i = irFirst(w, b)
+      for (q in 0u64 until 128u64) {
+        if (i == IR_NONE) { break }
+        if (n +% 1u64 >= IB_MAX_N) { return false }
+        n = n +% 1u64
+        lp.insts[n & 127u64] = i
+        irSetScratch(w, i, n)
+        val op = irOp(w, i)
+        val c = irC(w, i)
+        if (op == IR_VSET) {
+          if (c >= 512u64 || ibIsMoving(lp, c)) { return false }
+          if (lp.slotIx[c & 511u64] == 0u8) {
+            if (lp.nWritten >= 15u64) { return false }
+            lp.nWritten = lp.nWritten +% 1u64
+            lp.slotIx[c & 511u64] = lp.nWritten.truncU8()
+          }
+        } else if (op == IR_LOAD) {
+          if (!ibByteLoad(c) || ibStream(w, lp, i) == IR_NONE) { return false }
+        } else if (op == IR_UNOP || op == IR_BINOP || op == IR_CMP) {
+          if ((irFlags(w, i) & IR_TRAP) != 0u64 || !ibInteger(c)) { return false }
+        } else if (op != IR_VGET && op != IR_CONST && op != IR_SELECT) { return false }
+        i = irNext(w, i)
+      }
+      if (i != IR_NONE) { return false }
+    }
+  }
+  lp.insts[0] = n
+  lp.streams != 0u64
+}
+
+// One execution of the decision blocks for byte b with the equality
+// atoms in `atoms` true. Returns 0 if control reaches the latch, 1 if it
+// leaves the loop and 2 if the decision depends on anything else.
+// Tags: 0 unknown, 1 known, 2 known loaded byte (with its load opcode),
+// 3 invariant slot (data).
+private fun ibDecide(w: &Slice<U32>, lp: &mut IbLoop, b: U64, atoms: U64, grow: Bool): U64 {
+  var tag = [0u8; 128]
+  var val0 = [0u64; 128]
+  var kind = [0u64; 128]
+  var envTag = [0u8; 16]
+  var envVal = [0u64; 16]
+  var envKind = [0u64; 16]
+  val n = lp.insts[0]
+  var blk = lp.h
+  for (step in 0u64 until 9u64) {
+    if (blk == lp.l) { return 0u64 }
+    if (!ibMember(lp, blk)) { return 1u64 }
+    var i = irFirst(w, blk)
+    for (q in 0u64 until 128u64) {
+      if (i == IR_NONE) { break }
+      val k = irScratch(w, i) & 127u64
+      if (k == 0u64 || k > n || lp.insts[k] != i) { return 2u64 }
+      val op = irOp(w, i)
+      val c = irC(w, i)
+      val wide = irTy(w, i) == IR_TY_I64
+      val mask = if (wide) { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0xFFFF_FFFFu64 }
+      var ta = 0u8
+      var va = 0u64
+      var tb = 0u8
+      var vb = 0u64
+      var ka = 0u64
+      var kb = 0u64
+      if (irHasA(op) && op != IR_LOAD) {
+        val x = irScratch(w, irA(w, i)) & 127u64
+        if (x == 0u64 || lp.insts[x] != irA(w, i)) { return 2u64 }
+        ta = tag[x]
+        va = val0[x]
+        ka = kind[x]
+      }
+      if (irHasB(op)) {
+        val y = irScratch(w, irB(w, i)) & 127u64
+        if (y == 0u64 || lp.insts[y] != irB(w, i)) { return 2u64 }
+        tb = tag[y]
+        vb = val0[y]
+        kb = kind[y]
+      }
+      tag[k] = 0u8
+      if (op == IR_CONST) {
+        tag[k] = 1u8
+        val0[k] = irImm(w, i) & mask
+      } else if (op == IR_LOAD) {
+        tag[k] = 2u8
+        val0[k] = ibExtend(c, b)
+        kind[k] = c
+      } else if (op == IR_VGET) {
+        val s = c & 511u64
+        val ix = lp.slotIx[s].toU64() & 15u64
+        if (ibIsMoving(lp, s)) { tag[k] = 0u8 }
+        else if (ix != 0u64) {
+          if (envTag[ix] == 0u8) { return 2u64 }
+          tag[k] = envTag[ix] -% 1u8
+          val0[k] = envVal[ix]
+          kind[k] = envKind[ix]
+        } else {
+          tag[k] = 3u8
+          val0[k] = s
+        }
+      } else if (op == IR_VSET) {
+        val ix = lp.slotIx[c & 511u64].toU64() & 15u64
+        envTag[ix] = ta +% 1u8
+        envVal[ix] = va
+        envKind[ix] = ka
+      } else if (op == IR_SELECT) {
+        val z = irScratch(w, irC(w, i)) & 127u64
+        if (z == 0u64 || lp.insts[z] != irC(w, i)) { return 2u64 }
+        if (tag[z] == 1u8 || tag[z] == 2u8) {
+          val pick = val0[z] != 0u64
+          tag[k] = if (pick) { ta } else { tb }
+          val0[k] = if (pick) { va } else { vb }
+          kind[k] = if (pick) { ka } else { kb }
+        }
+      } else if (op == IR_CMP && (c == 0x46u64 || c == 0x47u64 || c == 0x51u64 || c == 0x52u64) &&
+                 ((ta == 2u8 && tb == 3u8) || (ta == 3u8 && tb == 2u8))) {
+        val s = if (ta == 3u8) { va } else { vb }
+        val lk = if (ta == 2u8) { ka } else { kb }
+        var j = 4u64
+        for (m in 0u64 until 4u64) {
+          if (m >= lp.atoms) { break }
+          if (lp.atomSlot[m] == s) { j = m }
+        }
+        if (j == 4u64) {
+          if (!grow || lp.atoms >= 3u64) { return 2u64 }
+          j = lp.atoms
+          lp.atomSlot[j & 3u64] = s
+          lp.atomKind[j & 3u64] = lk
+          lp.atoms = lp.atoms +% 1u64
+        }
+        if (lp.atomKind[j & 3u64] != lk) { return 2u64 }
+        val hit = (atoms & (1u64 << (j & 3u64))) != 0u64
+        tag[k] = 1u8
+        val0[k] = if (hit == (c == 0x46u64 || c == 0x51u64)) { 1u64 } else { 0u64 }
+      } else if ((op == IR_UNOP && (ta == 1u8 || ta == 2u8)) ||
+                 ((op == IR_BINOP || op == IR_CMP) && (ta == 1u8 || ta == 2u8) && (tb == 1u8 || tb == 2u8))) {
+        tag[k] = 1u8
+        val0[k] = irEval(c, va, vb) & mask
+      }
+      i = irNext(w, i)
+    }
+    val t = irTermKind(w, blk)
+    if (t == TERM_JMP) { blk = irSucc0(w, blk) }
+    else {
+      val cv = irScratch(w, irCondVal(w, blk)) & 127u64
+      if (cv == 0u64 || lp.insts[cv] != irCondVal(w, blk) || (tag[cv] != 1u8 && tag[cv] != 2u8)) { return 2u64 }
+      val x = val0[cv]
+      if (t == TERM_BR_IF) { blk = if ((x & 0xFFFF_FFFFu64) != 0u64) { irSucc1(w, blk) } else { irSucc0(w, blk) } }
+      else {
+        val last = irSucc1(w, blk) -% 1u64
+        val idx = x & 0xFFFF_FFFFu64
+        blk = irSucc(w, blk, if (idx < last) { idx } else { last })
+      }
+    }
+  }
+  2u64
+}
+
+// The two-byte compare loop: one decision block that loads one byte from
+// each of two streams and leaves on their (in)equality.
+private fun ibMatch(w: &Slice<U32>, lp: &mut IbLoop): Bool {
+  if (lp.n != 2u64 || lp.streams != 2u64) { return false }
+  val h = lp.h
+  if (irTermKind(w, h) != TERM_BR_IF) { return false }
+  val cond = irCondVal(w, h)
+  if (irOp(w, cond) != IR_CMP) { return false }
+  val c = irC(w, cond)
+  val x = irA(w, cond)
+  val y = irB(w, cond)
+  if ((c != 0x46u64 && c != 0x47u64 && c != 0x51u64 && c != 0x52u64) || irOp(w, x) != IR_LOAD ||
+      irOp(w, y) != IR_LOAD || irC(w, x) != irC(w, y) || irBlock(w, x) != h || irBlock(w, y) != h) { return false }
+  val sx = ibStream(w, lp, x)
+  val sy = ibStream(w, lp, y)
+  if (sx == sy || sx == IR_NONE || sy == IR_NONE) { return false }
+  // Stream 0 is the left operand. Swapping preserves (in)equality.
+  if (sx != 0u64) {
+    val t0 = lp.sSlot[0]; lp.sSlot[0] = lp.sSlot[1]; lp.sSlot[1] = t0
+    val t1 = lp.sBaseKind[0]; lp.sBaseKind[0] = lp.sBaseKind[1]; lp.sBaseKind[1] = t1
+    val t2 = lp.sBase[0]; lp.sBase[0] = lp.sBase[1]; lp.sBase[1] = t2
+    val t3 = lp.sOff[0]; lp.sOff[0] = lp.sOff[1]; lp.sOff[1] = t3
+  }
+  val equal = c == 0x46u64 || c == 0x51u64
+  val exitTaken = !ibMember(lp, irSucc1(w, h))
+  if (exitTaken == !ibMember(lp, irSucc0(w, h))) { return false }
+  lp.exitEqual = equal == exitTaken
+  lp.kind = IB_KIND_MATCH
+  true
+}
+
+private fun ibScanSet(w: &Slice<U32>, lp: &mut IbLoop): Bool {
+  if (lp.streams != 1u64) { return false }
+  var count = 0u64
+  for (b in 0u64 until 256u64) {
+    val r = ibDecide(w, lp, b, 0u64, true)
+    if (r == 2u64) { return false }
+    if (r == 1u64) {
+      lp.set[(b >> 6u64) & 3u64] = lp.set[(b >> 6u64) & 3u64] | (1u64 << (b & 63u64))
+      count = count +% 1u64
+    }
+  }
+  if (count == 256u64) { return false }
+  if (lp.atoms != 0u64) {
+    // With any atom true the loop must decide the same way for every
+    // byte: an atom is true only at its own byte value.
+    var first = true
+    for (b in 0u64 until 256u64) {
+      for (s in 1u64 until 16u64) {
+        if (s >= (1u64 << (lp.atoms & 3u64))) { break }
+        val r = ibDecide(w, lp, b, s, false)
+        if (r == 2u64) { return false }
+        if (first) { lp.polarity = r; first = false }
+        else if (r != lp.polarity) { return false }
+      }
+    }
+    if (count == 0u64 && lp.polarity == 0u64) { return false }
+  } else if (count == 0u64) { return false }
+  lp.kind = IB_KIND_SCAN
+  true
+}
+
+// Exit-set strategy: up to four ranges of the set or of its complement,
+// else the nibble table. Returns (strategy, invert, runs) with runs
+// packed as count | (lo, hi) bytes from bit 8.
+fun ibRuns(set: &Array<U64, 4>, invert: Bool): (U64, U64, U64) {
+  var runs = 0u64
+  var n = 0u64
+  var cost = 0u64
+  var open = false
+  var lo = 0u64
+  for (b in 0u64 until 257u64) {
+    val inSet = b < 256u64 && ((((set[(b >> 6u64) & 3u64] >> (b & 63u64)) & 1u64) != 0u64) != invert)
+    if (inSet && !open) { open = true; lo = b }
+    else if (!inSet && open) {
+      open = false
+      val hi = b -% 1u64
+      if (n >= 4u64) { return (IR_NONE, 0u64, 0u64) }
+      runs = runs | (((lo & 255u64) | ((hi & 255u64) << 8u64)) << ((8u64 +% 16u64 *% n) & 63u64))
+      n = n +% 1u64
+      cost = cost +% (if (lo == hi || lo == 0u64 || hi == 255u64) { 1u64 } else { 2u64 })
+    }
+  }
+  (cost, n, runs | n)
+}
+
+// (strategy, invert, runs word, vector constants).
+fun ibStrategy(set: &Array<U64, 4>): (U64, Bool, U64, U64) {
+  val (c0, n0, r0) = ibRuns(set, false)
+  val (c1, n1, r1) = ibRuns(set, true)
+  val ok0 = c0 != IR_NONE
+  val ok1 = c1 != IR_NONE && n1 != 0u64
+  if (ok0 && (!ok1 || c0 <= c1 +% 1u64)) { return (IB_RUNS, false, r0, ibRunConsts(r0)) }
+  if (ok1) { return (IB_RUNS, true, r1, ibRunConsts(r1)) }
+  (IB_TABLE, false, 0u64, 4u64)
+}
+
+inline fun ibRunLo(runs: U64, k: U64): U64 = (runs >> ((8u64 +% 16u64 *% k) & 63u64)) & 255u64
+inline fun ibRunHi(runs: U64, k: U64): U64 = (runs >> ((16u64 +% 16u64 *% k) & 63u64)) & 255u64
+inline fun ibRunMid(runs: U64, k: U64): Bool {
+  val lo = ibRunLo(runs, k)
+  val hi = ibRunHi(runs, k)
+  lo != hi && lo != 0u64 && hi != 255u64
+}
+
+fun ibRunConsts(runs: U64): U64 {
+  var n = 0u64
+  for (k in 0u64 until 4u64) {
+    if (k >= (runs & 255u64)) { break }
+    n = n +% (if (ibRunMid(runs, k)) { 2u64 } else { 1u64 })
+  }
+  n
+}
+
+private fun ibValue(w: &mut Slice<U32>, ir: &mut IrState, b: U64, slot: U64, ty: U64): U64 =
+  irEmit(w, ir, b, IR_VGET, ty, 0u64, IR_NONE, IR_NONE, slot, 0u64)
+
+// Point every edge from block `from` to `old` at `to`.
+private fun ibRedirect(w: &mut Slice<U32>, from: U64, old: U64, to: U64) {
+  val t = irTermKind(w, from)
+  if (t == TERM_BR_TAB) {
+    for (k in 0u64 until 2049u64) {
+      if (k >= irSucc1(w, from)) { break }
+      if (irArg(w, irSucc0(w, from) +% k) == old) { irSetArg(w, irSucc0(w, from) +% k, to) }
+    }
+  } else {
+    if (irSucc0(w, from) == old) { irSetSucc0(w, from, to) }
+    if (t == TERM_BR_IF && irSucc1(w, from) == old) { irSetSucc1(w, from, to) }
+  }
+}
+
+private inline fun ibLocal(w: &Slice<U32>, x: U64, mark: U64): Bool = x == IR_NONE || irScratch(w, x) == mark
+
+// The peeled copy clones every member: each must end in a jump or a
+// two-way branch and use only values of its own block (true before SSA,
+// checked anyway), and the copy must fit the function's budgets.
+private fun ibPeelable(w: &mut Slice<U32>, ir: &IrState, lp: &IbLoop): Bool {
+  if (ir.nVars +% 1u64 >= IR_MAX_VARS || ir.nBlocks +% lp.n +% 4u64 >= IR_MAX_BLOCKS ||
+      ir.nEdges +% 2u64 *% lp.n +% 16u64 >= IR_MAX_EDGES) { return false }
+  var total = 0u64
+  for (j in 0u64 until 8u64) {
+    if (j >= lp.n) { break }
+    val b = lp.members[j & 7u64]
+    val t = irTermKind(w, b)
+    if (t != TERM_JMP && t != TERM_BR_IF) { return false }
+    val mark = 0x4000_0000u64 | b
+    var i = irFirst(w, b)
+    for (q in 0u64 until 256u64) {
+      if (i == IR_NONE) { break }
+      val op = irOp(w, i)
+      if ((irHasA(op) && !ibLocal(w, irA(w, i), mark)) || (irHasB(op) && !ibLocal(w, irB(w, i), mark)) ||
+          (irHasC(op) && !ibLocal(w, irC(w, i), mark)) || irHasArgs(op)) { return false }
+      irSetScratch(w, i, mark)
+      total = total +% 1u64
+      i = irNext(w, i)
+    }
+    if (i != IR_NONE) { return false }
+    if (t == TERM_BR_IF && irScratch(w, irCondVal(w, b)) != mark) { return false }
+  }
+  ir.nInsts +% total +% 64u64 <= IR_EXPAND_LIMIT
+}
+
+// The wasm compare opcode of each normal bound form.
+inline fun ibBoundOp(form: U64): U64 =
+  if (form == IB_NE) { 0x47u64 } else if (form == IB_LTU) { 0x49u64 } else if (form == IB_LTS) { 0x48u64 }
+  else if (form == IB_LEU) { 0x4Du64 } else { 0x4Cu64 }
+
+private fun ibEnd(w: &mut Slice<U32>, ir: &mut IrState, b: U64, lp: &IbLoop): U64 =
+  if (lp.endIsConst) { irEmit(w, ir, b, IR_CONST, IR_TY_I32, IR_PURE, IR_NONE, IR_NONE, IR_NONE, lp.endConst) }
+  else { ibValue(w, ir, b, lp.endSlot, IR_TY_I32) }
+
+private fun ibConst(w: &mut Slice<U32>, ir: &mut IrState, b: U64, x: U64): U64 =
+  irEmit(w, ir, b, IR_CONST, IR_TY_I32, IR_PURE, IR_NONE, IR_NONE, IR_NONE, x & 0xFFFF_FFFFu64)
+
+private fun ibOp(w: &mut Slice<U32>, ir: &mut IrState, b: U64, kind: U64, x: U64, y: U64, c: U64): U64 =
+  irEmit(w, ir, b, kind, IR_TY_I32, IR_PURE, x, y, c, 0u64)
+
+// Long loops run scalar for IB_PEEL iterations first, so short scans never
+// reach the prefix. The first iterations run in a copy of the loop whose
+// latch compares against lim instead of end; lim never lets the copy run
+// an iteration the loop would not (ib_peel_* in ir_bytevec_laws.clvr). The
+// copy costs nothing per iteration and remains a plain loop for the
+// unroller.
+//   entries -> P (lim) -> copy of the loop -> (latch fails) E: the real
+//   test of the bound; true -> prefix V -> original header, false -> the
+//   loop's exit. Other exits of the copy are the loop's exits.
+private fun ibCommit(w: &mut Slice<U32>, ir: &mut IrState, lp: &IbLoop): Bool {
+  val h = lp.h
+  if (!ibPeelable(w, ir, lp)) { return false }
+  val lim = ir.nVars
+  ir.nVars = lim +% 1u64
+  ir.varTy[lim & 1023u64] = IR_TY_I32.truncU8()
+  val p = irNewBlock(w, ir)
+  val first = ir.nBlocks
+  var l1 = IR_NO_BLK
+  for (j in 0u64 until 8u64) {
+    if (j >= lp.n) { break }
+    val src = lp.members[j & 7u64]
+    val dst = irNewBlock(w, ir)
+    if (dst == IR_NO_BLK) { return false }
+    if (src == lp.l) { l1 = dst }
+    irSetBlockStart(w, dst, irBlockStart(w, src))
+    irSetBlockPos(w, dst, irBlockPos(w, src))
+    // irCloneTestedBlock maps operands through the scratch field.
+    var i = irFirst(w, src)
+    for (q in 0u64 until 256u64) {
+      if (i == IR_NONE) { break }
+      irSetScratch(w, i, IR_NONE)
+      i = irNext(w, i)
+    }
+    irCloneTestedBlock(w, ir, src, dst)
+  }
+  val e = irNewBlock(w, ir)
+  val v = irNewBlock(w, ir)
+  if (p == IR_NO_BLK || e == IR_NO_BLK || v == IR_NO_BLK || l1 == IR_NO_BLK || ir.failed != 0u64) { return false }
+  val exit = if (irSucc0(w, lp.l) == h) { irSucc1(w, lp.l) } else { irSucc0(w, lp.l) }
+  for (j in 0u64 until 8u64) {
+    if (j >= lp.n) { break }
+    val src = lp.members[j & 7u64]
+    val dst = first +% j
+    for (side in 0u64 until 2u64) {
+      if (side >= irSuccCount(w, src)) { break }
+      val target = irSucc(w, src, side)
+      var to = target
+      if (src == lp.l) { to = if (target == h) { first } else { e } }
+      else {
+        for (m in 0u64 until 8u64) {
+          if (m < lp.n && target == lp.members[m]) { to = first +% m }
+        }
+      }
+      if (side == 0u64) { irSetSucc0(w, dst, to) } else { irSetSucc1(w, dst, to) }
+    }
+  }
+  // The copy's latch tests lim in place of end.
+  val test = irCondVal(w, l1)
+  val g = ibValue(w, ir, l1, lim, IR_TY_I32)
+  irUnlinkInst(w, g)
+  irInsertBefore(w, l1, test, g)
+  if (lp.endSide == 0u64) { irSetA(w, test, g) } else { irSetB(w, test, g) }
+  irSetBlockStart(w, p, irBlockStart(w, h))
+  irSetBlockPos(w, p, irBlockPos(w, h))
+  irSetBlockStart(w, v, irBlockStart(w, h))
+  irSetBlockPos(w, v, irBlockPos(w, h))
+  irSetBlockStart(w, e, irBlockStart(w, lp.l))
+  irSetBlockPos(w, e, irBlockPos(w, lp.l))
+  // P: lim by the trip count N the bound allows (ibPeelLim models it):
+  // N <= 17, no block would follow the first iteration: lim = end, the
+  // copy is the whole loop. N <= IB_SHORT: one scalar iteration, then
+  // blocks cover most of the loop. Otherwise IB_PEEL scalar iterations.
+  val s0 = ibValue(w, ir, p, lp.boundSlot, IR_TY_I32)
+  val end0 = ibEnd(w, ir, p, lp)
+  val loose = if (lp.cmp == IB_LEU || lp.cmp == IB_LES) { 1u64 } else { 0u64 }
+  val kFar = ibConst(w, ir, p, IB_PEEL -% loose)
+  val far = ibOp(w, ir, p, IR_BINOP, s0, kFar, 0x6Au64)
+  val kNear = ibConst(w, ir, p, 1u64 -% loose)
+  val near = ibOp(w, ir, p, IR_BINOP, s0, kNear, 0x6Au64)
+  var big = IR_NONE
+  var mid = IR_NONE
+  if (lp.cmp == IB_NE) {
+    // d1 = N - 1 (mod 2^32).
+    val one = ibConst(w, ir, p, 1u64)
+    val d = ibOp(w, ir, p, IR_BINOP, end0, s0, 0x6Bu64)
+    val d1 = ibOp(w, ir, p, IR_BINOP, d, one, 0x6Bu64)
+    val k32 = ibConst(w, ir, p, IB_SHORT)
+    val k17 = ibConst(w, ir, p, 17u64)
+    big = ibOp(w, ir, p, IR_CMP, d1, k32, 0x4Fu64)
+    mid = ibOp(w, ir, p, IR_CMP, d1, k17, 0x4Fu64)
+  } else {
+    // N > IB_SHORT iff s0 + IB_SHORT - loose < end without wrapping,
+    // N >= 18 iff s0 + 17 - loose < end.
+    val signed = lp.cmp == IB_LTS || lp.cmp == IB_LES
+    val gt = if (signed) { 0x4Au64 } else { 0x4Bu64 }
+    val lt = if (signed) { 0x48u64 } else { 0x49u64 }
+    val k32 = ibConst(w, ir, p, IB_SHORT -% loose)
+    val k17 = ibConst(w, ir, p, 17u64 -% loose)
+    val x32 = ibOp(w, ir, p, IR_BINOP, s0, k32, 0x6Au64)
+    val x17 = ibOp(w, ir, p, IR_BINOP, s0, k17, 0x6Au64)
+    val up32 = ibOp(w, ir, p, IR_CMP, x32, s0, gt)
+    val in32 = ibOp(w, ir, p, IR_CMP, x32, end0, lt)
+    val up17 = ibOp(w, ir, p, IR_CMP, x17, s0, gt)
+    val in17 = ibOp(w, ir, p, IR_CMP, x17, end0, lt)
+    big = ibOp(w, ir, p, IR_BINOP, up32, in32, 0x71u64)
+    mid = ibOp(w, ir, p, IR_BINOP, up17, in17, 0x71u64)
+  }
+  val small = irEmit(w, ir, p, IR_SELECT, IR_TY_I32, IR_PURE, near, end0, mid, 0u64)
+  val limit = irEmit(w, ir, p, IR_SELECT, IR_TY_I32, IR_PURE, far, small, big, 0u64)
+  irEmit(w, ir, p, IR_VSET, IR_TY_VOID, 0u64, limit, IR_NONE, lim, 0u64)
+  irSetTerm(w, p, TERM_JMP, IR_NONE, first, IR_NO_BLK, 0u64)
+  // E: the copy stopped; continue in the prefix iff the real bound holds.
+  val s1 = ibValue(w, ir, e, lp.boundSlot, IR_TY_I32)
+  val end1 = ibEnd(w, ir, e, lp)
+  val more = ibOp(w, ir, e, IR_CMP, s1, end1, ibBoundOp(lp.cmp))
+  irSetTerm(w, e, TERM_BR_IF, more, exit, v, 0u64)
+  for (k in 0u64 until 4u64) {
+    if (k < lp.nEnts) { ibRedirect(w, lp.ents[k], h, p) }
+  }
+  var input = [IR_NONE; 8]
+  input[0] = ibValue(w, ir, v, lp.boundSlot, IR_TY_I32)
+  input[1] = ibEnd(w, ir, v, lp)
+  var nIn = 2u64
+  for (k in 0u64 until 2u64) {
+    if (k >= lp.streams) { break }
+    var a = ibValue(w, ir, v, lp.sSlot[k], IR_TY_I32)
+    if (lp.sBaseKind[k] != 0u64) {
+      val base = if (lp.sBaseKind[k] == 1u64) { ibValue(w, ir, v, lp.sBase[k], IR_TY_I32) }
+                 else { irEmit(w, ir, v, IR_CONST, IR_TY_I32, IR_PURE, IR_NONE, IR_NONE, 0u64, lp.sBase[k]) }
+      a = irEmit(w, ir, v, IR_BINOP, IR_TY_I32, IR_PURE, a, base, 0x6Au64, 0u64)
+    }
+    input[nIn & 7u64] = a
+    nIn = nIn +% 1u64
+  }
+  for (k in 0u64 until 3u64) {
+    if (k >= lp.atoms) { break }
+    val wide = lp.atomKind[k] == 0x30u64 || lp.atomKind[k] == 0x31u64
+    input[nIn & 7u64] = ibValue(w, ir, v, lp.atomSlot[k], if (wide) { IR_TY_I64 } else { IR_TY_I32 })
+    nIn = nIn +% 1u64
+  }
+  val args = irReserveArgs(ir, nIn +% IB_PLAN_WORDS)
+  if (args == IR_NONE || ir.failed != 0u64) { return false }
+  for (k in 0u64 until 8u64) {
+    if (k >= nIn) { break }
+    irSetArg(w, args +% k, input[k])
+  }
+  val plan = args +% nIn
+  val run = irEmit(w, ir, v, IR_RUN, IR_TY_I32, IR_MEM_READ | IR_MEM_WRITE,
+                   IR_NONE, IR_NONE, nIn, args | (plan << 32u64))
+  val (strategy, invert, runs, consts) = if (lp.kind == IB_KIND_SCAN) { ibStrategy(lp.set) }
+                                         else { (0u64, false, 0u64, 0u64) }
+  val nfp = if (lp.kind == IB_KIND_MATCH) { 3u64 }
+            else if (strategy == IB_TABLE) { 9u64 +% lp.atoms } else { 3u64 +% consts +% lp.atoms }
+  irSetArg(w, plan, ir.vectorHead)
+  ir.vectorHead = run
+  irSetArg(w, plan +% 1u64, ivKey(1u64, 0u64, 0u64) | (IB_FMT << 24u64))
+  irSetArg(w, plan +% 2u64, ivKey(lp.streams, 0u64, 0u64))
+  irSetArg(w, plan +% 3u64, ivKey(0u64, nfp, 0u64))
+  for (k in 4u64 until 9u64) { irSetArg(w, plan +% k, 0u64) }
+  var akinds = 0u64
+  for (k in 0u64 until 3u64) {
+    if (k >= lp.atoms) { break }
+    val ak = lp.atomKind[k]
+    val code = (if (ak == 0x2Cu64 || ak == 0x30u64) { 1u64 } else { 0u64 }) |
+               (if (ak == 0x30u64 || ak == 0x31u64) { 2u64 } else { 0u64 })
+    akinds = akinds | (code << ((2u64 *% k) & 63u64))
+  }
+  irSetArg(w, plan +% IB_WORD_KIND, lp.kind | (lp.cmp << 4u64) | (lp.streams << 8u64) | (lp.atoms << 12u64) |
+           (strategy << 16u64) | (if (invert) { 1u64 << 18u64 } else { 0u64 }) | ((lp.polarity & 1u64) << 19u64) |
+           (if (lp.exitEqual) { 1u64 << 20u64 } else { 0u64 }) | (akinds << 24u64))
+  irSetArg(w, plan +% IB_WORD_OFF, lp.sOff[0])
+  irSetArg(w, plan +% IB_WORD_OFF +% 1u64, lp.sOff[1])
+  for (k in 0u64 until 8u64) {
+    irSetArg(w, plan +% IB_WORD_SET +% k, (lp.set[(k >> 1u64) & 3u64] >> ((32u64 *% (k & 1u64)) & 63u64)) & 0xFFFF_FFFFu64)
+  }
+  irSetArg(w, plan +% IB_WORD_RUNS, runs & 0xFFFF_FFFFu64)
+  irSetArg(w, plan +% IB_WORD_RUNS +% 1u64, (runs >> 32u64) & 0xFFFF_FFFFu64)
+  irSetArg(w, plan +% IB_WORD_RUNS +% 2u64, 0u64)
+  for (k in 0u64 until 4u64) {
+    if (k >= lp.nMoving) { break }
+    val s = lp.moving[k]
+    val old = ibValue(w, ir, v, s, IR_TY_I32)
+    val sum = irEmit(w, ir, v, IR_BINOP, IR_TY_I32, IR_PURE, old, run, 0x6Au64, 0u64)
+    irEmit(w, ir, v, IR_VSET, IR_TY_VOID, 0u64, sum, IR_NONE, s, 0u64)
+  }
+  irSetTerm(w, v, TERM_JMP, IR_NONE, h, IR_NO_BLK, 0u64)
+  ir.failed == 0u64
+}
+
+private fun ibTry(w: &mut Slice<U32>, ir: &mut IrState, h: U64, l: U64): Bool {
+  var lp = ibInit()
+  lp.h = h
+  lp.l = l
+  if (!ibMembers(w, ir, lp)) { return false }
+  // Slots written anywhere in the loop.
+  for (j in 0u64 until 8u64) {
+    if (j >= lp.n) { break }
+    var i = irFirst(w, lp.members[j & 7u64])
+    for (q in 0u64 until 128u64) {
+      if (i == IR_NONE) { break }
+      if (irOp(w, i) == IR_VSET) {
+        val s = irC(w, i)
+        if (s >= 512u64) { return false }
+        lp.written[(s >> 6u64) & 7u64] = lp.written[(s >> 6u64) & 7u64] | (1u64 << (s & 63u64))
+      }
+      i = irNext(w, i)
+    }
+    if (i != IR_NONE) { return false }
+  }
+  if (!ibLatch(w, lp) || !ibScan(w, lp)) { return false }
+  if (!ibMatch(w, lp) && !ibScanSet(w, lp)) { return false }
+  for (k in 0u64 until 2u64) {
+    if (k >= lp.streams) { break }
+    if (lp.sBaseKind[k] == 1u64 && ir.varTy[lp.sBase[k] & 1023u64].toU64() != IR_TY_I32) { return false }
+  }
+  if (!lp.endIsConst && ir.varTy[lp.endSlot & 1023u64].toU64() != IR_TY_I32) { return false }
+  ibCommit(w, ir, lp)
+}
+
+// Hook for irExpandLoops: ARM64 only, unshared memory, whole functions.
+fun irByteLoops(w: &mut Slice<U32>, ir: &mut IrState): Bool {
+  if (ir.targetX86 || ir.vectorHead > IR_NONE || ir.regionEnd != 0u64 || ir.tailKind != 0u64 ||
+      ir.nInsts +% 4096u64 > IR_EXPAND_LIMIT) { return false }
+  val original = ir.nBlocks
+  var changed = false
+  var done = 0u64
+  for (l in 0u64 until IR_MAX_BLOCKS) {
+    if (l >= original || done >= 16u64) { break }
+    if (irTermKind(w, l) == TERM_BR_IF) {
+      val h = if (irSucc1(w, l) < original && irDominates(w, ir, irSucc1(w, l), l)) { irSucc1(w, l) }
+              else if (irSucc0(w, l) < original && irDominates(w, ir, irSucc0(w, l), l)) { irSucc0(w, l) }
+              else { IR_NO_BLK }
+      if (h != IR_NO_BLK && irSucc0(w, l) != irSucc1(w, l) && h != l &&
+          ir.nInsts +% 64u64 <= IR_EXPAND_LIMIT && ir.nBlocks +% 4u64 < IR_MAX_BLOCKS &&
+          ir.nEdges +% 8u64 < IR_MAX_EDGES && ir.nArgs +% 64u64 < IR_MAX_ARGS && ir.failed == 0u64) {
+        if (ibTry(w, ir, h, l)) {
+          changed = true
+          done = done +% 1u64
+        }
+      }
+    }
+  }
+  changed
+}
+
+// ---------------------------------------------------------------- NEON
+
+private fun ibSave(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, v: &IvRun, restore: Bool) {
+  var mask = v.saves
+  jClearSlots(st)
+  for (k in 0u64 until 32u64) {
+    if (mask == 0u64) { break }
+    val r = i64Ctz(mask)
+    if (restore) { irMove(code, w, st, r, v.base +% k, true) }
+    else { irMove(code, w, st, v.base +% k, r, true) }
+    mask = mask & (mask -% 1u64)
+  }
+  jClearSlots(st)
+}
+
+inline fun ibMovi(d: U64, imm: U64): U64 =
+  0x4F00_E400u64 | (((imm >> 5u64) & 7u64) << 16u64) | ((imm & 31u64) << 5u64) | (d & 31u64)
+inline fun ibCmeq(d: U64, n: U64, m: U64): U64 = jitEncVec3(0x6E20_8C00u64, d, n, m)
+inline fun ibCmhs(d: U64, n: U64, m: U64): U64 = jitEncVec3(0x6E20_3C00u64, d, n, m)
+inline fun ibCmtst(d: U64, n: U64, m: U64): U64 = jitEncVec3(0x4E20_8C00u64, d, n, m)
+inline fun ibOrr(d: U64, n: U64, m: U64): U64 = jitEncVec3(0x4EA0_1C00u64, d, n, m)
+inline fun ibAnd(d: U64, n: U64, m: U64): U64 = jitEncVec3(0x4E20_1C00u64, d, n, m)
+inline fun ibBic(d: U64, n: U64, m: U64): U64 = jitEncVec3(0x4E60_1C00u64, d, n, m)
+inline fun ibBsl(d: U64, n: U64, m: U64): U64 = jitEncVec3(0x6E60_1C00u64, d, n, m)
+inline fun ibSubB(d: U64, n: U64, m: U64): U64 = jitEncVec3(0x6E20_8400u64, d, n, m)
+inline fun ibTbl(d: U64, n: U64, m: U64): U64 = jitEncVec3(0x4E00_0000u64, d, n, m)
+inline fun ibMvn(d: U64, n: U64): U64 = jitEncVec2(0x6E20_5800u64, d, n)
+inline fun ibShrn4(d: U64, n: U64): U64 = jitEncVec2(0x0F0C_8400u64, d, n)
+inline fun ibUshr4(d: U64, n: U64): U64 = jitEncVec2(0x6F0C_0400u64, d, n)
+inline fun ibCmlt0(d: U64, n: U64): U64 = jitEncVec2(0x4E20_A800u64, d, n)
+inline fun ibDup(d: U64, n: U64): U64 = jitEncVec2(0x4E01_0C00u64, d, n)
+inline fun ibFmovXD(d: U64, n: U64): U64 = jitEncVec2(0x9E66_0000u64, d, n)
+
+// Membership of byte b in the 256-bit set e0 | e1 << 64 | e2 << 128 | e3 << 192.
+inline fun ibSetHas(e0: U64, e1: U64, e2: U64, e3: U64, b: U64): Bool {
+  val x = b & 255u64
+  val word = if (x < 64u64) { e0 } else if (x < 128u64) { e1 } else if (x < 192u64) { e2 } else { e3 }
+  ((word >> (x & 63u64)) & 1u64) != 0u64
+}
+
+inline fun ibRowBit(e0: U64, e1: U64, e2: U64, e3: U64, b: U64, j: U64): U64 =
+  if (ibSetHas(e0, e1, e2, e3, b)) { 1u64 << (j & 7u64) } else { 0u64 }
+
+// Row lo of the low (high = false) or high half of the nibble table:
+// bit j says whether byte 16j + lo (+ 128) belongs to the set.
+inline fun ibRow(e0: U64, e1: U64, e2: U64, e3: U64, lo: U64, high: Bool): U64 {
+  val b = (if (high) { 128u64 } else { 0u64 }) +% (lo & 15u64)
+  ibRowBit(e0, e1, e2, e3, b, 0u64) | ibRowBit(e0, e1, e2, e3, b +% 16u64, 1u64) |
+  ibRowBit(e0, e1, e2, e3, b +% 32u64, 2u64) | ibRowBit(e0, e1, e2, e3, b +% 48u64, 3u64) |
+  ibRowBit(e0, e1, e2, e3, b +% 64u64, 4u64) | ibRowBit(e0, e1, e2, e3, b +% 80u64, 5u64) |
+  ibRowBit(e0, e1, e2, e3, b +% 96u64, 6u64) | ibRowBit(e0, e1, e2, e3, b +% 112u64, 7u64)
+}
+
+private fun ibRange(code: &mut Slice<U32>, st: &mut JitState, d: U64, vdat: U64, tmp: U64,
+                    lo: U64, hi: U64, k0: U64, k1: U64) {
+  if (lo == hi) { jEmit(code, st, ibCmeq(d, vdat, k0)) }
+  else if (lo == 0u64) { jEmit(code, st, ibCmhs(d, k0, vdat)) }
+  else if (hi == 255u64) { jEmit(code, st, ibCmhs(d, vdat, k0)) }
+  else {
+    jEmit(code, st, ibSubB(tmp, vdat, k0))
+    jEmit(code, st, ibCmhs(d, k1, tmp))
+  }
+}
+
+fun ibNeon(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, i: U64, d: U64) {
+  val v = ivOpen(w, i)
+  val at = v.plan
+  val desc = irArg(w, at +% IB_WORD_KIND)
+  val kind = desc & 15u64
+  val cmp = (desc >> 4u64) & 15u64
+  val streams = (desc >> 8u64) & 3u64
+  val atoms = (desc >> 12u64) & 3u64
+  val strategy = (desc >> 16u64) & 3u64
+  val invert = ((desc >> 18u64) & 1u64) != 0u64
+  val polarity = (desc >> 19u64) & 1u64
+  val exitEqual = ((desc >> 20u64) & 1u64) != 0u64
+  val runs = irArg(w, at +% IB_WORD_RUNS) | (irArg(w, at +% IB_WORD_RUNS +% 1u64) << 32u64)
+  var set = [0u64; 4]
+  for (k in 0u64 until 4u64) {
+    set[k] = irArg(w, at +% IB_WORD_SET +% 2u64 *% k) | (irArg(w, at +% IB_WORD_SET +% 2u64 *% k +% 1u64) << 32u64)
+  }
+  var slow = [0u64; 16]
+  var n = 0u64
+  ibSave(code, w, st, v, false)
+  irMove(code, w, st, JR_S2, ivHome(v, irHome(w, ivArg(w, i, 0u64))), false)
+  irMove(code, w, st, JR_S0, ivHome(v, irHome(w, ivArg(w, i, 1u64))), false)
+  // S2 = iterations the scalar loop would run, minus one: it always
+  // executes the last of them. A failed precondition means no block.
+  if (cmp == IB_NE) {
+    jEmit(code, st, jitEncRRR(JO_SUB_R, false, JR_S2, JR_S0, JR_S2, 0u64, 0u64))
+    jAddImm(code, st, true, false, JR_S2, JR_S2, 1u64)
+  } else {
+    jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, JR_S0, JR_S2, 0u64, 0u64))
+    slow[0] = st.pos
+    n = 1u64
+    val stop = if (cmp == IB_LTU) { JC_LS } else if (cmp == IB_LTS) { JC_LE } else if (cmp == IB_LEU) { JC_LO } else { JC_LT }
+    jEmit(code, st, jitEncBcond(stop))
+    jEmit(code, st, jitEncRRR(JO_SUB_R, false, JR_S2, JR_S0, JR_S2, 0u64, 0u64))
+    if (cmp == IB_LTU || cmp == IB_LTS) { jAddImm(code, st, true, false, JR_S2, JR_S2, 1u64) }
+  }
+  jEmit(code, st, jitEncBitfield(JO_UBFM, false, JR_S2, JR_S2, 4u64, 31u64))
+  slow[n & 15u64] = st.pos
+  n = n +% 1u64
+  jEmit(code, st, jitEncCbz(false, true, JR_S2))
+  // Clamp the block count by linear memory for every stream.
+  jLdrCtx(code, st, JR_S1, JCTX_MEMLIM)
+  jAddImm(code, st, false, true, JR_S1, JR_S1, 8u64)
+  for (k in 0u64 until 2u64) {
+    if (k >= streams) { break }
+    val g = v.gp[k & 15u64]
+    val x = ivHome(v, irHome(w, ivArg(w, i, 2u64 +% k)))
+    if (x < 32u64) { jEmit(code, st, jitEncBitfield(JO_UBFM, false, g, x, 0u64, 31u64)) }
+    else {
+      irMove(code, w, st, g, x, false)
+      if (x >= IRC_CONST) { jEmit(code, st, jitEncBitfield(JO_UBFM, false, g, g, 0u64, 31u64)) }
+    }
+    val off = irArg(w, at +% IB_WORD_OFF +% k)
+    if (off != 0u64) {
+      if (jitImm12Ok(off)) { jAddImm(code, st, false, true, g, g, off) }
+      else {
+        jMovImm(code, st, JR_S0, off)
+        jEmit(code, st, jitEncRRR(JO_ADD_R, true, g, g, JR_S0, 0u64, 0u64))
+      }
+    }
+    jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_S0, JR_S1, g, 0u64, 0u64))
+    slow[n & 15u64] = st.pos
+    n = n +% 1u64
+    jEmit(code, st, jitEncBcond(JC_LS))
+    jEmit(code, st, jitEncBitfield(JO_UBFM, true, JR_S0, JR_S0, 4u64, 63u64))
+    jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, JR_S2, JR_S0, 0u64, 0u64))
+    jEmit(code, st, jitEncCsel(JO_CSEL, true, JR_S2, JR_S2, JR_S0, JC_LS))
+  }
+  slow[n & 15u64] = st.pos
+  n = n +% 1u64
+  jEmit(code, st, jitEncCbz(false, true, JR_S2))
+  // Register plan. 0 data, 1 mask, 2 temporary, then constants.
+  val vdat = v.fp[0]
+  val acc = v.fp[1]
+  val tmp = v.fp[2]
+  var next = 3u64
+  var kreg = [0u64; 8]
+  var t2 = 0u64
+  var t3 = 0u64
+  if (kind == IB_KIND_SCAN && strategy == IB_TABLE) {
+    t2 = v.fp[3]
+    t3 = v.fp[4]
+    val k0f = v.fp[5]
+    val ka = v.fp[6]
+    val kb = v.fp[7]
+    val kbits = v.fp[8]
+    next = 9u64
+    jEmit(code, st, jitEncAdr(JR_S0, 8u64))
+    jEmit(code, st, jitPatchField(JO_B, 13u64))
+    for (part in 0u64 until 3u64) {
+      for (q in 0u64 until 4u64) {
+        var word = 0u64
+        for (byte in 0u64 until 4u64) {
+          val lo = 4u64 *% q +% byte
+          val x = if (part == 2u64) { 1u64 << (lo & 7u64) } else { ibRow(set[0], set[1], set[2], set[3], lo, part == 1u64) }
+          word = word | ((x & 255u64) << ((8u64 *% byte) & 63u64))
+        }
+        jEmit(code, st, word)
+      }
+    }
+    jEmit(code, st, jitEncLdStImm(0x3DC0_0000u64, ka, JR_S0, 0u64))
+    jEmit(code, st, jitEncLdStImm(0x3DC0_0000u64, kb, JR_S0, 1u64))
+    jEmit(code, st, jitEncLdStImm(0x3DC0_0000u64, kbits, JR_S0, 2u64))
+    jEmit(code, st, ibMovi(k0f, 15u64))
+    kreg[0] = k0f
+    kreg[1] = ka
+    kreg[2] = kb
+    kreg[3] = kbits
+  } else if (kind == IB_KIND_SCAN) {
+    var c = 0u64
+    for (k in 0u64 until 4u64) {
+      if (k >= (runs & 255u64)) { break }
+      val lo = ibRunLo(runs, k)
+      val hi = ibRunHi(runs, k)
+      val first = if (lo == 0u64 && lo != hi) { hi } else { lo }
+      jEmit(code, st, ibMovi(v.fp[(3u64 +% c) & 31u64], first))
+      c = c +% 1u64
+      if (ibRunMid(runs, k)) {
+        jEmit(code, st, ibMovi(v.fp[(3u64 +% c) & 31u64], hi -% lo))
+        c = c +% 1u64
+      }
+    }
+    next = 3u64 +% c
+  }
+  // Equality atoms: their invariant must be a value the byte load can
+  // produce, else the prefix is skipped. Each becomes a byte splat.
+  for (k in 0u64 until 3u64) {
+    if (k >= atoms) { break }
+    val code2 = (desc >> ((24u64 +% 2u64 *% k) & 63u64)) & 3u64
+    val wide = (code2 & 2u64) != 0u64
+    irMove(code, w, st, JR_S0, ivHome(v, irHome(w, ivArg(w, i, 2u64 +% streams +% k))), wide)
+    if ((code2 & 1u64) != 0u64) {
+      jAddImm(code, st, false, wide, JR_S1, JR_S0, 128u64)
+      jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, wide, JR_ZR, JR_S1, 255u64, false))
+    } else {
+      jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, wide, JR_ZR, JR_S0, 255u64, false))
+    }
+    slow[n & 15u64] = st.pos
+    n = n +% 1u64
+    jEmit(code, st, jitEncBcond(JC_HI))
+    jEmit(code, st, ibDup(v.fp[(next +% k) & 31u64], JR_S0))
+  }
+  for (k in 0u64 until 2u64) {
+    if (k >= streams) { break }
+    jEmit(code, st, jitEncRRR(JO_ADD_R, true, v.gp[k], v.gp[k], JR_MEMBASE, 0u64, 0u64))
+  }
+  jMov(code, st, JR_S0, v.gp[0])
+  val top = st.pos
+  var found = 0u64
+  if (kind == IB_KIND_MATCH) {
+    jEmit(code, st, jitQPost(true, vdat, v.gp[0]))
+    jEmit(code, st, jitQPost(true, acc, v.gp[1]))
+    jEmit(code, st, ibCmeq(acc, vdat, acc))
+    jEmit(code, st, ibShrn4(tmp, acc))
+    jEmit(code, st, ibFmovXD(JR_S1, tmp))
+    if (exitEqual) {
+      found = st.pos
+      jEmit(code, st, jitEncCbz(true, true, JR_S1))
+    } else {
+      jEmit(code, st, jitEncAddSubImm(JO_ADDS_I, true, JR_ZR, JR_S1, 1u64, false))
+      found = st.pos
+      jEmit(code, st, jitEncBcond(JC_NE))
+    }
+  } else {
+    jEmit(code, st, jitQPost(true, vdat, v.gp[0]))
+    var started = false
+    if (strategy == IB_TABLE) {
+      jEmit(code, st, ibAnd(tmp, vdat, kreg[0]))
+      jEmit(code, st, ibTbl(t2, kreg[1], tmp))
+      jEmit(code, st, ibTbl(tmp, kreg[2], tmp))
+      jEmit(code, st, ibUshr4(t3, vdat))
+      jEmit(code, st, ibTbl(t3, kreg[3], t3))
+      jEmit(code, st, ibCmlt0(acc, vdat))
+      jEmit(code, st, ibBsl(acc, tmp, t2))
+      jEmit(code, st, ibCmtst(acc, acc, t3))
+      started = true
+    } else {
+      var c = 0u64
+      for (k in 0u64 until 4u64) {
+        if (k >= (runs & 255u64)) { break }
+        val lo = ibRunLo(runs, k)
+        val hi = ibRunHi(runs, k)
+        val k0 = v.fp[(3u64 +% c) & 31u64]
+        val k1 = v.fp[(4u64 +% c) & 31u64]
+        c = c +% (if (ibRunMid(runs, k)) { 2u64 } else { 1u64 })
+        if (!started) { ibRange(code, st, acc, vdat, tmp, lo, hi, k0, k1) }
+        else {
+          ibRange(code, st, tmp, vdat, tmp, lo, hi, k0, k1)
+          jEmit(code, st, ibOrr(acc, acc, tmp))
+        }
+        started = true
+      }
+    }
+    if (invert) { jEmit(code, st, ibMvn(acc, acc)) }
+    for (k in 0u64 until 3u64) {
+      if (k >= atoms) { break }
+      val kx = v.fp[(next +% k) & 31u64]
+      if (!started) { jEmit(code, st, ibCmeq(acc, vdat, kx)) }
+      else {
+        jEmit(code, st, ibCmeq(tmp, vdat, kx))
+        jEmit(code, st, if (polarity != 0u64) { ibOrr(acc, acc, tmp) } else { ibBic(acc, acc, tmp) })
+      }
+      started = true
+    }
+    jEmit(code, st, ibShrn4(tmp, acc))
+    jEmit(code, st, ibFmovXD(JR_S1, tmp))
+    found = st.pos
+    jEmit(code, st, jitEncCbz(true, true, JR_S1))
+  }
+  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_S2, JR_S2, 1u64, false))
+  jEmit(code, st, jitPatchField(jitEncBcond(JC_NE), top -% st.pos))
+  // Every block clear: the distance is the bytes consumed.
+  jEmit(code, st, jitEncRRR(JO_SUB_R, true, JR_S2, v.gp[0], JR_S0, 0u64, 0u64))
+  val out1 = st.pos
+  jEmit(code, st, JO_B)
+  // First leaving byte: 4 mask bits per lane, lowest lane first.
+  jPatchAt(code, st, found, st.pos)
+  if (kind == IB_KIND_MATCH && !exitEqual) { jEmit(code, st, jitEncRRR(JO_ORN_R, true, JR_S1, JR_ZR, JR_S1, 0u64, 0u64)) }
+  jEmit(code, st, jitEncDp1(JO_RBIT, true, JR_S1, JR_S1))
+  jEmit(code, st, jitEncDp1(JO_CLZ, true, JR_S1, JR_S1))
+  jEmit(code, st, jitEncRRR(JO_SUB_R, true, JR_S2, v.gp[0], JR_S0, 0u64, 0u64))
+  jAddImm(code, st, true, true, JR_S2, JR_S2, 16u64)
+  jEmit(code, st, jitEncRRR(JO_ADD_R, true, JR_S2, JR_S2, JR_S1, 1u64, 2u64))
+  val out2 = st.pos
+  jEmit(code, st, JO_B)
+  for (q in 0u64 until 16u64) {
+    if (q >= n) { break }
+    jPatchAt(code, st, slow[q], st.pos)
+  }
+  jMov(code, st, JR_S2, JR_ZR)
+  jPatchAt(code, st, out1, st.pos)
+  jPatchAt(code, st, out2, st.pos)
+  ibSave(code, w, st, v, true)
+  jMov(code, st, d, JR_S2)
+  st.immValid = 0u64
+}
