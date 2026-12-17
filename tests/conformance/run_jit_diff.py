@@ -5623,6 +5623,33 @@ def adv_vec_ext():
               (br_if $top (i32.{cmp} (local.tee $i (i32.add (local.get $i) (i32.const {step}))) (i32.const {end}))))
             (i32.add (local.get $h) (local.get $i)))""")
         calls.extend((name, [p, t], None) for p in (0, 7, 65530) for t in (-1, start, start + step, start + 3 * step))
+    # calls (direct and indirect) inside a tiny counted loop: their arguments come from the iteration
+    funcs.append("""(type $t2 (func (param i32 i32) (result i32)))
+      (table 2 funcref) (elem (i32.const 0) $flat_mix $flat_mix2)
+      (func $flat_mix (param $a i32) (param $b i32) (result i32) (local $n i32)
+        (loop $l
+          (local.set $a (i32.add (i32.rotl (local.get $a) (i32.const 3)) (i32.mul (local.get $b) (i32.const 9))))
+          (br_if $l (i32.lt_u (local.tee $n (i32.add (local.get $n) (i32.const 1))) (i32.and (local.get $b) (i32.const 3)))))
+        (local.get $a))
+      (func $flat_mix2 (param $a i32) (param $b i32) (result i32) (local $n i32)
+        (loop $l
+          (local.set $a (i32.xor (local.get $a) (i32.shl (local.get $b) (local.get $n))))
+          (br_if $l (i32.lt_u (local.tee $n (i32.add (local.get $n) (i32.const 1))) (i32.and (local.get $a) (i32.const 3)))))
+        (local.get $a))
+      (func (export "flat_calls") (param $p i32) (param $k i32) (result i32) (local $i i32) (local $h i32)
+        (local.set $i (i32.const 0))
+        (loop $top
+          (local.set $h (call $flat_mix (local.get $h) (i32.add (local.get $i) (local.get $p))))
+          (br_if $top (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 6))))
+        (local.get $h))
+      (func (export "flat_calls_ind") (param $p i32) (param $k i32) (result i32) (local $i i32) (local $h i32)
+        (local.set $i (i32.const 0))
+        (loop $top
+          (local.set $h (call_indirect (type $t2) (local.get $h) (i32.add (local.get $i) (local.get $p)) (i32.and (local.get $k) (i32.const 1))))
+          (br_if $top (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 6))))
+        (local.get $h))""")
+    calls.extend(("flat_calls_ind", [p, k], None) for p in (0, 3, 1 << 30) for k in (0, 1, 2))
+    calls.extend(("flat_calls", [p, k], None) for p in (0, 3, 1 << 30) for k in (0, 1))
     # the test reads the counter through a later local.get; the counter is read after its update
     funcs.append("""(func (export "flat_reread") (param $p i32) (result i32) (local $i i32) (local $s i32)
         (local.set $i (i32.const 0))

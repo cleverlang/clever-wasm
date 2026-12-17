@@ -622,22 +622,26 @@ fun ibAvx(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, i: U64, d: U6
   val cnt = v.gp[streams & 15u64]
   var slow = [0u64; 16]
   var n = 0u64
-  veSave(code, w, st, v, false)
-  irxMove(code, w, st, cnt, ivHome(v, irxHome(w, ivArg(w, i, 0u64))), false)
+  // Blocks = (iterations of the scalar loop - 1) / 16 (ve_blocks_x86),
+  // in the scratch registers: loops that run fewer than 17 times leave
+  // before any register is saved.
+  var early = [0u64; 2]
+  var nEarly = 0u64
+  irxMove(code, w, st, XR_S1, ivHome(v, irxHome(w, ivArg(w, i, 0u64))), false)
   irxMove(code, w, st, XR_S0, ivHome(v, irxHome(w, ivArg(w, i, 1u64))), false)
-  // cnt = iterations of the scalar loop minus one (ib_blocks_* laws).
   if (cmp != IB_NE) {
-    xAluRR(code, st, false, 0x39u64, XR_S0, cnt)
+    xAluRR(code, st, false, 0x39u64, XR_S0, XR_S1)
     val stop = if (cmp == IB_LTU) { XC_BE } else if (cmp == IB_LTS) { XC_LE } else if (cmp == IB_LEU) { XC_B } else { XC_L }
-    slow[0] = xJccRel(code, st, stop)
-    n = 1u64
+    early[0] = xJccRel(code, st, stop)
+    nEarly = 1u64
   }
-  xAluRR(code, st, false, 0x29u64, XR_S0, cnt)
+  xAluRR(code, st, false, 0x29u64, XR_S0, XR_S1)
   if (cmp == IB_NE || cmp == IB_LTU || cmp == IB_LTS) { xAluRI(code, st, false, 5u64, XR_S0, 1u64) }
+  xShiftImm(code, st, false, 5u64, XR_S0, 4u64)
+  early[nEarly & 1u64] = xJccRel(code, st, XC_E)
+  nEarly = nEarly +% 1u64
+  veSave(code, w, st, v, false)
   xMov32(code, st, cnt, XR_S0)
-  xShiftImm(code, st, false, 5u64, cnt, 4u64)
-  slow[n & 15u64] = xJccRel(code, st, XC_E)
-  n = n +% 1u64
   // Clamp the block count by linear memory for every stream.
   xLd64(code, st, XR_S1, XR_CTX, JCTX_MEMLIM)
   xAluRI(code, st, true, 0u64, XR_S1, 8u64)
@@ -800,6 +804,13 @@ fun ibAvx(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, i: U64, d: U6
   xVzeroupper(code, st)
   veSave(code, w, st, v, true)
   xMov32(code, st, d, XR_S1)
+  val done = xJmpRel(code, st)
+  for (q in 0u64 until 2u64) {
+    if (q >= nEarly) { break }
+    xPatchRel32(code, st, early[q], st.pos)
+  }
+  xAluRR(code, st, false, 0x31u64, d, d)
+  xPatchRel32(code, st, done, st.pos)
 }
 
 // ---------------------------------------------------------------------
@@ -1006,6 +1017,8 @@ private fun flCount(w: &Slice<U32>, ir: &IrState, h: U64): U64 {
   for (q in 0u64 until IR_MAX_INSTS) {
     if (i == IR_NONE) { break }
     size = size +% 1u64
+    // irCloneTestedBlock maps operands, not argument lists (calls).
+    if (irHasArgs(irOp(w, i))) { return 0u64 }
     if (irOp(w, i) == IR_VSET) {
       val x = irA(w, i)
       if (x == irA(w, cond) || (irOp(w, irA(w, cond)) == IR_VGET && irC(w, irA(w, cond)) == irC(w, i))) {
