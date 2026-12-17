@@ -5220,6 +5220,85 @@ def adv_simd_crypto():
     return f'(module (memory 1) (data (i32.const 0) "{data}") ' + " ".join(funcs) + ")", calls
 
 
+# Reduced (wasm-tools shrink) from libsodium's sodium_ip2bin on "2::e": an outer loop header reads a
+# preheader reload of a spilled invariant, while an inner loop laid out after every back edge of
+# the outer one reuses that register. Its reload copy must span the whole natural loop.
+RELOAD_REACH_WAT = """
+(module (type (;0;) (func (param i32 i32 i32) (result i32))) (memory (;0;) 17) (global (;0;) (mut i32)
+i32.const 35) (export "t" (func 3)) (func (;0;) (type 0) (param i32 i32 i32) (result i32) i32.const 0 )
+(func (;1;) (type 0) (param i32 i32 i32) (result i32) (local i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32
+i32) global.get 0 local.tee 3 global.set 0 local.get 1 local.set 4 block local.get 1 local.get 1
+local.get 2 i32.add local.tee 5 i32.ge_u br_if 0 (;@1;) local.get 1 local.set 4 loop local.get 4
+i32.load8_u i32.eqz br_if 1 (;@1;) local.get 4 i32.const 1 i32.add local.set 4 local.get 2 i32.const -1
+i32.add local.tee 2 br_if 0 (;@2;) end local.get 5 local.set 4 end block block block block block
+local.get 1 i32.const 37 local.get 4 local.get 1 i32.sub local.tee 2 call 0 local.tee 6 br_if 0 (;@5;)
+local.get 1 i32.eqz br_if 2 (;@3;) local.get 4 local.set 6 br 1 (;@4;) end i32.const -1 local.set 7
+local.get 6 i32.const 1 i32.add local.tee 2 local.get 4 i32.ge_u br_if 3 (;@1;) loop block local.get 2
+i32.load8_u local.tee 5 i32.const -48 i32.add i32.const 255 i32.and i32.const 10 i32.lt_u br_if 0 (;@6;)
+local.get 5 i32.const -65 i32.add i32.const 255 i32.and i32.const 26 i32.lt_u br_if 0 (;@6;) local.get 5
+i32.const -45 i32.add i32.const 2 i32.lt_u br_if 0 (;@6;) local.get 5 br_if 5 (;@1;) end local.get 2
+i32.const 1 i32.add local.tee 2 local.get 4 i32.ne br_if 0 (;@5;) end local.get 1 i32.const 58 local.get
+6 local.get 1 i32.sub call 0 i32.eqz br_if 3 (;@1;) end local.get 3 i64.const 0 i64.store offset=8
+local.get 3 i64.const 0 i64.store i32.const -1 local.set 7 local.get 1 local.get 6 i32.ge_u br_if 2
+(;@1;) block block local.get 1 br_if 0 (;@5;) br 1 (;@4;) end local.get 1 i32.const 1 i32.add local.tee
+4 local.get 6 i32.ge_u br_if 3 (;@1;) local.get 4 i32.load8_u i32.const 58 i32.ne br_if 3 (;@1;)
+local.get 3 local.set 4 end local.get 3 i32.const 16 i32.add local.set 8 local.get 3 i32.const 16
+i32.add local.set 9 local.get 3 local.set 2 loop local.get 4 local.set 10 local.get 9 local.get 2
+i32.sub local.set 5 loop block block local.get 1 local.get 6 i32.ge_u br_if 0 (;@7;) block block block
+block block block local.get 1 i32.load8_u local.tee 4 i32.const -46 i32.add br_table 5 (;@8;) 0 (;@13;)
+0 (;@13;) 0 (;@13;) 0 (;@13;) 0 (;@13;) 0 (;@13;) 0 (;@13;) 0 (;@13;) 0 (;@13;) 0 (;@13;) 0 (;@13;) 1
+(;@12;) 0 (;@13;) end block i32.const 0 local.tee 4 i32.const 10 i32.lt_u br_if 0 (;@13;) local.get 7
+i32.const 32 i32.or local.tee 4 i32.const -103 i32.add i32.const -6 i32.lt_u br_if 4 (;@9;) local.get 4
+i32.const 0 i32.add local.set 4 end local.get 6 local.get 1 i32.sub local.tee 11 i32.const 1 i32.eq
+br_if 2 (;@10;) local.get 1 local.set 12 local.get 1 i32.const 1 i32.add local.tee 13 i32.load8_u
+local.tee 7 i32.const -46 i32.add br_table 4 (;@8;) 1 (;@11;) 1 (;@11;) 1 (;@11;) 1 (;@11;) 1 (;@11;) 1
+(;@11;) 1 (;@11;) 1 (;@11;) 1 (;@11;) 1 (;@11;) 1 (;@11;) 6 (;@6;) 1 (;@11;) end local.get 1 i32.const 1
+i32.add local.set 1 i32.const -1 local.set 7 i32.const 1 br_if 7 (;@4;) br 10 (;@1;) end block local.get
+7 i32.const 10 i32.lt_u br_if 0 (;@11;) local.get 7 i32.const 32 i32.or local.tee 7 i32.const 0 i32.add
+i32.const -1 local.get 7 i32.const -97 i32.add i32.const 6 i32.lt_u select local.set 12 end i32.const -1
+local.set 7 local.get 12 i32.const 0 i32.lt_s br_if 9 (;@1;) local.get 12 local.get 4 i32.const 4
+i32.shl i32.or local.set 4 local.get 11 i32.const 2 i32.eq br_if 0 (;@10;) local.get 13 local.set 12
+block local.get 1 i32.const 2 i32.add local.tee 14 i32.load8_u local.tee 13 i32.const -46 i32.add
+br_table 3 (;@8;) 0 (;@11;) 0 (;@11;) 0 (;@11;) 0 (;@11;) 0 (;@11;) 0 (;@11;) 0 (;@11;) 0 (;@11;) 0
+(;@11;) 0 (;@11;) 0 (;@11;) 5 (;@6;) 0 (;@11;) end block local.get 13 i32.extend8_s local.tee 13
+i32.const -48 i32.add local.tee 12 i32.const 10 i32.lt_u br_if 0 (;@11;) end local.get 12 br_if 9 (;@1;)
+local.get 12 local.get 4 i32.const 4 i32.shl i32.or local.set 4 local.get 11 i32.const 3 i32.eq br_if 0
+(;@10;) local.get 14 local.set 12 block local.get 1 local.tee 13 i32.const -46 i32.add br_table 3 (;@8;)
+0 (;@11;) 0 (;@11;) 0 (;@11;) 0 (;@11;) 0 (;@11;) 0 (;@11;) 0 (;@11;) 0 (;@11;) 0 (;@11;) 0 (;@11;) 0
+(;@11;) 5 (;@6;) 0 (;@11;) end block local.get 13 i32.extend8_s local.tee 13 i32.const -48 i32.add
+local.tee 12 i32.const 10 i32.lt_u br_if 0 (;@11;) end local.get 12 i32.const 0 i32.lt_s br_if 9 (;@1;)
+local.get 11 i32.const 4 i32.eq br_if 0 (;@10;) local.get 14 local.set 12 local.get 1 i32.const 4
+i32.add i32.load8_u local.tee 11 i32.const 58 i32.eq br_if 4 (;@6;) i32.const 1 i32.const 46 i32.eq
+br_if 2 (;@8;) br 9 (;@1;) end block local.get 5 i32.const 2 i32.ge_s br_if 0 (;@10;) i32.const -1
+local.set 7 br 9 (;@1;) end local.get 2 local.get 4 i32.const 8 i32.shl local.get 4 i32.const 65280
+i32.and i32.const 8 i32.shr_u i32.or i32.store16 align=1 local.get 2 i32.const 2 i32.add local.set 2 br
+2 (;@7;) end i32.const -1 local.set 7 br 7 (;@1;) end i32.const -1 local.set 7 local.get 5 i32.const 4
+i32.lt_s br_if 6 (;@1;) local.get 1 i32.eqz br_if 6 (;@1;) local.get 2 local.set 2 end block block
+local.get 10 i32.eqz br_if 0 (;@8;) block local.get 2 local.get 8 i32.ne br_if 0 (;@9;) i32.const -1
+local.set 7 br 8 (;@1;) end block local.get 2 local.get 10 i32.sub local.tee 4 i32.eqz br_if 0 (;@9;)
+local.get 8 local.get 4 i32.sub local.get 10 local.get 4 memory.copy end local.get 2 br_if 1 (;@7;)
+local.get 10 i32.const 0 local.get 4 memory.fill br 1 (;@7;) end local.get 2 local.get 8 i32.eq br_if 0
+(;@7;) i32.const -1 local.set 7 br 6 (;@1;) end local.get 0 local.get 3 i64.load offset=8 i64.store
+offset=8 align=1 local.get 0 local.get 3 i64.load i64.store align=1 br 4 (;@2;) end i32.const -1
+local.set 7 local.get 5 i32.const 2 i32.lt_s br_if 4 (;@1;) local.get 2 local.get 2 i32.store16 align=1
+local.get 5 i32.const -2 i32.add local.set 5 local.get 2 i32.const 2 i32.add local.set 2 local.get 12
+i32.const 2 i32.add local.tee 1 local.get 6 i32.lt_u br_if 0 (;@5;) br 4 (;@1;) end end end block
+local.get 1 local.get 4 local.get 3 call 2 br_if 0 (;@3;) i32.const -1 local.set 7 br 2 (;@1;) end
+local.get 0 i64.const 0 i64.store align=1 local.get 0 local.get 0 i32.store offset=8 align=1 local.get 0
+local.get 3 i32.load i32.store align=1 end i32.const 0 local.set 7 end local.get 3 i32.const 16 i32.add
+global.set 0 local.get 7 ) (func (;2;) (type 0) (param i32 i32 i32) (result i32) unreachable ) (func
+(;3;) (type 0) (param i32 i32 i32) (result i32) i32.const 0 local.get 1 i32.const 124538727 call 1 )
+(data (;0;) (i32.const 1024) "2::e") )
+"""
+
+
+def adv_reload_reach():
+    """A split reload copy at a loop preheader that must stay live through nested loop blocks
+    laid out after the outer loop's latches (lime1/wide codecs: sodium_ip2bin)."""
+    calls = [("t", [a, 1024, n], None) for a in (0, 2048, 4096, 60000) for n in (2, 4, 9, 11, 30)]
+    return RELOAD_REACH_WAT, calls
+
+
 def _data(n, mul=37, add=11, sq=0):
     return "".join("\\%02x" % ((i * mul + i * i * sq + add) & 255) for i in range(n))
 
@@ -6421,7 +6500,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None, groups=""
                              ("ir_long_edges", adv_ir_long_edges, True),
                              ("frame_restore", adv_frame_restore, True), ("cinc_wrap", adv_cinc_wrap, True),
                              ("const_uses", adv_const_uses, True),
-                             ("dispatch_data", adv_dispatch_data, True), ("simd_crypto", adv_simd_crypto, True),
+                             ("dispatch_data", adv_dispatch_data, True), ("simd_crypto", adv_simd_crypto, True), ("reload_reach", adv_reload_reach, True),
                              ("unswitch", adv_unswitch, True), ("multi_acc", adv_multi_acc, True),
                              ("host_iv", adv_host_iv, True), ("host_iv_bounded", adv_host_iv_bounded, True), ("dominating_access", adv_dominating_access, True),
                              ("flag_reuse", adv_flag_reuse, True), ("bytevec", adv_bytevec, True), ("f64_lanes", adv_f64_lanes, True),
