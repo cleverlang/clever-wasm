@@ -5592,6 +5592,219 @@ def adv_bytevec():
     return mod, calls
 
 
+def adv_memcopy_lz():
+    """Fill and copy loops with a bulk prefix, and inline memory.copy / memory.fill
+    (src/ir_memcopy.clvr): Binaryen's memset and memmove lowerings verbatim (runtime direction),
+    C memset bodies (four i32 stores, a separate counter), every exit form (ne, lt/le/gt/ge signed
+    and unsigned, compare before or after the step, raw br_if), strides 1..16 with i32/i64 stores of
+    widths 1..8, memarg offsets up to 2^32-1, ascending and descending LZ match copies at every
+    distance 0..32 and beyond, runtime-step copies, page-end traps at 64 KiB boundaries, wrapping
+    addresses, memory.grow between calls, and memory.copy / memory.fill at every overlap distance
+    -40..40, lengths 0..300 and the exact memory end."""
+    rng = random.Random(0x7C0B)
+    PAGE = 65536
+    noise = "".join(f"\\{rng.randrange(256):02x}" for _ in range(8192))
+    funcs = []
+    # Binaryen memset / memmove lowerings (shims), exactly as wasm-opt emits them for target-cpu=mvp.
+    funcs.append("""(func $memset (param i32 i32 i32)
+      (if (i32.gt_u (i32.add (local.get 0) (local.get 2)) (i32.shl (memory.size) (i32.const 16))) (then (unreachable)))
+      (loop $l (if (local.get 2) (then
+        (i32.store8 (i32.add (local.get 0) (local.tee 2 (i32.sub (local.get 2) (i32.const 1)))) (local.get 1))
+        (br $l)))))
+    (func $memmove (param i32 i32 i32) (local i32 i32)
+      (if (i32.or (i32.lt_u (local.tee 3 (i32.shl (memory.size) (i32.const 16))) (i32.add (local.get 0) (local.get 2)))
+                  (i32.gt_u (i32.add (local.get 1) (local.get 2)) (local.get 3))) (then (unreachable)))
+      (local.set 4 (if (result i32) (i32.gt_u (local.get 0) (local.get 1))
+        (then (local.set 3 (i32.sub (local.get 2) (i32.const 1))) (local.set 2 (i32.const -1)) (i32.const -1))
+        (else (local.set 3 (i32.const 0)) (i32.const 1))))
+      (loop $l (if (i32.eqz (i32.eq (local.get 2) (local.get 3))) (then
+        (i32.store8 (i32.add (local.get 0) (local.get 3)) (i32.load8_u (i32.add (local.get 1) (local.get 3))))
+        (local.set 3 (i32.add (local.get 3) (local.get 4)))
+        (br $l)))))
+    (func (export "shim_set") (param i32 i32 i32) (call $memset (local.get 0) (local.get 1) (local.get 2)))
+    (func (export "shim_move") (param i32 i32 i32) (call $memmove (local.get 0) (local.get 1) (local.get 2)))
+    (func (export "cset") (param $p i32) (param $v i32) (param $n i32) (local $k i32)
+      ;; libc memset body: four i32 stores per 16 bytes and a separate counter (n multiple of 4, > 0)
+      (local.set $v (i32.mul (i32.and (local.get $v) (i32.const 255)) (i32.const 0x01010101)))
+      (loop $l
+        (i32.store (local.get $p) (local.get $v))
+        (i32.store offset=12 (local.get $p) (local.get $v))
+        (i32.store offset=8 (local.get $p) (local.get $v))
+        (i32.store offset=4 (local.get $p) (local.get $v))
+        (local.set $p (i32.add (local.get $p) (i32.const 16)))
+        (br_if $l (i32.ne (local.tee $k (i32.add (local.get $k) (i32.const 4))) (local.get $n)))))""")
+    calls = []
+    # Fill loops: every bound form, store width, stride and direction.
+    bounds = {"ne": ("i32.ne", "i32.eq"), "ltu": ("i32.lt_u", "i32.ge_u"), "lts": ("i32.lt_s", "i32.ge_s"),
+              "leu": ("i32.le_u", "i32.gt_u"), "les": ("i32.le_s", "i32.gt_s"),
+              "gtu": ("i32.gt_u", "i32.le_u"), "gts": ("i32.gt_s", "i32.le_s"),
+              "geu": ("i32.ge_u", "i32.lt_u"), "ges": ("i32.ge_s", "i32.lt_s")}
+    stores = {"s8": ("i32.store8", 1, "i32"), "s16": ("i32.store16", 2, "i32"), "s32": ("i32.store", 4, "i32"),
+              "l8": ("i64.store8", 1, "i64"), "l16": ("i64.store16", 2, "i64"), "l32": ("i64.store32", 4, "i64"),
+              "l64": ("i64.store", 8, "i64")}
+    fills = []
+    for sn, (op, wd, ty) in stores.items():
+        for reps in (1, 2, 4):
+            stride = wd * reps
+            for bn, (cont, stop) in bounds.items():
+                down = bn[0] == "g"
+                step = -stride if down else stride
+                name = f"fill_{sn}_{reps}_{bn}"
+                st = " ".join(f"({op} offset={3 + k * wd} (local.get $p) (local.get $v))" for k in range(reps))
+                funcs.append(f"""(func (export "{name}") (param $p i32) (param $end i32) (param $v {ty})
+                  (block $out
+                    (br_if $out ({stop} (local.get $p) (local.get $end)))
+                    (loop $top
+                      {st}
+                      (local.set $p (i32.add (local.get $p) (i32.const {step})))
+                      (br_if $top ({cont} (local.get $p) (local.get $end))))))""")
+                fills.append((name, stride, down, bn, ty))
+    # The compare reads the pointer before the step; a raw br_if on a down-counter.
+    funcs.append("""(func (export "fill_pre") (param $p i32) (param $last i32) (param $v i32) (local $t i32)
+      (loop $top
+        (i32.store8 (local.get $p) (local.get $v))
+        (local.set $t (local.get $p))
+        (local.set $p (i32.add (local.get $p) (i32.const 1)))
+        (br_if $top (i32.ne (local.get $t) (local.get $last)))))
+    (func (export "fill_raw") (param $p i32) (param $n i32) (param $v i32)
+      (loop $top
+        (i32.store8 offset=4294967295 (local.get $p) (local.get $v))
+        (local.set $p (i32.add (local.get $p) (i32.const 1)))
+        (br_if $top (local.tee $n (i32.sub (local.get $n) (i32.const 1))))))
+    (func (export "fill_idx") (param $b i32) (param $n i32) (param $v i32) (local $i i32)
+      (block $out (br_if $out (i32.eqz (local.get $n)))
+        (loop $top
+          (i32.store16 offset=1 (i32.add (local.get $b) (local.get $i)) (local.get $v))
+          (local.set $i (i32.add (local.get $i) (i32.const 2)))
+          (br_if $top (i32.lt_u (local.get $i) (local.get $n))))))
+    (func (export "fill_gap") (param $p i32) (param $n i32) (param $v i32)
+      ;; stores do not tile the stride: no prefix
+      (loop $top
+        (i32.store (local.get $p) (local.get $v))
+        (i32.store offset=8 (local.get $p) (local.get $v))
+        (local.set $p (i32.add (local.get $p) (i32.const 16)))
+        (br_if $top (local.tee $n (i32.sub (local.get $n) (i32.const 1))))))""")
+    # Copy loops: LZ match copies (dst = src + dist, ascending: the RLE / overlap cases), descending
+    # copies, pointer pairs, an index with a load offset, a runtime step.
+    funcs.append("""(func (export "lz_up") (param $op i32) (param $dist i32) (param $n i32) (local $i i32)
+      (block $out (br_if $out (i32.eqz (local.get $n)))
+        (loop $top
+          (i32.store8 (i32.add (local.get $op) (local.get $i))
+                      (i32.load8_u (i32.sub (i32.add (local.get $op) (local.get $i)) (local.get $dist))))
+          (br_if $top (i32.ne (local.tee $i (i32.add (local.get $i) (i32.const 1))) (local.get $n))))))
+    (func (export "lz_ptr") (param $op i32) (param $m i32) (param $end i32)
+      (block $out (br_if $out (i32.ge_u (local.get $op) (local.get $end)))
+        (loop $top
+          (i32.store8 (local.get $op) (i32.load8_u (local.get $m)))
+          (local.set $m (i32.add (local.get $m) (i32.const 1)))
+          (local.set $op (i32.add (local.get $op) (i32.const 1)))
+          (br_if $top (i32.lt_u (local.get $op) (local.get $end))))))
+    (func (export "copy_down") (param $d i32) (param $s i32) (param $n i32)
+      (block $out (br_if $out (i32.eqz (local.get $n)))
+        (loop $top
+          (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+          (i32.store8 offset=2 (i32.add (local.get $d) (local.get $n))
+                      (i32.load8_s offset=1 (i32.add (local.get $s) (local.get $n))))
+          (br_if $top (i32.gt_s (local.get $n) (i32.const 0))))))
+    (func (export "copy_i64") (param $d i32) (param $s i32) (param $n i32) (local $i i32)
+      (block $out (br_if $out (i32.le_s (local.get $n) (i32.const 0)))
+        (loop $top
+          (i64.store8 (i32.add (local.get $d) (local.get $i)) (i64.load8_u (i32.add (local.get $s) (local.get $i))))
+          (br_if $top (i32.lt_s (local.tee $i (i32.add (local.get $i) (i32.const 1))) (local.get $n))))))
+    (func (export "copy_rt") (param $d i32) (param $s i32) (param $i i32) (param $e i32) (param $r i32)
+      (block $out (br_if $out (i32.eq (local.get $i) (local.get $e)))
+        (loop $top
+          (i32.store8 (i32.add (local.get $d) (local.get $i)) (i32.load8_u (i32.add (local.get $s) (local.get $i))))
+          (br_if $top (i32.ne (local.tee $i (i32.add (local.get $i) (local.get $r))) (local.get $e))))))
+    (func (export "bulk_copy") (param i32 i32 i32) (memory.copy (local.get 0) (local.get 1) (local.get 2)))
+    (func (export "bulk_fill") (param i32 i32 i32) (memory.fill (local.get 0) (local.get 1) (local.get 2)))
+    (func (export "grow") (param i32) (result i32) (memory.grow (local.get 0)))""")
+    bases = [4096, 4097, 4099, 4103, 4111, 12000, PAGE - 600, PAGE - 70]
+    lens = [0, 1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100, 127, 128, 129, 255, 300, 1000, 4100, 5000]
+    vals = {"i32": [0, 0xAB, 0xFFFFFFFF, 0x12345678], "i64": [0, 0xFF, (1 << 64) - 1, 0x0123456789ABCDEF]}
+    for name, stride, down, bn, ty in fills:
+        for n in rng.sample(lens, 9):
+            p = rng.choice(bases)
+            v = rng.choice(vals[ty])
+            if down:
+                start, end = p + (n - 1) * stride, p - stride
+                if bn in ("geu", "ges"):
+                    end = p
+            else:
+                start, end = p, p + n * stride
+                if bn in ("leu", "les"):
+                    end = p + (n - 1) * stride
+            calls.append((name, [start & M32, end & M32, v], None))
+        # Into the page end (exact trap), wrapping pointers and inverted ranges.
+        for start, end in ((PAGE - 2 * stride, PAGE + 4 * stride), (PAGE - 64 * stride, PAGE + 64 * stride),
+                           (M32 - 3 * stride + 1, 40), (100, 50), (PAGE - 16, PAGE - 16)):
+            if down:
+                start, end = end, start
+            calls.append((name, [start & M32, end & M32, vals[ty][1]], None))
+    for p, n in ((4096, 0), (4096, 1), (4097, 100), (PAGE - 50, 49), (PAGE - 50, 50), (PAGE - 50, 51), (PAGE - 4096, 4096), (0, 3)):
+        for v in (0, 0x5A, 0x1FF):
+            calls.append(("shim_set", [p, v, n], None))
+    for p, n in ((4096, 4), (4100, 64), (4100, 1000), (PAGE - 64, 64), (PAGE - 64, 68), (PAGE - 4096, 4096)):
+        calls.append(("cset", [p, 0xC3, n], None))
+    for p, last in ((4096, 4096), (4096, 4200), (PAGE - 10, PAGE - 1), (PAGE - 10, PAGE), (PAGE - 10, PAGE + 20)):
+        calls.append(("fill_pre", [p, last, 0x77], None))
+    for p, n in ((4097, 1), (4097, 5), (4097, 300), (PAGE - 100, 99), (PAGE - 100, 100), (PAGE - 100, 101)):
+        calls.append(("fill_raw", [(p + 1) & M32, n, 0x31], None))  # offset 2^32-1 + p + 1 wraps past 2^32: traps unless n is tiny
+        calls.append(("fill_raw", [0, n, 0x31], None))
+    for b, n in ((4096, 2), (4097, 64), (4099, 333), (PAGE - 300, 298), (PAGE - 300, 300)):
+        calls.append(("fill_idx", [b, n, 0x1234], None))
+    for p, n in ((4096, 1), (4100, 30), (PAGE - 160, 10), (PAGE - 160, 11)):
+        calls.append(("fill_gap", [p, n, 0xDEADBEEF], None))
+    # LZ copies at every distance, every length class, near and across the page end.
+    for dist in list(range(0, 33)) + [40, 47, 48, 63, 64, 65, 100, 1000]:
+        for n in (1, 2, 3, 4, 5, 15, 16, 17, 18, 31, 32, 33, 47, 48, 49, 64, 100, 257, 1031):
+            op = rng.choice([5000, 5001, 5003, 5007, 6015])
+            calls.append(("lz_up", [op, dist, n], None))
+            calls.append(("lz_ptr", [op, (op - dist) & M32, op + n], None))
+        for n in (16, 40, 300):
+            calls.append(("lz_up", [PAGE - n + 1, dist, n], None))
+            calls.append(("lz_up", [PAGE - n, dist, n], None))
+            calls.append(("lz_ptr", [PAGE - n + 3, PAGE - n + 3 - dist, PAGE + 3], None))
+        calls.append(("lz_up", [dist + 2, (dist + 7) & M32, 40], None))   # match before address 0: wraps and traps
+    for dist in range(-34, 35):
+        for n in (1, 5, 16, 17, 33, 64, 100, 300, 2000):
+            d = 20000
+            calls.append(("copy_down", [d, (d + dist) & M32, n], None))
+            calls.append(("copy_i64", [d, (d + dist) & M32, n], None))
+            calls.append(("shim_move", [d, (d + dist) & M32, n], None))
+            for i, e, r in ((0, n, 1), (n - 1, -1, -1), (0, n, 2), (n, 0, M32)):
+                calls.append(("copy_rt", [d, (d + dist) & M32, i & M32, e & M32, r], None))
+        for n in (40, 300):
+            calls.append(("shim_move", [PAGE - n, (PAGE - n + dist) & M32, n], None))
+            calls.append(("copy_down", [PAGE - n - 2, (PAGE - n - 1 + dist) & M32, n], None))
+            calls.append(("copy_down", [PAGE - n - 1, (PAGE - n - 1 + dist) & M32, n], None))
+    for dist in range(-40, 41):
+        for n in (0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100, 129, 300):
+            calls.append(("bulk_copy", [30000, (30000 + dist) & M32, n], None))
+        calls.append(("bulk_copy", [PAGE - 64, (PAGE - 64 + dist) & M32, 64], None))
+    for n in (0, 1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 300, 5000):
+        for p in (30001, 30016, PAGE - n, PAGE - n + 1):
+            calls.append(("bulk_fill", [p & M32, 0x1A5, n], None))
+            calls.append(("bulk_copy", [p & M32, 4000, n], None))
+            calls.append(("bulk_copy", [4000, p & M32, n], None))
+    for d, s_, n in ((PAGE, 0, 0), (PAGE + 1, 0, 0), (0, PAGE, 0), (0, PAGE + 1, 0), (M32, 0, 2), (0, M32, 2), (M32, M32, 1)):
+        calls.append(("bulk_copy", [d, s_, n], None))
+        calls.append(("bulk_fill", [d, 7, n], None))
+    calls.append(("grow", [1], None))
+    for n in (64, 300, 5000):
+        calls.append(("bulk_fill", [PAGE - 7, 0x42, n], None))
+        calls.append(("bulk_copy", [2 * PAGE - n, PAGE - 100, n], None))
+        calls.append(("shim_set", [PAGE - 9, 0x24, n], None))
+        calls.append(("fill_s32_4_ltu", [PAGE - 32, PAGE + n, 0x11223344], None))
+        calls.append(("lz_up", [PAGE - 5, 3, n], None))
+        calls.append(("shim_move", [PAGE - 3, PAGE - 20, n], None))
+        calls.append(("bulk_copy", [2 * PAGE - n + 1, 10, n], None))
+    mod = f"""(module (memory 1 3)
+      (data (i32.const 4096) "{noise}") (data (i32.const {PAGE - 8192}) "{noise}") (data (i32.const 20000) "{noise}")
+      {" ".join(funcs)})"""
+    return mod, calls
+
+
 def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
     for name, fn, native in (("memory", adv_memory, True), ("arm_streams", adv_arm_streams, True),
                              ("numeric_params", adv_numeric_params, True), ("arm_control", adv_arm_control, True),
@@ -5645,7 +5858,8 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("dispatch_data", adv_dispatch_data, True), ("simd_crypto", adv_simd_crypto, True),
                              ("unswitch", adv_unswitch, True), ("multi_acc", adv_multi_acc, True),
                              ("host_iv", adv_host_iv, True), ("host_iv_bounded", adv_host_iv_bounded, True), ("dominating_access", adv_dominating_access, True),
-                             ("flag_reuse", adv_flag_reuse, True), ("bytevec", adv_bytevec, True), ("f64_lanes", adv_f64_lanes, True)):
+                             ("flag_reuse", adv_flag_reuse, True), ("bytevec", adv_bytevec, True), ("f64_lanes", adv_f64_lanes, True),
+                             ("memcopy_lz", adv_memcopy_lz, True)):
         wat, calls = fn()
         p = wat2wasm(wat, td, f"adv_{name}")
         tally.add("adversarial", run_batch(jit_test, p, calls, require_native=native,
