@@ -2663,6 +2663,108 @@ def adv_changed_table():
     return wat, [("changed", [i], 0) for i in (0, 1)]
 
 
+def adv_guarded_dispatch():
+    """Immutable-table call_indirect inside loops: guarded inlining of one
+    slot, direct-call chains for two and three slots, multi-value FP results
+    on every path, a non-inlinable slot that dispatches again, recursion
+    through the table, and every trap (null, wrong type, out of bounds),
+    including traps after some iterations have already written memory."""
+    wat = r"""(module (memory 1)
+      (type $u (func (param i32) (result i32)))
+      (type $p (func (param i32 i32) (result i32)))
+      (type $q (func (param i64) (result i64)))
+      (type $m (func (param f64 i32) (result f32 i64 f64 i32)))
+      (type $w (func (result i32)))
+      (table 16 funcref)
+      (elem (i32.const 1) $u1 $p1 $w1 $q1 $p2 $q2 $q3 $m1 $m2 $rec)
+      (func $u1 (type $u) local.get 0 i32.const 3 i32.mul i32.const 1 i32.add)
+      (func $p1 (type $p) local.get 0 local.get 1 i32.sub)
+      (func $p2 (type $p) local.get 0 local.get 1 i32.const 1 call_indirect (type $u) i32.xor)
+      (func $w1 (type $w) i32.const 99)
+      (func $q1 (type $q) local.get 0 i64.const 5 i64.add)
+      (func $q2 (type $q) local.get 0 i64.const 7 i64.mul)
+      (func $q3 (type $q) local.get 0 i64.const 3 i64.rotl)
+      (func $m1 (type $m) local.get 1 f32.convert_i32_s local.get 1 i64.extend_i32_s
+        local.get 0 f64.neg local.get 1 i32.const 1 i32.add)
+      (func $m2 (type $m) f32.const -0 i64.const -1 local.get 0 local.get 1 i32.const 2 i32.mul)
+      (func $rec (type $u) (if (result i32) (i32.le_u (local.get 0) (i32.const 1)) (then (local.get 0))
+        (else (i32.add (call_indirect (type $u) (i32.sub (local.get 0) (i32.const 1)) (i32.const 10))
+                       (call_indirect (type $u) (i32.sub (local.get 0) (i32.const 2)) (i32.const 1))))))
+      (func (export "u_loop") (param $n i32) (param $k i32) (param $step i32) (result i32) (local $i i32) (local $s i32)
+        (loop $l
+          (local.set $s (i32.add (local.get $s) (call_indirect (type $u) (i32.add (local.get $i) (local.get $s))
+            (i32.add (local.get $k) (i32.mul (local.get $i) (local.get $step))))))
+          (i32.store (i32.shl (i32.and (local.get $i) (i32.const 63)) (i32.const 2)) (local.get $s))
+          (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (local.get $n))))
+        local.get $s)
+      (func (export "p_loop") (param $n i32) (param $k i32) (param $step i32) (result i32) (local $i i32) (local $s i32)
+        (loop $l
+          (local.set $s (i32.add (local.get $s) (call_indirect (type $p) (local.get $i) (local.get $s)
+            (i32.add (local.get $k) (i32.mul (local.get $i) (local.get $step))))))
+          (i32.store offset=256 (i32.shl (i32.and (local.get $i) (i32.const 63)) (i32.const 2)) (local.get $s))
+          (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (local.get $n))))
+        local.get $s)
+      (func (export "q_loop") (param $n i32) (param $k i32) (param $step i32) (result i64) (local $i i32) (local $s i64)
+        (local.set $s (i64.const 0x123456789))
+        (loop $l
+          (local.set $s (i64.xor (local.get $s) (call_indirect (type $q) (local.get $s)
+            (i32.add (local.get $k) (i32.mul (local.get $i) (local.get $step))))))
+          (i64.store offset=512 (i32.shl (i32.and (local.get $i) (i32.const 63)) (i32.const 3)) (local.get $s))
+          (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (local.get $n))))
+        local.get $s)
+      (func (export "m_loop") (param $n i32) (param $k i32) (param $step i32) (param $x f64) (result i64)
+        (local $i i32) (local $a f32) (local $b i64) (local $c f64) (local $d i32)
+        (loop $l
+          (call_indirect (type $m) (local.get $x) (local.get $i)
+            (i32.add (local.get $k) (i32.mul (local.get $i) (local.get $step))))
+          (local.set $d) (local.set $c) (local.set $b) (local.set $a)
+          (f32.store offset=1024 (i32.shl (i32.and (local.get $i) (i32.const 15)) (i32.const 5)) (local.get $a))
+          (i64.store offset=1028 (i32.shl (i32.and (local.get $i) (i32.const 15)) (i32.const 5)) (local.get $b))
+          (f64.store offset=1036 (i32.shl (i32.and (local.get $i) (i32.const 15)) (i32.const 5)) (local.get $c))
+          (i32.store offset=1044 (i32.shl (i32.and (local.get $i) (i32.const 15)) (i32.const 5)) (local.get $d))
+          (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (local.get $n))))
+        (i64.xor (i64.xor (i64.reinterpret_f64 (local.get $c)) (i64.extend_i32_u (i32.reinterpret_f32 (local.get $a))))
+                 (i64.add (local.get $b) (i64.extend_i32_u (local.get $d)))))
+      (func (export "const_loop") (param $n i32) (result i32) (local $i i32) (local $s i32)
+        (loop $l
+          (local.set $s (i32.add (local.get $s) (call_indirect (type $u) (local.get $i) (i32.sub (i32.const 3) (i32.const 2)))))
+          (local.set $s (i32.add (local.get $s) (call_indirect (type $p) (local.get $s) (local.get $i) (i32.const 5))))
+          (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (local.get $n))))
+        local.get $s))"""
+    calls = []
+    for name in ("u_loop", "p_loop", "q_loop"):
+        for k in list(range(0, 17)) + [M32, 0x80000000]:
+            calls.append((name, [9, k, 0], None))
+        for k, step in ((1, 1), (2, 3), (4, 1), (5, 2), (6, 1), (2, 1), (5, M32), (7, M32)):
+            calls.append((name, [12, k, step], None))
+    for k in list(range(0, 12)) + [M32]:
+        for x in (0, 0x7FF0000000000012, 1 << 63):
+            calls.append(("m_loop", [5, k, 0, x], None))
+    for k, step in ((8, 1), (9, M32), (8, 0)):
+        calls.append(("m_loop", [4, k, step, 0x3FF8000000000000], None))
+    calls += [("const_loop", [n], None) for n in (1, 7)]
+    return wat, calls
+
+
+def adv_mutable_dispatch():
+    """A table written inside the loop that dispatches through it: no
+    immutable-table facts may be used, before or after the write."""
+    wat = r"""(module
+      (type $t (func (param i32) (result i32)))
+      (table 4 8 funcref) (elem (i32.const 0) $a $b) (elem declare func $c)
+      (func $a (type $t) local.get 0 i32.const 1 i32.add)
+      (func $b (type $t) local.get 0 i32.const 2 i32.mul)
+      (func $c (type $t) local.get 0 i32.const 7 i32.xor)
+      (func (export "set_loop") (param $n i32) (param $k i32) (result i32) (local $i i32) (local $s i32)
+        (loop $l
+          (if (i32.eq (local.get $i) (i32.const 3)) (then (table.set 0 (local.get $k) (ref.func $c))))
+          (local.set $s (call_indirect (type $t) (local.get $s) (i32.and (local.get $i) (i32.const 1))))
+          (local.set $s (i32.add (local.get $s) (call_indirect (type $t) (local.get $i) (i32.add (local.get $i) (i32.const 0)))))
+          (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (local.get $n))))
+        local.get $s))"""
+    return wat, [("set_loop", [n, k], None) for n in (3, 4, 6, 7) for k in (0, 1, 3, 4)]
+
+
 def adv_flag_shift():
     funcs, calls = [], []
     for bits in (32, 64):
@@ -5508,6 +5610,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("bounds_fold", adv_bounds_fold, True), ("byte_swap", adv_byte_swap, True), ("mul_halves", adv_mul_halves, True), ("inline_chains", adv_inline_chains, True),("arm64_fusion", adv_arm64_fusion, True), ("block_merge", adv_block_merge, True), ("bool_thread", adv_bool_thread, True), ("bool_fold", adv_bool_fold, True), ("call_save_recolor", adv_call_save_recolor, True),("eqz_cmp", adv_eqz_cmp, True),
                              ("unique_table", adv_unique_table, True),
                              ("typed_table", adv_typed_table, True), ("changed_table", adv_changed_table, True),
+                             ("guarded_dispatch", adv_guarded_dispatch, True), ("mutable_dispatch", adv_mutable_dispatch, True),
                              ("ranges", adv_ranges, True), ("vectors", adv_vectors, True), ("flag_shift", adv_flag_shift, True),
                              ("dsp_tail", adv_dsp_tail, True),
                              ("tail_dup", adv_tail_dup, True), ("dispatch", adv_dispatch, True), ("switch_bits", adv_switch_bits, True),

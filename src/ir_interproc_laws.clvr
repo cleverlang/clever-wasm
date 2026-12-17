@@ -1,0 +1,275 @@
+package clever_wasm
+
+// Laws for the whole-module call_indirect rewrites of ir_interproc.clvr:
+// the packed table facts, the guarded dispatch and its trap order, the
+// constant-index rewrite, and the call-info and variable layout the
+// shared SSA builder relies on when it splits one call into a guarded
+// inlined body and the checked call.
+
+// ---------------------------------------------------------------------
+// Packed table facts. One 32-bit word holds a slot and a function.
+
+// Unpacking returns both fields for every slot below the table cap and
+// every function index the JIT accepts.
+law ip_pack_roundtrip(slot0: U16, f0: U16):
+  {
+    val slot = slot0.toU64() & 16383u64
+    val f = f0.toU64()
+    val e = ipPack(slot, f)
+    ipSlotOf(e) == slot && ipFuncOf(e) == f && e <= 0xFFFF_FFFFu64
+  }
+  proof by bv
+
+// The 32-bit store of a packed entry is lossless, so the entry read back
+// from the state array names the same slot and function.
+law ip_pack_word(slot0: U16, f0: U16):
+  {
+    val e = ipPack(slot0.toU64(), f0.toU64())
+    val back = e.truncU32().toU64()
+    back == e && ipSlotOf(back) == slot0.toU64() && ipFuncOf(back) == f0.toU64()
+  }
+  proof by bv
+
+// Counting slots: below the guard limit a new slot is appended; at the
+// limit the count saturates at IP_MANY and stays there.
+law ip_bump_counts(n0: U8):
+  {
+    val n = n0.toU64() & 7u64
+    val m = ipBump(n)
+    m <= IP_MANY && (n >= IP_MAX_GUARDS || m == n +% 1u64) && (n < IP_MAX_GUARDS || m == IP_MANY)
+  }
+  proof by bv
+
+// Recorded entries: never more than IP_MAX_GUARDS, and every count below
+// the limit is exact.
+law ip_known_bounded(n0: U8):
+  {
+    val n = n0.toU64()
+    val k = ipKnown(n)
+    k <= IP_MAX_GUARDS && (n > IP_MAX_GUARDS || k == n)
+  }
+  proof by bv
+
+// The per-signature words never alias: distinct (signature, word) pairs
+// address distinct entries of the 2048-word array.
+law ip_slot_words_disjoint(t1: U16, t2: U16, k1: U8, k2: U8):
+  {
+    val a = t1.toU64() & 511u64
+    val b = t2.toU64() & 511u64
+    val i = k1.toU64() & 3u64
+    val j = k2.toU64() & 3u64
+    ((a *% 4u64 +% i) & 2047u64) != ((b *% 4u64 +% j) & 2047u64) || (a == b && i == j)
+  }
+  proof by bv
+
+// Only table zero with 32-bit indices and at most IP_MAX_GUARDS slots is
+// guarded; anything else keeps the single checked call.
+law ip_guard_count(aux3: U32, n0: U8):
+  {
+    val n = n0.toU64()
+    val g = ipGuardOf(aux3.toU64(), n)
+    g <= IP_MAX_GUARDS && (aux3 == 0u32 || g == 0u64) && (n <= IP_MAX_GUARDS || g == 0u64) &&
+      (aux3 != 0u32 || n > IP_MAX_GUARDS || g == n)
+  }
+  proof by bv
+
+// Only a signature with exactly one recorded slot and a small body is
+// inlined; a site whose signature has two or more slots never is.
+law ip_inline_one_slot(n0: U8, len0: U32):
+  {
+    val n = n0.toU64()
+    val len = len0.toU64()
+    ipInlineSlot(n, len) == (n == 1u64 && len <= IP_INLINE_MAX) && (!ipInlineSlot(n, len) || ipKnown(n) == 1u64)
+  }
+  proof by bv
+
+// The inline limit reads a body's length from its descriptor: for every
+// well-formed descriptor (start <= end) the span is exact and never wraps.
+law ip_body_span(start0: U32, end0: U32):
+  {
+    val start = start0.toU64()
+    val end = end0.toU64()
+    val n = ipSpan(start | (end << 32u64))
+    start > end || (start +% n == end && n <= end)
+  }
+  proof by bv
+
+// Table writers: table.set, call_indirect through another table, and the
+// bulk table group (init, drop, copy, grow, size, fill) disable all facts.
+law ip_table_writers(op0: U8, sub0: U16, hi: U32):
+  {
+    val op = op0.toU64()
+    val sub = sub0.toU64()
+    val word = op | (sub << 8u64) | (hi.toU64() << 24u64)
+    ipTableWrite(word) == (op == 0x26u64 || op == 0xE0u64 || (op == 0xE1u64 && sub >= 12u64 && sub <= 17u64))
+  }
+  proof by bv
+
+// ---------------------------------------------------------------------
+// The reference semantics and its trap order.
+
+// An index at or past the length traps as out of bounds, whatever the
+// element and signatures are.
+law ip_trap_oob_first(idx0: U32, len0: U16, entry: U64, ec: U16, sig: U16):
+  {
+    val idx = idx0.toU64()
+    val len = len0.toU64()
+    idx < len || ipRefOutcome(idx, len, entry, ec.toU64(), sig.toU64()) == (8u64 << 32u64)
+  }
+  proof by bv
+
+// In bounds, a null element traps as null before any signature test.
+law ip_trap_null_second(idx0: U32, len0: U16, ec: U16, sig: U16):
+  {
+    val idx = idx0.toU64()
+    val len = len0.toU64()
+    idx >= len || ipRefOutcome(idx, len, IP_NULL, ec.toU64(), sig.toU64()) == (9u64 << 32u64)
+  }
+  proof by bv
+
+// In bounds and not null, a signature mismatch is the third trap.
+law ip_trap_type_third(idx0: U32, len0: U16, f0: U16, ec: U16, sig: U16):
+  {
+    val idx = idx0.toU64()
+    val len = len0.toU64()
+    idx >= len || ec == sig || ipRefOutcome(idx, len, f0.toU64(), ec.toU64(), sig.toU64()) == (10u64 << 32u64)
+  }
+  proof by bv
+
+// Every trap code is distinct from every call: a call outcome stays below
+// 2^32 and every trap outcome is above it.
+law ip_outcome_tags(idx0: U32, len0: U16, entry: U64, ec: U16, sig: U16):
+  {
+    val r = ipRefOutcome(idx0.toU64(), len0.toU64(), entry, ec.toU64(), sig.toU64())
+    r <= 0xFFFF_FFFFu64 || r == (8u64 << 32u64) || r == (9u64 << 32u64) || r == (10u64 << 32u64)
+  }
+  proof by bv
+
+// ---------------------------------------------------------------------
+// Guarded dispatch. The facts: s < len, the element at s is f (not null)
+// and its canonical signature equals the call site's. `entry`/`ec` model
+// the element at idx, so idx == s forces them to f and sig.
+
+// One guard is observationally equal to the checked call for every index.
+law ip_guard_equiv(idx0: U32, s0: U16, f0: U16, len0: U16, entry: U64, ec0: U16, sig0: U16):
+  {
+    val idx = idx0.toU64()
+    val s = s0.toU64()
+    val f = f0.toU64()
+    val len = len0.toU64()
+    val ec = ec0.toU64()
+    val sig = sig0.toU64()
+    s >= len || (idx == s && (entry != f || ec != sig)) ||
+      ipGuardedOutcome(idx, s, f, len, entry, ec, sig) == ipRefOutcome(idx, len, entry, ec, sig)
+  }
+  proof by bv
+
+// The guarded path never traps: the index is in bounds, the element is
+// not null and the signature matches.
+law ip_guard_hit_calls(s0: U16, f0: U16, len0: U16, sig0: U16):
+  {
+    val s = s0.toU64()
+    val len = len0.toU64()
+    s >= len || ipRefOutcome(s, len, f0.toU64(), sig0.toU64(), sig0.toU64()) == f0.toU64()
+  }
+  proof by bv
+
+// The miss path keeps the reference order: an out-of-bounds index still
+// traps first even though a slot of the signature exists.
+law ip_guard_miss_oob(idx0: U32, s0: U16, f0: U16, len0: U16, entry: U64, ec: U16, sig: U16):
+  {
+    val idx = idx0.toU64()
+    val len = len0.toU64()
+    s0.toU64() >= len || idx < len ||
+      ipGuardedOutcome(idx, s0.toU64(), f0.toU64(), len, entry, ec.toU64(), sig.toU64()) == (8u64 << 32u64)
+  }
+  proof by bv
+
+// Inlining one of two or three slots: the miss path is the checked call,
+// so every other recorded slot still calls its own function.
+law ip_guard_other_slot(a0: U16, b0: U16, fa: U16, fb: U16, len0: U16, sig0: U16):
+  {
+    val a = a0.toU64()
+    val b = b0.toU64()
+    val len = len0.toU64()
+    val sig = sig0.toU64()
+    a >= len || b >= len || a == b ||
+      ipGuardedOutcome(b, a, fa.toU64(), len, fb.toU64(), sig, sig) == fb.toU64()
+  }
+  proof by bv
+
+// The guard is i32.eq on the index and branches to the second successor
+// on a nonzero condition, so exactly the recorded slot enters the body.
+law ip_guard_branch(idx: U32, s: U32):
+  {
+    val cond = i32Eq(idx, s)
+    val taken = cond != 0u32
+    taken == (idx == s) && (cond == 0u32 || cond == 1u32)
+  }
+  proof by bv
+
+// After SSA a constant index equal to a recorded slot of the call's own
+// signature is that slot's direct call; the reference agrees.
+law ip_const_devirt(s0: U16, f0: U16, len0: U16, sig0: U16):
+  {
+    val s = s0.toU64() & 16383u64
+    val e = ipPack(s, f0.toU64())
+    val len = len0.toU64()
+    s >= len || ipRefOutcome(s, len, ipFuncOf(e), sig0.toU64(), sig0.toU64()) == ipFuncOf(e)
+  }
+  proof by bv
+
+// ---------------------------------------------------------------------
+// Call-info word and the variable layout of a guarded site.
+
+// The info word of a call keeps target, results, height and inline level
+// in disjoint fields of 32 bits, decoded exactly as both backends do.
+law ip_call_info_fields(x0: U16, cr0: U8, h0: U16, lv0: U8):
+  {
+    val x = x0.toU64()
+    val cr = cr0.toU64() & 15u64
+    val h = h0.toU64() & 1023u64
+    val lv = lv0.toU64() & 3u64
+    val info = x | (cr << 16u64) | (h << 20u64) | (lv << 30u64)
+    info <= 0xFFFF_FFFFu64 && (info & 0xFFFFu64) == x && ((info >> 16u64) & 15u64) == cr &&
+      ((info >> 20u64) & 1023u64) == h && (info >> 30u64) == lv
+  }
+  proof by bv
+
+// Retargeting a call (signature to function, or the reverse) changes the
+// target field only.
+law ip_retarget_fields(info0: U32, t0: U16):
+  {
+    val info = info0.toU64()
+    val r = ipRetarget(info, t0.toU64())
+    (r & 0xFFFFu64) == t0.toU64() && (r >> 16u64) == (info >> 16u64) && r <= 0xFFFF_FFFFu64
+  }
+  proof by bv
+
+// The index of a guarded site stays in the caller's own stack slot above
+// the arguments, below the frame's maximum depth, where the inlined body
+// (whose variables are all new) never writes it.
+law ip_index_slot(base0: U16, d0: U16, cp0: U8, cr0: U8, max0: U16):
+  {
+    val base = base0.toU64() & 1023u64
+    val d = d0.toU64() & 511u64
+    val cp = cp0.toU64() & 31u64
+    val cr = cr0.toU64() & 15u64
+    val max = max0.toU64() & 1023u64
+    val idxVar = base +% d +% cp
+    // The index was on the stack at depth d + cp, the results end at d + cr.
+    d +% cp +% 1u64 > max || d +% cr > max ||
+      (idxVar < base +% max && base +% d +% cr <= base +% max && idxVar >= base +% d && base +% d <= idxVar)
+  }
+  proof by bv
+
+// Results of one call are consecutive instructions call .. call + cr - 1,
+// all inside the IR's 16-bit instruction space when the call fits.
+law ip_results_consecutive(call0: U16, cr0: U8, k0: U8):
+  {
+    val call = call0.toU64()
+    val cr = (cr0.toU64() & 15u64) +% 1u64
+    val k = k0.toU64() & 15u64
+    call +% cr > IR_MAX_INSTS || k >= cr || (call +% k < IR_MAX_INSTS && call +% k >= call)
+  }
+  proof by bv

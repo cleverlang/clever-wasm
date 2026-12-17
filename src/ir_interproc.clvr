@@ -1,0 +1,220 @@
+package clever_wasm
+
+// Whole-module facts used across function boundaries before any body is
+// compiled, and the guarded call_indirect rewrites they enable.
+//
+// An immutable table is one that no instruction of the module can change:
+// the module has no function imports (an import can re-enter and change
+// the table through the host), no table.set, no table.init / copy / grow /
+// fill (and, conservatively, no elem.drop / table.size either), no
+// call_indirect through a second table, and table zero has the plain
+// descriptor layout. For such a table the entry at slot s is a constant f.
+// If f's canonical signature equals the call site's, then
+//
+//   call_indirect sig (idx)  ==  if idx == s then call f else call_indirect sig (idx)
+//
+// holds for every idx: on the guarded path s is in bounds, the entry is
+// not null and the signature matches, so the reference semantics performs
+// exactly `call f`; every other index, including the trapping ones, runs
+// the unchanged checked call, which keeps the out-of-bounds, null and
+// signature traps in their order. The rewrite never needs the slot to be
+// the only one with that signature; the slot count only bounds code size.
+
+// Signatures with more slots than this keep the single checked call.
+// A hot site (inside a loop) of a signature with at most this many slots
+// inlines the first small slot body behind its index guard
+// (ir_build.clvr), and a constant index of a recorded slot becomes the
+// direct call (ipDevirtConst).
+const IP_MAX_GUARDS: U64 = 3u64
+// Count recorded for a signature with more than IP_MAX_GUARDS slots. The
+// first IP_MAX_GUARDS entries stay valid facts about their slots.
+const IP_MANY: U64 = 4u64
+
+// One entry packs a table slot (< VM_TABLE_CAP) above a function index.
+inline fun ipPack(slot: U64, f: U64): U64 = ((slot & 0xFFFFu64) << 16u64) | (f & 0xFFFFu64)
+inline fun ipSlotOf(e: U64): U64 = (e >> 16u64) & 0xFFFFu64
+inline fun ipFuncOf(e: U64): U64 = e & 0xFFFFu64
+
+inline fun ipCount(st: &JitState, canon: U64): U64 =
+  if (canon < 512u64) { st.ipSlots[(canon *% 4u64) & 2047u64].toU64() } else { 0u64 }
+inline fun ipEntry(st: &JitState, canon: U64, k: U64): U64 =
+  if (canon < 512u64 && k < IP_MAX_GUARDS) { st.ipSlots[(canon *% 4u64 +% 1u64 +% k) & 2047u64].toU64() } else { 0u64 }
+inline fun ipSlot(st: &JitState, canon: U64, k: U64): U64 = ipSlotOf(ipEntry(st, canon, k))
+inline fun ipFunc(st: &JitState, canon: U64, k: U64): U64 = ipFuncOf(ipEntry(st, canon, k))
+
+// Recorded entries of a signature, whether or not it has more slots.
+inline fun ipKnown(n: U64): U64 = if (n > IP_MAX_GUARDS) { IP_MAX_GUARDS } else { n }
+
+// The count after appending one more slot of the same signature.
+inline fun ipBump(n: U64): U64 = if (n >= IP_MAX_GUARDS) { IP_MANY } else { n +% 1u64 }
+
+// Opcodes that can change table zero or read another table natively.
+inline fun ipTableWrite(word: U64): Bool {
+  val op = word & 255u64
+  val sub = (word >> 8u64) & 65535u64
+  op == 0x26u64 || op == OP_CALL_TABLE.toU64() || (op == OP_BULK.toU64() && sub >= 12u64 && sub <= 17u64)
+}
+
+// Record the slots of every canonical signature in an immutable table.
+// Any doubt leaves every count at zero, which disables all rewrites.
+fun ipScanModule(vm: &Slice<U64>, st: &mut JitState) {
+  for (k in 0u64 until 2048u64) { st.ipSlots[k] = 0u32 }
+  val imports = vmGet(vm, HDR_NUM_IMPORTED_FUNCS)
+  val tl = vmGet(vm, HDR_TABLE_LEN)
+  val meta = vmGet(vm, HDR_TABLE_META)
+  val tableZero = meta == 0u64 || (meta >= OFF_CODE && meta < vm.len &&
+    vmGet(vm, meta) == OFF_TABLE && vmGet(vm, meta +% 1u64) == tl)
+  if (imports != 0u64 || tl == 0u64 || tl > VM_TABLE_CAP.toU64() || !tableZero ||
+      st.nFuncs > JIT_MAX_FUNCS || st.nFuncs > 65535u64) { return }
+  // Scan every body, including those the interpreter will run.
+  for (f in 0u64 until JIT_MAX_FUNCS) {
+    if (f >= st.nFuncs) { break }
+    val range = vmGet(vm, OFF_FUNCS +% 2u64 *% f)
+    for (pc in (range & 0xFFFF_FFFFu64) until (range >> 32u64)) {
+      if (ipTableWrite(jInsnW0(vm, pc))) { return }
+    }
+  }
+  for (idx in 0u64 until 16384u64) {
+    if (idx >= tl) { break }
+    val f = vmGet(vm, OFF_TABLE +% idx)
+    if (f < st.nFuncs) {
+      val t = vmGet(vm, OFF_FUNCS +% 2u64 *% f +% 1u64) & 65535u64
+      if (t < 512u64) {
+        val n = st.ipSlots[(t *% 4u64) & 2047u64].toU64()
+        if (n < IP_MAX_GUARDS) {
+          st.ipSlots[(t *% 4u64 +% 1u64 +% n) & 2047u64] = ipPack(idx, f).truncU32()
+        }
+        st.ipSlots[(t *% 4u64) & 2047u64] = ipBump(n).truncU32()
+      }
+    }
+  }
+}
+
+// Guarded slots of a call_indirect through table zero with 32-bit
+// indices. Wider signatures, other tables and table64 keep the plain call.
+inline fun ipGuardOf(aux3: U64, n: U64): U64 = if (aux3 != 0u64 || n > IP_MAX_GUARDS) { 0u64 } else { n }
+
+fun ipGuardCount(st: &JitState, word: U64, canon: U64): U64 {
+  if (canon >= 512u64) { return 0u64 }
+  ipGuardOf(insnAux3(word).toU64(), ipCount(st, canon))
+}
+
+// The reference semantics of call_indirect in the interpreter's check
+// order, as a value: a trap code above 2^32, or the function to call.
+// `entry` is the element at idx (all ones for null), `ec` its signature.
+const IP_NULL: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
+fun ipRefOutcome(idx: U64, len: U64, entry: U64, ec: U64, sig: U64): U64 =
+  if (idx >= len) { TRAP_INDIRECT_CALL_OOB.toU64() << 32u64 }
+  else if (entry == IP_NULL) { TRAP_INDIRECT_CALL_NULL.toU64() << 32u64 }
+  else if (ec != sig) { TRAP_INDIRECT_CALL_TYPE.toU64() << 32u64 }
+  else { entry & 0xFFFF_FFFFu64 }
+
+// One guard: the recorded slot calls its function, all other indices
+// take the checked path.
+fun ipGuardedOutcome(idx: U64, s: U64, f: U64, len: U64, entry: U64, ec: U64, sig: U64): U64 =
+  if (idx == s) { f & 0xFFFF_FFFFu64 } else { ipRefOutcome(idx, len, entry, ec, sig) }
+
+// Bodies inlined behind an index guard. A loop can reach its dispatch
+// only on a rare path (a buffer drain, an error callback), and the miss
+// path keeps the whole checked call, so only bodies about the size of the
+// call sequence they replace are copied.
+const IP_INLINE_MAX: U64 = 48u64
+
+// Whether a hot site inlines its signature's slot: only when the
+// signature has exactly one slot, so that every call that does not trap
+// enters that body and the miss path runs only to raise the trap. With
+// two or three slots the slot the site really calls is unknown; inlining
+// the first one, or a compare-and-call chain over all of them, measured
+// slower than the checked call, whose target the CPU predicts.
+inline fun ipInlineSlot(n: U64, len: U64): Bool = n == 1u64 && len <= IP_INLINE_MAX
+
+// Bytecode words of a body from its descriptor (start below, end above).
+inline fun ipSpan(desc: U64): U64 = (desc >> 32u64) -% (desc & 0xFFFF_FFFFu64)
+
+inline fun ipBodyLen(vm: &Slice<U64>, f: U64): U64 = ipSpan(vmGet(vm, OFF_FUNCS +% f *% 2u64))
+
+private fun ipJump(w: &mut Slice<U32>, ir: &mut IrState, b: U64, dst: U64) {
+  irSetTerm(w, b, TERM_JMP, IR_NONE, dst, IR_NO_BLK, 0u64)
+  irAddPred(w, ir, dst, b)
+}
+
+// The call info word with its low half naming `target` (a function for
+// IR_CALL, a canonical signature for IR_CALL_IND).
+inline fun ipRetarget(info: U64, target: U64): U64 = (info & 0xFFFF_0000u64) | (target & IR_NONE)
+
+// The miss path of a guarded site, from the open block `start`: the
+// unchanged checked call. It reads its arguments from argVar.., the index
+// from idxVar, writes its results to resVar.. and continues at `join`.
+fun ipEmitFallback(w: &mut Slice<U32>, ir: &mut IrState, start: U64, canon: U64, cp: U64, cr: U64,
+                   info: U64, argVar: U64, idxVar: U64, resVar: U64, join: U64) {
+  ir.hasCalls = 1u64
+  val at = irReserveArgs(ir, cp)
+  if (at == IR_NONE || ir.failed != 0u64) { ir.failed = 1u64; return }
+  val idx = irEmit(w, ir, start, IR_VGET, IR_TY_VOID, 0u64, IR_NONE, IR_NONE, idxVar, 0u64)
+  for (k in 0u64 until JIT_MAX_PARAMS) {
+    if (k >= cp) { break }
+    val v = argVar +% k
+    val g = irEmit(w, ir, start, IR_VGET, ir.varTy[v & 1023u64].toU64(), 0u64, IR_NONE, IR_NONE, v, 0u64)
+    irSetArg(w, at +% k, g)
+  }
+  val ty = if (cr == 0u64) { IR_TY_VOID } else { irResType(w, canon, 0u64) }
+  val call = irEmit(w, ir, start, IR_CALL_IND, ty, IR_CALL_FLAG | IR_TRAP, idx, IR_NONE, cp,
+                    at | (ipRetarget(info, canon) << 32u64))
+  // Both backends find result k at instruction call + k, so the
+  // projections are consecutive and the variable writes follow them.
+  for (k in 1u64 until JIT_MAX_ARGS) {
+    if (k >= cr) { break }
+    irEmit(w, ir, start, IR_CALL_RES, irResType(w, canon, k), 0u64, call, IR_NONE, k, 0u64)
+  }
+  for (k in 0u64 until JIT_MAX_ARGS) {
+    if (k >= cr || ir.failed != 0u64) { break }
+    irEmit(w, ir, start, IR_VSET, IR_TY_VOID, 0u64, call +% k, IR_NONE, resVar +% k, 0u64)
+  }
+  ipJump(w, ir, start, join)
+}
+
+// End `b` with the guard of an inlined slot: equal indices enter the
+// inlined body at `child`, all others the returned fallback block.
+fun ipGuardEntry(w: &mut Slice<U32>, st: &JitState, ir: &mut IrState, b: U64, idx: U64, idxVar: U64,
+                 canon: U64, k: U64, child: U64): U64 {
+  irEmit(w, ir, b, IR_VSET, IR_TY_VOID, 0u64, idx, IR_NONE, idxVar, 0u64)
+  val c = irEmit(w, ir, b, IR_CONST, IR_TY_I32, IR_PURE, IR_NONE, IR_NONE, IR_NONE, ipSlot(st, canon, k))
+  val cmp = irEmit(w, ir, b, IR_CMP, IR_TY_I32, IR_PURE, idx, c, 0x46u64, 0u64)
+  val fb = irNewBlock(w, ir)
+  if (ir.failed != 0u64) { return IR_NO_BLK }
+  irSetTerm(w, b, TERM_BR_IF, cmp, fb, child, 0u64)
+  irAddPred(w, ir, fb, b)
+  irAddPred(w, ir, child, b)
+  fb
+}
+
+// After SSA: a call_indirect whose index is a constant equal to a
+// recorded slot of its own signature (a local holding a constant
+// function pointer) is that slot's direct call. Returns whether a call
+// changed.
+fun ipDevirtConst(w: &mut Slice<U32>, st: &JitState, ir: &IrState): Bool {
+  var changed = false
+  for (i in 0u64 until IR_MAX_INSTS) {
+    if (i >= ir.nInsts) { break }
+    if ((irAFlags(w, i) & IRA_DEAD) == 0u64 && irOp(w, i) == IR_CALL_IND) {
+      val a = irResolve(w, irA(w, i))
+      val info = irImmHi(w, i)
+      val canon = info & IR_NONE
+      if (a < IR_MAX_INSTS && irOp(w, a) == IR_CONST && canon < 512u64) {
+        val idx = irImm(w, a) & 0xFFFF_FFFFu64
+        val n = ipKnown(ipCount(st, canon))
+        for (k in 0u64 until IP_MAX_GUARDS) {
+          if (k >= n) { break }
+          if (ipSlot(st, canon, k) == idx && ipFunc(st, canon, k) < st.nFuncs) {
+            irSetOp(w, i, IR_CALL)
+            irSetA(w, i, IR_NONE)
+            irSetImmHi(w, i, ipRetarget(info, ipFunc(st, canon, k)))
+            changed = true
+            break
+          }
+        }
+      }
+    }
+  }
+  changed
+}
