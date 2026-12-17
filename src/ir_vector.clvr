@@ -7,12 +7,15 @@ package clever_wasm
 // prefix and the remaining scalar loop into ordinary SSA uses.
 //
 // The prefix executes zero or more complete groups. It guards *every*
-// address and dependence before its first memory operation. At least
-// one original iteration remains to produce all live-outs and traps.
+// address and dependence before its first memory operation. Only a
+// loop with reconstructible live-outs can bypass its scalar suffix.
 // No call, volatile access, or unchecked trapping ALU op may be skipped.
 const IV_READ: U64 = 1u64
 const IV_SPLAT: U64 = 2u64
 const IV_FIXED: U64 = 3u64
+// A pre-update exit or a fully reconstructible post-update exit
+// permits the complete group reaching the bound.
+const IV_INCLUSIVE: U64 = 16u64
 const IV_UNKNOWN: U64 = 0x1_0000_0000u64
 
 // Node zero is invalid. Use bounded local numbering instead of touching
@@ -165,7 +168,7 @@ private fun ivReadGraph(w: &mut Slice<U32>, h: U64, g: &mut IvGraph): Bool {
       // Require a strictly ordered interval, but the iteration that
       // *reaches* the bound is complete. Only the following visit
       // can observe that equality. Carry this distinction to lowering.
-      if (old) { g.ordered = 17u64 }
+      if (old) { g.ordered = 1u64 | IV_INCLUSIVE }
       if (cmp == 0x49u64 || cmp == 0x4Bu64) {
         if (down != (reverse != (cmp == 0x4Bu64))) { return false }
         g.ordered = 1u64
@@ -745,9 +748,34 @@ fun ivWritePlan(w: &mut Slice<U32>, ir: &mut IrState, format: U64, p: &IvPlan, r
   irSetArg(w, at +% 3u64, ivKey(n, p.regs, p.locals) | (numeric << 24u64))
 }
 
+// A post-update != latch can stop as soon as the counted prefix
+// reaches its bound. A carried slot is already reconstructed by the
+// induction update or a fold. For other definitions an affine value
+// of the last iteration is initial + (groups - 1) * delta modulo i32.
+// Impure and non-affine results still require a scalar suffix.
+private fun ivCanFinish(w: &Slice<U32>, g: &IvGraph, extra: &mut Array<Bool, 128>): Bool {
+  if (g.ordered != 0u64) { return false }
+  var carried = [false; 512]
+  for (k in 1u64 until 128u64) {
+    if (k > g.n) { break }
+    if (g.next[k] != 0u64) { carried[irC(w, g.inst[k]) & 511u64] = true }
+  }
+  for (k in 1u64 until 128u64) {
+    if (k > g.n) { break }
+    val i = g.inst[k]
+    if (irOp(w, i) == IR_VSET && !carried[irC(w, i) & 511u64]) {
+      if (g.delta[g.left[k] & 127u64] == IV_UNKNOWN) { return false }
+      extra[k] = true
+    }
+  }
+  true
+}
+
 private fun ivCommit(w: &mut Slice<U32>, ir: &mut IrState, h: U64, g: &IvGraph, p: &IvPlan, residual: U64): Bool {
   var needed = [0u64; 128]
-  var size = 2u64 +% 2u64 *% p.locals
+  var extra = [false; 128]
+  val finish = residual == IR_NONE && ivCanFinish(w, g, extra)
+  var size = 6u64 +% 2u64 *% p.locals
   for (k in 0u64 until 64u64) {
     if (k >= p.inputs) { break }
     needed[p.input[k] & 127u64] = 1u64
@@ -756,6 +784,7 @@ private fun ivCommit(w: &mut Slice<U32>, ir: &mut IrState, h: U64, g: &IvGraph, 
     if (q >= g.n) { break }
     val k = (g.n -% q) & 127u64
     if (g.next[k] != 0u64 && g.delta[k] != IV_UNKNOWN) { needed[k] = 1u64; size = size +% 4u64 }
+    if (finish && extra[k]) { needed[g.left[k] & 127u64] = 1u64; size = size +% 5u64 }
     if (needed[k] != 0u64) {
       val op = irOp(w, g.inst[k])
       if (op != IR_CONST && op != IR_VGET && op != IR_BINOP) { return false }
@@ -767,6 +796,7 @@ private fun ivCommit(w: &mut Slice<U32>, ir: &mut IrState, h: U64, g: &IvGraph, 
   val words = p.inputs +% IV_OPS +% p.nodes
   if (ir.nInsts +% size +% 64u64 > IR_MAX_INSTS || ir.nArgs +% words +% 128u64 > IR_MAX_ARGS ||
       ir.nBlocks +% 16u64 >= IR_MAX_BLOCKS || ir.nEdges +% 64u64 >= IR_MAX_EDGES) { return false }
+  val exit = if (irSucc1(w, h) == h) { irSucc0(w, h) } else { irSucc1(w, h) }
   var body = residual
   if (residual == IR_NONE) {
     body = irNewBlock(w, ir)
@@ -812,7 +842,8 @@ private fun ivCommit(w: &mut Slice<U32>, ir: &mut IrState, h: U64, g: &IvGraph, 
                    IR_NONE, IR_NONE, p.inputs, args | (plan << 32u64))
   val meta = if (g.lanes != 0u64) { ivKey(g.width, g.lanes, 0u64) | (IV_AFFINE << 24u64) }
              else { ivKey(g.width, i64Ctz(g.stride), g.step) }
-  ivWritePlan(w, ir, meta | (g.ordered << 24u64) | (g.down << 25u64), p, run, plan)
+  val mode = if (finish) { IV_INCLUSIVE } else { g.ordered }
+  ivWritePlan(w, ir, meta | (mode << 24u64) | (g.down << 25u64), p, run, plan)
   if (g.lanes != 0u64) {
     // At most one fold. Record the induction step in a spare fold
     // word and the element pitch alongside each stream register.
@@ -833,6 +864,8 @@ private fun ivCommit(w: &mut Slice<U32>, ir: &mut IrState, h: U64, g: &IvGraph, 
       irEmit(w, ir, h, IR_VSET, IR_TY_VOID, 0u64, sum, IR_NONE, p.dest[k], 0u64)
     }
   }
+  var advanced = IR_NONE
+  var last = IR_NONE
   for (k in 1u64 until 128u64) {
     if (k > g.n) { break }
     if (g.next[k] != 0u64 && g.delta[k] != IV_UNKNOWN) {
@@ -844,8 +877,32 @@ private fun ivCommit(w: &mut Slice<U32>, ir: &mut IrState, h: U64, g: &IvGraph, 
       }
       val op = if (delta == 0xFFFF_FFFFu64) { 0x6Bu64 } else { 0x6Au64 }
       val value = irEmit(w, ir, h, IR_BINOP, IR_TY_I32, IR_PURE, copy[k], advance, op, 0u64)
+      if (k == g.start) { advanced = value }
       irEmit(w, ir, h, IR_VSET, IR_TY_VOID, 0u64, value, IR_NONE, irC(w, copy[k]), 0u64)
+    } else if (finish && extra[k]) {
+      val x = g.left[k] & 127u64
+      var value = copy[x]
+      val delta = g.delta[x]
+      if (delta != 0u64) {
+        if (last == IR_NONE) {
+          val one = irEmit(w, ir, h, IR_CONST, IR_TY_I32, IR_PURE, IR_NONE, IR_NONE, 0u64, 1u64)
+          last = irEmit(w, ir, h, IR_BINOP, IR_TY_I32, IR_PURE, run, one, 0x6Bu64, 0u64)
+        }
+        val by = irEmit(w, ir, h, IR_CONST, IR_TY_I32, IR_PURE, IR_NONE, IR_NONE, 0u64, delta)
+        val dist = irEmit(w, ir, h, IR_BINOP, IR_TY_I32, IR_PURE, last, by, 0x6Cu64, 0u64)
+        value = irEmit(w, ir, h, IR_BINOP, IR_TY_I32, IR_PURE, value, dist, 0x6Au64, 0u64)
+      }
+      irEmit(w, ir, h, IR_VSET, IR_TY_VOID, 0u64, value, IR_NONE, irC(w, g.inst[k]), 0u64)
     }
+  }
+  if (finish) {
+    // When start == bound, Wasm still executes the first iteration.
+    // A failed guard also returns zero, hence advanced == start.
+    val end = copy[g.bound & 127u64]
+    val active = irEmit(w, ir, h, IR_CMP, IR_TY_I32, IR_PURE, copy[g.start & 127u64], end, 0x47u64, 0u64)
+    val equal = irEmit(w, ir, h, IR_CMP, IR_TY_I32, IR_PURE, advanced, end, 0x46u64, 0u64)
+    val done = irEmit(w, ir, h, IR_BINOP, IR_TY_I32, IR_PURE, active, equal, 0x71u64, 0u64)
+    irSetTerm(w, h, TERM_BR_IF, done, body, exit, 0u64)
   }
   true
 }
@@ -943,7 +1000,7 @@ fun irVectorTemps(w: &mut Slice<U32>, ir: &mut IrState, x86: Bool) {
 }
 
 data IvRun(
-  val plan: U64, val width: U64, val shift: U64, val step: U64, val mode: U64, val pretest: Bool,
+  val plan: U64, val width: U64, val shift: U64, val step: U64, val mode: U64, val inclusive: Bool,
   val count: U64, val moving: U64, val writes: U64, val folds: U64,
   val nodes: U64, val regs: U64, val numeric: U64, val saves: U64, val base: U64,
   val gp: Array<U64, 16>, val fp: Array<U64, 32>
@@ -957,7 +1014,7 @@ fun ivOpen(w: &Slice<U32>, i: U64): IvRun {
   val a = irArg(w, at +% 1u64)
   val b = irArg(w, at +% 2u64)
   val c = irArg(w, at +% 3u64)
-  var v = IvRun(at, ivOp(a), ivA(a), ivB(a), ivD(a) & 15u64, (ivD(a) & 16u64) != 0u64, ivOp(b), ivA(b), ivB(b), ivD(b),
+  var v = IvRun(at, ivOp(a), ivA(a), ivB(a), ivD(a) & 15u64, (ivD(a) & IV_INCLUSIVE) != 0u64, ivOp(b), ivA(b), ivB(b), ivD(b),
                 ivOp(c), ivA(c), ivD(c), ivSaves(w, at), irArg(w, at +% 8u64), [0u64; 16], [0u64; 32])
   var gp = irArg(w, at +% 4u64)
   var fp = irArg(w, at +% 5u64)

@@ -3669,6 +3669,45 @@ def adv_strip_exit():
     return f'(module (memory 1) (data (i32.const 2048) "{data}") (data (i32.const 4096) "{data}") {" ".join(funcs)})', calls
 
 
+def adv_vector_exit():
+    """An exact vector trip can bypass the suffix only with complete live-outs."""
+    funcs, calls = [], []
+    for lanes, step in ((1, 1), (2, -3), (3, 27), (4, -64), (6, 7), (8, 0x7fffffff)):
+        name = f"exit_{lanes}"
+        body = []
+        for lane in range(lanes):
+            term = f"(f64.mul (f64.load offset={8*lane} (local.get 0)) (f64.load offset={8*lane} (local.get 1)))"
+            body.append(f"(local.set 5 (f64.add (local.get 5) {term}))")
+            if lanes != 1:
+                body.append("(f64.store (local.get 2) (local.get 5))")
+        funcs.append(f'''(func (export "{name}") (param i32 i32 i32 i32 i32 f64)
+            (result i32 i32 i32 f64 i32 i32 i32)
+            (local i32 i32 i32)
+            (loop $again
+              (local.set 6 (i32.add (local.get 0) (i32.const -17)))
+              (local.set 7 (i32.shl (local.get 3) (i32.const 2)))
+              (local.set 8 (i32.sub (local.get 4) (local.get 1)))
+              {" ".join(body)}
+              (local.set 0 (i32.add (local.get 0) (i32.const {lanes*8})))
+              (local.set 1 (i32.add (local.get 1) (i32.const {lanes*8})))
+              (local.set 3 (i32.add (local.get 3) (i32.const {step})))
+              (br_if $again (i32.ne (local.get 3) (local.get 4))))
+            (local.get 0) (local.get 1) (local.get 3) (local.get 5)
+            (local.get 6) (local.get 7) (local.get 8))''')
+        for trips in (1, 2, 3, 4, 6, 7, 8, 9, 15, 16, 17, 24, 31):
+            for start in (0, M32 - 3, 0x80000001, 98):
+                bound = (start + step * trips) & M32
+                for a, b, dst in ((2048, 4096, 96), (2049, 4100, 64), (2048, 4096, 2055),
+                                  (65536 - 8*lanes*trips, 4096, 96), (2048, 65446, 128)):
+                    calls.append((name, [a, b, dst, start, bound, 0], None))
+            # Equal endpoints on entry and unreachable bounds must not
+            # suppress the first iteration, partial stores or late fault.
+            for end in (0, 5):
+                calls.append((name, [65536 - 8*lanes*trips, 4096, 96, 0, end, 1], None))
+    raw = "".join(f"\\{((i * 71 + 31) & 255):02x}" for i in range(4096))
+    return f'(module (memory 1) (data (i32.const 2048) "{raw}") {" ".join(funcs)})', calls
+
+
 def adv_dot_stores():
     """Closed dot products and partial stores visible on alias and trap exits."""
     import struct
@@ -4141,7 +4180,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("prefixes", adv_prefixes, True), ("bundles", adv_bundles, True),
                              ("strip_exit", adv_strip_exit, True),
                              ("short_prefix", adv_short_prefix, True), ("affine", adv_affine, True),
-                             ("dot_stores", adv_dot_stores, True),
+                             ("dot_stores", adv_dot_stores, True), ("vector_exit", adv_vector_exit, True),
                              ("ir_vectors", adv_ir_vectors, True), ("ir_regions", adv_ir_regions, True),
                              ("ir_groups", adv_ir_groups, True), ("ir_nan_bits", adv_ir_nan_bits, True),
                              ("fp_paths", adv_fp_paths, True),
