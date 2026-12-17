@@ -3751,6 +3751,41 @@ def adv_ir_nan_bits():
     return "(module (memory 1)" + "".join(funcs) + ")", calls
 
 
+def adv_fp_paths():
+    """Only arithmetic may quiet and normalize a NaN, including across merges."""
+    funcs, calls = [], []
+    for bits, quiet, payload in ((32, 0x7fc00000, 0x7fa12345), (64, 0x7ff8000000000000, 0x7ff0123412341234)):
+        t, it = f"f{bits}", f"i{bits}"
+        sign = 1 << (bits - 1)
+        funcs.append(f"""(func $step{bits} (param {t}) (result {t})
+          local.get 0 {t}.const 0 {t}.add)""")
+        for src in ("raw", "signed", "call", "zero", "literal", "computed"):
+            initial = {"raw": "(local.get 3)", "signed": f"({t}.neg (local.get 3))",
+                       "call": f"(call $step{bits} (local.get 3))", "zero": f"({t}.const -0)",
+                       "literal": f"({t}.const -nan:0x1337)",
+                       "computed": f"({t}.mul (local.get 3) ({t}.const -2))"}[src]
+            name = f"paths_{bits}_{src}"
+            funcs.append(f"""(func (export "{name}") (param {it} i32 i32) (result {it})
+              (local {t} {t})
+              (local.set 3 ({t}.reinterpret_{it} (local.get 0)))
+              (local.set 4 {initial})
+              (block $exit
+                (br_if $exit (i32.eqz (local.get 1)))
+                (loop $loop
+                  (local.set 4 ({t}.add (local.get 4) (local.get 3)))
+                  (br_if $loop (local.tee 1 (i32.sub (local.get 1) (i32.const 1))))))
+              ({t}.store (i32.const 8) (local.get 4))
+              ({t}.store (i32.const 16)
+                (select (local.get 4) ({t}.sub (local.get 3) (local.get 3)) (local.get 2)))
+              ({t}.store (i32.const 24) ({t}.neg (local.get 4)))
+              ({it}.reinterpret_{t} ({t}.load (i32.const 16))))""")
+            for x in (0, sign, 1, sign + 1, quiet, quiet | sign, payload, payload | sign, quiet + 1):
+                for n in (0, 1, 9):
+                    for flag in (0, 1):
+                        calls.append((name, [x, n, flag], None))
+    return "(module (memory 1)" + "".join(funcs) + ")", calls
+
+
 def adv_ir_regions():
     """Shuffled call arguments, repeated reloads, shared latches and NaN sinks."""
     n = 30
@@ -4037,6 +4072,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("strip_exit", adv_strip_exit, True), ("affine", adv_affine, True),
                              ("ir_vectors", adv_ir_vectors, True), ("ir_regions", adv_ir_regions, True),
                              ("ir_groups", adv_ir_groups, True), ("ir_nan_bits", adv_ir_nan_bits, True),
+                             ("fp_paths", adv_fp_paths, True),
                              ("ir_tail", adv_ir_tail, True), ("ir_memory_edges", adv_ir_memory_edges, True),
                              ("ir_loops", adv_ir_loops, True), ("ir_arena", adv_ir_arena, True),
                              ("ir_positions", adv_ir_positions, True),
