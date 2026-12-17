@@ -2338,6 +2338,178 @@ def adv_bool_fold():
     return wat, calls
 
 
+def adv_canon_cfg():
+    # Pre-optimization canonicalization (src/ir_canon.clvr): every shape the
+    # canonicalizer rewrites, at the boundaries where a wrong rewrite would
+    # show. Constants on the left of commutative operators and ordered
+    # compares, subtraction of negative constants, reassociated constant
+    # chains (with wrap-around), identities and absorbing constants, shift
+    # counts at and beyond the width, equal operands, wrap/extend and
+    # sign-extension pairs, eqz chains on non-boolean values, branches on
+    # eqz / ne 0 / eq 0 (and on i64 compares with only high bits set, which
+    # must keep their 64-bit test), constant branch conditions, empty
+    # if-arms and else-only ifs, latches reached by conditional branches,
+    # a loop whose body starts with an inlined call (no edge may enter the
+    # inlined frame), and a callee padded with moves and constant arithmetic
+    # called from a loop.
+    funcs = []
+    calls = []
+    i32v = [0, 1, 2, 5, 0x7F, 0x80, 0x7FFF, 0x8000, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFE, 0xFFFFFFFF]
+    i64v = [0, 1, 5, 0xFFFFFFFF, 0x100000000, 0x8000000000000000, (1 << 63) - 1, M64, 0x123456789ABCDEF0]
+    for ty, vals, m in (("i32", i32v, "0xFFFFFFFF"), ("i64", i64v, "0xFFFFFFFFFFFFFFFF")):
+        w = 32 if ty == "i32" else 64
+        exprs = [
+            f"({ty}.add ({ty}.const 16) (local.get $x))",
+            f"({ty}.sub (local.get $x) ({ty}.const -8))",
+            f"({ty}.sub (local.get $x) ({ty}.const -1))",
+            f"({ty}.sub ({ty}.const 3) (local.get $x))",
+            f"({ty}.add ({ty}.add (local.get $x) ({ty}.const 0x7FFFFFFF)) ({ty}.const 0x7FFFFFFF))",
+            f"({ty}.xor ({ty}.xor (local.get $x) ({ty}.const 0x5A5A)) ({ty}.const 0x5A5A))",
+            f"({ty}.mul ({ty}.mul ({ty}.const 3) (local.get $x)) ({ty}.const 7))",
+            f"({ty}.and ({ty}.and (local.get $x) ({ty}.const 0xFF0)) ({ty}.const 0x3C))",
+            f"({ty}.or ({ty}.or ({ty}.const 1) (local.get $x)) ({ty}.const 0x80))",
+            f"({ty}.mul (local.get $x) ({ty}.const 1))",
+            f"({ty}.and (local.get $x) ({ty}.const -1))",
+            f"({ty}.or (local.get $x) ({ty}.const -1))",
+            f"({ty}.mul (local.get $x) ({ty}.const 0))",
+            f"({ty}.shl (local.get $x) ({ty}.const {w}))",
+            f"({ty}.shr_s (local.get $x) ({ty}.const {w + 1}))",
+            f"({ty}.shr_u (local.get $x) ({ty}.const {2 * w - 1}))",
+            f"({ty}.rotl (local.get $x) ({ty}.const {w}))",
+            f"({ty}.rotr (local.get $x) ({ty}.const {w + 3}))",
+            f"({ty}.sub (local.get $x) (local.get $x))",
+            f"({ty}.xor (local.get $y) (local.get $y))",
+            f"({ty}.add (local.get $x) (local.get $x))",
+            f"({ty}.and (local.get $y) (local.get $y))",
+            f"({ty}.sub ({ty}.sub (local.get $x) ({ty}.const 5)) ({ty}.const -5))",
+            f"({ty}.add (local.get $y) (local.get $x))",
+            f"({ty}.xor ({ty}.const 1202534094) ({ty}.sub ({ty}.add (local.get $x) ({ty}.const 1202534094)) ({ty}.const 1202534094)))",
+        ]
+        cmps = []
+        for op in ("eq", "ne", "lt_s", "lt_u", "gt_s", "gt_u", "le_s", "le_u", "ge_s", "ge_u"):
+            cmps.append(f"({ty}.{op} ({ty}.const 5) (local.get $x))")
+            cmps.append(f"({ty}.{op} (local.get $x) (local.get $x))")
+            cmps.append(f"(i32.eqz ({ty}.{op} ({ty}.const -1) (local.get $y)))")
+        for k, e in enumerate(exprs):
+            n = f"canon_{ty}_e{k}"
+            funcs.append(f'(func (export "{n}") (param $x {ty}) (param $y {ty}) (result {ty}) {e})')
+            for a in vals:
+                calls.append((n, [a, vals[(vals.index(a) * 5 + 3) % len(vals)]], None))
+        for k, c in enumerate(cmps):
+            n = f"canon_{ty}_c{k}"
+            funcs.append(f'''(func (export "{n}") (param $x {ty}) (param $y {ty}) (result i32)
+        (local $r i32)
+        (if {c} (then) (else (local.set $r (i32.const 10))))
+        (i32.add (local.get $r) (i32.add (i32.mul {c} (i32.const 100)) (select (i32.const 3) (i32.const 4) {c}))))''')
+            for a in vals:
+                calls.append((n, [a, vals[(vals.index(a) * 7 + 1) % len(vals)]], None))
+    # Conversions and sign-extension pairs.
+    for k, e in enumerate([
+            "(i64.extend_i32_s (i32.wrap_i64 (i64.extend_i32_s (local.get $a))))",
+            "(i64.extend_i32_u (i32.wrap_i64 (i64.extend_i32_u (local.get $a))))",
+            "(i64.extend_i32_u (i32.extend8_s (i32.extend16_s (local.get $a))))",
+            "(i64.extend_i32_u (i32.extend16_s (i32.extend8_s (local.get $a))))",
+            "(i64.extend_i32_u (i32.extend16_s (i32.extend16_s (local.get $a))))",
+            "(i64.extend32_s (i64.extend8_s (local.get $b)))",
+            "(i64.extend16_s (i64.extend32_s (local.get $b)))",
+            "(i64.extend8_s (i64.extend16_s (local.get $b)))",
+            "(i64.extend_i32_u (i32.eqz (i32.eqz (local.get $a))))",
+            "(i64.extend_i32_u (i32.eqz (i32.eqz (i32.eqz (local.get $a)))))",
+            "(i64.extend_i32_u (i32.eqz (i64.eqz (local.get $b))))",
+            "(i64.extend_i32_u (i32.eqz (i32.eqz (i64.ne (local.get $b) (i64.const 0)))))",
+            "(i64.extend_i32_u (select (local.get $a) (local.get $a) (local.get $a)))",
+            "(i64.extend_i32_u (select (i32.const 7) (local.get $a) (i32.or (i32.const 2) (i32.const 1))))",
+            "(i64.extend_i32_u (select (i32.const 7) (local.get $a) (i32.eqz (local.get $a))))",
+            "(i64.extend_i32_u (i32.clz (i32.const 0x00F00000)))"]):
+        n = f"canon_conv{k}"
+        funcs.append(f'(func (export "{n}") (param $a i32) (param $b i64) (result i64) {e})')
+        for a, b in zip(i32v, i64v + i64v):
+            calls.append((n, [a, b], None))
+    # Branch conditions: eqz, ne 0, eq 0, an i64 compare with only high bits
+    # set, constant conditions, empty arms, else-only ifs and br_if chains.
+    funcs.append("""(func (export "canon_br") (param $x i32) (param $y i64) (result i32)
+        (local $r i32)
+        (block $a (br_if $a (i32.eqz (local.get $x))) (local.set $r (i32.const 1)))
+        (block $b (br_if $b (i32.ne (local.get $x) (i32.const 0))) (local.set $r (i32.add (local.get $r) (i32.const 2))))
+        (block $c (br_if $c (i32.eq (i32.const 0) (local.get $x))) (local.set $r (i32.add (local.get $r) (i32.const 4))))
+        (block $d (br_if $d (i64.ne (local.get $y) (i64.const 0))) (local.set $r (i32.add (local.get $r) (i32.const 8))))
+        (block $e (br_if $e (i64.eq (local.get $y) (i64.const 0))) (local.set $r (i32.add (local.get $r) (i32.const 16))))
+        (if (i32.eqz (i32.eqz (local.get $x))) (then) (else (local.set $r (i32.add (local.get $r) (i32.const 32)))))
+        (if (i32.const 0) (then (local.set $r (i32.const 999))))
+        (if (i32.xor (i32.const 6) (i32.const 6)) (then (local.set $r (i32.const 998))) (else (local.set $r (i32.add (local.get $r) (i32.const 64)))))
+        (block $f (br_if $f (i32.sub (i32.const 3) (i32.const 3))) (local.set $r (i32.add (local.get $r) (i32.const 128))))
+        (if (i32.wrap_i64 (local.get $y)) (then (local.set $r (i32.add (local.get $r) (i32.const 256)))))
+        (if (i32.eqz (i64.eqz (local.get $y))) (then (local.set $r (i32.add (local.get $r) (i32.const 512)))))
+        (if (i32.eq (local.get $x) (i32.const 5)) (then) (else (block $g (br_if $g (i32.lt_u (local.get $x) (i32.const 3))) (local.set $r (i32.add (local.get $r) (i32.const 1024))))))
+        (local.get $r))""")
+    for a in i32v:
+        for b in (0, 1, 0x100000000, 0xFFFFFFFF00000000, M64):
+            calls.append(("canon_br", [a, b], None))
+    # Loops: a lexer-style latch reached by a conditional edge, a compare
+    # loop whose continuation is an empty then-arm, a counted loop whose
+    # induction steps by subtracting -1, and a loop that starts with an
+    # inlined call (the call site block is empty).
+    funcs.append("""(func $tiny (result i32) (nop) (i32.const 3))""")
+    funcs.append("""(func $movey (param $p i32) (param $q i32) (result i32)
+        (local $a i32) (local $b i32) (local $c i32) (local $d i32)
+        """ + " ".join(f"(local.set $a (local.get $p)) (local.set $b (i32.xor (i32.const {k * 977}) (i32.const {k * 977}))) "
+                       f"(local.set $c (i32.sub (local.get $a) (i32.const -{k}))) (local.set $d (i32.add (local.get $d) (local.get $c))) "
+                       f"(local.set $p (i32.add (local.get $b) (local.get $a)))" for k in range(1, 26)) + """
+        (i32.add (local.get $d) (local.get $q)))""")
+    funcs.append("""(func (export "canon_loops") (param $n i32) (param $s i32) (result i32)
+        (local $i i32) (local $w i32) (local $cnt i32) (local $j i32) (local $acc i32) (local $t i32)
+        (block $done (loop $l
+          (br_if $done (i32.ge_s (local.get $i) (local.get $n)))
+          (local.set $t (i32.and (i32.load8_u (i32.and (local.get $i) (i32.const 1023))) (i32.const 3)))
+          (if (i32.eqz (i32.eqz (local.get $t)))
+            (then (if (i32.eqz (local.get $w)) (then (local.set $w (i32.const 1)) (local.set $cnt (i32.sub (local.get $cnt) (i32.const -1))))))
+            (else (local.set $w (i32.const 0))))
+          (local.set $i (i32.add (i32.const 1) (local.get $i)))
+          (br $l)))
+        (local.set $j (i32.const 0))
+        (block $out (loop $m
+          (if (i32.eq (i32.load8_u (local.get $j)) (i32.load8_u (i32.add (local.get $j) (i32.const 512))))
+            (then) (else (br $out)))
+          (local.set $j (i32.sub (local.get $j) (i32.const -1)))
+          (br_if $m (i32.ne (local.get $j) (i32.const 300)))))
+        (local.set $i (i32.const 0))
+        (block $x (loop $y
+          (br_if $x (i32.ge_u (local.get $i) (i32.const 3)))
+          (local.set $acc (i32.add (local.get $acc) (i32.div_s (i32.rem_s (call $tiny) (i32.or (i32.const 1) (i32.const 1))) (i32.or (i32.const 1) (i32.const 1)))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $y)))
+        (local.set $i (i32.const 0))
+        (block $z (loop $v
+          (br_if $z (i32.ge_u (local.get $i) (local.get $n)))
+          (local.set $acc (i32.add (local.get $acc) (call $movey (local.get $i) (local.get $s))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $v)))
+        (i32.add (i32.mul (local.get $cnt) (i32.const 100000)) (i32.add (i32.mul (local.get $j) (i32.const 1000)) (local.get $acc))))""")
+    for n in (0, 1, 2, 7, 64, 333, 1000):
+        for sd in (0, 9, 0xFFFFFFFF):
+            calls.append(("canon_loops", [n, sd], None))
+    # The smallest form: the loop body starts with the inlined call, so the
+    # header's body edge reaches an empty block whose only successor is the
+    # inlined entry. Forwarding that edge made the entry the rotated loop's
+    # header, where the caller's counter had no phi (an endless loop).
+    funcs.append("""(func (export "canon_inline_loop") (param i32) (param i32) (param i32) (result i32)
+        (local i32) (local i32) (local i32) (local i32) (local i64) (local i32) (local i32) (local i32)
+        (local.set 8 (i32.const 0))
+        (block $x (loop $l
+          (br_if $x (i32.ge_u (local.get 8) (i32.const 3)))
+          (local.set 4 (i32.div_s (i32.rem_s (call $tiny) (i32.or (i32.extend16_s (select (i32.const 1) (i32.const 1) (i32.const 1))) (i32.const 1)))
+                                  (i32.or (i32.const 1) (i32.const 1))))
+          (local.set 8 (i32.add (local.get 8) (i32.const 1)))
+          (br $l)))
+        (i32.add (local.get 8) (local.get 4)))""")
+    for a in (0, 1, 0x80000000):
+        calls.append(("canon_inline_loop", [a, a, 109], None))
+    data = "".join("\\%02x" % ((k * 37 + (k >> 3)) & 255 if k % 5 else 0) for k in range(512))
+    data += "".join("\\%02x" % ((k * 37 + (k >> 3)) & 255 if k % 5 else 0) for k in range(200)) + "\\01"
+    wat = "(module (memory 1) (data (i32.const 0) \"" + data + "\")\n" + "\n".join(funcs) + ")"
+    return wat, calls
+
+
 def adv_eqz_cmp():
     # eqz of an integer comparison folds to the negated comparison, for every
     # i32/i64 predicate, as a value, a branch, a select, a double eqz and the
@@ -5645,7 +5817,8 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("dispatch_data", adv_dispatch_data, True), ("simd_crypto", adv_simd_crypto, True),
                              ("unswitch", adv_unswitch, True), ("multi_acc", adv_multi_acc, True),
                              ("host_iv", adv_host_iv, True), ("host_iv_bounded", adv_host_iv_bounded, True), ("dominating_access", adv_dominating_access, True),
-                             ("flag_reuse", adv_flag_reuse, True), ("bytevec", adv_bytevec, True), ("f64_lanes", adv_f64_lanes, True)):
+                             ("flag_reuse", adv_flag_reuse, True), ("bytevec", adv_bytevec, True), ("f64_lanes", adv_f64_lanes, True),
+                             ("canon_cfg", adv_canon_cfg, True)):
         wat, calls = fn()
         p = wat2wasm(wat, td, f"adv_{name}")
         tally.add("adversarial", run_batch(jit_test, p, calls, require_native=native,

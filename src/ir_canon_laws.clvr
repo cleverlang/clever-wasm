@@ -1,0 +1,420 @@
+package clever_wasm
+
+// Laws of the pre-optimization canonicalization (src/ir_canon.clvr).
+//
+// Every rewrite of ircBinary, ircUnary, ircSelect and ircCanonCFG is
+// stated against ircEval, the evaluator the canonicalizer folds with,
+// which is irEval restricted to the folded operators and built from the
+// interpreter's primitives (src/ops.clvr), or against the exact helper
+// the rewrite calls. Integer values of type i32
+// are held zero-extended in the IR; the laws that return an operand
+// unchanged require that invariant of it, and the constants the
+// canonicalizer creates are shown to keep it.
+
+// ==== 1. Operand order ==========================================================================
+
+// An ordered comparison whose operands are exchanged uses the swapped
+// predicate (constants and simpler operands move right).
+law irc_cmp_swap_i32(c0: U64, a: U64, b: U64):
+  {
+    val c = 0x46u64 +% (c0 % 10u64)
+    ircEval(c, a, b) == ircEval(ircSwapCmp(c), b, a) && ircIntCmp(ircSwapCmp(c))
+  }
+  proof by bv
+
+law irc_cmp_swap_i64(c0: U64, a: U64, b: U64):
+  {
+    val c = 0x51u64 +% (c0 % 10u64)
+    ircEval(c, a, b) == ircEval(ircSwapCmp(c), b, a) && ircIntCmp(ircSwapCmp(c))
+  }
+  proof by bv
+
+// Swapping twice is the identity, so canonical order is stable.
+law irc_cmp_swap_involution(c0: U64, wide: Bool):
+  {
+    val c = (if (wide) { 0x51u64 } else { 0x46u64 }) +% (c0 % 10u64)
+    ircSwapCmp(ircSwapCmp(c)) == c && ircNegCmp(ircNegCmp(c)) == c &&
+      ircCmpBase(ircSwapCmp(c)) == ircCmpBase(c) && ircCmpBase(ircNegCmp(c)) == ircCmpBase(c)
+  }
+  proof by bv
+
+// add, and, or, xor of both widths are commutative (ircAssoc).
+law irc_commute_bitwise_add(c0: U64, a: U64, b: U64):
+  {
+    val k = c0 % 8u64
+    val c = if (k == 0u64) { 0x6Au64 } else if (k == 1u64) { 0x71u64 } else if (k == 2u64) { 0x72u64 }
+            else if (k == 3u64) { 0x73u64 } else if (k == 4u64) { 0x7Cu64 } else if (k == 5u64) { 0x83u64 }
+            else if (k == 6u64) { 0x84u64 } else { 0x85u64 }
+    ircAssoc(c) && ircEval(c, a, b) == ircEval(c, b, a)
+  }
+  proof by bv
+
+// Multiplication commutes too. SAT cannot equate two multipliers, so
+// the ring law of UInt32 / UInt64 does it.
+law irc_commute_mul_i32(a: U32, b: U32):
+  i32Mul(a, b) == i32Mul(b, a)
+  proof by lean:
+    intro a b
+    delta «clever_wasm::i32Mul»
+    simp only [beq_iff_eq]
+    ac_rfl
+
+law irc_commute_mul_i64(a: U64, b: U64):
+  i64Mul(a, b) == i64Mul(b, a)
+  proof by lean:
+    intro a b
+    delta «clever_wasm::i64Mul»
+    simp only [beq_iff_eq]
+    ac_rfl
+
+// ==== 2. Subtraction of a constant ==============================================================
+
+// `x - k` is `x + (-k)`; the new i32 constant stays zero-extended.
+law irc_sub_const_i32(x: U64, k: U64):
+  ircEval(0x6Bu64, x, k) == ircEval(0x6Au64, x, ircNegK(false, k)) && ircNegK(false, k) <= 0xFFFF_FFFFu64
+  proof by bv
+
+law irc_sub_const_i64(x: U64, k: U64):
+  ircEval(0x7Du64, x, k) == ircEval(0x7Cu64, x, ircNegK(true, k))
+  proof by bv
+
+// The rewrite never turns a non-zero subtrahend into an identity.
+law irc_sub_const_zero(k: U64, wide: Bool):
+  (k & ircMask(wide)) == 0u64 || ircNegK(wide, k & ircMask(wide)) != 0u64
+  proof by bv
+
+// ==== 3. Identities and absorbing constants =====================================================
+
+// A shift or rotate uses its count modulo the width.
+law irc_shift_count_i32(c0: U64, x: U64, k: U64):
+  {
+    val c = 0x74u64 +% (c0 % 5u64)
+    ircShift(c) && ircEval(c, x, k) == ircEval(c, x, ircShiftK(false, k)) && ircShiftK(false, k) < 32u64
+  }
+  proof by bv
+
+law irc_shift_count_i64(c0: U64, x: U64, k: U64):
+  {
+    val c = 0x86u64 +% (c0 % 5u64)
+    ircShift(c) && ircEval(c, x, k) == ircEval(c, x, ircShiftK(true, k)) && ircShiftK(true, k) < 64u64
+  }
+  proof by bv
+
+// Every i32 operator the canonicalizer folds, with every constant that
+// ircIdentity calls neutral, returns its (zero-extended) operand.
+law irc_identity_i32(c0: U64, x: U64, k: U64):
+  {
+    val c = 0x6Au64 +% (c0 % 15u64)
+    !ircIntBinop(c) || ircIdentity(c, k) != 1u64 || x > 0xFFFF_FFFFu64 || ircEval(c, x, k) == x
+  }
+  proof by bv
+
+law irc_identity_i64(c0: U64, x: U64, k: U64):
+  {
+    val c = 0x7Cu64 +% (c0 % 15u64)
+    !ircIntBinop(c) || ircIdentity(c, k) != 1u64 || ircEval(c, x, k) == x
+  }
+  proof by bv
+
+law irc_absorb_i32(c0: U64, x: U64, k: U64):
+  {
+    val c = 0x6Au64 +% (c0 % 15u64)
+    !ircIntBinop(c) || ircIdentity(c, k) != 2u64 || (ircEval(c, x, k) == ircAbsorbK(c) && ircAbsorbK(c) <= 0xFFFF_FFFFu64)
+  }
+  proof by bv
+
+law irc_absorb_i64(c0: U64, x: U64, k: U64):
+  {
+    val c = 0x7Cu64 +% (c0 % 15u64)
+    !ircIntBinop(c) || ircIdentity(c, k) != 2u64 || ircEval(c, x, k) == ircAbsorbK(c)
+  }
+  proof by bv
+
+// The identities are exactly the textbook ones: each listed constant is
+// recognized (the guard of the laws above is reachable for all of them).
+law irc_identity_complete(wide: Bool):
+  {
+    val d = if (wide) { 0x12u64 } else { 0u64 }
+    val m = ircMask(wide)
+    ircIdentity(0x6Au64 +% d, 0u64) == 1u64 && ircIdentity(0x6Bu64 +% d, 0u64) == 1u64 &&
+      ircIdentity(0x6Cu64 +% d, 1u64) == 1u64 && ircIdentity(0x71u64 +% d, m) == 1u64 &&
+      ircIdentity(0x72u64 +% d, 0u64) == 1u64 && ircIdentity(0x73u64 +% d, 0u64) == 1u64 &&
+      ircIdentity(0x74u64 +% d, 0u64) == 1u64 && ircIdentity(0x75u64 +% d, 0u64) == 1u64 &&
+      ircIdentity(0x76u64 +% d, 0u64) == 1u64 && ircIdentity(0x77u64 +% d, 0u64) == 1u64 &&
+      ircIdentity(0x78u64 +% d, 0u64) == 1u64 && ircIdentity(0x6Cu64 +% d, 0u64) == 2u64 &&
+      ircIdentity(0x71u64 +% d, 0u64) == 2u64 && ircIdentity(0x72u64 +% d, m) == 2u64 &&
+      ircIdentity(0x6Au64 +% d, 1u64) == 0u64 && ircIdentity(0x6Cu64 +% d, 2u64) == 0u64
+  }
+  proof by bv
+
+// ==== 4. Reassociation of constants =============================================================
+
+// (x op k1) op k2 == x op (k1 op k2) for add, and, or, xor.
+// ircEval of add, and, or, xor is the interpreter primitive on the low
+// halves (i32) or on the words (i64); the next laws reassociate the
+// primitives, so (x op k1) op k2 == x op (k1 op k2) for the folded
+// opcode. The i32 results are zero-extended, so the inner result read
+// back as an operand is the primitive's own value.
+law irc_eval_assoc_ops(c0: U64, wide: Bool, a: U64, b: U64):
+  {
+    val k = c0 % 4u64
+    val c = (if (k == 0u64) { 0x6Au64 } else if (k == 1u64) { 0x71u64 } else if (k == 2u64) { 0x72u64 } else { 0x73u64 }) +%
+            (if (wide) { 0x12u64 } else { 0u64 })
+    val x = i32WrapI64(a)
+    val y = i32WrapI64(b)
+    val prim = if (wide) {
+      if (k == 0u64) { i64Add(a, b) } else if (k == 1u64) { i64And(a, b) } else if (k == 2u64) { i64Or(a, b) } else { i64Xor(a, b) }
+    } else {
+      (if (k == 0u64) { i32Add(x, y) } else if (k == 1u64) { i32And(x, y) } else if (k == 2u64) { i32Or(x, y) } else { i32Xor(x, y) }).toU64()
+    }
+    ircAssoc(c) && ircEval(c, a, b) == prim
+  }
+  proof by bv
+
+law irc_reassoc_prims_i32(x: U32, k1: U32, k2: U32):
+  i32Add(i32Add(x, k1), k2) == i32Add(x, i32Add(k1, k2)) &&
+    i32And(i32And(x, k1), k2) == i32And(x, i32And(k1, k2)) &&
+    i32Or(i32Or(x, k1), k2) == i32Or(x, i32Or(k1, k2)) &&
+    i32Xor(i32Xor(x, k1), k2) == i32Xor(x, i32Xor(k1, k2)) &&
+    i32WrapI64(i32Add(x, k1).toU64()) == i32Add(x, k1)
+  proof by bv
+
+law irc_reassoc_prims_i64(x: U64, k1: U64, k2: U64):
+  i64Add(i64Add(x, k1), k2) == i64Add(x, i64Add(k1, k2)) &&
+    i64And(i64And(x, k1), k2) == i64And(x, i64And(k1, k2)) &&
+    i64Or(i64Or(x, k1), k2) == i64Or(x, i64Or(k1, k2)) &&
+    i64Xor(i64Xor(x, k1), k2) == i64Xor(x, i64Xor(k1, k2))
+  proof by bv
+
+// Multiplication reassociates by the ring laws.
+law irc_reassoc_mul_i32(x: U32, k1: U32, k2: U32):
+  i32Mul(i32Mul(x, k1), k2) == i32Mul(x, i32Mul(k1, k2))
+  proof by lean:
+    intro x k1 k2
+    delta «clever_wasm::i32Mul»
+    simp only [beq_iff_eq]
+    ac_rfl
+
+law irc_reassoc_mul_i64(x: U64, k1: U64, k2: U64):
+  i64Mul(i64Mul(x, k1), k2) == i64Mul(x, i64Mul(k1, k2))
+  proof by lean:
+    intro x k1 k2
+    delta «clever_wasm::i64Mul»
+    simp only [beq_iff_eq]
+    ac_rfl
+
+// ircEval's i32 multiply is i32Mul of the low halves, so the ring law
+// above is the law of the folded opcode.
+law irc_mul_eval_i32(x: U64, y: U64):
+  ircEval(0x6Cu64, x, y) == i32Mul(i32WrapI64(x), i32WrapI64(y)).toU64() &&
+    ircEval(0x7Eu64, x, y) == i64Mul(x, y)
+  proof by bv
+
+// ==== 5. Equal operands =========================================================================
+
+law irc_self_ops_i32(x0: U64):
+  {
+    val x = x0 & 0xFFFF_FFFFu64
+    ircEval(0x6Bu64, x, x) == 0u64 && ircEval(0x73u64, x, x) == 0u64 &&
+      ircEval(0x71u64, x, x) == x && ircEval(0x72u64, x, x) == x &&
+      ircEval(0x6Au64, x, x) == ircEval(0x74u64, x, 1u64)
+  }
+  proof by bv
+
+law irc_self_ops_i64(x: U64):
+  ircEval(0x7Du64, x, x) == 0u64 && ircEval(0x85u64, x, x) == 0u64 &&
+    ircEval(0x83u64, x, x) == x && ircEval(0x84u64, x, x) == x &&
+    ircEval(0x7Cu64, x, x) == ircEval(0x86u64, x, 1u64)
+  proof by bv
+
+// A comparison of a value with itself is the constant ircEval(c, 0, 0).
+law irc_self_cmp(c0: U64, wide: Bool, v: U64):
+  {
+    val c = (if (wide) { 0x51u64 } else { 0x46u64 }) +% (c0 % 10u64)
+    ircEval(c, v, v) == ircEval(c, 0u64, 0u64)
+  }
+  proof by bv
+
+// ==== 6. Boolean and conversion chains ==========================================================
+
+// eqz (a cmp b) is a (negated cmp) b.
+// eqz of a 0/1 value is its complement, and the negated predicate is
+// the complement of the predicate; together: eqz (a cmp b) is
+// a (ircNegCmp cmp) b.
+law irc_eqz_of_bool(r: U64):
+  r > 1u64 || ircEval(0x45u64, r, 0u64) == 1u64 -% r
+  proof by bv
+
+law irc_neg_cmp(c0: U64, wide: Bool, a: U64, b: U64):
+  {
+    val c = (if (wide) { 0x51u64 } else { 0x46u64 }) +% (c0 % 10u64)
+    ircEval(ircNegCmp(c), a, b) == 1u64 -% ircEval(c, a, b)
+  }
+  proof by bv
+
+// eqz (eqz b) of a boolean b is b; of any other value it is b != 0.
+law irc_eqz_eqz_bool(b: U64):
+  b > 1u64 || {
+    val r = ircEval(0x45u64, b, 0u64)
+    ircEval(0x45u64, r, 0u64) == b
+  }
+  proof by bv
+
+// eqz (eqz x) is x != 0 (both widths): eqz x is 0/1, so by
+// irc_eqz_of_bool the outer eqz is 1 - eqz x.
+law irc_eqz_complement(x: U64):
+  1u64 -% ircEval(0x45u64, x, 0u64) == ircEval(0x47u64, x, 0u64)
+  proof by bv
+
+law irc_eqz64_complement(x: U64):
+  1u64 -% ircEval(0x50u64, x, 0u64) == ircEval(0x52u64, x, 0u64)
+  proof by bv
+
+// Every operator ircBoolean accepts produces 0 or 1.
+law irc_boolean_results(c0: U64, wide: Bool, a: U64, b: U64):
+  {
+    val c = (if (wide) { 0x51u64 } else { 0x46u64 }) +% (c0 % 10u64)
+    ircEval(c, a, b) <= 1u64 && ircEval(0x45u64, a, 0u64) <= 1u64 && ircEval(0x50u64, a, 0u64) <= 1u64
+  }
+  proof by bv
+
+// i32.wrap_i64 (i64.extend_i32_s/u x) == x for a zero-extended x.
+law irc_wrap_extend(x: U64, signed: Bool):
+  {
+    val inner = if (signed) { 0xACu64 } else { 0xADu64 }
+    val wide = ircEval(inner, x, 0u64)
+    x > 0xFFFF_FFFFu64 || (ircWrapOfExtend(0xA7u64, inner) && ircEval(0xA7u64, wide, 0u64) == x)
+  }
+  proof by bv
+
+// Two sign extensions of one width group are the narrower one.
+// Two sign extensions of one width group are the narrower one: the
+// opcode ircSextPair picks, and on the primitives.
+law irc_sext_pair_choice(o0: U64, i0: U64, wide: Bool):
+  {
+    val outer = if (wide) { 0xC2u64 +% (o0 % 3u64) } else { 0xC0u64 +% (o0 % 2u64) }
+    val inner = if (wide) { 0xC2u64 +% (i0 % 3u64) } else { 0xC0u64 +% (i0 % 2u64) }
+    val single = ircSextPair(outer, inner)
+    single != 0u64 && (single == outer || single == inner) && single <= outer && single <= inner &&
+      ircSextPair(0xC0u64, 0xC2u64) == 0u64 && ircSextPair(0xC4u64, 0xC1u64) == 0u64
+  }
+  proof by bv
+
+law irc_sext_pair_prims(x: U32, y: U64):
+  i32Extend8S(i32Extend16S(x)) == i32Extend8S(x) && i32Extend16S(i32Extend8S(x)) == i32Extend8S(x) &&
+    i32Extend8S(i32Extend8S(x)) == i32Extend8S(x) && i32Extend16S(i32Extend16S(x)) == i32Extend16S(x) &&
+    i64Extend8S(i64Extend16S(y)) == i64Extend8S(y) && i64Extend16S(i64Extend8S(y)) == i64Extend8S(y) &&
+    i64Extend8S(i64Extend32S(y)) == i64Extend8S(y) && i64Extend32S(i64Extend8S(y)) == i64Extend8S(y) &&
+    i64Extend16S(i64Extend32S(y)) == i64Extend16S(y) && i64Extend32S(i64Extend16S(y)) == i64Extend16S(y) &&
+    i64Extend32S(i64Extend32S(y)) == i64Extend32S(y)
+  proof by bv
+
+law irc_eval_sext(c0: U64, a: U64):
+  {
+    val c = 0xC0u64 +% (c0 % 5u64)
+    val x = i32WrapI64(a)
+    val prim = if (c == 0xC0u64) { i32Extend8S(x).toU64() } else if (c == 0xC1u64) { i32Extend16S(x).toU64() }
+               else if (c == 0xC2u64) { i64Extend8S(a) } else if (c == 0xC3u64) { i64Extend16S(a) } else { i64Extend32S(a) }
+    ircEval(c, a, 0u64) == prim
+  }
+  proof by bv
+
+// Folding a unary operator on a constant uses ircEval with an unused
+// second operand; every folded unary operator ignores it.
+law irc_unary_fold(c0: U64, a: U64, y: U64):
+  {
+    val c = c0 & 255u64
+    !ircIntUnop(c) || ircEval(c, a, y) == ircEval(c, a, 0u64)
+  }
+  proof by bv
+
+// i32 operators fold to zero-extended constants.
+law irc_fold_i32_zero_extended(c0: U64, a: U64, b: U64):
+  {
+    val c = 0x45u64 +% (c0 % 0x40u64)
+    c > 0x78u64 || (c >= 0x50u64 && c <= 0x66u64) || (c >= 0x67u64 && c <= 0x69u64) || (c >= 0x6Du64 && c <= 0x70u64) || ircEval(c, a, b) <= 0xFFFF_FFFFu64
+  }
+  proof by bv
+
+// ==== 7. Selects and branches ===================================================================
+
+// The value a select or a conditional branch tests is the low 32 bits.
+inline fun ircTaken(cond: U64): Bool = (cond & 0xFFFF_FFFFu64) != 0u64
+
+// select (eqz c, x, y) == select (c, y, x), and select (c, x, x) == x.
+law irc_select_eqz(c: U64, x: U64, y: U64):
+  (if (ircTaken(ircEval(0x45u64, c, 0u64))) { x } else { y }) == (if (ircTaken(c)) { y } else { x }) &&
+    (if (ircTaken(c)) { x } else { x }) == x
+  proof by bv
+
+// br_if (eqz c) T F goes where br_if c F T goes; the hint follows its edge.
+law irc_branch_eqz(c: U64, s0: U64, s1: U64, h0: U64):
+  {
+    val h = h0 % 3u64
+    (if (ircTaken(ircEval(0x45u64, c, 0u64))) { s1 } else { s0 }) == (if (ircTaken(c)) { s0 } else { s1 }) &&
+      ircSwapHint(ircSwapHint(h)) == h && (h == 0u64 || ircSwapHint(h) != h)
+  }
+  proof by bv
+
+// br_if (c != 0) is br_if c; br_if (c == 0) T F is br_if c F T (i32 only:
+// the branch tests 32 bits, so an i64 comparison is never stripped).
+law irc_branch_cmp_zero(c: U64, s0: U64, s1: U64):
+  (if (ircTaken(ircEval(0x47u64, c, 0u64))) { s1 } else { s0 }) == (if (ircTaken(c)) { s1 } else { s0 }) &&
+    (if (ircTaken(ircEval(0x46u64, c, 0u64))) { s1 } else { s0 }) == (if (ircTaken(c)) { s0 } else { s1 })
+  proof by bv
+
+// Why the i64 comparison is kept: a value with only high bits set is
+// non-zero, yet the 32-bit test of it is false.
+law irc_branch_i64_not_stripped(c: U64):
+  (c & 0xFFFF_FFFFu64) != 0u64 || c == 0u64 || (ircTaken(ircEval(0x52u64, c, 0u64)) && !ircTaken(c))
+  proof by bv
+
+// ==== 8. Control-flow edges =====================================================================
+
+// A model of one step of the pre-SSA graph: a block runs its
+// instructions on the state and picks a successor. An empty block that
+// jumps to t leaves the state alone, so b -> s -> t and b -> t reach t
+// with the same state. A split edge (b -> g -> t with g empty) is the
+// same path read backwards.
+inline fun ircRun(empty: Bool, f: U64, st: U64): U64 = if (empty) { st } else { st ^ f }
+
+law irc_forward_empty(st: U64, f: U64, cond: U64, empty: Bool):
+  !empty || {
+    // b branches on cond to (s, s1); s runs, then jumps to t.
+    val viaS = if (ircTaken(cond)) { st } else { ircRun(empty, f, st) }
+    viaS == st
+  }
+  proof by bv
+
+// Which edges may be bypassed: s empty, reached only from b; t reached
+// only from s and in a frame whose variables include all of s's (an edge
+// never enters an inlined body: a block of a deeper frame merges only
+// that frame's variables, so it must not become a join of outer ones).
+// After the rewrite t again has exactly one predecessor (b).
+inline fun ircMayForward(empty: Bool, predsS: U64, predsT: U64, posS: U64, posT: U64): Bool =
+  empty && predsS == 1u64 && predsT == 1u64 && posT <= posS
+
+law irc_forward_frames(empty: Bool, predsS0: U64, predsT0: U64, posS0: U64, posT0: U64, v0: U64):
+  {
+    val predsS = predsS0 % 3u64
+    val predsT = predsT0 % 3u64
+    val posS = posS0 & 7u64
+    val posT = posT0 & 7u64
+    val v = v0 & 15u64
+    !ircMayForward(empty, predsS, predsT, posS, posT) || {
+    // Every variable s could merge (v >= posS), t can merge too.
+    val predsAfter = predsT -% 1u64 +% predsS
+    predsAfter == 1u64 && (v < posS || v >= posT)
+    }
+  }
+  proof by bv
+
+// A deeper target is refused, whatever else holds.
+law irc_forward_refuses_deeper(predsS: U64, predsT: U64, posS: U64, posT: U64):
+  posT <= posS || !ircMayForward(true, predsS, predsT, posS, posT)
+  proof by bv
+
+// A constant condition picks its edge statically.
+law irc_const_branch(k: U64, s0: U64, s1: U64):
+  (if (ircTaken(k)) { s1 } else { s0 }) == (if ((k & 0xFFFF_FFFFu64) != 0u64) { s1 } else { s0 })
+  proof by bv
