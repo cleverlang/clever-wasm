@@ -1,0 +1,401 @@
+package clever_wasm
+
+// Track T5 extensions to the vectorizers and the loop pipeline.
+//
+// 1. Constant-address cell promotion (`irPromoteCells`, before SSA).
+//
+// A loop whose only linear-memory accesses are full-width loads and
+// stores at constant addresses keeps those words ("cells") in virtual
+// slots instead of memory. The SSA builder then turns them into
+// loop-carried phis. Code compiled from C or Rust keeps static state
+// (ChaCha20 or SHA-2 working words, counters) at such addresses; without
+// promotion every iteration reloads what the previous one stored.
+//
+// The transformation is exact:
+//  * every access of the loop is a cell access, so no other read can
+//    observe a deferred store and no other write can change a cell;
+//  * every cell lies inside the module's minimum memory, so neither the
+//    preheader loads nor the write-back stores can trap;
+//  * no instruction of the loop can trap or call, so memory is never
+//    observed in the middle of the loop;
+//  * every edge that leaves the loop, including edges to trap blocks,
+//    writes back every stored cell before control reaches its target.
+//    The values written are the last values the loop stored, or the
+//    values it loaded when it stored none, so memory is what the
+//    original loop left.
+// Distinct cells are disjoint and each cell is accessed with one width
+// and one value type, so a slot holds exactly the bytes in memory.
+
+const PC_MAX_CELLS: U64 = 16u64
+const PC_MAX_BLOCKS: U64 = 64u64
+
+data PcLoop(
+  val h: U64, val n: U64, val members: Array<U64, 64>, val set: Array<U64, 128>,
+  val nEnts: U64, val ents: Array<U64, 8>,
+  val nCells: U64, val addr: Array<U64, 16>, val op: Array<U64, 16>, val ty: Array<U64, 16>,
+  val loaded: Array<Bool, 16>, val stored: Array<Bool, 16>, val slot: Array<U64, 16>
+)
+
+private fun pcInit(): PcLoop =
+  PcLoop(0u64, 0u64, [IR_NO_BLK; 64], [0u64; 128], 0u64, [IR_NO_BLK; 8],
+         0u64, [0u64; 16], [0u64; 16], [0u64; 16], [false; 16], [false; 16], [0u64; 16])
+
+// Full-width accesses only: (width, value type) of a load or store opcode.
+inline fun pcAccess(op: U64): (U64, U64) =
+  if (op == 0x28u64 || op == 0x36u64) { (4u64, IR_TY_I32) }
+  else if (op == 0x29u64 || op == 0x37u64) { (8u64, IR_TY_I64) }
+  else if (op == 0x2Au64 || op == 0x38u64) { (4u64, IR_TY_F32) }
+  else if (op == 0x2Bu64 || op == 0x39u64) { (8u64, IR_TY_F64) }
+  else { (0u64, 0u64) }
+
+// Two byte intervals [a, a + wa) and [b, b + wb) are either the same
+// cell or disjoint (`pc_cells_disjoint`).
+inline fun pcOverlap(a: U64, wa: U64, b: U64, wb: U64): Bool = a < b +% wb && b < a +% wa
+
+// Constant values of slots that have exactly one write in the function,
+// resolved at that write. `defs[s]` counts writes (saturating at 2),
+// `known[s]` says whether `value[s]` holds the 32-bit constant written.
+// `local[s]` is the last write of s earlier in the block being visited
+// when `stamp[s]` equals the visit number `cur`.
+data PcSlots(val defs: Array<U8, 512>, val known: Array<Bool, 512>, val value: Array<U64, 512>,
+             val defBlk: Array<U64, 512>, val local: Array<U64, 512>, val stamp: Array<U64, 512>,
+             val cur: U64)
+
+private fun pcSlotsInit(): PcSlots =
+  PcSlots([0u8; 512], [false; 512], [0u64; 512], [IR_NO_BLK; 512], [IR_NONE; 512], [0u64; 512], 0u64)
+
+private inline fun pcVisit(ps: &mut PcSlots) { ps.cur = ps.cur +% 1u64 }
+
+private inline fun pcWrite(ps: &mut PcSlots, s: U64, v: U64) {
+  ps.stamp[s & 511u64] = ps.cur
+  ps.local[s & 511u64] = v
+}
+
+// The 32-bit constant an i32 value of block b denotes, if any.
+private fun pcConst(w: &Slice<U32>, ir: &IrState, ps: &PcSlots, b: U64, x0: U64): (Bool, U64) {
+  var x = x0
+  var add = 0u64
+  for (step in 0u64 until 8u64) {
+    if (x >= IR_MAX_INSTS || irTy(w, x) != IR_TY_I32) { return (false, 0u64) }
+    val op = irOp(w, x)
+    if (op == IR_CONST) { return (true, (irImm(w, x) +% add) & 0xFFFF_FFFFu64) }
+    if (op == IR_VGET) {
+      val s = irC(w, x)
+      if (s >= 512u64) { return (false, 0u64) }
+      if (ps.stamp[s] == ps.cur && ps.cur != 0u64) { x = ps.local[s] }
+      else if (ps.defs[s] == 1u8 && ps.known[s] && ps.defBlk[s] != b && ps.defBlk[s] < ir.nBlocks &&
+               irDominates(w, ir, ps.defBlk[s], b)) {
+        return (true, (ps.value[s] +% add) & 0xFFFF_FFFFu64)
+      } else { return (false, 0u64) }
+    } else if (op == IR_BINOP && irC(w, x) == 0x6Au64 && irOp(w, irB(w, x)) == IR_CONST) {
+      add = add +% irImm(w, irB(w, x))
+      x = irA(w, x)
+    } else { return (false, 0u64) }
+  }
+  (false, 0u64)
+}
+
+// Count the writes of every slot and resolve single constant writes.
+// Two passes let a constant flow through one slot into another.
+private fun pcSlotFacts(w: &Slice<U32>, ir: &IrState, ps: &mut PcSlots): Bool {
+  for (pass in 0u64 until 2u64) {
+    for (b in 0u64 until IR_MAX_BLOCKS) {
+      if (b >= ir.nBlocks) { break }
+      pcVisit(ps)
+      var i = irFirst(w, b)
+      for (q in 0u64 until IR_MAX_INSTS) {
+        if (i == IR_NONE) { break }
+        if (irOp(w, i) == IR_VSET) {
+          val s = irC(w, i)
+          if (s >= 512u64) { return false }
+          if (pass == 0u64) {
+            if (ps.defs[s] < 2u8) { ps.defs[s] = ps.defs[s] +% 1u8 }
+            ps.defBlk[s] = b
+          } else if (ps.defs[s] == 1u8) {
+            val (ok, v) = pcConst(w, ir, ps, b, irA(w, i))
+            ps.known[s] = ok
+            ps.value[s] = v
+          }
+          pcWrite(ps, s, irA(w, i))
+        }
+        i = irNext(w, i)
+      }
+    }
+  }
+  true
+}
+
+private inline fun pcMember(lp: &PcLoop, b: U64): Bool = b < IR_MAX_BLOCKS && irMarked(lp.set, b)
+
+private fun pcAdd(lp: &mut PcLoop, b: U64): Bool {
+  if (pcMember(lp, b)) { return true }
+  if (lp.n >= PC_MAX_BLOCKS) { return false }
+  irMarkIndex(lp.set, b)
+  lp.members[lp.n & 63u64] = b
+  lp.n = lp.n +% 1u64
+  true
+}
+
+// The natural loop of header h: h and every block that reaches one of
+// its latches without passing through h. Every member is dominated by
+// h and every member ends in a jump or branch.
+private fun pcMembers(w: &Slice<U32>, ir: &IrState, lp: &mut PcLoop, original: U64): Bool {
+  val h = lp.h
+  if (!pcAdd(lp, h)) { return false }
+  var e = irPredHead(w, h)
+  for (k in 0u64 until 64u64) {
+    if (e == IR_NONE) { break }
+    val p = irPredBlk(w, e)
+    if (p >= original) { return false }
+    if (irDominates(w, ir, h, p)) {
+      if (!pcAdd(lp, p)) { return false }
+    } else {
+      var seen = false
+      for (q in 0u64 until 8u64) {
+        if (q < lp.nEnts && lp.ents[q] == p) { seen = true }
+      }
+      if (!seen) {
+        if (lp.nEnts >= 8u64) { return false }
+        lp.ents[lp.nEnts & 7u64] = p
+        lp.nEnts = lp.nEnts +% 1u64
+      }
+    }
+    e = irNextEdge(w, e)
+  }
+  if (e != IR_NONE || lp.nEnts == 0u64) { return false }
+  for (j in 1u64 until PC_MAX_BLOCKS) {
+    if (j >= lp.n) { break }
+    val b = lp.members[j & 63u64]
+    e = irPredHead(w, b)
+    for (k in 0u64 until 64u64) {
+      if (e == IR_NONE) { break }
+      val p = irPredBlk(w, e)
+      if (p >= original || !irDominates(w, ir, h, p)) { return false }
+      if (!pcAdd(lp, p)) { return false }
+      e = irNextEdge(w, e)
+    }
+    if (e != IR_NONE) { return false }
+  }
+  for (j in 0u64 until PC_MAX_BLOCKS) {
+    if (j >= lp.n) { break }
+    val t = irTermKind(w, lp.members[j & 63u64])
+    if (t != TERM_JMP && t != TERM_BR_IF && t != TERM_BR_TAB) { return false }
+  }
+  true
+}
+
+// Every instruction of the loop: no calls, no traps, no other memory
+// operation; every access a full-width cell inside the minimum memory.
+private fun pcScan(w: &Slice<U32>, ir: &IrState, ps: &mut PcSlots, lp: &mut PcLoop): Bool {
+  for (j in 0u64 until PC_MAX_BLOCKS) {
+    if (j >= lp.n) { break }
+    val b = lp.members[j & 63u64]
+    pcVisit(ps)
+    var i = irFirst(w, b)
+    for (q in 0u64 until IR_MAX_INSTS) {
+      if (i == IR_NONE) { break }
+      val op = irOp(w, i)
+      val flags = irFlags(w, i)
+      if (op == IR_LOAD || op == IR_STORE) {
+        val (width, ty) = pcAccess(irC(w, i))
+        if (width == 0u64 || (op == IR_LOAD && irB(w, i) != 0u64)) { return false }
+        val (ok, base) = pcConst(w, ir, ps, b, irA(w, i))
+        val at = base +% irImm(w, i)
+        if (!ok || irImm(w, i) > 0xFFFF_FFFFu64 || at +% width > ir.minBytes) { return false }
+        var cell = IR_NONE
+        for (k in 0u64 until PC_MAX_CELLS) {
+          if (k >= lp.nCells) { break }
+          if (lp.addr[k] == at) {
+            if (lp.ty[k] != ty) { return false }
+            cell = k
+          } else {
+            val (wk, tk) = pcAccess(lp.op[k])
+            if (pcOverlap(lp.addr[k], wk, at, width)) { return false }
+          }
+        }
+        if (cell == IR_NONE) {
+          if (lp.nCells >= PC_MAX_CELLS) { return false }
+          cell = lp.nCells
+          lp.addr[cell & 15u64] = at
+          lp.op[cell & 15u64] = irC(w, i)
+          lp.ty[cell & 15u64] = ty
+          lp.nCells = lp.nCells +% 1u64
+        }
+        if (op == IR_LOAD) { lp.loaded[cell & 15u64] = true } else { lp.stored[cell & 15u64] = true }
+      } else if (op == IR_VSET) {
+        val s = irC(w, i)
+        if (s >= 512u64) { return false }
+        pcWrite(ps, s, irA(w, i))
+      } else if (op != IR_CONST && op != IR_VGET && op != IR_UNOP && op != IR_BINOP && op != IR_CMP &&
+                 op != IR_SELECT && op != IR_GGET && op != IR_GSET && op != IR_MEM_SIZE) { return false }
+      if (op != IR_LOAD && op != IR_STORE && (flags & (IR_TRAP | IR_CALL_FLAG)) != 0u64) { return false }
+      i = irNext(w, i)
+    }
+  }
+  // Worth it only when some cell carries a value between accesses.
+  for (k in 0u64 until PC_MAX_CELLS) {
+    if (k >= lp.nCells) { break }
+    if (lp.loaded[k] && lp.stored[k]) { return true }
+  }
+  false
+}
+
+private fun pcRedirect(w: &mut Slice<U32>, from: U64, old: U64, to: U64) {
+  val t = irTermKind(w, from)
+  if (t == TERM_BR_TAB) {
+    for (k in 0u64 until 2049u64) {
+      if (k >= irSucc1(w, from)) { break }
+      if (irArg(w, irSucc0(w, from) +% k) == old) { irSetArg(w, irSucc0(w, from) +% k, to) }
+    }
+  } else {
+    if (irSucc0(w, from) == old) { irSetSucc0(w, from, to) }
+    if (t == TERM_BR_IF && irSucc1(w, from) == old) { irSetSucc1(w, from, to) }
+  }
+}
+
+private fun pcCommit(w: &mut Slice<U32>, ir: &mut IrState, lp: &mut PcLoop): Bool {
+  val h = lp.h
+  if (ir.nVars +% lp.nCells >= IR_MAX_VARS || ir.nVars +% lp.nCells >= 512u64 ||
+      ir.nBlocks +% 2u64 *% lp.n +% 8u64 >= IR_MAX_BLOCKS || ir.nEdges +% 4u64 *% lp.n +% 16u64 >= IR_MAX_EDGES ||
+      ir.nInsts +% 8u64 *% lp.nCells *% (lp.n +% 1u64) +% 64u64 > IR_EXPAND_LIMIT) { return false }
+  // Cell slots are contiguous and above every slot allocated so far, so
+  // one range per function covers all promotions (phi placement).
+  val lo = if (ir.cellRange == 0u64) { ir.nVars } else { ir.cellRange & IR_NONE }
+  if (ir.cellRange != 0u64 && (ir.cellRange >> 16u64) != ir.nVars) { return false }
+  ir.cellRange = lo | ((ir.nVars +% lp.nCells) << 16u64)
+  for (k in 0u64 until PC_MAX_CELLS) {
+    if (k >= lp.nCells) { break }
+    lp.slot[k] = ir.nVars
+    ir.varTy[ir.nVars & 1023u64] = lp.ty[k].truncU8()
+    ir.nVars = ir.nVars +% 1u64
+  }
+  // Rewrite the accesses. Addresses were resolved in pcScan.
+  var ps = pcSlotsInit()
+  if (!pcSlotFacts(w, ir, ps)) { return false }
+  for (j in 0u64 until PC_MAX_BLOCKS) {
+    if (j >= lp.n) { break }
+    val b = lp.members[j & 63u64]
+    pcVisit(ps)
+    var i = irFirst(w, b)
+    for (q in 0u64 until IR_MAX_INSTS) {
+      if (i == IR_NONE) { break }
+      val op = irOp(w, i)
+      if (op == IR_VSET && irC(w, i) < 512u64) {
+        pcWrite(ps, irC(w, i), irA(w, i))
+      } else if (op == IR_LOAD || op == IR_STORE) {
+        val (ok, base) = pcConst(w, ir, ps, b, irA(w, i))
+        val at = base +% irImm(w, i)
+        var cell = IR_NONE
+        for (k in 0u64 until PC_MAX_CELLS) {
+          if (k < lp.nCells && lp.addr[k] == at) { cell = k }
+        }
+        if (!ok || cell == IR_NONE) { ir.failed = 1u64; return false }
+        val s = lp.slot[cell & 15u64]
+        if (op == IR_LOAD) {
+          irSetOp(w, i, IR_VGET)
+          irSetFlags(w, i, 0u64)
+          irSetA(w, i, IR_NONE)
+          irSetB(w, i, IR_NONE)
+          irSetC(w, i, s)
+          irSetImm(w, i, 0u64)
+        } else {
+          val v = irB(w, i)
+          irSetOp(w, i, IR_VSET)
+          irSetFlags(w, i, 0u64)
+          irSetA(w, i, v)
+          irSetB(w, i, IR_NONE)
+          irSetC(w, i, s)
+          irSetImm(w, i, 0u64)
+        }
+      }
+      i = irNext(w, i)
+    }
+  }
+  // Preheader: load every cell, then enter the loop.
+  val p = irNewBlock(w, ir)
+  if (p == IR_NO_BLK) { return false }
+  irSetBlockStart(w, p, irBlockStart(w, h))
+  irSetBlockPos(w, p, irBlockPos(w, h))
+  for (k in 0u64 until PC_MAX_CELLS) {
+    if (k >= lp.nCells) { break }
+    val zero = irEmit(w, ir, p, IR_CONST, IR_TY_I32, IR_PURE, IR_NONE, IR_NONE, IR_NONE, 0u64)
+    val x = irEmit(w, ir, p, IR_LOAD, lp.ty[k], IR_MEM_READ | IR_TRAP, zero, 0u64, pcLoadOp(lp.op[k]), lp.addr[k])
+    irEmit(w, ir, p, IR_VSET, IR_TY_VOID, 0u64, x, IR_NONE, lp.slot[k], 0u64)
+  }
+  irSetTerm(w, p, TERM_JMP, IR_NONE, h, IR_NO_BLK, 0u64)
+  for (k in 0u64 until 8u64) {
+    if (k < lp.nEnts) { pcRedirect(w, lp.ents[k], h, p) }
+  }
+  // Exits: one write-back block per edge from a member to a non-member.
+  for (j in 0u64 until PC_MAX_BLOCKS) {
+    if (j >= lp.n) { break }
+    val b = lp.members[j & 63u64]
+    var targets = [IR_NO_BLK; 8]
+    var nT = 0u64
+    for (k in 0u64 until 2049u64) {
+      if (k >= irSuccCount(w, b)) { break }
+      val s = irSucc(w, b, k)
+      var seen = pcMember(lp, s)
+      for (q in 0u64 until 8u64) {
+        if (q < nT && targets[q] == s) { seen = true }
+      }
+      if (!seen) {
+        if (nT >= 8u64) { return false }
+        targets[nT & 7u64] = s
+        nT = nT +% 1u64
+      }
+    }
+    for (q in 0u64 until 8u64) {
+      if (q >= nT) { break }
+      val s = targets[q]
+      val x = irNewBlock(w, ir)
+      if (x == IR_NO_BLK) { return false }
+      irSetBlockStart(w, x, irBlockStart(w, s))
+      irSetBlockPos(w, x, irBlockPos(w, s))
+      for (k in 0u64 until PC_MAX_CELLS) {
+        if (k >= lp.nCells) { break }
+        if (lp.stored[k]) {
+          val v = irEmit(w, ir, x, IR_VGET, lp.ty[k], 0u64, IR_NONE, IR_NONE, lp.slot[k], 0u64)
+          val zero = irEmit(w, ir, x, IR_CONST, IR_TY_I32, IR_PURE, IR_NONE, IR_NONE, IR_NONE, 0u64)
+          irEmit(w, ir, x, IR_STORE, IR_TY_VOID, IR_MEM_WRITE | IR_TRAP, zero, v, pcStoreOp(lp.op[k]), lp.addr[k])
+        }
+      }
+      irSetTerm(w, x, TERM_JMP, IR_NONE, s, IR_NO_BLK, 0u64)
+      pcRedirect(w, b, s, x)
+    }
+  }
+  ir.failed == 0u64
+}
+
+// The load and store opcodes of the cell an access opcode names.
+inline fun pcLoadOp(op: U64): U64 = if (op >= 0x36u64) { op -% 14u64 } else { op }
+inline fun pcStoreOp(op: U64): U64 = if (op >= 0x36u64) { op } else { op +% 14u64 }
+
+// Promote the cells of one loop. irExpandLoops repairs the graph and
+// calls again until no loop qualifies.
+fun irPromoteCells(w: &mut Slice<U32>, ir: &mut IrState): Bool {
+  if (ir.vectorHead > IR_NONE || ir.regionEnd != 0u64 || ir.minBytes == 0u64 ||
+      ir.nInsts +% 1024u64 > IR_EXPAND_LIMIT) { return false }
+  var ps = pcSlotsInit()
+  if (!pcSlotFacts(w, ir, ps)) { return false }
+  val original = ir.nBlocks
+  for (h in 0u64 until IR_MAX_BLOCKS) {
+    if (h >= original || ir.failed != 0u64) { break }
+    // A header: some predecessor it dominates.
+    var latch = false
+    var e = irPredHead(w, h)
+    for (k in 0u64 until 64u64) {
+      if (e == IR_NONE) { break }
+      if (irDominates(w, ir, h, irPredBlk(w, e))) { latch = true }
+      e = irNextEdge(w, e)
+    }
+    if (latch) {
+      var lp = pcInit()
+      lp.h = h
+      if (pcMembers(w, ir, lp, original) && pcScan(w, ir, ps, lp)) {
+        return pcCommit(w, ir, lp)
+      }
+    }
+  }
+  false
+}
