@@ -769,11 +769,19 @@ fun irCoalescePhis(w: &mut Slice<U32>, ir: &IrState, gSaved: U64, fSaved: U64) {
   if (ir.failed != 0u64 || ir.nInsts > IR_EXPAND_LIMIT || ir.nTotalOrd >= IRS_SORT) { return }
   // Low bit prevents recoloring an external cold input. The remaining
   // bits hold the weighted number of matched copies for this bank.
+  // Collect the phis once, in ascending order, above the scratch columns.
+  var nPhis = 0u64
   for (v in 0u64 until IR_MAX_INSTS) {
     if (v >= ir.nInsts) { break }
     irSetScratch(w, IRS_SORT +% v, if ((irAFlags(w, v) & IRA_COLD_INPUT) != 0u64) { 1u64 } else { 0u64 })
+    if (irOp(w, v) == IR_PHI) {
+      jwWrite(w, IRW_OCC +% nPhis, v)
+      nPhis = nPhis +% 1u64
+    }
   }
   irClearLiveMarks(w, ir)
+  // FP values holding a register. Without one the FP bank only resets its maps.
+  var fpRegs = 0u64
   for (bank in 0u64 until 2u64) {
     val fp = bank == 1u64
     val saved = if (fp) { fSaved } else { gSaved }
@@ -781,9 +789,17 @@ fun irCoalescePhis(w: &mut Slice<U32>, ir: &IrState, gSaved: U64, fSaved: U64) {
       if (k > ir.nTotalOrd) { break }
       irSetScratch(w, k, 0u64)
     }
+    if (fp && fpRegs == 0u64) {
+      for (v in 0u64 until IR_MAX_INSTS) {
+        if (v >= ir.nInsts) { break }
+        irSetScratch(w, IRS_SORT +% v, irScratch(w, IRS_SORT +% v) & 1u64)
+      }
+      return
+    }
     for (v in 0u64 until IR_MAX_INSTS) {
       if (v >= ir.nInsts) { break }
       val r = irReg(w, v)
+      if (r < 32u64 && irFp(w, v)) { fpRegs = fpRegs +% 1u64 }
       if (r < 32u64 && irFp(w, v) == fp && (irAFlags(w, v) & (IRA_DEAD | IRA_FUSED)) == 0u64) {
         val start = irStartOrd(w, v)
         val end = irEndOrd(w, v)
@@ -808,9 +824,10 @@ fun irCoalescePhis(w: &mut Slice<U32>, ir: &IrState, gSaved: U64, fSaved: U64) {
       if (v >= ir.nInsts) { break }
       irSetScratch(w, IRS_SORT +% v, irScratch(w, IRS_SORT +% v) & 1u64)
     }
-    for (p in 0u64 until IR_MAX_INSTS) {
-      if (p >= ir.nInsts) { break }
-      if (irOp(w, p) == IR_PHI && irFp(w, p) == fp && irReg(w, p) < 32u64) {
+    for (q in 0u64 until IR_MAX_INSTS) {
+      if (q >= nPhis) { break }
+      val p = jwRead(w, IRW_OCC +% q)
+      if (irFp(w, p) == fp && irReg(w, p) < 32u64) {
         for (k in 0u64 until IR_MAX_BLOCKS) {
           if (k >= irC(w, p)) { break }
           val arg = irArg(w, irImmLo(w, p) +% k)
@@ -828,9 +845,10 @@ fun irCoalescePhis(w: &mut Slice<U32>, ir: &IrState, gSaved: U64, fSaved: U64) {
     var localWork = 0u64
     for (round in 0u64 until 2u64) {
       var changed = false
-      for (p in 0u64 until IR_MAX_INSTS) {
-        if (p >= ir.nInsts) { break }
-        if (irOp(w, p) == IR_PHI && irFp(w, p) == fp && irReg(w, p) < 32u64) {
+      for (q in 0u64 until IR_MAX_INSTS) {
+        if (q >= nPhis) { break }
+        val p = jwRead(w, IRW_OCC +% q)
+        if (irFp(w, p) == fp && irReg(w, p) < 32u64) {
           for (k in 0u64 until IR_MAX_BLOCKS) {
             if (k >= irC(w, p)) { break }
             val arg = irArg(w, irImmLo(w, p) +% k)
@@ -1283,7 +1301,9 @@ private fun irArmSaved(ir: &IrState, pin: U64): U64 {
   else { pool }
 }
 
-private fun irScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U32, 512>, fp: Bool, pinGlobal0: U64, callClobber: U64) {
+// Returns the number of live values of the other bank seen while sorting
+// the integer bank, so an empty FP scan can be skipped.
+private fun irScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U32, 512>, fp: Bool, pinGlobal0: U64, callClobber: U64): U64 {
   val caller = if (fp) { IR_FCALLER } else { IR_GCALLER }
   val gSaved = irArmSaved(ir, pinGlobal0)
   val saved = if (fp) { IR_FSAVED } else { gSaved }
@@ -1296,8 +1316,12 @@ private fun irScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U32, 5
     if (k > ir.nTotalOrd) { break }
     irSetScratch(w, k, 0u64)
   }
+  var other = 0u64
   for (i in 0u64 until IR_MAX_INSTS) {
     if (i >= ir.nInsts) { break }
+    if (irTy(w, i) != IR_TY_VOID && irFp(w, i) != fp && (irAFlags(w, i) & (IRA_DEAD | IRA_FUSED)) == 0u64) {
+      other = other +% 1u64
+    }
     if (irTy(w, i) != IR_TY_VOID && irFp(w, i) == fp && (irAFlags(w, i) & (IRA_DEAD | IRA_FUSED)) == 0u64) {
       if ((irOp(w, i) == IR_CONST && !irKeepConst(w, i)) ||
           (pinGlobal0 != 0u64 && irStableGlobal(w, ir, i) && irImmLo(w, i) == 0u64)) {
@@ -1326,6 +1350,10 @@ private fun irScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U32, 5
     }
   }
   var active: Array<U16, 32> = [0u16; 32]
+  // End ordinal and register bit of each active value. Neither changes
+  // while the value stays active.
+  var actEnd: Array<U32, 32> = [0u32; 32]
+  var actBit: Array<U32, 32> = [0u32; 32]
   var lastBlock = IR_NO_BLK
   var coldRegs = 0u64
   var n = 0u64
@@ -1353,13 +1381,14 @@ private fun irScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U32, 5
     val start = irStartOrd(w, i)
     for (j in 0u64 until 32u64) {
       if (j >= n) { break }
-      val v = active[j & 31u64].toU64()
-      val end = irEndOrd(w, v)
+      val end = actEnd[j & 31u64].toU64()
       if (end > start || (end == start && !alias)) {
-        val bit = 1u64 << (irReg(w, v) & 63u64)
+        val bit = actBit[j & 31u64].toU64()
         extra = extra & (bit ^ 0xFFFF_FFFFu64)
         free = free & (bit ^ 0xFFFF_FFFFu64)
-        active[keep & 31u64] = v.truncU16()
+        active[keep & 31u64] = active[j & 31u64]
+        actEnd[keep & 31u64] = actEnd[j & 31u64]
+        actBit[keep & 31u64] = actBit[j & 31u64]
         keep = keep +% 1u64
       }
     }
@@ -1382,6 +1411,8 @@ private fun irScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U32, 5
       }
       irSetReg(w, i, r)
       active[n & 31u64] = i.truncU16()
+      actEnd[n & 31u64] = irEndOrd(w, i).truncU32()
+      actBit[n & 31u64] = (1u64 << (irReg(w, i) & 63u64)).truncU32()
       n = n +% 1u64
     } else {
       val victim = irSpillCandidate(w, active, n, pool, i, calls, false)
@@ -1390,9 +1421,12 @@ private fun irScan(w: &mut Slice<U32>, ir: &mut IrState, ends: &mut Array<U32, 5
         irSetReg(w, i, irReg(w, v))
         irEvict(w, ir, ends, v)
         active[victim & 31u64] = i.truncU16()
+        actEnd[victim & 31u64] = irEndOrd(w, i).truncU32()
+        actBit[victim & 31u64] = (1u64 << (irReg(w, i) & 63u64)).truncU32()
       } else { irEvict(w, ir, ends, i) }
     }
   }
+  other
 }
 
 private inline fun irGprBit(w: &Slice<U32>, v: U64): U64 =
@@ -1747,27 +1781,54 @@ private fun irRegUses(w: &mut Slice<U32>, ir: &IrState, fp: Bool): U64 {
 // Backward may-liveness over the allocated registers. Overwrite the
 // definition masks with inclusive occupancy only after a fixed point.
 // Both the source and destination of an in-place update are reserved.
+// Each block maps its live-out set x to (x & keep) | gen. The words
+// [IRW_OCC, IRW_OCC + 2 * IR_MAX_BLOCKS) above the scratch columns hold
+// these summaries, so only the final pass walks every ordinal.
+const IRW_OCC: U64 = IRW_SCRATCH +% IRS_WORDS
+
 private fun irRegOccupancy(w: &mut Slice<U32>, count: U64): Bool {
+  for (idx in 0u64 until IR_MAX_BLOCKS) {
+    if (idx >= count) { break }
+    val b = irBcBlk(w, idx)
+    val start = irBlockStart(w, b)
+    val end = irBlockEnd(w, b)
+    var keep = 0xFFFF_FFFFu64
+    var gen = 0u64
+    for (j in 0u64 until IRS_SORT) {
+      if (end -% j < start) { break }
+      val at = end -% j
+      val kill = irScratch(w, at) ^ 0xFFFF_FFFFu64
+      keep = keep & kill
+      gen = (gen & kill) | jwRead(w, IRW_UNDO +% at)
+    }
+    jwWrite(w, IRW_OCC +% idx, keep)
+    jwWrite(w, IRW_OCC +% IR_MAX_BLOCKS +% idx, gen)
+  }
   var finalPass = false
   for (pass in 0u64 until 9u64) {
     var changed = false
     for (idx in 0u64 until IR_MAX_BLOCKS) {
       if (idx >= count) { break }
-      val b = irBcBlk(w, count -% 1u64 -% idx)
+      val at0 = count -% 1u64 -% idx
+      val b = irBcBlk(w, at0)
       var live = 0u64
       for (k in 0u64 until 2049u64) {
         if (k >= irSuccCount(w, b)) { break }
         live = live | irBlockPos(w, irSucc(w, b, k))
       }
-      val start = irBlockStart(w, b)
-      val end = irBlockEnd(w, b)
-      for (j in 0u64 until IRS_SORT) {
-        if (end -% j < start) { break }
-        val at = end -% j
-        val defs = irScratch(w, at)
-        val reads = jwRead(w, IRW_UNDO +% at)
-        if (finalPass) { irSetScratch(w, at, live | defs | reads) }
-        live = (live & (defs ^ 0xFFFF_FFFFu64)) | reads
+      if (finalPass) {
+        val start = irBlockStart(w, b)
+        val end = irBlockEnd(w, b)
+        for (j in 0u64 until IRS_SORT) {
+          if (end -% j < start) { break }
+          val at = end -% j
+          val defs = irScratch(w, at)
+          val reads = jwRead(w, IRW_UNDO +% at)
+          irSetScratch(w, at, live | defs | reads)
+          live = (live & (defs ^ 0xFFFF_FFFFu64)) | reads
+        }
+      } else {
+        live = (live & jwRead(w, IRW_OCC +% at0)) | jwRead(w, IRW_OCC +% IR_MAX_BLOCKS +% at0)
       }
       if (irBlockPos(w, b) != live) {
         irSetBlockPos(w, b, live)
@@ -2001,8 +2062,15 @@ fun irRegAlloc(work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &JitState, ir: &mu
   var saves = 0u64
   var ends: Array<U32, 512> = [0u32; 512]
   irMarkConstUses(work, ir)
-  irScan(work, ir, ends, false, st.pinGlobal0, callClobber)
-  irScan(work, ir, ends, true, 0u64, callClobber)
+  val fpValues = irScan(work, ir, ends, false, st.pinGlobal0, callClobber)
+  if (fpValues != 0u64) { irScan(work, ir, ends, true, 0u64, callClobber) }
+  else {
+    // An empty FP scan only resets its counting-sort buckets.
+    for (k in 0u64 until IRS_SORT) {
+      if (k > ir.nTotalOrd) { break }
+      irSetScratch(work, k, 0u64)
+    }
+  }
   for (b in 0u64 until IR_MAX_BLOCKS) {
     if (b >= ir.nBlocks || ir.failed != 0u64 || ir.nInsts > IR_EXPAND_LIMIT) { break }
     if (irTermKind(work, b) == TERM_JMP) { irCoalesceLatch(work, b) }
