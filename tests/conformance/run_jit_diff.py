@@ -3099,6 +3099,269 @@ def adv_tail_dup():
     return "(module (memory 1) " + data + " " + " ".join(funcs + t1) + ")", calls
 
 
+def adv_dispatch():
+    """Interpreter and state-machine dispatch, the shapes tail duplication copies and switch
+    formation builds: a bytecode VM whose arms all jump back to one bounds-checked fetch and
+    br_table (arms that trap, return or fall out of the loop), a DFA over a transition table,
+    a br_table reached from two fetch sites, `while (pc < n) switch` latches, and i32
+    equality chains on one key (eq / ne / eqz / bare truth tests, negative and duplicate
+    constants, keys below, inside and past the range, arm results joined by phis). Every
+    function again past IR_MAX_VARS so Tier 1 compiles it."""
+    funcs, calls = [], []
+    # Program bytes at 0..63, a stack at 256.., a 4 x 8 DFA table at 512.., input at 1024..
+    prog = [(i * 5 + (i >> 3)) % 11 for i in range(64)]
+    dfa = [((s * 3 + c * 5 + 1) % 4) for s in range(4) for c in range(8)]
+    text = [(i * 29 + 7) & 255 for i in range(96)]
+    data = ('(data (i32.const 0) "' + "".join("\\%02x" % b for b in prog) + '")'
+            '(data (i32.const 512) "' + "".join("\\%02x\\00\\00\\00" % b for b in dfa) + '")'
+            '(data (i32.const 1024) "' + "".join("\\%02x" % b for b in text) + '")')
+    # VM: op = mem[pc & 63]; br_table over 11 opcodes (one traps, one returns, default exits).
+    funcs.append(r"""(func (export "vm") (param i32 i32) (result i32) (local i32 i32 i32 i32)
+      local.get 1 local.set 3
+      block $out loop $next
+        local.get 2 local.get 0 i32.ge_u br_if $out
+        local.get 2 i32.const 63 i32.and i32.load8_u local.set 4
+        local.get 2 i32.const 1 i32.add local.set 2
+        block $d block $c10 block $c9 block $c8 block $c7 block $c6 block $c5 block $c4 block $c3 block $c2 block $c1 block $c0
+          local.get 4 br_table $c0 $c1 $c2 $c3 $c4 $c5 $c6 $c7 $c8 $c9 $c10 $d
+        end local.get 3 i32.const 3 i32.add local.set 3 br $next
+        end local.get 3 i32.const 1 i32.shr_u local.set 3 br $next
+        end local.get 3 local.get 2 i32.add local.set 3 br $next
+        end local.get 3 i32.const 0x55 i32.xor local.set 3 br $next
+        end local.get 3 i32.const 3 i32.mul local.set 3 br $next
+        end local.get 3 i32.const 5 i32.rotl local.set 3 br $next
+        end local.get 3 i32.const 255 i32.and i32.const 256 i32.add local.get 3 i32.store local.get 5 i32.const 1 i32.add local.set 5 br $next
+        end local.get 3 i32.const 255 i32.and i32.const 256 i32.add i32.load local.get 3 i32.add local.set 3 br $next
+        end local.get 3 i32.const 7 i32.and i32.eqz if local.get 3 local.get 5 i32.sub return end br $next
+        end local.get 3 i32.const 0x7fffffff i32.and i32.const 0x7ffffff0 i32.gt_u if unreachable end
+            local.get 3 i32.const 17 i32.add local.set 3 br $next
+        end local.get 3 i32.const 9 i32.sub local.set 3 br $next
+        end
+      end end
+      local.get 3 local.get 5 i32.const 20 i32.shl i32.xor)""")
+    for n, a in ((0, 0), (1, 5), (11, 0), (64, 1), (200, 0x12345), (500, -7 & M32), (63, 0x7ffffff8), (999, 8)):
+        calls.append(("vm", [n, a], 0))
+    # VM with a cold bounds check on pc instead of masking: pc past 64 traps.
+    funcs.append(r"""(func (export "vm_checked") (param i32 i32) (result i32) (local i32 i32 i32)
+      local.get 1 local.set 3
+      loop $next
+        local.get 2 i32.const 64 i32.ge_u if unreachable end
+        local.get 2 i32.load8_u local.set 4
+        local.get 2 i32.const 1 i32.add local.set 2
+        block $d block $c6 block $c5 block $c4 block $c3 block $c2 block $c1 block $c0
+          local.get 4 i32.const 3 i32.sub br_table $c0 $c1 $c2 $c3 $c4 $c5 $c6 $d
+        end local.get 3 i32.const 11 i32.add local.set 3 br $next
+        end local.get 3 i32.const 2 i32.shl local.set 3 br $next
+        end local.get 3 local.get 0 i32.add local.set 3 br $next
+        end local.get 3 i32.const -3 i32.xor local.set 3 br $next
+        end local.get 3 i32.const 13 i32.mul local.set 3 br $next
+        end local.get 3 local.get 3 i32.const 9 i32.shr_u i32.xor local.set 3 br $next
+        end local.get 3 i32.const 1 i32.sub local.set 3 br $next
+        end
+        local.get 3 local.get 0 i32.ge_u br_if $next
+      end
+      local.get 3 local.get 2 i32.const 24 i32.shl i32.or)""")
+    for k, a in ((0, 0), (100, 50), (0x7fffffff, 3), (5, 1), (M32, 0x1000)):
+        calls.append(("vm_checked", [k, a], None))  # small k runs pc past 64: traps
+    # DFA: state = table[state][byte & 7]; br_table on state with per-state counters.
+    funcs.append(r"""(func (export "dfa") (param i32 i32) (result i32) (local i32 i32 i32 i32 i32)
+      block $out loop $next
+        local.get 2 local.get 1 i32.ge_u br_if $out
+        local.get 0 local.get 2 i32.add i32.load8_u i32.const 7 i32.and local.set 6
+        local.get 2 i32.const 1 i32.add local.set 2
+        local.get 3 i32.const 5 i32.shl local.get 6 i32.const 2 i32.shl i32.add i32.const 512 i32.add i32.load local.set 3
+        block $s3 block $s2 block $s1 block $s0
+          local.get 3 br_table $s0 $s1 $s2 $s3 $s1 $s2 $s0 $s3 $s0
+        end local.get 4 i32.const 1 i32.add local.set 4 br $next
+        end local.get 5 local.get 6 i32.add local.set 5 br $next
+        end local.get 4 local.get 5 i32.xor local.set 4 br $next
+        end local.get 5 i32.const 3 i32.mul local.set 5 br $next
+      end end
+      local.get 4 i32.const 16 i32.shl local.get 5 i32.const 65535 i32.and i32.or local.get 3 i32.const 28 i32.shl i32.xor)""")
+    for start, n in ((1024, 0), (1024, 1), (1024, 96), (1030, 50), (1100, 20), (65530, 6)):
+        calls.append(("dfa", [start, n], 0))
+    calls.append(("dfa", [65535, 4], "trap"))  # reads past memory mid-loop
+    # One br_table reached from two fetch sites (even / odd steps fetch differently).
+    funcs.append(r"""(func (export "two_fetch") (param i32 i32) (result i32) (local i32 i32 i32)
+      local.get 1 local.set 3
+      block $out loop $next
+        local.get 2 local.get 0 i32.ge_u br_if $out
+        local.get 2 i32.const 1 i32.and
+        if local.get 2 i32.const 63 i32.and i32.load8_u local.set 4
+        else local.get 3 local.get 2 i32.add i32.const 15 i32.and local.set 4 end
+        local.get 2 i32.const 1 i32.add local.set 2
+        block $d block $c5 block $c4 block $c3 block $c2 block $c1 block $c0
+          local.get 4 br_table $c0 $c1 $c2 $c3 $c4 $c5 $c0 $c1 $c2 $c3 $c4 $d
+        end local.get 3 i32.const 7 i32.add local.set 3 br $next
+        end local.get 3 i32.const 3 i32.rotr local.set 3 br $next
+        end local.get 3 local.get 4 i32.mul local.set 3 br $next
+        end local.get 3 i32.const -1 i32.xor local.set 3 br $next
+        end local.get 3 local.get 2 i32.sub local.set 3 br $next
+        end local.get 3 i32.const 0x9e3779b9 i32.add local.set 3 br $next
+        end local.get 3 i32.const 1 i32.add local.set 3 br $next
+      end end local.get 3)""")
+    for n, a in ((0, 9), (1, 9), (33, 0), (300, 0xabcdef), (128, M32)):
+        calls.append(("two_fetch", [n, a], 0))
+    # Equality chains on one key: if-else ladders switch formation turns into tables.
+    funcs.append(r"""(func (export "ladder") (param i32 i32) (result i32) (local i32 i32 i32)
+      local.get 1 local.set 3
+      loop $next
+        local.get 2 i32.const 63 i32.and i32.load8_u local.set 4
+        local.get 2 i32.const 1 i32.add local.set 2
+        local.get 4 i32.eqz
+        if local.get 3 i32.const 3 i32.add local.set 3
+        else local.get 4 i32.const 1 i32.ne
+          if i32.const 2 local.get 4 i32.ne
+            if i32.const 3 local.get 4 i32.eq
+              if local.get 3 i32.const 0x55 i32.xor local.set 3
+              else local.get 4 i32.const 4 i32.eq
+                if local.get 3 i32.const 3 i32.mul local.set 3
+                else local.get 4 i32.const 5 i32.eq
+                  if local.get 3 i32.const 5 i32.rotl local.set 3
+                  else local.get 4 i32.const 9 i32.eq
+                    if local.get 3 i32.const 9 i32.shr_s local.set 3
+                    else local.get 3 local.get 4 i32.sub local.set 3 end
+                  end
+                end
+              end
+            else local.get 3 local.get 2 i32.add local.set 3 end
+          else local.get 3 i32.const 1 i32.shr_u local.set 3 end
+        end
+        local.get 2 local.get 0 i32.lt_u br_if $next
+      end local.get 3)""")
+    for n, a in ((0, 1), (1, 1), (64, 0), (640, 0x5a5a), (1000, -1 & M32)):
+        calls.append(("ladder", [n, a], 0))
+    # Value ladders: negative and duplicate constants, a bare truth test, results via phis.
+    funcs.append(r"""(func (export "values") (param i32) (result i32)
+      local.get 0 i32.const -2 i32.eq if (result i32) i32.const 100
+      else local.get 0 i32.const -1 i32.eq if (result i32) i32.const 101
+      else local.get 0 i32.const 3 i32.eq if (result i32) i32.const 103
+      else local.get 0 i32.const -2 i32.eq if (result i32) i32.const 999
+      else local.get 0 i32.const 1 i32.ne if (result i32)
+        local.get 0 i32.const 6 i32.eq if (result i32) i32.const 106
+        else local.get 0 i32.const 4 i32.eq if (result i32) local.get 0 i32.const 7 i32.mul
+        else local.get 0 if (result i32) local.get 0 i32.const 1000 i32.add else i32.const 200 end
+        end end
+      else i32.const 101 end end end end end)""")
+    for v in (-3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 64, 0x7fffffff, -0x80000000, 255, -256):
+        calls.append(("values", [v & M32], 0))
+    # Sparse and wide-span ladders stay compare chains; an i64 ladder is never a table.
+    funcs.append(r"""(func (export "sparse") (param i32) (result i32)
+      local.get 0 i32.const 0 i32.eq if (result i32) i32.const 1
+      else local.get 0 i32.const 1000 i32.eq if (result i32) i32.const 2
+      else local.get 0 i32.const 2000 i32.eq if (result i32) i32.const 3
+      else local.get 0 i32.const 3000 i32.eq if (result i32) i32.const 4
+      else local.get 0 i32.const 4000 i32.eq if (result i32) i32.const 5 else i32.const 6 end end end end end)""")
+    funcs.append(r"""(func (export "wide_key") (param i64) (result i32)
+      local.get 0 i64.const 1 i64.eq if (result i32) i32.const 1
+      else local.get 0 i64.const 2 i64.eq if (result i32) i32.const 2
+      else local.get 0 i64.const 3 i64.eq if (result i32) i32.const 3
+      else local.get 0 i64.const 4 i64.eq if (result i32) i32.const 4
+      else local.get 0 i64.const 0x100000001 i64.eq if (result i32) i32.const 5 else i32.const 0 end end end end end)""")
+    for v in (0, 1000, 2000, 3000, 4000, 999, 5000, M32):
+        calls.append(("sparse", [v], 0))
+    for v in (0, 1, 2, 3, 4, 5, 0x100000001, 0x100000002, M64):
+        calls.append(("wide_key", [v], 0))
+    pad = "(local " + "i64 " * 450 + ")"
+    t1 = []
+    for f in funcs:
+        f1 = f.replace('(export "', '(export "t1_', 1)
+        if "(local " in f1:
+            f1 = re.sub(r"\(local [^)]*\)", lambda m: m.group(0) + " " + pad, f1, count=1)
+        else:
+            f1 = re.sub(r"(\(result i32\))", lambda m: m.group(0) + " " + pad, f1, count=1)
+        t1.append(f1)
+    calls += [("t1_" + e, a, x) for e, a, x in calls]
+    return "(module (memory 1) " + data + " " + " ".join(funcs + t1) + ")", calls
+
+
+def _leb(n):
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def _sleb(n):
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if (n == 0 and not b & 0x40) or (n == -1 and b & 0x40):
+            out.append(b)
+            return bytes(out)
+        out.append(b | 0x80)
+
+
+def adv_branch_hint_module(malformed=False):
+    """A module assembled byte by byte with a `metadata.code.branch_hint` section (wabt drops the
+    annotation): hinted and unhinted min/max diamonds that if-conversion would otherwise turn into
+    selects, a hinted escape test on a loop-carried index, a hinted br_if latch, and a hint whose
+    offset is not a branch. With `malformed`, the hint offsets of one function do not increase, so
+    the whole section is ignored. Returns (wasm bytes, calls)."""
+    I32 = 0x7F
+    funcs = []  # (export, params, results, locals, code items); ("H", v) hints the next byte
+    # select-shaped diamonds: if (a <s b) a else b, hinted likely / unlikely / not at all
+    for name, hint in (("min_likely", 1), ("min_unlikely", 0), ("min_plain", None)):
+        code = [b"\x20\x00\x20\x01\x48"] + ([("H", hint)] if hint is not None else []) + [b"\x04\x7f\x20\x00\x05\x20\x01\x0b\x0b"]
+        funcs.append((name, [I32, I32], [I32], [], code))
+    # i = 0; n = 0; loop { if (mem[i] == 92) i += 2 else i += 1; n++; br_if (i <u len) } -> n
+    loop = [b"\x03\x40",                                  # loop
+            b"\x20\x02\x2d\x00\x00\x41" + _sleb(92) + b"\x46",  # mem8[i] == 92
+            ("H", 0), b"\x04\x40",                          # if (unlikely)
+            b"\x20\x02\x41\x02\x6a\x21\x02",                # i += 2
+            b"\x05\x20\x02\x41\x01\x6a\x21\x02\x0b",        # else i += 1
+            b"\x20\x03\x41\x01\x6a\x21\x03",                # n += 1
+            b"\x20\x02\x20\x00\x49", ("H", 1), b"\x0d\x00",  # br_if 0 (i <u len), likely
+            b"\x0b\x20\x03\x41\x10\x74\x20\x02\x72\x0b"]     # end; n << 16 | i
+    funcs.append(("escapes", [I32, I32], [I32], [I32, I32], loop))
+    # a hint on local.get (not a branch) next to an unhinted diamond
+    funcs.append(("stray", [I32, I32], [I32], [], [("H", 1), b"\x20\x00\x20\x01\x4a\x04\x7f\x20\x00\x05\x20\x01\x0b\x0b"]))
+    types, codes, hints = [], [], []
+    for fi, (name, params, results, locs, items) in enumerate(funcs):
+        sig = b"\x60" + _leb(len(params)) + bytes(params) + _leb(len(results)) + bytes(results)
+        types.append(sig)
+        local_bytes = _leb(len(locs)) + b"".join(b"\x01" + bytes([t]) for t in locs)
+        body, fh, pending = bytearray(local_bytes), [], None
+        for it in items:
+            if isinstance(it, tuple):
+                pending = it[1]
+            else:
+                if pending is not None:
+                    fh.append((len(body), pending))
+                    pending = None
+                body += it
+        codes.append(_leb(len(body)) + bytes(body))
+        if fh:
+            if malformed and name == "escapes":
+                fh = list(reversed(fh))
+            hints.append((fi, fh))
+    def section(sid, payload):
+        return bytes([sid]) + _leb(len(payload)) + payload
+    def vec(items):
+        return _leb(len(items)) + b"".join(items)
+    hint_payload = b"".join(_leb(fi) + vec([_leb(off) + b"\x01" + bytes([v]) for off, v in fh]) for fi, fh in hints)
+    name = b"metadata.code.branch_hint"
+    custom = section(0, _leb(len(name)) + name + _leb(len(hints)) + hint_payload)
+    exports = vec([_leb(len(n)) + n.encode() + b"\x00" + _leb(i) for i, (n, *_r) in enumerate(funcs)])
+    data = bytes(((i * 37) % 200) if (i * 2654435761) % 23 else 92 for i in range(512))
+    module = (b"\x00asm\x01\x00\x00\x00" + section(1, vec(types)) + section(3, vec([_leb(i) for i in range(len(funcs))])) +
+              section(5, b"\x01\x00\x01") + section(7, exports) + custom + section(10, vec(codes)) +
+              section(11, b"\x01\x00\x41\x00\x0b" + _leb(len(data)) + data))
+    calls = []
+    for a, b in ((0, 0), (1, 2), (2, 1), (-5 & M32, 3), (0x7FFFFFFF, 0x80000000), (M32, M32)):
+        for n in ("min_likely", "min_unlikely", "min_plain", "stray"):
+            calls.append((n, [a, b], 0))
+    for length in (1, 2, 64, 500):
+        calls.append(("escapes", [length, 0], 0))
+    return module, calls
+
+
 def adv_switch_bits():
     """Switch bit tests `t >u N; br_if X; 1 << t & M; br_if L; X:` over every t class:
     inside the range, past it, wrapped below zero, shift amounts >= 32, N = 0 / 31, masks
@@ -5040,7 +5303,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("typed_table", adv_typed_table, True), ("changed_table", adv_changed_table, True),
                              ("ranges", adv_ranges, True), ("vectors", adv_vectors, True), ("flag_shift", adv_flag_shift, True),
                              ("dsp_tail", adv_dsp_tail, True),
-                             ("tail_dup", adv_tail_dup, True), ("switch_bits", adv_switch_bits, True),
+                             ("tail_dup", adv_tail_dup, True), ("dispatch", adv_dispatch, True), ("switch_bits", adv_switch_bits, True),
                              ("exit_arms", adv_exit_arms, True),
                              ("ir_selection", adv_ir_selection, True), ("ir_scaled", adv_ir_scaled, True),
                              ("prefixes", adv_prefixes, True), ("bundles", adv_bundles, True),
@@ -5079,6 +5342,12 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                                              global_callback=name in ("pinned", "wide_import"),
                                              arithmetic_outputs=arithmetic_outputs if name in
                                              ("vectors", "dsp_tail", "ir_regions") else None), group=name)
+    for name, malformed in (("branch_hints", False), ("branch_hints_malformed", True)):
+        module, calls = adv_branch_hint_module(malformed)
+        p = os.path.join(td, f"adv_{name}.wasm")
+        with open(p, "wb") as f:
+            f.write(module)
+        tally.add("adversarial", run_batch(jit_test, p, calls, require_native=True), group=name)
 
 
 # --------------------------------------------------------------------------------------------

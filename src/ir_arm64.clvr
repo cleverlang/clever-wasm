@@ -1895,6 +1895,7 @@ private fun irTable(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState
     } else { jwWrite(w, IRW_GVN +% s, 0u64) }
     if (relax || (k & 1u64) == 0u64) { jEmit(code, st, 0u64) }
   }
+  var defAt = ITD_UNSET
   for (k in 0u64 until 2049u64) {
     if (k > n || (!guard && k == n) || st.failed != 0u64 || st.fnFailed != 0u64) { break }
     val s = irSucc(w, b, k)
@@ -1907,11 +1908,40 @@ private fun irTable(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState
         jClearSlots(st)
         irJumpEdge(code, w, st, ir, b, s, IR_NO_BLK)
       }
-      if (k == n) { jPatchAt(code, st, def, target) }
+      if (k == n) { jPatchAt(code, st, def, target); defAt = target }
       else if (relax) { jwWrite(code, table +% k, (target -% table) *% 4u64) }
       else { armTableHalf(code, st, table, k, target) }
     }
   }
+  itdNoteTable(w, ir, b, table, defAt)
+}
+
+// A copy of the dispatch block b jumps through the table b emitted
+// earlier in this pass: the same bounds test, its own indirect branch.
+// False, emitting nothing, when there is none or it is out of reach.
+private fun armSharedTable(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState,
+                           b: U64, relax: Bool): Bool {
+  val (table, defAt) = itdTableOf(w, ir, b)
+  val n = irSucc1(w, b) -% 1u64
+  if (table == ITD_UNSET || table >= st.pos || n <= 4u64) { return false }
+  val guard = irIndexLimit(w, irCondVal(w, b)) >= n
+  if (guard && (defAt == ITD_UNSET || defAt >= st.pos)) { return false }
+  // ADR and B.cond both reach 2^18 words back; keep a margin.
+  if (st.pos -% table >= 0x3_0000u64 || (guard && st.pos -% defAt >= 0x3_0000u64)) { return false }
+  val r = irReadG(code, w, st, irCondVal(w, b), JR_S2)
+  if (guard) {
+    jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, r, n, false))
+    val at = st.pos
+    jEmit(code, st, jitEncBcond(JC_HS))
+    jPatchAt(code, st, at, defAt)
+  }
+  jEmit(code, st, jitEncAdr(JR_S0, (table -% st.pos) *% 4u64))
+  jEmit(code, st, jitEncLdStReg(if (relax) { 0xB8A0_5800u64 } else { 0x78A0_5800u64 }, JR_S1, JR_S0, r))
+  jEmit(code, st, jitEncRRR(JO_ADD_R, true, JR_S0, JR_S0, JR_S1, 0u64, if (relax) { 0u64 } else { 2u64 }))
+  jEmit(code, st, jitEncBr(JR_S0))
+  st.immValid = 0u64
+  jClearSlots(st)
+  true
 }
 
 // TBZ/TBNZ have only 14 signed displacement bits. TST followed by
@@ -2123,6 +2153,48 @@ private fun irPrologue(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitSt
   }
 }
 
+// Replay the dispatch chain headed by h at the end of b, in place of
+// b's jump to it (`irMarkTailDup`). The jump's own phi moves come first.
+// Each copied block runs on a fresh per-block emitter state, under its
+// own label position for the peephole tests, which is restored after:
+// branches into the chain still reach the original blocks.
+private fun armTailCopy(code: &mut Slice<U32>, w: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState,
+                        ir: &mut IrState, b: U64, h: U64, fall: U64, resSig: U64,
+                        stubAt: &mut Array<U32, 128>, stubFrom: &mut Array<U16, 128>, stubTo: &mut Array<U16, 128>,
+                        nStubs: U64, relax: Bool): U64 {
+  irJumpEdge(code, w, st, ir, b, h, h)
+  var stubs = nStubs
+  var d = h
+  for (k in 0u64 until ITD_MAX_CHAIN) {
+    if (d >= ir.nBlocks || st.fnFailed != 0u64 || st.failed != 0u64) { break }
+    val label = irBlockPos(w, d)
+    irSetBlockPos(w, d, st.pos)
+    st.immValid = 0u64
+    st.memPBlk = JNOLOCAL
+    st.lastStPos = 0u64
+    jClearSlots(st)
+    var i = irFirst(w, d)
+    for (j in 0u64 until IR_MAX_INSTS) {
+      if (i == IR_NONE || st.fnFailed != 0u64 || st.failed != 0u64) { break }
+      irEmitInst(code, w, vmBuf, st, ir, i)
+      i = irNext(w, i)
+    }
+    val next = if (irTermKind(w, d) == TERM_BR_TAB) { IR_NO_BLK } else { itdNext(w, ir, d) }
+    if (st.fnFailed != 0u64 || st.failed != 0u64 || irTermKind(w, d) != TERM_BR_TAB || !armSharedTable(code, w, st, ir, d, relax)) {
+      stubs = irTerm(code, w, st, ir, d, if (next == IR_NO_BLK) { fall } else { next }, resSig,
+                     stubAt, stubFrom, stubTo, stubs, relax)
+    }
+    irSetBlockPos(w, d, label)
+    if (next == IR_NO_BLK) { break }
+    d = next
+  }
+  st.immValid = 0u64
+  st.memPBlk = JNOLOCAL
+  st.lastStPos = 0u64
+  jClearSlots(st)
+  stubs
+}
+
 private fun irEmitPass(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState,
                        ir: &mut IrState, relax: Bool): (Bool, Bool) {
   var retry = false
@@ -2135,6 +2207,7 @@ private fun irEmitPass(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Sli
   st.fnFailed = 0u64
   st.fastDelta = 0u64
   st.skipDepthUpdate = 0u64
+  itdResetTables(work, ir)
   st.guardChildren = 0u64
   st.immValid = 0u64
   st.trapUsed = 0u64
@@ -2239,7 +2312,9 @@ private fun irEmitPass(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Sli
       i = irNext(work, i)
     }
     val fall = if (idx +% 1u64 < ir.nBlocks) { irBcBlk(work, idx +% 1u64) } else { IR_NO_BLK }
-    nStubs = irTerm(code, work, st, ir, b, fall, resSig, stubAt, stubFrom, stubTo, nStubs, relax)
+    if (irTermKind(work, b) == TERM_JMP && irTailDupAt(work, ir, b, irSucc0(work, b), fall)) {
+      nStubs = armTailCopy(code, work, vmBuf, st, ir, b, irSucc0(work, b), fall, resSig, stubAt, stubFrom, stubTo, nStubs, relax)
+    } else { nStubs = irTerm(code, work, st, ir, b, fall, resSig, stubAt, stubFrom, stubTo, nStubs, relax) }
   }
   for (k in 0u64 until 128u64) {
     if (k >= nStubs || st.fnFailed != 0u64 || st.failed != 0u64) { break }
@@ -2402,6 +2477,7 @@ private fun armMergeDiamond(w: &mut Slice<U32>, ir: &mut IrState, b: U64): Bool 
   val test = irCondVal(w, a)
   val otherTest = irCondVal(w, t)
   if (kind != TERM_JMP && kind != TERM_BR_IF) { return false }
+  if (!irShouldIfConvert(w, ir, b, cond, dst) || (kind == TERM_BR_IF && !irShouldIfConvert(w, ir, b, cond, alt))) { return false }
   if (f != b && t != b) {
     if (irTermKind(w, t) != kind || irSucc0(w, t) != dst) { return false }
     if (kind == TERM_BR_IF) {
@@ -2598,6 +2674,7 @@ fun irCompileFnArm64(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice
   irPinLeafConstants(work, ir)
   irVectorTemps(work, ir, false)
   irFinishLayout(work, ir)
+  irMarkTailDup(work, ir)
   if (ir.failed == 0u64 && irEmitArm64(code, work, vmBuf, st, ir)) { return true }
   // irEmitPass rolls back its code, calls and literal sites on failure.
   st.fnFailed = 0u64
