@@ -601,6 +601,7 @@ call_fn_wide(CwJit *j, const CwJitFn *fn, const uint64_t *args, uint32_t nargs,
     const CwJit *outer = atomic_load_explicit(&running, memory_order_relaxed);
     atomic_store_explicit(&running, j, memory_order_release);
     uint32_t rc = tramp(ctx, fn->entry, 0, 1u);
+    ctx->entry_sp = 0;
     atomic_store_explicit(&running, outer, memory_order_release);
     if (restore_csr) _mm_setcsr(saved);
     if (rc == 0) {
@@ -611,9 +612,31 @@ call_fn_wide(CwJit *j, const CwJitFn *fn, const uint64_t *args, uint32_t nargs,
     return rc;
 }
 
+static uint32_t call_prepared(CwJit *, const CwJitFn *, const uint64_t *, uint32_t, uint64_t *, uint32_t *);
+
+/* The instance is already running native code below a host callback. A trap in that code
+ * unwinds to the stack pointer in its context, and the callback still owns the argument and
+ * result buffers, so put everything back on return. */
+static __attribute__((noinline)) uint32_t nested_call(CwJit *j, const CwJitFn *fn, const uint64_t *args,
+                                                      uint32_t nargs, uint64_t *results, uint32_t *nresults) {
+    CwJitCtx *ctx = j->ctx;
+    CwJitCtx saved = *ctx;
+    uint64_t out[8] = {0}, *dst = fn->nresults <= 8u ? out : results;
+    ctx->entry_sp = 0;
+    uint32_t rc = call_prepared(j, fn, args, nargs, dst, nresults);
+    ctx->entry_sp = saved.entry_sp;
+    memcpy(ctx->args, saved.args, sizeof ctx->args);
+    memcpy(ctx->results, saved.results, sizeof ctx->results);
+    memcpy(ctx->xargs, saved.xargs, sizeof ctx->xargs);
+    if (!rc && results && dst == out) memcpy(results, out, fn->nresults * sizeof *out);
+    return rc;
+}
+
 static __attribute__((noinline)) uint32_t call_prepared(CwJit *j, const CwJitFn *fn, const uint64_t *args,
                                                         uint32_t nargs, uint64_t *results, uint32_t *nresults) {
     uint32_t np = fn->nparams, nr = fn->nresults;
+    /* The trampoline records its stack pointer. Zero means no native frame is live. */
+    if (__builtin_expect(j->ctx->entry_sp != 0, 0)) return nested_call(j, fn, args, nargs, results, nresults);
     if (__builtin_expect(!fn->entry || nargs != np || (j->mem_len & (WASM_PAGE - 1u)), 0))
         return call_slow(j, fn->func, args, nargs, 0, results, nresults);
     if (__builtin_expect(fn->fp_results != 0u, 0))
@@ -635,6 +658,7 @@ static __attribute__((noinline)) uint32_t call_prepared(CwJit *j, const CwJitFn 
     const CwJit *outer = atomic_load_explicit(&running, memory_order_relaxed);
     atomic_store_explicit(&running, j, memory_order_release);
     uint32_t rc = tramp(ctx, fn->entry, a0, 0u);
+    ctx->entry_sp = 0;
     atomic_store_explicit(&running, outer, memory_order_release);
     if (restore_csr) _mm_setcsr(saved);
     if (__builtin_expect(rc == 0, 1)) {

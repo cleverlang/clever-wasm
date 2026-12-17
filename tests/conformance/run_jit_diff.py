@@ -35,6 +35,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "../.."))
 sys.path.insert(0, HERE)
 import run_conformance  # noqa: E402  (reuses its 64-case execution suite)
+import specialize_host_cases  # noqa: E402
 
 M32 = (1 << 32) - 1
 M64 = (1 << 64) - 1
@@ -64,7 +65,7 @@ def run_batch(jit_test, wasm_path, calls, require_native, *, global_callback=Fal
     with tempfile.TemporaryFile(mode="w+") as batch:
         batch.write(lines)
         batch.seek(0)
-        env = dict(os.environ, CW_TEST_GLOBAL_CALLBACK="1") if global_callback else None
+        env = dict(os.environ, CW_TEST_GLOBAL_CALLBACK=str(int(global_callback))) if global_callback else None
         r = subprocess.run(cmd, stdin=batch, capture_output=True, text=True, env=env)
     if r.returncode not in (0, 1):
         raise RuntimeError(f"jit_test failed ({r.returncode}) on {wasm_path}:\n{r.stdout}\n{r.stderr}")
@@ -5652,6 +5653,9 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                                              global_callback=name in ("pinned", "wide_import"),
                                              arithmetic_outputs=arithmetic_outputs if name in
                                              ("vectors", "dsp_tail", "ir_regions") else None), group=name)
+    for name, wat, calls in specialize_host_cases.modules(Gen):
+        p = wat2wasm(wat, td, f"adv_specialize_{name}")
+        tally.add("adversarial", run_batch(jit_test, p, calls, require_native=True, global_callback=2), group="specialize_host")
     for name, malformed in (("branch_hints", False), ("branch_hints_malformed", True)):
         module, calls = adv_branch_hint_module(malformed)
         p = os.path.join(td, f"adv_{name}.wasm")

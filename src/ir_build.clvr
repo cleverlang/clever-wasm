@@ -279,12 +279,12 @@ private fun irFlush(w: &mut Slice<U32>, ir: &mut IrState, b: U64, stack: &Array<
 }
 
 // Before SSA, GVN and undo storage hold up to four suspended bytecode maps.
-private fun irInlineTarget(info: &mut Array<U32, 256>, i: U64, t: U64, len: U64, h: U64): Bool {
+private fun irInlineTarget(info: &mut Array<U32, 512>, i: U64, t: U64, len: U64, h: U64): Bool {
   if (t >= len) { return false }
-  val prev = info[t & 255u64].toU64()
+  val prev = info[t & 511u64].toU64()
   if (prev == 0u64 && t <= i) { return false }
   if (prev != 0u64 && (prev & JI_HMASK) != h) { return false }
-  info[t & 255u64] = jitInfoPack(true, h).truncU32()
+  info[t & 511u64] = jitInfoPack(true, h).truncU32()
   true
 }
 
@@ -305,8 +305,10 @@ private fun irCheckInline(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir
   // one graph can avoid register saves and redundant NaN normalization.
   // A direct-call-free body cannot expand the call tree. Reuse the
   // existing bounded instruction walk to check this condition.
+  // The only call of a function: its body moves rather than multiplies.
+  val once = spMoves(depth, f == st.curFn, ir.nOnce) && spOnce(st, f, len)
   var needLeaf = false
-  if (!hot) {
+  if (!hot && !once) {
     val params = jTypeMask(w, canon, false)
     val results = jResultMask(w, canon)
     val budget = if (depth == 0u64) { if (ir.targetX86) { 128u64 } else { 72u64 } }
@@ -320,14 +322,14 @@ private fun irCheckInline(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir
   // four must be a leaf because residual calls encode depth in two bits.
   val small = hot && len <= 96u64
   if (depth == 3u64 && (!small || len > 48u64)) { return false }
-  if (len < 2u64 || len > 220u64 || len +% (if (small) { 0u64 } else { 256u64 }) > ir.inlineBudget || ce > vmGet(vm, HDR_CODE_LEN) ||
+  if (len < 2u64 || (!once && (len > 220u64 || len +% (if (small) { 0u64 } else { 256u64 }) > ir.inlineBudget)) || ce > vmGet(vm, HDR_CODE_LEN) ||
       OFF_CODE +% ce *% 2u64 > vm.len || (jInsnW0(vm, ce -% 1u64) & 255u64) != 0xF4u64 ||
       (f == st.curFn && (depth != 0u64 || len > 120u64)) || cp > JIT_MAX_PARAMS || cr > JIT_MAX_ARGS ||
       ((meta >> (16u64 & 63u64)) & IR_NONE) != cp || meta >> (48u64 & 63u64) != cr ||
-      base > (if (small) { 64u64 } else { 32u64 }) || cp > base || ir.nVars +% base +% cr > IR_MAX_VARS ||
+      base > (if (small || once) { 64u64 } else { 32u64 }) || cp > base || ir.nVars +% base +% cr > IR_MAX_VARS ||
       ir.nInsts +% len *% 2u64 +% 1024u64 > IR_MAX_INSTS) { return false }
-  var info: Array<U32, 256> = [0u32; 256]
-  var blocks: Array<U16, 256> = [65535u16; 256]
+  var info: Array<U32, 512> = [0u32; 512]
+  var blocks: Array<U16, 512> = [65535u16; 512]
   val mask = vmGet(vm, OFF_TYPES +% canon) >> (24u64 & 63u64)
   for (k in 0u64 until 64u64) {
     if (k >= base) { break }
@@ -344,7 +346,7 @@ private fun irCheckInline(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir
   var fall = true
   var returns = false
   val brLen = vmGet(vm, HDR_BRTAB_LEN)
-  for (i in 0u64 until 220u64) {
+  for (i in 0u64 until SP_ONCE_MAX) {
     if (i >= len) { break }
     val pc = cs +% i
     val word = jInsnW0(vm, pc)
@@ -353,7 +355,7 @@ private fun irCheckInline(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir
     // Hoisting an entire callee loop into a caller with few saved
     // registers lengthens every unrelated live range through all of
     // its backedges. Keep the allocation boundary for these loops.
-    if (!hot && st.nCanon != JIT_NCANON && (op == 0x0Cu64 || op == 0x0Du64) && x <= pc) { return false }
+    if (!hot && !once && st.nCanon != JIT_NCANON && (op == 0x0Cu64 || op == 0x0Du64) && x <= pc) { return false }
     // An inlined call_indirect stays a call. Each copy only multiplies
     // clobbers of both caller-saved banks, so keep such helpers out of line.
     if (!irSupported(op) || op == OP_SIMD.toU64() || op == OP_BULK.toU64() || op == 0x11u64 ||
@@ -365,11 +367,11 @@ private fun irCheckInline(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir
       if (ty == 123u64) { ir.varTy[(ir.nVars +% x) & 511u64] = IR_TY_I64.truncU8() }
       else if (ty >= 124u64 && ty <= 127u64) { ir.varTy[(ir.nVars +% x) & 511u64] = (128u64 -% ty).truncU8() }
     }
-    val prev = info[i & 255u64].toU64()
+    val prev = info[i & 511u64].toU64()
     if (fall || prev != 0u64) {
       if (!fall) { h = prev & JI_HMASK }
       if (prev != 0u64 && (prev & JI_HMASK) != h) { return false }
-      info[i & 255u64] = (prev | JI_REACHED | h).truncU32()
+      info[i & 511u64] = (prev | JI_REACHED | h).truncU32()
       val a = insnAux1(word).toU64()
       val n = insnAux2(word).toU64()
       fall = !irIsTerm(op) || op == 0x0Du64 || op == 0xF1u64
@@ -433,21 +435,21 @@ private fun irCheckInline(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir
       ir.nVars +% peak +% cr > IR_MAX_VARS) { return false }
   var count = 0u64
   var start = true
-  val offset = depth *% 256u64
-  for (i in 0u64 until 220u64) {
+  val offset = depth *% 512u64
+  for (i in 0u64 until SP_ONCE_MAX) {
     if (i >= len) { break }
-    val inf = info[i & 255u64].toU64()
+    val inf = info[i & 511u64].toU64()
     if (inf != 0u64) {
       if (start || (inf & JI_JOIN) != 0u64) { count = count +% 1u64 }
-      blocks[i & 255u64] = (ir.nBlocks +% count -% 1u64).truncU16()
+      blocks[i & 511u64] = (ir.nBlocks +% count -% 1u64).truncU16()
       start = irIsTerm(jInsnW0(vm, cs +% i) & 255u64)
     }
   }
-  if (count > 96u64 || ir.nBlocks +% count +% 64u64 > IR_MAX_BLOCKS) { return false }
-  for (i in 0u64 until 220u64) {
+  if (count > (if (once) { 192u64 } else { 96u64 }) || ir.nBlocks +% count +% 64u64 > IR_MAX_BLOCKS) { return false }
+  for (i in 0u64 until SP_ONCE_MAX) {
     if (i >= len) { break }
-    val inf = info[i & 255u64].toU64()
-    val b = blocks[i & 255u64].toU64()
+    val inf = info[i & 511u64].toU64()
+    val b = blocks[i & 511u64].toU64()
     val first = b == ir.nBlocks
     if (first) {
       irNewBlock(w, ir)
@@ -465,7 +467,7 @@ private fun irCheckInline(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir
   // Straight-line loop helpers share their caller's propagation and
   // allocation passes. Charge only the surviving work for tiny leaves.
   val discount = if (small && len <= 48u64 && count == 1u64) { len >> 1u64 } else { 0u64 }
-  ir.inlineBudget = ir.inlineBudget -% len +% discount
+  if (once) { spMoveBegin(ir, f) } else { ir.inlineBudget = ir.inlineBudget -% len +% discount }
   ir.inlined = 1u64
   if (depth +% 1u64 > ir.inlineDepth) { ir.inlineDepth = depth +% 1u64 }
   if (curH +% peak > ir.maxH) { ir.maxH = curH +% peak }
@@ -674,7 +676,7 @@ private fun irLower(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut
     val i = cursor
     cursor = cursor +% 1u64
     if (irBcBlk(w, map +% i) != IR_NO_BLK) {
-      val infoAt = if (level == 0u64) { JW_INFO } else { IRW_UNDO +% (level -% 1u64) *% 256u64 }
+      val infoAt = if (level == 0u64) { JW_INFO } else { IRW_UNDO +% (level -% 1u64) *% 512u64 }
       val entry = (jwRead(w, infoAt +% i) & JI_HMASK) +% vb -% base
       if (!resume && irIsStart(w, map +% i) != 0u64) {
         b = irBcBlk(w, map +% i)
@@ -762,7 +764,7 @@ private fun irLower(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut
           if (!indirect) { irJump(w, ir, b, child) }
           cs = desc & 0xFFFF_FFFFu64
           len = (desc >> (32u64 & 63u64)) -% cs
-          map = IRW_GVN -% IRW_BCBLK +% level *% 256u64
+          map = IRW_GVN -% IRW_BCBLK +% level *% 512u64
           level = level +% 1u64
           vb = locals
           base = vb +% nl
@@ -1456,6 +1458,7 @@ private fun irReset(vmBuf: &Slice<U64>, st: &JitState, ir: &mut IrState) {
   ir.vectorHead = if (vmMemShared(vmBuf, 0u32)) { IR_NONE +% 1u64 } else { IR_NONE }
   ir.maxH = st.maxH
   ir.inlineBudget = 1156u64
+  ir.nOnce = 0u64
   for (k in 0u64 until 4u64) { ir.globalWritten[k & 3u64] = 0u64 }
   ir.nInsts = 0u64
   ir.nBlocks = 0u64

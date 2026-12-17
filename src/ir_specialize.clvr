@@ -155,3 +155,106 @@ fun spxHostResults(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, i: U
     }
   }
 }
+
+// ---------------------------------------------------------------------
+// Single-call-site inlining
+
+// Longest body moved into its only caller. With fifteen registers the
+// x86-64 allocator spills in the hot loop of a large callee.
+const SP_ONCE_MAX: U64 = 500u64
+const SP_ONCE_X86: U64 = 220u64
+
+inline fun spBit(set: &Array<U64, 512>, f: U64): Bool = ((set[(f >> 6u64) & 511u64] >> (f & 63u64)) & 1u64) != 0u64
+
+// A saturating count to two per function: the new `more` word. The new
+// `once` word is once | bit.
+inline fun spMore(once: U64, more: U64, bit: U64): U64 = more | (once & bit)
+
+inline fun spMark(st: &mut JitState, f: U64) {
+  val at = (f >> 6u64) & 511u64
+  val bit = 1u64 << (f & 63u64)
+  st.calledMore[at] = spMore(st.calledOnce[at], st.calledMore[at], bit)
+  st.calledOnce[at] = st.calledOnce[at] | bit
+}
+
+// Count direct calls up to two. A reference, a table element or an export
+// counts as several: such a body is needed out of line as well. A module
+// with more exports than the loader records has no candidates.
+fun spScanCalls(vm: &Slice<U64>, st: &mut JitState) {
+  for (f in 0u64 until JIT_MAX_FUNCS) {
+    if (f >= st.nFuncs) { break }
+    val range = vmGet(vm, OFF_FUNCS +% 2u64 *% f)
+    for (pc in (range & 0xFFFF_FFFFu64) until (range >> 32u64)) {
+      val op = jInsnW0(vm, pc) & 255u64
+      if (op == 0x10u64) {
+        val g = jInsnW1(vm, pc) & 32767u64
+        spMark(st, g)
+        if (g == f) { spMark(st, g) }
+      } else if (op == 0xD2u64) {
+        val g = jInsnW1(vm, pc) & 32767u64
+        spMark(st, g)
+        spMark(st, g)
+      }
+    }
+  }
+  for (idx in 0u64 until 16384u64) {
+    if (idx >= st.tableLim) { break }
+    val g = vmGet(vm, OFF_TABLE +% idx)
+    if (g < st.nFuncs) { spMark(st, g); spMark(st, g) }
+  }
+  val exports = vmGet(vm, HDR_NUM_EXPORTS)
+  for (k in 0u64 until 512u64) {
+    if (exports > 512u64) { st.calledMore[k] = 0xFFFF_FFFF_FFFF_FFFFu64 }
+    val e = vmGet(vm, OFF_EXPORTS +% 2u64 *% k +% 1u64)
+    if (k < exports && (e & 255u64) == 0u64) { spMark(st, e >> 32u64); spMark(st, e >> 32u64) }
+  }
+}
+
+inline fun spOnceCap(canon: U64): U64 = if (canon == JIT_NCANON) { SP_ONCE_MAX } else { SP_ONCE_X86 }
+
+inline fun spOnceFits(once: Bool, more: Bool, len: U64, cap: U64): Bool = once && !more && len <= cap
+
+// Function f, of `len` instructions, has one direct call and no other use.
+fun spOnce(st: &JitState, f: U64, len: U64): Bool =
+  f < st.nFuncs && spOnceFits(spBit(st.calledOnce, f), spBit(st.calledMore, f), len, spOnceCap(st.nCanon))
+
+// Bodies one graph may absorb this way, and their inline depth.
+const SP_ONCE_FNS: U64 = 16u64
+
+inline fun spMoves(depth: U64, recursive: Bool, n: U64): Bool = depth < 2u64 && !recursive && n < SP_ONCE_FNS
+
+fun spOnceFn(vm: &Slice<U64>, st: &JitState, f: U64): Bool {
+  val range = vmGet(vm, OFF_FUNCS +% 2u64 *% f)
+  f >= vmGet(vm, HDR_NUM_IMPORTED_FUNCS) && spOnce(st, f, (range >> 32u64) -% (range & 0xFFFF_FFFFu64))
+}
+
+// Compilation order. Waves 0 and 1 are the leaves and the other functions.
+// A single call site can still be copied with the caller around it, so a
+// moved function is compiled after all if any call to it was emitted;
+// such a body may in turn call another one.
+const SP_WAVES: U64 = 6u64
+
+inline fun spWaveRuns(candidate: Bool, moved: Bool, pending: Bool, wave: U64): Bool =
+  if (wave < 2u64) { !candidate } else if (wave == 2u64) { !moved } else { wave == 5u64 || pending }
+
+fun spWave(vm: &Slice<U64>, st: &JitState, f: U64, wave: U64): Bool =
+  spWaveRuns(wave < 2u64 && spOnceFn(vm, st, f), spBit(st.moved, f), spBit(st.pending, f), wave)
+
+// Whether a function reached by its wave keeps only its interpreter entry.
+inline fun spStubOnly(moved: Bool, pending: Bool): Bool = moved && !pending
+
+// A body has moved once the graph holding it became native code. The
+// function then keeps only its interpreter entry.
+fun spMoveBegin(ir: &mut IrState, f: U64) {
+  ir.onceFn[ir.nOnce & 15u64] = f
+  ir.nOnce = ir.nOnce +% 1u64
+}
+
+fun spMoveCommit(st: &mut JitState, ir: &IrState) {
+  for (k in 0u64 until 16u64) {
+    if (k >= ir.nOnce) { break }
+    val f = ir.onceFn[k]
+    val at = (f >> 6u64) & 511u64
+    st.moved[at] = st.moved[at] | (1u64 << (f & 63u64))
+  }
+}

@@ -1,0 +1,345 @@
+package clever_wasm
+
+// Laws for ir_specialize.clvr: functions whose body moves into their only
+// caller, imports called in place from loops, and pure leaves entered by
+// the host. The last section models the constant-argument clone prototype
+// of docs/TIER_A_T3_HOST_CLONE.md, which was measured and is not shipped.
+
+// ---------------------------------------------------------------------
+// Single-call-site eligibility
+
+// Two uses of a function, in any order with uses of others in between,
+// always leave it ineligible: the second mark sets its `more` bit.
+law sp_second_use_excludes(once: U64, more: U64, f0: U8, g0: U8, len: U64, cap: U64):
+  {
+    val f = 1u64 << (f0.toU64() & 63u64)
+    val g = 1u64 << (g0.toU64() & 63u64)
+    val more1 = spMore(once, more, f)
+    val once1 = once | f
+    val more2 = spMore(once1, more1, g)
+    val once2 = once1 | g
+    val more3 = spMore(once2, more2, f)
+    val once3 = once2 | f
+    !spOnceFits((once3 & f) != 0u64, (more3 & f) != 0u64, len, cap)
+  }
+  proof by bv
+
+// An export, a table element and a ref.func mark their function twice.
+// No later use clears the mark, so such a function never becomes eligible.
+law sp_escape_is_final(once: U64, more: U64, f0: U8, later: U64, len: U64, cap: U64):
+  {
+    val f = 1u64 << (f0.toU64() & 63u64)
+    val more2 = spMore(once | f, spMore(once, more, f), f)
+    val more3 = spMore(once | f, more2, later)
+    !spOnceFits(((once | f | later) & f) != 0u64, (more3 & f) != 0u64, len, cap)
+  }
+  proof by bv
+
+// A first use changes no other function and leaves its own one eligible.
+law sp_first_use(once: U64, more: U64, f0: U8, g0: U8):
+  {
+    val f = 1u64 << (f0.toU64() & 63u64)
+    val g = 1u64 << (g0.toU64() & 63u64)
+    val more1 = spMore(once, more, f)
+    val once1 = once | f
+    (once & f) != 0u64 || (more & f) != 0u64 ||
+      ((more1 & f) == 0u64 && (once1 & f) != 0u64 &&
+        (f == g || ((more1 & g) == (more & g) && (once1 & g) == (once & g))))
+  }
+  proof by bv
+
+// A function without any call is not a candidate either.
+law sp_uncalled_excluded(more: Bool, len: U64, cap: U64):
+  !spOnceFits(false, more, len, cap)
+  proof by bv
+
+// Distinct functions own distinct bits of the 512-word sets.
+law sp_bits_disjoint(f0: U16, g0: U16):
+  {
+    val f = f0.toU64() & 32767u64
+    val g = g0.toU64() & 32767u64
+    val sameWord = ((f >> 6u64) & 511u64) == ((g >> 6u64) & 511u64)
+    val sameBit = (1u64 << (f & 63u64)) == (1u64 << (g & 63u64))
+    f == g || !(sameWord && sameBit)
+  }
+  proof by bv
+
+// Direct recursion never moves: the body is the caller's own.
+law sp_no_recursion(depth: U64, n: U64):
+  !spMoves(depth, true, n)
+  proof by bv
+
+// Moves are bounded: inline depth below two, at most SP_ONCE_FNS per
+// graph, and the record written by spMoveBegin stays inside its array.
+law sp_moves_bounded(depth: U64, recursive: Bool, n: U64):
+  !spMoves(depth, recursive, n) ||
+    (depth <= 1u64 && !recursive && n +% 1u64 <= SP_ONCE_FNS && (n & 15u64) == n)
+  proof by bv
+
+// Length caps of both backends, and the total bytecode a graph can gain.
+law sp_once_budget(once: Bool, more: Bool, len: U64, canon: U64, total0: U16):
+  {
+    val cap = spOnceCap(canon)
+    val total = total0.toU64()
+    !spOnceFits(once, more, len, cap) || total > SP_ONCE_FNS *% SP_ONCE_MAX -% SP_ONCE_MAX ||
+      (len <= SP_ONCE_MAX && cap <= SP_ONCE_MAX && (canon == JIT_NCANON || len <= SP_ONCE_X86) &&
+        total +% len <= SP_ONCE_FNS *% SP_ONCE_MAX)
+  }
+  proof by bv
+
+// Every moved body fits the per-level bytecode maps of the inliner, and
+// the maps of different levels stay disjoint.
+law sp_once_map(len0: U16, i0: U16, a0: U8, b0: U8, j0: U16):
+  {
+    val len = len0.toU64()
+    val i = i0.toU64()
+    val j = j0.toU64()
+    val a = a0.toU64() & 3u64
+    val b = b0.toU64() & 3u64
+    len > SP_ONCE_MAX || i >= len || j >= len ||
+      ((i & 511u64) == i && a *% 512u64 +% i < 2048u64 && (a == b || a *% 512u64 +% i != b *% 512u64 +% j))
+  }
+  proof by bv
+
+// ---------------------------------------------------------------------
+// Compilation order
+
+// Each function is compiled or given its stub: the last wave admits every
+// function, whatever its state.
+law sp_last_wave_total(candidate: Bool, moved: Bool, pending: Bool):
+  spWaveRuns(candidate, moved, pending, SP_WAVES -% 1u64)
+  proof by bv
+
+// A candidate is never compiled before its caller had the chance to take
+// its body, and a moved function without emitted calls waits for the end.
+law sp_wave_order(candidate: Bool, moved: Bool, pending: Bool, wave0: U8):
+  {
+    val wave = wave0.toU64() & 7u64
+    !spWaveRuns(candidate, moved, pending, wave) || wave == 5u64 ||
+      ((wave >= 2u64 || !candidate) && (wave != 2u64 || !moved) && (wave <= 2u64 || pending))
+  }
+  proof by bv
+
+// Emitted calls reach native code: only a moved function that no emitted
+// call targets is left with its interpreter entry.
+law sp_stub_only_uncalled(moved: Bool, pending: Bool):
+  !spStubOnly(moved, pending) || (moved && !pending)
+  proof by bv
+
+// ---------------------------------------------------------------------
+// Imports called in place
+
+// The entry guard of a caller admits depths up to cap + 1 - inlineDepth.
+// With spHostDepth that is exactly the set of depths at which the import,
+// `frames` inlined levels below the caller and one call deeper, passes
+// its own check, and no check of the caller itself is weakened.
+law sp_host_depth_exact(inline0: U8, frames0: U8, depth0: U16):
+  {
+    val inlineDepth = inline0.toU64() & 7u64
+    val frames = frames0.toU64() & 3u64
+    val depth = depth0.toU64()
+    val d = spHostDepth(inlineDepth, frames)
+    d >= inlineDepth && d >= frames +% 1u64 && (d == inlineDepth || d == frames +% 1u64) &&
+      (depth +% d > JIT_CSTACK_CAP || depth +% frames +% 1u64 <= JIT_CSTACK_CAP)
+  }
+  proof by bv
+
+// Several imports in one caller: the guard covers each of them.
+law sp_host_depth_monotone(inline0: U8, a0: U8, b0: U8):
+  {
+    val inlineDepth = inline0.toU64() & 7u64
+    val a = a0.toU64() & 3u64
+    val b = b0.toU64() & 3u64
+    val d = spHostDepth(spHostDepth(inlineDepth, a), b)
+    d > a && d > b && d >= inlineDepth && d == spHostDepth(spHostDepth(inlineDepth, b), a)
+  }
+  proof by bv
+
+// The height the caller checks covers the import's arguments and results
+// above its locals and its operands.
+law sp_host_need(height0: U16, locals0: U16, np0: U8, nr0: U8, target: U16):
+  {
+    val height = height0.toU64() & 1023u64
+    val nLocals = locals0.toU64()
+    val np = np0.toU64() & 15u64
+    val nr = nr0.toU64() & 15u64
+    val info = target.toU64() | (nr << 16u64) | (height << 20u64)
+    val need = spHostNeed(info, np, nLocals)
+    need >= nLocals +% height +% np && need >= nLocals +% height +% nr &&
+      (need == nLocals +% height +% np || need == nLocals +% height +% nr)
+  }
+  proof by bv
+
+// Only a real import with register-sized buffers, in a loop, is expanded.
+law sp_host_shape(target: U64, imports: U64, np: U64, nr: U64, loops: U64):
+  !spHostShape(target, imports, np, nr, loops) || (target < imports && np <= 8u64 && nr <= 8u64 && loops != 0u64)
+  proof by bv
+
+// Argument and result slots of one call never overlap each other or the
+// callback fields, and their scaled offsets encode.
+law sp_host_slots(np0: U8, nr0: U8, i0: U8, j0: U8):
+  {
+    val np = np0.toU64()
+    val nr = nr0.toU64()
+    val i = i0.toU64()
+    val j = j0.toU64()
+    val a = (JCTX_ARGS >> 3u64) +% i
+    val r = (JCTX_RESULTS >> 3u64) +% j
+    !spHostShape(0u64, 1u64, np, nr, 1u64) || i >= np || j >= nr ||
+      (a < r && r < (JCTX_DEPTH >> 3u64) && r < (JCTX_H_HOST_CALL >> 3u64) && a >= 8u64 && r < 4096u64)
+  }
+  proof by bv
+
+// The stores of the arguments address exactly their slots: the encoded
+// base is the context and the encoded offset is the slot.
+law sp_host_store_encoding(r0: U8, k0: U8):
+  {
+    val r = r0.toU64() & 31u64
+    val slot = (JCTX_ARGS >> 3u64) +% (k0.toU64() & 7u64)
+    val e = jitEncLdStImm(JO_STR_X, r, JR_CTX, slot)
+    (e & 31u64) == r && ((e >> 5u64) & 31u64) == JR_CTX && ((e >> 10u64) & 4095u64) *% 8u64 == JCTX_ARGS +% (k0.toU64() & 7u64) *% 8u64
+  }
+  proof by bv
+
+// The pair around the branch restores SP: the pre-index and post-index
+// displacements cancel, SP stays 16-byte aligned, and both registers come
+// back from where they were stored.
+law sp_host_pair_balanced(sp0: U64):
+  {
+    val sp = sp0 & 0xFFFF_FFFF_FFFF_FFF0u64
+    val push = jitEncPair(0xA980_0000u64, 29u64, 30u64, JR_SP, 126u64)
+    val pop = jitEncPair(0xA8C0_0000u64, 29u64, 30u64, JR_SP, 2u64)
+    val down = (push >> 15u64) & 127u64
+    val up = (pop >> 15u64) & 127u64
+    val inner = sp -% (128u64 -% down) *% 8u64
+    (push & 0x7FFFu64) == (pop & 0x7FFFu64) && inner +% up *% 8u64 == sp && (inner & 15u64) == 0u64 && sp -% inner == 16u64
+  }
+  proof by bv
+
+// ---------------------------------------------------------------------
+// Pure leaves
+
+// What the host relies on: a marked function makes no call, needs no
+// frame and saves nothing, has no trap but the cold stack recheck, is
+// guarded by the two-instruction SP check, and has an integer signature
+// of at most four arguments and one result.
+law sp_pure_shape(calls0: U8, frame0: U8, trap0: U8, guarded: Bool, np0: U8, nr0: U8, fp0: U8):
+  {
+    val calls = calls0.toU64() & 1u64
+    val frame = frame0.toU64() & 1u64
+    val traps = (1u64 << (trap0.toU64() & 7u64)) & 0xF1u64
+    val np = np0.toU64() & 7u64
+    val nr = nr0.toU64() & 3u64
+    val fp = fp0.toU64() & 1u64
+    !spPureShape(calls, frame, traps, guarded, np, nr, fp) ||
+      ((calls | frame | fp) == 0u64 && (traps == 0u64 || traps == 64u64) && guarded && np <= 4u64 && nr == 1u64)
+  }
+  proof by bv
+
+// None of the admitted operations touches memory, globals, the context or
+// another function.
+law sp_pure_op(op: U64):
+  !spPureOp(op) || (op != IR_GGET && op != IR_CALL && op != IR_CALL_IND && op != IR_LOAD && op != IR_STORE)
+  proof by bv
+
+// The published flag is set for the pure kind alone and leaves the native,
+// arity and width fields of the function's flag word intact.
+law sp_pure_flag(native0: U8, np0: U8, nr0: U8, mask0: U8):
+  {
+    val native = native0.toU64()
+    val word = (native & 1u64) | (np0.toU64() << 8u64) | (nr0.toU64() << 16u64) | (mask0.toU64() << 24u64)
+    val flags = word | spMetaPure(native)
+    ((flags & 16u64) != 0u64) == ((native & 4u64) != 0u64) && (flags & 0xFFFF_FFEFu64) == word
+  }
+  proof by bv
+
+// x86-64: the first SP_PURE_PARAMS argument registers are the ones
+// cw_pure_enter loads, and none is preserved by the C caller's ABI.
+law sp_pure_x86_args(k0: U8):
+  {
+    val k = k0.toU64()
+    val r = xjitOpReg(k)
+    k >= SP_PURE_PARAMS ||
+      (r == (if (k == 0u64) { XR_RAX } else if (k == 1u64) { XR_RDI } else if (k == 2u64) { XR_RSI } else { XR_RDX }) &&
+        r != XR_RBX && r != XR_RBP && r != XR_R12 && r != XR_R13 && r != XR_CTX && r != XR_MEMBASE)
+  }
+  proof by bv
+
+// ---------------------------------------------------------------------
+// Constant-argument clones (model of the prototype)
+
+const SPL_PER_FN: U64 = 3u64
+const SPL_BUDGET: U64 = 2048u64
+
+// A clone key: function, number of constants, then their parameters.
+inline fun splKey(f: U64, n: U64, p0: U64, p1: U64): U64 = f | (n << 16u64) | (p0 << 24u64) | (p1 << 32u64)
+inline fun splCount(key: U64): U64 = (key >> 16u64) & 3u64
+inline fun splParam(key: U64, j: U64): U64 = (key >> ((24u64 +% j *% 8u64) & 63u64)) & 63u64
+
+// Value of parameter k inside the clone: its constant, or the argument.
+inline fun splBind(key: U64, c0: U64, c1: U64, k: U64, arg: U64): U64 =
+  if (splCount(key) > 0u64 && splParam(key, 0u64) == k) { c0 }
+  else if (splCount(key) > 1u64 && splParam(key, 1u64) == k) { c1 }
+  else { arg }
+
+// A call site may use the clone when its arguments equal the constants.
+inline fun splMatch(key: U64, c0: U64, c1: U64, a: U64, b: U64): Bool =
+  (splCount(key) == 0u64 || a == c0) && (splCount(key) <= 1u64 || b == c1)
+
+// The key keeps its fields.
+law sp_clone_key(f0: U16, n0: U8, p0: U8, p1: U8):
+  {
+    val f = f0.toU64() & 32767u64
+    val n = n0.toU64() & 3u64
+    val p = p0.toU64() & 63u64
+    val q = p1.toU64() & 63u64
+    val key = splKey(f, n, p, q)
+    (key & 32767u64) == f && splCount(key) == n && splParam(key, 0u64) == p && splParam(key, 1u64) == q
+  }
+  proof by bv
+
+// Specialization is exact. At a matching site every parameter of the clone
+// has the value the original would receive.
+law sp_clone_binding(f0: U16, n0: U8, p0: U8, p1: U8, k0: U8, c0: U64, c1: U64, x: U64, a: U64, b: U64):
+  {
+    val p = p0.toU64() & 63u64
+    val q = p1.toU64() & 63u64
+    val k = k0.toU64() & 63u64
+    val n = n0.toU64() % 3u64
+    val key = splKey(f0.toU64() & 32767u64, n, p, q)
+    val arg = if (k == p) { a } else if (k == q) { b } else { x }
+    p == q || !splMatch(key, c0, c1, a, b) || splBind(key, c0, c1, k, arg) == arg
+  }
+  proof by bv
+
+// A body that branches on parameter k and then computes with it.
+inline fun splBody(x: U64, k: U64): U64 = if (i64Eqz(k) != 0u32) { x } else { i64Xor(i64Add(x, k), i64Shl(k, 3u64)) }
+
+// The clone for k = c: the branch is gone and the shifted constant is an
+// immediate computed at compile time.
+inline fun splBodyFor(c: U64, shifted: U64, x: U64): U64 = if (c == 0u64) { x } else { (x +% c) ^ shifted }
+
+// Folding the branch and the constant operands agrees with the original's
+// run-time computation.
+law sp_clone_fold(c: U64, a: U64, x: U64):
+  a != c || splBodyFor(c, c << 3u64, x) == splBody(x, a)
+  proof by bv
+
+// A clone admitted while `used` instructions are taken keeps the module
+// within the budget, and a function within its clone count.
+law sp_clone_budget(used0: U16, len0: U16, same0: U8):
+  {
+    val used = used0.toU64()
+    val len = len0.toU64()
+    val same = same0.toU64()
+    val room = if (used > SPL_BUDGET) { 0u64 } else { SPL_BUDGET -% used }
+    val admitted = same < SPL_PER_FN && len <= room && len != 0u64
+    !admitted || (used +% len <= SPL_BUDGET && same +% 1u64 <= SPL_PER_FN && used < used +% len)
+  }
+  proof by bv
+
+// Callers planned with the original's register summary stay valid when the
+// clone's clobbers are a subset: no register they keep is written.
+law sp_clone_clobbers(mask: U64, clone: U64, live: U64):
+  (clone & (mask ^ 0xFFFF_FFFF_FFFF_FFFFu64)) != 0u64 || (live & mask) != 0u64 || (live & clone) == 0u64
+  proof by bv
