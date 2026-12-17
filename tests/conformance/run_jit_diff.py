@@ -5592,7 +5592,7 @@ def adv_bytevec():
     return mod, calls
 
 
-def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
+def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None, groups=""):
     for name, fn, native in (("memory", adv_memory, True), ("arm_streams", adv_arm_streams, True),
                              ("numeric_params", adv_numeric_params, True), ("arm_control", adv_arm_control, True),
                              ("bigmem", adv_bigmem, True), ("div", adv_div, True),
@@ -5646,6 +5646,8 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("unswitch", adv_unswitch, True), ("multi_acc", adv_multi_acc, True),
                              ("host_iv", adv_host_iv, True), ("host_iv_bounded", adv_host_iv_bounded, True), ("dominating_access", adv_dominating_access, True),
                              ("flag_reuse", adv_flag_reuse, True), ("bytevec", adv_bytevec, True), ("f64_lanes", adv_f64_lanes, True)):
+        if groups and name not in groups.split(","):
+            continue
         wat, calls = fn()
         p = wat2wasm(wat, td, f"adv_{name}")
         tally.add("adversarial", run_batch(jit_test, p, calls, require_native=native,
@@ -5657,6 +5659,8 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
         p = os.path.join(td, f"adv_{name}.wasm")
         with open(p, "wb") as f:
             f.write(module)
+        if groups and name not in groups.split(","):
+            continue
         tally.add("adversarial", run_batch(jit_test, p, calls, require_native=True), group=name)
 
 
@@ -5940,6 +5944,7 @@ def main():
     ap.add_argument("--json", default="")
     ap.add_argument("--only", default="")
     ap.add_argument("--keep", default="")
+    ap.add_argument("--groups", default="", help="adversarial groups to run (comma separated, default all)")
     args = ap.parse_args()
     tally = Tally()
     with tempfile.TemporaryDirectory(prefix="cw-jitdiff-") as td:
@@ -5947,7 +5952,7 @@ def main():
             td = args.keep
             os.makedirs(td, exist_ok=True)
         suites = [("conformance", lambda: suite_conformance(td, args.jit_test, tally)),
-                  ("adversarial", lambda: suite_adversarial(td, args.jit_test, tally)),
+                  ("adversarial", lambda: suite_adversarial(td, args.jit_test, tally, groups=args.groups)),
                   ("matrix", lambda: suite_matrix(td, args.jit_test, tally)),
                   ("fuzz", lambda: suite_fuzz(td, args.jit_test, tally, args.fuzz, args.seed))]
         for name, run in suites:
