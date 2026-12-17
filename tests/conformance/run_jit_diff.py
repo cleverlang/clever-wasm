@@ -2587,6 +2587,22 @@ def adv_unique_table():
                  ((0, 9), (1, 10), (2, 0), (3, 9), (4, 8), (0xffffffff, 8), (0x100000002, 0))]
 
 
+def adv_typed_table():
+    """Several targets of the same mixed signature and a wrong-type slot."""
+    wat = """(module
+      (type $s (func (param f64 i32 f32 i64) (result i64 f32 f64 i32)))
+      (table 6 funcref) (elem (i32.const 1) $a $b $c $a)
+      (func $a (type $s) local.get 3 local.get 2 local.get 0 local.get 1)
+      (func $b (type $s) local.get 3 i64.const -3 i64.xor local.get 2 f32.neg
+        local.get 0 f64.neg local.get 1 i32.const 1 i32.add)
+      (func $c (result f64) f64.const 0)
+      (func (export "indirect") (param i32 f64 i32 f32 i64) (result i64 f32 f64 i32)
+        local.get 1 local.get 2 local.get 3 local.get 4 local.get 0 call_indirect (type $s)))"""
+    return wat, [("indirect", [k, a, M32, b, 0x123456789ABCDEF0], expected)
+                 for k, expected in ((0, 9), (1, 0), (2, 0), (3, 10), (4, 0), (5, 9), (6, 8), (M32, 8))
+                 for a, b in ((0, 0), (0x7FF0000000000012, 0x7F800001), (1 << 63, 0x80000000))]
+
+
 def adv_changed_table():
     wat = """(module
       (type $t (func (result i32)))
@@ -4357,7 +4373,8 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None):
                              ("guarded_reloads", adv_guarded_reloads, True),
                              ("sign_extract", adv_sign_extract, True), ("register_bits", adv_register_bits, True),
                              ("bounds_fold", adv_bounds_fold, True), ("byte_swap", adv_byte_swap, True), ("mul_halves", adv_mul_halves, True), ("inline_chains", adv_inline_chains, True),("arm64_fusion", adv_arm64_fusion, True), ("block_merge", adv_block_merge, True), ("bool_thread", adv_bool_thread, True), ("bool_fold", adv_bool_fold, True), ("call_save_recolor", adv_call_save_recolor, True),("eqz_cmp", adv_eqz_cmp, True),
-                             ("unique_table", adv_unique_table, True), ("changed_table", adv_changed_table, True),
+                             ("unique_table", adv_unique_table, True),
+                             ("typed_table", adv_typed_table, True), ("changed_table", adv_changed_table, True),
                              ("ranges", adv_ranges, True), ("vectors", adv_vectors, True), ("flag_shift", adv_flag_shift, True),
                              ("dsp_tail", adv_dsp_tail, True),
                              ("tail_dup", adv_tail_dup, True), ("switch_bits", adv_switch_bits, True),

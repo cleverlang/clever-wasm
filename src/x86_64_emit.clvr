@@ -5253,9 +5253,10 @@ private fun xNarrowArgs(vmBuf: &Slice<U64>, f: U64, flags: U64): U64 {
 }
 
 // The x86 backend uses only the first JIT_MAX_FUNCS words of JW_SLOW
-// for typed entries. Reserve 513 more words within the existing workspace.
+// for typed entries. Module-wide call facts follow the entry offsets.
 const X_UNIQUE: U64 = JW_SLOW +% JIT_MAX_FUNCS
 const X_MOD_FP: U64 = X_UNIQUE +% 512u64
+const X_FROZEN: U64 = X_MOD_FP +% 1u64
 
 private fun xModuleFacts(vm: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState) {
   // SEC_TABLE always allocates a descriptor, even for a fixed table.
@@ -5265,6 +5266,8 @@ private fun xModuleFacts(vm: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitSta
   val tableZero = meta == 0u64 || (meta >= OFF_CODE && meta < vm.len &&
     vmGet(vm, meta) == OFF_TABLE && vmGet(vm, meta +% 1u64) == st.tableLim)
   var immutable = st.tableLim != 0u64 && tableZero
+  var indirect = false
+  jwWrite(work, X_FROZEN, 0u64)
   var fp = false
   val len = vmGet(vm, HDR_CODE_LEN)
   // Imports can re-enter the VM. Bulk table ops 12 (init), 14 (copy), 15 (grow) and 17 (fill)
@@ -5282,6 +5285,7 @@ private fun xModuleFacts(vm: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitSta
     val w = xInsnW0(vm, pc)
     val op = w & 255u64
     val ty = (w >> 8u64) & 255u64
+    if (op == 0x11u64) { indirect = true }
     if (op == OP_CALL_TABLE.toU64() || op == 0x26u64 ||
         (op == OP_BULK.toU64() && ty >= 12u64)) { immutable = false }
     if ((op >= 0x20u64 && op <= 0x22u64 && (ty == 0x7Cu64 || ty == 0x7Du64)) ||
@@ -5293,7 +5297,10 @@ private fun xModuleFacts(vm: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitSta
   }
   jwWrite(work, X_MOD_FP, if (fp) { 1u64 } else { 0u64 })
   for (t in 0u64 until 512u64) { jwWrite(work, X_UNIQUE +% t, 0u64) }
-  if (!immutable) { return }
+  if (!immutable || st.mutableTable != 0u64) { return }
+  // Keep sparse tables on the ordinary dynamic path. An immutable
+  // table must have no imports, writes, growth, or alternate layout.
+  if (indirect && st.tableLim <= st.nFuncs *% 2u64) { jwWrite(work, X_FROZEN, 1u64) }
   // Zero is unseen, all ones ambiguous. Count imports and duplicate slots
   // too, since either can invalidate the unique-success-path proof.
   for (idx in 0u64 until st.tableLim) {
@@ -5306,6 +5313,37 @@ private fun xModuleFacts(vm: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitSta
         } else { 0xFFFF_FFFFu64 }
         jwWrite(work, X_UNIQUE +% t, entry)
       }
+    } else if (f != 0xFFFF_FFFF_FFFF_FFFFu64) { jwWrite(work, X_FROZEN, 0u64) }
+  }
+}
+
+// Each immutable slot contains JMP rel32, one padding byte and the
+// canonical signature index. The all-ones tag denotes a null element.
+// Keep the canonical function dispatch table for host calls and for
+// any lookup whose target can change while this code is executing.
+private fun xFixedTable(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState) {
+  if (jwRead(w, X_FROZEN) == 0u64) { return }
+  jwWrite(w, X_FROZEN, st.pos)
+  for (k in 0u64 until VM_TABLE_CAP.toU64()) {
+    if (k >= st.tableLim) { break }
+    val f = vmGet(vm, OFF_TABLE +% k)
+    val tag = if (f < st.nFuncs) { vmGet(vm, OFF_FUNCS +% f *% 2u64 +% 1u64) } else { IR_NONE }
+    xJmpRel(code, st)
+    xB(code, st, 0xCCu64)
+    xB(code, st, tag)
+    xB(code, st, tag >> 8u64)
+  }
+}
+
+private fun xLinkFixed(code: &mut Slice<U8>, w: &Slice<U32>, vm: &Slice<U64>, st: &mut JitState) {
+  val start = jwRead(w, X_FROZEN)
+  if (start == 0u64) { return }
+  for (k in 0u64 until VM_TABLE_CAP.toU64()) {
+    if (k >= st.tableLim) { break }
+    val f = vmGet(vm, OFF_TABLE +% k)
+    if (f < st.nFuncs) {
+      val entry = if (xSignature(w, vm, f) == 0u64) { st.funcEntry[f & 32767u64] } else { jwRead(w, JW_SLOW +% f) }
+      xHardPatchRel32(code, st, start +% k *% 8u64 +% 1u64, entry)
     }
   }
 }
@@ -5332,6 +5370,7 @@ fun xjitCompileModule(vmBuf: &Slice<U64>, code: &mut Slice<U8>, meta: &mut Slice
   st.tableLim = if (tl < VM_TABLE_CAP.toU64()) { tl } else { VM_TABLE_CAP.toU64() }
   xModuleFacts(vmBuf, work, st)
   val fast = xEmitPreamble(code, st)
+  xFixedTable(code, work, vmBuf, st)
   // 2-wave bottom-up compilation: Wave 0 compiles native leaves and records exact GPR+XMM+global clobber masks;
   // Wave 1 compiles imports and non-leaf functions using Wave-0 summaries for selective saves & global LICM.
   var leafClobber: Array<U64, 2048> = [0u64; 2048]
@@ -5350,6 +5389,7 @@ fun xjitCompileModule(vmBuf: &Slice<U64>, code: &mut Slice<U8>, meta: &mut Slice
     val dest = if ((tag & 32768u64) != 0u64) { jwRead(work, JW_SLOW +% callee) } else { st.funcEntry[callee] }
     xHardPatchRel32(code, st, site, dest)
   }
+  xLinkFixed(code, work, vmBuf, st)
   var nNative = 0u64
   for (f in 0u64 until JIT_MAX_FUNCS) {
     if (f >= nFuncs) { break }
