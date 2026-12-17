@@ -924,6 +924,19 @@ def suite_state(run, tally):
     """Interactions the fuzzer found: a v128 in a pinned global, and NaNs that x86_64 canonicalises
     late, next to values held in scratch registers."""
     nan = {"f32x4": 0xFFC00001_7FA00000_FFFFFFFF_7F800001, "f64x2": 0xFFF8000000000001_7FF0000000000001}
+    # The i32 is in slot four. Counting logical parameters would instead
+    # truncate the low word of the second vector, loaded from a global.
+    for indirect in (False, True):
+        m = Module()
+        m.globals = [("v128", "v128.const 0x7fffffffedcba987abcdef0012345678")]
+        ps = ["v128", "v128", "i32"]
+        t = m.type(ps, ["v128"])
+        h = m.func("h", ps, ["v128"], [], "local.get 0 local.get 1 local.get 2 selectv")
+        m.table.append(h)
+        call = f"i32.const 0 call_indirect {t}" if indirect else f"call {h}"
+        m.func("main", ["v128", "i32"], ["v128"], [],
+               f"local.get 0 global.get 0 local.get 1 {call} global.get 0 v128.or")
+        tally.add("state", run.run(m, [("main", [0, 0, k], None) for k in (0, 1)], f"vector_arg_mask_{indirect}"))
     # Global 0 is pinned to a register once a module writes it often enough.
     for ty, get in (("v128", "global.get 0"), ("i64", "global.get 0 i64x2.splat")):
         m = Module()
