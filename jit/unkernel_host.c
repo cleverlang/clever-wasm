@@ -748,11 +748,20 @@ static void wasm_digest(Module *m, int dir, const struct stat *st) {
     if (bad || renameat(dir, tmp, dir, name)) unlinkat(dir, tmp, 0);
 }
 
+/* Both the file name and the checked image header distinguish the ISA
+ * subset. A copied cache cannot enable SHA3 on a baseline AArch64 host. */
+static const char *cache_arch(void) {
+#if defined(__aarch64__)
+    if (cw_jit_arm_features() & 1u) return CW_UNK_ARCH "+sha3";
+#endif
+    return CW_UNK_ARCH;
+}
+
 static void cache_names(const CacheHeader *h, char *prefix, char *image, char *text, size_t size) {
     char sha[65], nonce[17];
     hex(h->sha, 32, sha);
     hex(h->nonce, 8, nonce);
-    snprintf(prefix, size, "%s-%s-", sha, h->smp ? "smp" : "up");
+    snprintf(prefix, size, "%s-%s-%s-", sha, h->smp ? "smp" : "up", cache_arch());
     snprintf(image, size, "%s%016llx.image", prefix, (unsigned long long)fnv1a(CW_UNK_BUILD_ID, sizeof CW_UNK_BUILD_ID));
     snprintf(text, size, "%s%s.code", prefix, nonce);
 }
@@ -761,7 +770,7 @@ static int header_valid(const CacheHeader *h, const CacheHeader *want, uint64_t 
     if (h->magic != CACHE_MAGIC || h->abi != CACHE_ABI || h->header_bytes != sizeof *h ||
         h->check != fnv1a(h, offsetof(CacheHeader, check)) || h->total != file_size ||
         memcmp(h->sha, want->sha, 32) || h->smp != want->smp || strncmp(h->build, CW_UNK_BUILD_ID, sizeof h->build - 1) ||
-        strcmp(h->arch, CW_UNK_ARCH))
+        strncmp(h->arch, cache_arch(), sizeof h->arch))
         return 0;
     return h->image_off + sizeof(CwJitImage) <= h->thunks_off && h->thunks_off + THUNKS_BYTES <= h->vm_off &&
            h->vm_off + h->vm_bytes <= h->ram_off && h->ram_off + h->ram_bytes <= h->total &&
@@ -896,7 +905,7 @@ static int cold_build(Module *m, int dir) {
     h->abi = CACHE_ABI;
     h->header_bytes = sizeof *h;
     snprintf(h->build, sizeof h->build, "%s", CW_UNK_BUILD_ID);
-    snprintf(h->arch, sizeof h->arch, "%s", CW_UNK_ARCH);
+    snprintf(h->arch, sizeof h->arch, "%s", cache_arch());
     host_random(h->nonce, sizeof h->nonce);
     h->image_off = align_up(sizeof *h, ALIGN_FILE);
     h->thunks_off = h->image_off + align_up(sizeof *img, ALIGN_FILE);

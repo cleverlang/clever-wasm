@@ -21,9 +21,12 @@
 #include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include <sys/sysctl.h>
 #elif defined(__linux__) && defined(__aarch64__) /* glibc, musl and Android Bionic */
 #define CW_HOST_LINUX 1
 #include <sys/syscall.h>
+#include <sys/auxv.h>
+#include <asm/hwcap.h>
 #else
 #error "The clever-wasm ARM64 JIT host requires Apple Silicon macOS or Linux/Android AArch64"
 #endif
@@ -284,6 +287,19 @@ static int code_publish(void *map, size_t bytes, size_t used) {
 #endif
 }
 
+uint32_t cw_jit_arm_features(void) {
+#if CW_HOST_DARWIN
+    int enabled = 0;
+    size_t n = sizeof enabled;
+    return sysctlbyname("hw.optional.arm.FEAT_SHA3", &enabled, &n, NULL, 0) == 0 &&
+           n == sizeof enabled && enabled == 1;
+#elif defined(HWCAP_SHA3)
+    return (getauxval(AT_HWCAP) & HWCAP_SHA3) != 0;
+#else
+    return 0;
+#endif
+}
+
 int cw_jit_image_build(CwJitImage *img, const uint8_t *wasm, size_t len, const uint64_t *vm, uint64_t vm_words) {
     size_t words = (len >= (1u << 20)) ? (1u << 25) : CW_JIT_DEFAULT_CODE_WORDS;
     size_t bytes = words * 4u;
@@ -301,8 +317,8 @@ int cw_jit_image_build(CwJitImage *img, const uint8_t *wasm, size_t len, const u
     }
     fp_types(wasm, len, work + CW_JIT_TYPE_BASE, img->narrow);
     code_write_begin();
-    uint32_t rc = clever_wasm_jit_compile(wasm, len, vm, vm_words, (uint32_t *)map, words, img->meta,
-                                          CW_JIT_META_WORDS, work, CW_JIT_WORK_WORDS);
+    uint32_t rc = clever_wasm_jit_compile_cpu(wasm, len, vm, vm_words, (uint32_t *)map, words, img->meta,
+                                              CW_JIT_META_WORDS, work, CW_JIT_WORK_WORDS, cw_jit_arm_features());
     code_write_end();
     if (!rc) {
         for (uint32_t f = 0; f < img->meta[CW_META_NFUNCS] && f < CW_JIT_MAX_FUNCS; ++f) {

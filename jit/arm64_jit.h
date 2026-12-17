@@ -22,6 +22,9 @@
 extern "C" {
 #endif
 
+/* Process-wide AArch64 capabilities. Bit 0 authorizes FEAT_SHA3. */
+uint32_t cw_jit_arm_features(void);
+
 #define CW_JIT_CTX_WORDS 128u
 #define CW_JIT_MAX_PARAMS 64u
 #define CW_JIT_MAX_FUNCS 32768u
