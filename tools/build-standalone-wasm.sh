@@ -10,5 +10,6 @@ clang_version=$("$WASI_SDK_ROOT/bin/clang" --version)
 [[ "$clang_version" == *"clang version 18.1.2-wasi-sdk"* ]] || { echo "expected wasi-sdk Clang 18.1.2, got: ${clang_version%%$'\n'*}" >&2; exit 2; }
 mkdir -p dist
 CLEVER_CC="$ROOT/tools/clang-wasm-sdk-compat.sh" "$CLEVER_BIN" wasm src/api.clvr -o dist/clever_wasm.wasm
+chmod 644 dist/clever_wasm.wasm
 node tests/wasm/standalone-host.mjs dist/clever_wasm.wasm
 sha256sum dist/clever_wasm.wasm
