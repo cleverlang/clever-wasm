@@ -16,10 +16,10 @@ Pure general-purpose compilation — strict IEEE-754, zero FMA contraction, zero
 
 | Platform | Public (152) | Unseen `ocorp` (152) | vs V8 TurboFan | vs Wasmtime 51 / JSC | Compile GM | Median RSS |
 |---|---:|---:|---:|---:|---:|---:|
-| **AMD EPYC Zen 5** *(x86_64, idle pinned)* | **`213.59 µs`** | **`215.18 µs`** *(+0.74%)* | **`-21.1%`** | **`-31.6%`** *(Wasmtime)* | `4.63 ms` | **`7.77 MiB`** |
-| **Apple M5 Max** *(ARM64, quiet baseline\*)* | **`169.23 µs`** | **`174.22 µs`** | **`-13.25%`** *(11/11 cats)* | **`-16.34%`** *(JSC, 11/11)* | `3.75 ms` | **`7.05 MiB`** |
+| **AMD EPYC Zen 5** *(x86_64, `v0.1.1`, idle pinned)* | **`212.02 µs`** | **`213.54 µs`** *(+0.72%)* | **`-21.7%`** | **`-32.1%`** *(Wasmtime)* | `4.63 ms` | **`6.15 MiB`** |
+| **Apple M5 Max** *(ARM64, `v0.1.1`, P-core pinned)* | **`157.53 µs`** | **`157.84 µs`** *(+0.20%)* | **`-19.2%`** | **`-22.1%`** *(JSC OMG)* | `4.01 ms` *(0.33 ms Lazy)* | **`5.48 MiB`** |
 
-*\*Pre-Tier-A quiet M5 Max baseline; `v0.1.1` also adds Lazy Tier-2 (`compile` `4.44 → 0.33 ms`, `13.5×` faster), parallel compilation (`minijinja` `227 → 37 ms`), and `#1` JIT `libsodium` performance (`77.3%` of Native C on `wide`, `94.1%` on portable-ISA tests, beating Wasmer LLVM, V8, WAMR LLVM AOT, and Wasmtime). Full tables & charts: **[`BENCHMARKS.md`](BENCHMARKS.md)**.*
+*`v0.1.1` also cuts `instantiate` to `47.2 µs`, adds Lazy Tier-2 (`compile` `4.44 → 0.33 ms`, `13.5×` faster) and parallel compilation (`minijinja` `227 → 37 ms`), and ranks `#1` JIT on the 98-test `libsodium` suite (`77.3%` of Native C on `wide`, `94.1%` on portable-ISA tests, beating Wasmer LLVM, V8, WAMR LLVM AOT, and Wasmtime). Full tables & charts: **[`BENCHMARKS.md`](BENCHMARKS.md)**.*
 
 ---
 

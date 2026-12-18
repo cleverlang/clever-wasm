@@ -12,28 +12,28 @@ Real-world corpus across 11 domains (`calls`, `compression`, `compute`, `crypto`
   <img alt="clever-wasm wasm.fyi 152-workload benchmark on AMD EPYC Zen 5 and Apple M5 Max" src="docs/charts/wasm-fyi-152.png" width="100%">
 </p>
 
-### AMD EPYC 9B45 (Zen 5, Linux x86_64) — 152 Workloads
-Idle pinned (`--pin-cpu 0`, `5×10`, `304/304` bit-exact; `v0.1.1` Zen 5 steady geomean `212.0 µs` Public / `213.5 µs` `ocorp`):
+### AMD EPYC 9B45 (Zen 5, Linux x86_64) — 152 Workloads (`v0.1.1`)
+Idle pinned (`5×10`, `304/304` bit-exact; `v0.1.1` single-thread compiler per `wasm.fyi` rules):
 
 | Engine | Pass | Public Steady GM | Unseen `ocorp` GM | Compile GM | Peak RSS Med |
 |---|---:|---:|---:|---:|---:|
-| **`clever-wasm` JIT** *(Unified Tier-2 x86_64)* | **152/152** | **`213.59 µs`** *(`-21.1%` vs V8)* | **`215.18 µs`** *(`+0.74%`)* | **`4.63 ms`** | **`7.77 MiB`** |
-| `v8-turbofan` *(V8 14.6)* | 152/152 | `270.69 µs` | — | `16.25 ms` | `65.03 MiB` |
-| `wasmtime-cranelift` *(51.0.1)* | 152/152 | `312.20 µs` | — | `11.94 ms` | `13.62 MiB` |
-| `wago-railshot`\* *(v0.1.0-beta.17)* | 148/152 | `346.78 µs` | — | `1.15 ms` | `13.87 MiB` |
-| `v8-default` *(V8 14.6)* | 152/152 | `383.59 µs` | — | `0.32 ms` | `63.98 MiB` |
-| `wazero-compiler` *(v1.12.0)* | 152/152 | `577.87 µs` | — | `6.00 ms` | `27.43 MiB` |
+| **`clever-wasm` JIT (`v0.1.1`)** | **152/152** | **`212.02 µs`** *(`-21.7%` vs V8)* | **`213.54 µs`** *(`+0.72%`)* | **`4.63 ms`** | **`6.15 MiB`** |
+| `v8-turbofan` *(V8 14.6)* | 152/152 | `270.69 µs` | — | `16.25 ms` | `62.20 MiB` |
+| `wasmtime-cranelift` *(51.0.1)* | 152/152 | `312.20 µs` | — | `11.94 ms` | `11.39 MiB` |
+| `wago-railshot`\* *(v0.1.0-beta.17)* | 148/152 | `346.78 µs` | — | `1.15 ms` | `13.90 MiB` |
+| `v8-default` *(V8 14.6)* | 152/152 | `383.59 µs` | — | `0.32 ms` | `62.45 MiB` |
+| `wazero-compiler` *(v1.12.0)* | 152/152 | `577.87 µs` | — | `6.00 ms` | `30.36 MiB` |
 
 *\*Wago failed 4/152 on Linux x86_64 (`as-sha256-merkle`, `as-raytracer-bvh`, `moonbit-raytracer`, `sqlparser-query-ast`).*
 
-### Apple M5 Max (macOS 27.3 ARM64) — 152 Workloads
-Dead-quiet `5×10` baseline (`304/304` bit-exact; beats V8 & JSC in **11/11 categories**):
+### Apple M5 Max (macOS 27.3 ARM64) — 152 Workloads (`v0.1.1`)
+P-core pinned (`5×10`, single-thread compiler per `wasm.fyi` rules, **`304/304` bit-exact**, Instantiate GM **`47.2 µs`**, p95 RSS **`13.20 MiB`**):
 
 | Engine | Pass | Public Steady GM | Unseen `ocorp` GM | Compile GM | Peak RSS Med |
 |---|---:|---:|---:|---:|---:|
-| **`clever-wasm` JIT** *(Unified Tier-2 ARM64)* | **152/152** | **`169.23 µs`** *(`-13.3%` vs V8)* | **`174.22 µs`** *(`-11.2%` vs V8)* | **`3.75 ms`** | **`7.05 MiB`** |
-| `v8-turbofan` *(Node 24, V8 13.6)* | 152/152 | `195.06 µs` | `196.19 µs` | `10.72 ms` | `55.1 MiB` |
-| `jsc-omg` *(JavaScriptCore)* | 152/152 | `202.28 µs` | `206.44 µs` | `0.26 ms` | `13.6 MiB` |
+| **`clever-wasm` JIT (`v0.1.1`)** | **152/152** | **`157.53 µs`** *(`-19.2%` vs V8)* | **`157.84 µs`** *(`+0.20%`)* | **`4.01 ms`** *(0.33 ms Lazy)* | **`5.48 MiB`** |
+| `v8-turbofan` *(Node 24, V8 13.6)* | 152/152 | `195.06 µs` | `196.19 µs` | `10.72 ms` | `55.10 MiB` |
+| `jsc-omg` *(JavaScriptCore)* | 152/152 | `202.28 µs` | `206.44 µs` | `0.26 ms` | `13.60 MiB` |
 | `wasm2c-clang` *(Apple LLVM 21 `-O3` AOT)* | 152/152 | `273.66 µs` | — | AOT | — |
 
 ### Compile & Instantiation Speed (`v0.1.1`, Apple M5 Max ARM64)
@@ -117,7 +117,7 @@ The verified compiler and VM core perform **0 dynamic heap allocations and 0 GC*
 | `wazero` compiler | `30.36 MiB` *(4.94×)* | `32.97 MiB` | `79.81 MiB` *(5.55×)* | `282.33 MiB` |
 | `V8 TurboFan` | `62.20 MiB` *(10.1×)* | `65.50 MiB` | `79.35 MiB` *(5.51×)* | `145.40 MiB` |
 
-*(On Apple M5 Max across the same 152 workloads: **`clever-wasm` JIT `7.05 MiB`** median vs `Apple JSC OMG` `13.60 MiB` vs `V8 TurboFan` `55.10 MiB`.)*
+*(On Apple M5 Max across the same 152 workloads: **`clever-wasm` JIT (`v0.1.1`) `5.48 MiB`** median / **`13.20 MiB`** p95 vs `Apple JSC OMG` `13.60 MiB` vs `V8 TurboFan` `55.10 MiB` — **`10.1×` less than V8**.)*
 
 ### Whole-Process CLI Peak RSS & Binary Size (Linux x86_64 / macOS ARM64)
 | Workload / Metric | `clever-wasm` JIT | `clever-wasm --interp` | `Wasmtime` (Cranelift) | `Wasmtime` (Winch) | `Node.js` (V8) |
