@@ -23,6 +23,9 @@
 #include "arm64_jit.h"
 #endif
 #include "cw_interp.h"
+#ifndef CW_FLAG_PURE
+#define CW_FLAG_PURE 16u /* jit/jit_host_fast_call.h */
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -101,7 +104,7 @@ static void do_module(const char *id, const char *path) {
         printf("M %s error=read\n", id);
         return;
     }
-    uint32_t v = clever_wasm_validate(wasm, len), a = 999, b = 999, c = 999, natives = 0, funcs = 0;
+    uint32_t v = clever_wasm_validate(wasm, len), a = 999, b = 999, c = 999, natives = 0, funcs = 0, pures = 0;
     cw_jit_reset(&ji);
     cw_jit_reset(&jj);
     if (v == 0) {
@@ -111,11 +114,14 @@ static void do_module(const char *id, const char *path) {
             c = cw_jit_compile(&jj, wasm, len);
             if (c == 0) {
                 funcs = jj.image->meta[CW_META_NFUNCS];
-                for (uint32_t f = 0; f < funcs; f++) natives += (uint32_t)cw_jit_native(&jj, f);
+                for (uint32_t f = 0; f < funcs; f++) {
+                    natives += (uint32_t)cw_jit_native(&jj, f);
+                    pures += (jj.image->meta[CW_META_FLAGS(f)] & CW_FLAG_PURE) != 0;
+                }
             }
         }
     }
-    printf("M %s validate=%u load=%u jit_load=%u compile=%u natives=%u funcs=%u\n", id, v, a, b, c, natives, funcs);
+    printf("M %s validate=%u load=%u jit_load=%u compile=%u natives=%u funcs=%u pures=%u\n", id, v, a, b, c, natives, funcs, pures);
 }
 
 static void do_call(const char *id, const char *hex, const uint64_t *args, uint32_t na, uint64_t fuel) {
@@ -137,17 +143,31 @@ static void do_call(const char *id, const char *hex, const uint64_t *args, uint3
         printf("C %s error=export\n", id);
         return;
     }
-    uint32_t ni = 0, nj = 0;
-    uint32_t si = cw_jit_call(&ji, func, args, na, fuel, ri, &ni);
-    if (si == 5u) {
-        printf("C %s si=5\n", id);
-        return;
-    }
-    printf("J %s\n", id); /* a crash after this line happened in the JIT call */
-    uint32_t sj = cw_jit_call(&jj, func, args, na, 0, rj, &nj);
+    uint32_t ni = 0, nj = 0, si = 0, sj = 0;
     const char *diff = NULL;
-    if (si != sj) diff = "status";
-    else if (si == 0 && (ni != nj || (ni <= MAX_IO && memcmp(ri, rj, ni * 8u)))) diff = "results";
+    /* CW_DIFF_FAST=1 calls the JIT through cw_jit_prepare + cw_jit_call_fn, the path of the wasm.fyi
+     * adapter (it alone enters pure leaves directly). CW_DIFF_REPEAT=n makes n calls on the same
+     * pair of instances, as the adapter's samples do, comparing after each. */
+    static int fast = -1, repeat = 1;
+    if (fast < 0) {
+        fast = getenv("CW_DIFF_FAST") && atoi(getenv("CW_DIFF_FAST")) > 0;
+        repeat = getenv("CW_DIFF_REPEAT") ? atoi(getenv("CW_DIFF_REPEAT")) : 1;
+        if (repeat < 1) repeat = 1;
+    }
+    CwJitFn fn;
+    int prepared = fast && cw_jit_prepare(&jj, func, &fn) == 0;
+    for (int rep = 0; rep < repeat && !diff; rep++) {
+        si = cw_jit_call(&ji, func, args, na, fuel, ri, &ni);
+        if (si == 5u) {
+            printf("C %s si=5\n", id);
+            return;
+        }
+        printf("J %s\n", id); /* a crash after this line happened in the JIT call */
+        sj = prepared ? cw_jit_call_fn(&jj, &fn, args, na, rj, &nj) : cw_jit_call(&jj, func, args, na, 0, rj, &nj);
+        if (si != sj) diff = "status";
+        else if (si == 0 && (ni != nj || (ni <= MAX_IO && memcmp(ri, rj, ni * 8u)))) diff = "results";
+        if (si) break;
+    }
     uint64_t pi = ji.vm[HDR_MEM_PAGES], pj = jj.vm[HDR_MEM_PAGES];
     uint64_t bytes = pi * 65536u > ji.mem_len ? ji.mem_len : pi * 65536u;
     if (!diff && pi != pj) diff = "pages";
