@@ -1,0 +1,160 @@
+package clever_wasm
+
+// Laws of Track W3-2: native tail calls, calls through function references and the instructions
+// of every table (src/jit_w3_calls.clvr, src/jit_w3_calls_arm64.clvr, src/jit_w3_calls_x86_64.clvr).
+//
+// Each law relates what the emitted code computes (the w3c* models the emitters follow) to the
+// interpreter's definition (src/vm_exec.clvr, src/types.clvr), or shows a packing used between
+// the lowering and instruction selection to round-trip.
+
+// ==== 1. Table bounds ===========================================================================
+
+// The emitted range check (64-bit add with carry, then compare with the live length) accepts
+// exactly what the interpreter's checkRangeBounds accepts: table.fill, table.copy and table.init
+// trap TRAP_TABLE_OOB on the same operands, for 32- and 64-bit tables alike.
+law w3c_range_check_is_interpreter(a: U64, n: U64, lim: U64):
+  w3cRangeOk(a, n, lim) == checkRangeBounds(a, n, lim)
+  proof by bv
+
+// A 32-bit table index is zero-extended before every check, so comparing it with a live length
+// below 2^32 as a W register (ARM64) or as a 64-bit register agrees.
+law w3c_index32_compare(idx: U64, len: U64):
+  !(len < 0x1_0000_0000u64) ||
+    ((idx & 0xFFFF_FFFFu64) < len) == ((idx & 0xFFFF_FFFFu64).truncU32() < len.truncU32())
+  proof by bv
+
+// Slots written by table.fill / table.copy / table.init lie inside the checked range: slot
+// a + k for k < n is below the limit.
+law w3c_range_covers_slots(a: U64, n: U64, lim: U64, k: U64):
+  !(w3cRangeOk(a, n, lim) && k < n) || (a +% k < lim && a +% k >= a)
+  proof by bv
+
+// ==== 2. table.grow =============================================================================
+
+// The three failure branches compute the interpreter's success condition.
+law w3c_grow_is_interpreter(old: U64, n: U64, max: U64):
+  w3cGrowOk(old, n, max) ==
+    (n <= VM_TABLE_CAP.toU64() && old +% n <= max && old +% n <= VM_TABLE_CAP.toU64())
+  proof by bv
+
+// With a live length within the capacity, a successful growth neither wraps nor leaves the
+// table's storage, so the fill loop writes slots old .. old + n - 1 only.
+law w3c_grow_fits(old: U64, n: U64, max: U64):
+  !(old <= VM_TABLE_CAP.toU64() && w3cGrowOk(old, n, max)) ||
+    (old +% n >= old && old +% n <= VM_TABLE_CAP.toU64() && old +% n <= max)
+  proof by bv
+
+// ==== 3. References =============================================================================
+
+// ADDS xzr, r, #1 / CMP r, -1 set the zero flag exactly for the null reference: ref.as_non_null,
+// call_indirect's null element (trap 9) and the element load of every table.
+law w3c_null_test(r: U64):
+  w3cIsNull(r) == (r == VM_NULL_REF)
+  proof by bv
+
+// call_ref / return_call_ref accept exactly the indices of defined or imported functions; the
+// null reference (all ones) is never one of them, so the single unsigned compare is the
+// interpreter's TRAP_NULL_REF test (callee >= nFuncs).
+law w3c_ref_check_excludes_null(r: U64, nFuncs: U64):
+  !(nFuncs <= JIT_MAX_FUNCS && r < nFuncs) || (!w3cIsNull(r) && r < JIT_MAX_FUNCS)
+  proof by bv
+
+// br_on_null / br_on_non_null branch on i64.ne(null, ref), which is GI_NONNULL_KEEP's flag;
+// ref.eq is i64.eq of the two references.
+law w3c_nonnull_flag(r: U64):
+  ircEval(0x52u64, VM_NULL_REF, r) == (if (r != VM_NULL_REF) { 1u64 } else { 0u64 })
+  proof by bv
+
+law w3c_ref_eq(a: U64, b: U64):
+  ircEval(0x51u64, a, b) == (if (a == b) { 1u64 } else { 0u64 })
+  proof by bv
+
+// The trap codes and flags the emitters use are the interpreter's.
+law w3c_codes(t: U64):
+  W3C_TRAP_NULL == TRAP_NULL_REF.toU64() && W3C_IDX64 == TAB_IDX64.toU64() &&
+    W3C_SUB_INIT == 12u64 && W3C_SUB_DROP == 13u64 && W3C_SUB_COPY == 14u64 && W3C_SUB_GROW == 15u64 &&
+    W3C_SUB_SIZE == 16u64 && W3C_SUB_FILL == 17u64 && TRAP_TABLE_OOB.toU64() == 11u64 &&
+    (t & 0xFFFFu64) < W3C_IDX64
+  proof by bv
+
+// ==== 4. Packings between lowering and selection ================================================
+
+// IR_FUNC_OF: the selector reads the canonical type from immLo and the table and its index width
+// from immHi.
+law w3c_func_of_imm(canon: U64, t: U64, wide: Bool):
+  !(canon < 512u64 && t < 65536u64) || {
+    val imm = w3cFuncOfImm(canon, t, wide)
+    (imm & 0xFFFF_FFFFu64) & 511u64 == canon && ((imm >> 32u64) & 0xFFFFu64) == t &&
+      (((imm >> 32u64) & W3C_IDX64) != 0u64) == wide
+  }
+  proof by bv
+
+// Call descriptor: callee (or canonical type), result count and operand depth decode as
+// IR_CALL's, with zero virtual frames (tail calls and calls through references are never
+// lowered inside an inlined body).
+law w3c_call_info(callee: U64, results: U64, depth: U64):
+  !(callee < 65536u64 && results <= JIT_MAX_ARGS && depth <= 1023u64) || {
+    val info = w3cCallInfo(callee, results, depth)
+    (info & IR_NONE) == callee && ((info >> 16u64) & 15u64) == results &&
+      ((info >> 20u64) & 1023u64) == depth && (info >> 30u64) == 0u64 && info < 0x1_0000_0000u64
+  }
+  proof by bv
+
+// The checked element is a function index whose type word is read at
+// vmBuf[OFF_FUNCS + 2 f + 1]: byte offset (VMWORDS + OFF_FUNCS + 1) * 8 + f * 16 from the context.
+law w3c_func_word_offset(f: U64):
+  !(f < JIT_MAX_FUNCS) ||
+    (JCTX_VMWORDS +% OFF_FUNCS +% 1u64) *% 8u64 +% (f << 4u64) == jVmOff(OFF_FUNCS +% f *% 2u64 +% 1u64)
+  proof by bv
+
+// Slot addresses: ctx + 8 (VMWORDS + base + idx), as the ARM64 sequence ADD, ADD LSL #3, ADD #1024
+// and the x86_64 LEA [ctx + x * 8 + disp] compute them.
+law w3c_slot_address(ctx: U64, base: U64, idx: U64):
+  ((ctx +% ((base +% idx) << 3u64)) +% JCTX_VMWORDS *% 8u64) == ctx +% jVmOff(base +% idx) &&
+    jVmOff(base +% idx) == xVmOff(base +% idx)
+  proof by bv
+
+// ==== 5. Encodings ==============================================================================
+
+// The four post- / pre-indexed 64-bit transfers move the address by exactly +8 / -8 (imm9, bits
+// 20:12), are post- (01) or pre-indexed (11) in bits 11:10, and STR / LDR in bits 23:22.
+law w3a_indexed_transfers(t: U64, n: U64):
+  !(t < 32u64 && n < 32u64) || {
+    val sp = w3aMem(W3A_STR_POST8, t, n)
+    val lp = w3aMem(W3A_LDR_POST8, t, n)
+    val sm = w3aMem(W3A_STR_PRE_M8, t, n)
+    val lm = w3aMem(W3A_LDR_PRE_M8, t, n)
+    (((sp >> 12u64) & 511u64) == 8u64 && ((lp >> 12u64) & 511u64) == 8u64 &&
+      ((sm >> 12u64) & 511u64) == 0x1F8u64 && ((lm >> 12u64) & 511u64) == 0x1F8u64 &&
+      ((sp >> 10u64) & 3u64) == 1u64 && ((lp >> 10u64) & 3u64) == 1u64 &&
+      ((sm >> 10u64) & 3u64) == 3u64 && ((lm >> 10u64) & 3u64) == 3u64 &&
+      ((sp >> 22u64) & 3u64) == 0u64 && ((sm >> 22u64) & 3u64) == 0u64 &&
+      ((lp >> 22u64) & 3u64) == 1u64 && ((lm >> 22u64) & 3u64) == 1u64 &&
+      (sp >> 24u64) == 0xF8u64 && (lm >> 24u64) == 0xF8u64 &&
+      (sp & 31u64) == t && ((sp >> 5u64) & 31u64) == n && (lm & 31u64) == t && ((lm >> 5u64) & 31u64) == n)
+  }
+  proof by bv
+
+// ==== 6. Opcode ownership =======================================================================
+
+// The track's IR opcodes lie in its reserved range 80..99; calls and helper-like table
+// instructions are calls to the register allocator, the inline ones are not.
+law w3c_ir_range(op: U64):
+  !(irW3Call(op) || irW3Bulk(op) || (op >= IR_FUNC_OF && op <= IR_ELEM_DROP)) ||
+    (op >= 80u64 && op <= 99u64 && op < IR_FRAME_BASE)
+  proof by bv
+
+law w3c_ir_calls(op: U64):
+  (!(irW3Call(op) || irW3Bulk(op) || op == IR_TABLE_GROW) || irIsCall(op)) &&
+    !irIsCall(IR_FUNC_OF) && !irIsCall(IR_AS_NON_NULL) && !irIsCall(IR_TABLE_SIZE) && !irIsCall(IR_ELEM_DROP) &&
+    (!(op == IR_TCALL_REF || op == IR_CALL_REF || op == IR_FUNC_OF || op == IR_AS_NON_NULL || op == IR_TABLE_GROW ||
+       irW3Bulk(op)) || irHasA(op)) && !irHasA(IR_TCALL) && irHasB(IR_TABLE_GROW) &&
+    (!irW3Bulk(op) || (irHasB(op) && irHasC(op))) && (!irW3Call(op) || irHasArgs(op))
+  proof by bv
+
+// A tail call is never inlined and always belongs to this track; every bytecode it owns is one
+// the shared IR builder accepts and gives no fixed operand depth.
+law w3c_tail_ownership(op: U64, a1: U64, a3: U64):
+  (!w3cIsTail(op) || (w3cNoInline(op) && w3cOp(op) && w3cOwns(op, a1, a3))) &&
+    (!w3cOwns(op, a1, a3) || w3cOp(op) || op == 0x11u64)
+  proof by bv

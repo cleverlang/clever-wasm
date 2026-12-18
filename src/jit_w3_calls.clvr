@@ -1,0 +1,312 @@
+package clever_wasm
+
+// ---------------------------------------------------------------------------------------------
+// Wasm 3.0 native calls and tables (Track W3-2), shared by both JITs: bytecode analysis, SSA
+// lowering and type constraints. IR opcodes 80..99 (src/ir_types.clvr). Instruction selection:
+// src/jit_w3_calls_arm64.clvr and src/jit_w3_calls_x86_64.clvr. Laws: src/jit_w3_calls_laws.clvr.
+//
+// Decoded bytecode (src/vm_compile.clvr, src/vm_gc.clvr), aux1 / aux2 = parameter / result slots:
+//   0x12 return_call            w1 = callee
+//   0x13 return_call_indirect   aux3 = table | TAB_IDX64, w1 = canonical type
+//   0xE0 OP_CALL_TABLE          call_indirect through a table other than zero, as 0x13
+//   0xEE OP_CALL_REF, 0xEF OP_RETURN_CALL_REF            w1 = canonical type
+//   0xED OP_GC                  aux1 = GI_NONNULL_KEEP (br_on_null, br_on_non_null),
+//                               GI_AS_NONNULL (ref.as_non_null), GI_REF_EQ (ref.eq)
+//   0xE2 OP_REF_LOCALS          aux1 locals from slot w1 start as null
+//   0x25 / 0x26                 table.get / table.set of table w1
+//   0xE1 OP_BULK                aux1 = 12 table.init, 13 elem.drop, 14 table.copy, 15 table.grow,
+//                               16 table.size, 17 table.fill; w1 / aux2 = first / second index
+//
+// A tail call (0x12, 0x13, 0xEF) terminates its block: it is a call whose results the block
+// returns. Instruction selection replaces that call and return by a branch to the callee after
+// the frame is gone, so the callee sees exactly the stack, call depth and value-stack base this
+// function was entered with: the interpreter's frame reuse (src/vm_exec.clvr). A direct
+// self tail call is a loop back to the body, with the locals reset as at entry.
+// ---------------------------------------------------------------------------------------------
+
+const W3C_REJECT: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
+const W3C_TERM: U64 = 0x1_0000_0000u64
+const W3C_IDX64: U64 = 0x1_0000u64          // TAB_IDX64 in aux3 and in IR_FUNC_OF immHi
+const W3C_SUB_INIT: U64 = 12u64
+const W3C_SUB_DROP: U64 = 13u64
+const W3C_SUB_COPY: U64 = 14u64
+const W3C_SUB_GROW: U64 = 15u64
+const W3C_SUB_SIZE: U64 = 16u64
+const W3C_SUB_FILL: U64 = 17u64
+const W3C_TRAP_NULL: U64 = 18u64             // TRAP_NULL_REF
+const W3C_MAX_TABLES: U64 = 64u64
+
+// What the emitted checks compute (src/jit_w3_calls_laws.clvr relates each to the interpreter).
+// Range: ADDS / ADD sets carry on overflow, then CMP against the limit (TRAP_TABLE_OOB otherwise).
+inline fun w3cRangeOk(a: U64, n: U64, lim: U64): Bool = a +% n >= a && a +% n <= lim
+// table.grow succeeds unless one of its three compares branches to the failure value.
+inline fun w3cGrowOk(old: U64, n: U64, max: U64): Bool =
+  !(n > VM_TABLE_CAP.toU64()) && !(old +% n > max) && !(old +% n > VM_TABLE_CAP.toU64())
+// ADDS xzr, r, #1 (ARM64) / CMP r, -1 (x86_64) set Z exactly for the null reference.
+inline fun w3cIsNull(r: U64): Bool = r +% 1u64 == 0u64
+// IR_FUNC_OF immediate: canonical type low, table and TAB_IDX64 high.
+inline fun w3cFuncOfImm(canon: U64, t: U64, wide: Bool): U64 =
+  (canon & 511u64) | (((t & 0xFFFFu64) | (if (wide) { W3C_IDX64 } else { 0u64 })) << 32u64)
+// Call descriptor (IR_CALL's immHi): callee or canonical type, results, operand depth; no virtual frames.
+inline fun w3cCallInfo(callee: U64, results: U64, depth: U64): U64 =
+  (callee & 0xFFFFu64) | ((results & 15u64) << 16u64) | ((depth & 1023u64) << 20u64)
+
+inline fun w3cIsTail(op: U64): Bool = op == 0x12u64 || op == 0x13u64 || op == 0xEFu64
+
+// Every opcode with instructions of this track.
+inline fun w3cOp(op: U64): Bool =
+  op == 0x12u64 || op == 0x13u64 || op == 0xE0u64 || op == 0xE1u64 || op == 0xE2u64 || op == 0xEDu64 ||
+    op == 0xEEu64 || op == 0xEFu64
+
+// Every instruction this track compiles natively, besides 0x25 / 0x26: call_indirect of a 64-bit
+// table zero (aux3 = TAB_IDX64) goes through the checked element load of OP_CALL_TABLE.
+inline fun w3cOwns(op: U64, a1: U64, a3: U64): Bool =
+  (w3cOp(op) && (op != 0xE1u64 || (a1 >= W3C_SUB_INIT && a1 <= W3C_SUB_FILL))) || (op == 0x11u64 && a3 != 0u64)
+
+// Inlining copies a body into a caller frame. Tail calls must leave the caller's frame,
+// and calls through a reference or another table stay out of line like call_indirect.
+inline fun w3cNoInline(op: U64): Bool =
+  op == 0x11u64 || op == 0x12u64 || op == 0x13u64 || op == 0xE0u64 || op == 0xEEu64 || op == 0xEFu64
+
+// The declared type of a ref local (tyByte: funcref 0x70, any other reference 0x6F) is 64 bits.
+inline fun w3cRefByte(t: U64): Bool = t == 0x6Fu64 || t == 0x70u64
+
+// Tables: the descriptor of table t is three words (base, length, capacity) at
+// vm[HDR_TABLE_META] + 3t; table zero's length is mirrored in HDR_TABLE_LEN.
+fun w3cTableMeta(vm: &Slice<U64>, t: U64): U64 {
+  val n = w3Get(vm, W3X_NUM_TABLES)
+  val meta = vmGet(vm, HDR_TABLE_META)
+  if (t >= n || t >= W3C_MAX_TABLES || meta < OFF_CODE || meta >= vm.len || meta +% 3u64 *% t +% 3u64 > vm.len) { return 0u64 }
+  meta +% 3u64 *% t
+}
+
+inline fun w3cTableOk(vm: &Slice<U64>, t: U64): Bool = t == 0u64 || w3cTableMeta(vm, t) != 0u64
+
+// Element segment s: two words (base, length) at vm[HDR_ELEMS] + 2s. Zero when out of range.
+fun w3cElemDesc(vm: &Slice<U64>, s: U64): U64 {
+  val n = w3Get(vm, W3X_NUM_ELEMS)
+  val at = vmGet(vm, HDR_ELEMS)
+  if (s >= n || at < OFF_CODE || at >= vm.len || at +% 2u64 *% s +% 2u64 > vm.len) { return 0u64 }
+  at +% 2u64 *% s
+}
+
+// Stack effect of an owned instruction at height h over the frame base. Returns the new height,
+// with W3C_TERM for a tail call, or W3C_REJECT. Calls and helper loops make the function a non-leaf.
+@noabort(strict)
+fun w3cAnalyze(vm: &Slice<U64>, st: &mut JitState, op: U64, w0: U64, w1: U64, h: U64, base: U64): U64 {
+  val a1 = (w0 >> 8u64) & 0xFFFFu64
+  val a2 = (w0 >> 24u64) & 0xFFFFu64
+  val a3 = (w0 >> 40u64) & 0xFF_FFFFu64
+  if (op == 0x12u64) {
+    if (w1 >= st.nFuncs) { return W3C_REJECT }
+    val cfw1 = vmGet(vm, OFF_FUNCS +% (w1 *% 2u64) +% 1u64)
+    if (((cfw1 >> 16u64) & 0xFFFFu64) != a1 || ((cfw1 >> 48u64) & 0xFFFFu64) != a2) { return W3C_REJECT }
+    if (a1 > JIT_MAX_PARAMS || a2 != st.nResults || h < base +% a1) { return W3C_REJECT }
+    st.hasCalls = 1u64
+    return W3C_TERM | (h -% a1 +% a2)
+  }
+  if (op == 0x11u64 || op == 0x13u64 || op == 0xE0u64 || op == 0xEEu64 || op == 0xEFu64) {
+    if (a1 > JIT_MAX_PARAMS || a2 > JIT_MAX_ARGS || h < base +% a1 +% 1u64 || w1 >= 512u64) { return W3C_REJECT }
+    if ((op == 0x11u64 || op == 0x13u64 || op == 0xE0u64) &&
+        (!w3cTableOk(vm, a3 & 0xFFFFu64) || w3Get(vm, W3X_FUNC_SUB) != 0u64)) { return W3C_REJECT }
+    st.hasCalls = 1u64
+    if (op == 0x13u64 || op == 0xEFu64) {
+      if (a2 != st.nResults) { return W3C_REJECT }
+      return W3C_TERM | (h -% a1 -% 1u64 +% a2)
+    }
+    return h -% a1 -% 1u64 +% a2
+  }
+  if (op == 0xE2u64) {
+    if (w1 > st.nLocals || a1 > st.nLocals -% w1) { return W3C_REJECT }
+    return h
+  }
+  if (op == 0xEDu64) {
+    if (a1 == GI_NONNULL_KEEP.toU64() && h >= base +% 1u64) { return h +% 1u64 }
+    if (a1 == GI_AS_NONNULL.toU64() && h >= base +% 1u64) { return h }
+    if (a1 == GI_REF_EQ.toU64() && h >= base +% 2u64) { return h -% 1u64 }
+    return W3C_REJECT
+  }
+  if (op != 0xE1u64) { return W3C_REJECT }
+  if (a1 == W3C_SUB_SIZE) { return if (w3cTableOk(vm, w1)) { h +% 1u64 } else { W3C_REJECT } }
+  if (a1 == W3C_SUB_DROP) { return if (w3cElemDesc(vm, w1) != 0u64) { h } else { W3C_REJECT } }
+  if (a1 == W3C_SUB_GROW) {
+    // Growth reads the capacity from the descriptor, table zero's included.
+    if (w3cTableMeta(vm, w1) == 0u64 || h < base +% 2u64) { return W3C_REJECT }
+    st.hasCalls = 1u64
+    return h -% 1u64
+  }
+  if (a1 == W3C_SUB_INIT && (w3cElemDesc(vm, w1) == 0u64 || !w3cTableOk(vm, a2))) { return W3C_REJECT }
+  if (a1 == W3C_SUB_COPY && (!w3cTableOk(vm, w1) || !w3cTableOk(vm, a2))) { return W3C_REJECT }
+  if (a1 == W3C_SUB_FILL && !w3cTableOk(vm, w1)) { return W3C_REJECT }
+  if (h < base +% 3u64) { return W3C_REJECT }
+  st.hasCalls = 1u64
+  h -% 3u64
+}
+
+// Does the function return_call itself? Its entry then needs its own block, so that the
+// parameter and local definitions stay outside the loop.
+fun w3cSelfTail(vm: &Slice<U64>, st: &JitState): Bool {
+  for (i in 0u64 until IR_MAX_BC) {
+    if (i >= st.codeLen) { break }
+    val pc = st.codeStart +% i
+    if ((jInsnW0(vm, pc) & 255u64) == 0x12u64 && jInsnW1(vm, pc) == st.curFn) { return true }
+  }
+  false
+}
+
+fun w3cHasTail(vm: &Slice<U64>, st: &JitState): Bool {
+  for (i in 0u64 until IR_MAX_BC) {
+    if (i >= st.codeLen) { break }
+    if (w3cIsTail(jInsnW0(vm, st.codeStart +% i) & 255u64)) { return true }
+  }
+  false
+}
+
+// No statically known callee: every global may change.
+private fun w3cClobberGlobals(ir: &mut IrState) {
+  for (k in 0u64 until 4u64) { ir.globalWritten[k & 3u64] = 0xFFFF_FFFF_FFFF_FFFFu64 }
+}
+
+// A call through IR_CALL, IR_CALL_REF or a tail call: arguments are the cp values below depth d
+// (after the callee value, if any, was popped). Results follow as IR_CALL_RES. Returns the call.
+private fun w3cEmitCall(w: &mut Slice<U32>, ir: &mut IrState, b: U64, op: U64, callee: U64,
+                        stack: &mut Array<U64, 512>, d: U64, cp: U64, cr: U64, canon: U64, info: U64): U64 {
+  val at = irReserveArgs(ir, cp)
+  if (at == IR_NONE || d < cp) { ir.failed = 1u64; return IR_NONE }
+  for (k in 0u64 until JIT_MAX_PARAMS) {
+    if (k >= cp) { break }
+    irSetArg(w, at +% k, stack[(d -% cp +% k) & 511u64])
+  }
+  val ty = if (cr == 0u64) { IR_TY_VOID } else { irResType(w, canon, 0u64) }
+  val call = irEmit(w, ir, b, op, ty, IR_CALL_FLAG | IR_TRAP, callee, IR_NONE, cp, at | (info << 32u64))
+  ir.hasCalls = 1u64
+  w3cClobberGlobals(ir)
+  for (k in 0u64 until JIT_MAX_ARGS) {
+    if (k >= cr || ir.failed != 0u64) { break }
+    var res = call
+    if (k != 0u64) { res = irEmit(w, ir, b, IR_CALL_RES, irResType(w, canon, k), 0u64, call, IR_NONE, k, 0u64) }
+    stack[(d -% cp +% k) & 511u64] = res
+  }
+  call
+}
+
+// The block returns the cr results now on top of the stack.
+private fun w3cReturn(w: &mut Slice<U32>, ir: &mut IrState, b: U64, stack: &Array<U64, 512>, top: U64, cr: U64) {
+  val at = irReserveArgs(ir, cr)
+  if (at == IR_NONE || top < cr) { ir.failed = 1u64; return }
+  for (k in 0u64 until JIT_MAX_ARGS) {
+    if (k >= cr) { break }
+    irSetArg(w, at +% k, stack[(top -% cr +% k) & 511u64])
+  }
+  irSetTerm(w, b, TERM_RET, IR_NONE, at, cr, 0u64)
+}
+
+// Lower one owned instruction other than a self tail call (src/ir_build.clvr handles that loop)
+// and OP_REF_LOCALS. `depth` is a call's operand height below its arguments (and callee).
+// Returns the new operand depth; failures set ir.failed.
+@noabort(strict)
+fun w3cLower(vm: &Slice<U64>, w: &mut Slice<U32>, ir: &mut IrState, b: U64, word: U64, x: U64,
+             stack: &mut Array<U64, 512>, d: U64, depth: U64): U64 {
+  val op = word & 255u64
+  val a1 = insnAux1(word).toU64()
+  val a2 = insnAux2(word).toU64()
+  val a3 = insnAux3(word).toU64()
+  if (d == 0u64 && op != 0x12u64 && !(op == 0xE1u64 && (a1 == W3C_SUB_SIZE || a1 == W3C_SUB_DROP))) {
+    ir.failed = 1u64
+    return d
+  }
+  val top = stack[(d -% 1u64) & 511u64]
+  if (op == 0x12u64) {
+    val canon = vmGet(vm, OFF_FUNCS +% x *% 2u64 +% 1u64) & 511u64
+    w3cEmitCall(w, ir, b, IR_TCALL, IR_NONE, stack, d, a1, a2, canon, w3cCallInfo(x, a2, depth))
+    w3cReturn(w, ir, b, stack, d -% a1 +% a2, a2)
+    return d -% a1 +% a2
+  }
+  if (op == 0x11u64 || op == 0x13u64 || op == 0xE0u64 || op == 0xEEu64 || op == 0xEFu64) {
+    val canon = x & 511u64
+    var callee = top
+    if (op == 0x11u64 || op == 0x13u64 || op == 0xE0u64) {
+      val t = a3 & 0xFFFFu64
+      callee = irEmit(w, ir, b, IR_FUNC_OF, IR_TY_I64, IR_MEM_READ | IR_TRAP, top, IR_NONE, IR_NONE,
+                      w3cFuncOfImm(canon, t, (a3 & W3C_IDX64) != 0u64))
+    }
+    val tail = w3cIsTail(op)
+    w3cEmitCall(w, ir, b, if (tail) { IR_TCALL_REF } else { IR_CALL_REF }, callee, stack, d -% 1u64, a1, a2, canon,
+                w3cCallInfo(canon, a2, depth))
+    val nd = d -% 1u64 -% a1 +% a2
+    if (tail) { w3cReturn(w, ir, b, stack, nd, a2) }
+    return nd
+  }
+  if (op == 0xEDu64) {
+    if (a1 == GI_AS_NONNULL.toU64()) {
+      stack[(d -% 1u64) & 511u64] = irEmit(w, ir, b, IR_AS_NON_NULL, IR_TY_I64, IR_TRAP, top, IR_NONE, IR_NONE, 0u64)
+      return d
+    }
+    val other = if (a1 == GI_REF_EQ.toU64()) { stack[(d -% 2u64) & 511u64] } else {
+      irEmit(w, ir, b, IR_CONST, IR_TY_I64, IR_PURE, IR_NONE, IR_NONE, IR_NONE, VM_NULL_REF)
+    }
+    // ref.eq: i64.eq; the null test of br_on_null / br_on_non_null: i64.ne against null.
+    val cmp = irEmit(w, ir, b, IR_CMP, IR_TY_I32, IR_PURE, other, top, if (a1 == GI_REF_EQ.toU64()) { 0x51u64 } else { 0x52u64 }, 0u64)
+    if (a1 == GI_REF_EQ.toU64()) {
+      if (d < 2u64) { ir.failed = 1u64; return d }
+      stack[(d -% 2u64) & 511u64] = cmp
+      return d -% 1u64
+    }
+    stack[d & 511u64] = cmp
+    return d +% 1u64
+  }
+  // Table instructions. Every table index was checked by w3cAnalyze.
+  val flags = a3 & 7u64
+  if (op == 0x25u64 || op == 0x26u64) { ir.failed = 1u64; return d }
+  if (a1 == W3C_SUB_SIZE) {
+    stack[d & 511u64] = irEmit(w, ir, b, IR_TABLE_SIZE, if (flags != 0u64) { IR_TY_I64 } else { IR_TY_I32 },
+                               IR_MEM_READ, IR_NONE, IR_NONE, IR_NONE, x)
+    return d +% 1u64
+  }
+  if (a1 == W3C_SUB_DROP) {
+    irEmit(w, ir, b, IR_ELEM_DROP, IR_TY_VOID, IR_MEM_WRITE, IR_NONE, IR_NONE, IR_NONE, x)
+    return d
+  }
+  ir.hasCalls = 1u64
+  val fl = IR_CALL_FLAG | IR_MEM_WRITE | IR_TRAP
+  if (a1 == W3C_SUB_GROW) {
+    if (d < 2u64) { ir.failed = 1u64; return d }
+    stack[(d -% 2u64) & 511u64] = irEmit(w, ir, b, IR_TABLE_GROW, if (flags != 0u64) { IR_TY_I64 } else { IR_TY_I32 },
+                                        IR_CALL_FLAG | IR_MEM_WRITE, stack[(d -% 2u64) & 511u64], top, IR_NONE,
+                                        x | ((if (flags != 0u64) { 1u64 } else { 0u64 }) << 32u64))
+    return d -% 1u64
+  }
+  if (d < 3u64) { ir.failed = 1u64; return d }
+  val dst = stack[(d -% 3u64) & 511u64]
+  val mid = stack[(d -% 2u64) & 511u64]
+  val kind = if (a1 == W3C_SUB_INIT) { IR_TABLE_INIT } else if (a1 == W3C_SUB_COPY) { IR_TABLE_COPY } else { IR_TABLE_FILL }
+  val imm = if (a1 == W3C_SUB_INIT) { a2 | (x << 16u64) } else if (a1 == W3C_SUB_COPY) { x | (a2 << 16u64) } else { x }
+  irEmit(w, ir, b, kind, IR_TY_VOID, fl, dst, mid, top, imm | (flags << 32u64))
+  d -% 3u64
+}
+
+// The operand widths of an owned IR instruction, for the shared type inference.
+// Returns the type of operand k (0 = A, 1 = B, 2 = C), or IR_TY_VOID when unconstrained.
+fun w3cOperandType(w: &Slice<U32>, i: U64, k: U64): U64 {
+  val op = irOp(w, i)
+  val hi = irImmHi(w, i)
+  if (op == IR_TCALL_REF || op == IR_CALL_REF || op == IR_AS_NON_NULL) { return if (k == 0u64) { IR_TY_I64 } else { IR_TY_VOID } }
+  if (op == IR_FUNC_OF) { return if (k != 0u64) { IR_TY_VOID } else if ((hi & W3C_IDX64) != 0u64) { IR_TY_I64 } else { IR_TY_I32 } }
+  if (op == IR_TABLE_GROW) { return if (k == 0u64 || hi != 0u64) { IR_TY_I64 } else { IR_TY_I32 } }
+  if (op == IR_TABLE_FILL) { return if (k == 1u64 || (hi & 1u64) != 0u64) { IR_TY_I64 } else { IR_TY_I32 } }
+  if (op == IR_TABLE_COPY) {
+    val bit = if (k == 0u64) { 1u64 } else if (k == 1u64) { 2u64 } else { 4u64 }
+    return if ((hi & bit) != 0u64) { IR_TY_I64 } else { IR_TY_I32 }
+  }
+  if (op == IR_TABLE_INIT) { return if (k == 0u64 && (hi & 1u64) != 0u64) { IR_TY_I64 } else { IR_TY_I32 } }
+  if (op == IR_TABLE_GET || op == IR_TABLE_SET) {
+    return if (k == 0u64) { if (irC(w, i) == 0u64) { IR_TY_I32 } else { IR_TY_I64 } } else { IR_TY_I64 }
+  }
+  IR_TY_VOID
+}
+
+// Canonical signature of an owned call: the callee's for IR_TCALL, else immHi's.
+fun w3cCallCanon(vm: &Slice<U64>, w: &Slice<U32>, i: U64): U64 {
+  val target = irImmHi(w, i) & IR_NONE
+  if (irOp(w, i) == IR_TCALL) { vmGet(vm, OFF_FUNCS +% target *% 2u64 +% 1u64) & 511u64 } else { target & 511u64 }
+}

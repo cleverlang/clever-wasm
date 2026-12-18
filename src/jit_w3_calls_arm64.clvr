@@ -1,0 +1,367 @@
+package clever_wasm
+
+// ---------------------------------------------------------------------------------------------
+// ARM64 instruction selection for Track W3-2 (src/jit_w3_calls.clvr): tail calls, calls through
+// function references and other tables, and the instructions of every table.
+//
+// Tail call. The arguments go to their ABI homes (x0..x7, d0..d7, then the context slots) and
+// the callee address to x16 by one parallel copy. The frame pop then restores every preserved
+// register, LR and x29, whose bits are the call depth and the value-stack base this function was
+// entered with, and returns SP to its entry value. A `b` (direct) or `br x16` (through the
+// function table) enters the callee's checked entry, which sees the caller's caller as its
+// caller: the native stack stays O(1) over any chain of tail calls, imports and interpreter
+// entries included (their stubs return straight to that caller).
+//
+// Calls through a function index check `index < nFuncs` (TRAP_NULL_REF otherwise: the null
+// reference is all ones) and branch through the module's function table, like call_indirect.
+// A table element (IR_FUNC_OF) is checked in the interpreter's order: bounds (8), null (9),
+// function range (8), exact canonical signature (10). Modules with declared function subtypes
+// are not compiled (src/jit_w3_calls.clvr).
+//
+// Tables. Table zero's slots and live length are at fixed context offsets. Table t's descriptor
+// words (base, length, capacity) are read at run time. The bulk instructions (fill, copy, init,
+// grow) are call-like: their operands arrive in x0..x2 and the caller-saved registers are free.
+// ---------------------------------------------------------------------------------------------
+
+const W3A_STR_POST8: U64 = 0xF800_8400u64   // STR Xt, [Xn], #8
+const W3A_LDR_POST8: U64 = 0xF840_8400u64   // LDR Xt, [Xn], #8
+const W3A_STR_PRE_M8: U64 = 0xF81F_8C00u64  // STR Xt, [Xn, #-8]!
+const W3A_LDR_PRE_M8: U64 = 0xF85F_8C00u64  // LDR Xt, [Xn, #-8]!
+
+inline fun w3aMem(op: U64, t: U64, n: U64): U64 = op | ((n & 31u64) << 5u64) | (t & 31u64)
+
+// x = vmBuf word `word` (absolute index), with `tmp` for the byte offset when it is far.
+private fun w3aLdrVm(code: &mut Slice<U32>, st: &mut JitState, x: U64, word: U64, tmp: U64) {
+  val off = jVmOff(word)
+  if (off < 32768u64) { jEmit(code, st, jitEncLdStImm(JO_LDR_X, x, JR_CTX, off >> 3u64)) }
+  else {
+    jMovImm(code, st, tmp, off)
+    jEmit(code, st, jitEncLdStReg(JO_LDRX_R, x, JR_CTX, tmp))
+  }
+}
+
+private fun w3aStrVm(code: &mut Slice<U32>, st: &mut JitState, x: U64, word: U64, tmp: U64) {
+  val off = jVmOff(word)
+  if (off < 32768u64) { jEmit(code, st, jitEncLdStImm(JO_STR_X, x, JR_CTX, off >> 3u64)) }
+  else {
+    jMovImm(code, st, tmp, off)
+    jEmit(code, st, jitEncLdStReg(JO_STRX_R, x, JR_CTX, tmp))
+  }
+}
+
+// Live length of table t.
+private fun w3aTableLen(code: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState, t: U64, x: U64, tmp: U64) {
+  if (t == 0u64) { jLdrCtx(code, st, x, jVmOff(HDR_TABLE_LEN)) }
+  else { w3aLdrVm(code, st, x, w3cTableMeta(vm, t) +% 1u64, tmp) }
+}
+
+// x = address of slot `idx` (a zero-extended index register) of table t.
+private fun w3aSlotAddr(code: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState, t: U64, idx: U64, x: U64) {
+  if (t == 0u64) { jMovImm(code, st, x, OFF_TABLE) }
+  else { w3aLdrVm(code, st, x, w3cTableMeta(vm, t), x) }
+  jEmit(code, st, jitEncRRR(JO_ADD_R, true, x, x, idx, 0u64, 0u64))
+  jEmit(code, st, jitEncRRR(JO_ADD_R, true, x, JR_CTX, x, 0u64, 3u64))
+  jAddImm(code, st, false, true, x, x, JCTX_VMWORDS *% 8u64)
+}
+
+// Branch to TRAP_NULL_REF (outside the 4-bit trap stubs: stub zero takes w0) unless `cond` holds.
+private fun w3aTrapNull(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, cond: U64) {
+  val skip = st.pos
+  jEmit(code, st, jitEncBcond(cond))
+  jEmit(code, st, jitEncMovWide(JO_MOVZ, false, 0u64, W3C_TRAP_NULL, 0u64))
+  irBranch(code, w, st, ir, JO_B, JP_TRAP, 0u64)
+  jPatchAt(code, st, skip, st.pos)
+}
+
+// x16 < nFuncs, else TRAP_NULL_REF.
+private fun w3aRefCheck(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState) {
+  if (st.nFuncs < 4096u64) {
+    jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_S0, st.nFuncs, false))
+  } else {
+    jMovImm(code, st, JR_S2, st.nFuncs)
+    jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, JR_S0, JR_S2, 0u64, 0u64))
+  }
+  w3aTrapNull(code, w, st, ir, JC_LO)
+}
+
+// x16 = entry of function x16 in the function table (one `b entry` per function).
+private fun w3aFunctab(code: &mut Slice<U32>, st: &mut JitState) {
+  val delta = (st.functab -% st.pos) *% 4u64
+  if (jitDispFits(delta, 21u64)) {
+    jEmit(code, st, jitEncAdr(JR_S1, delta))
+  } else {
+    val back = (st.pos -% st.functab) *% 4u64
+    jEmit(code, st, jitEncAdr(JR_S1, 0u64))
+    jMovImm(code, st, JR_S2, back)
+    jEmit(code, st, jitEncRRR(JO_SUB_R, true, JR_S1, JR_S1, JR_S2, 0u64, 0u64))
+  }
+  jEmit(code, st, jitEncRRR(JO_ADD_R, true, JR_S0, JR_S1, JR_S0, 0u64, 2u64))
+}
+
+// IR_TCALL, IR_TCALL_REF and IR_CALL_REF.
+fun w3aCall(code: &mut Slice<U32>, w: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState, ir: &mut IrState, i: U64) {
+  val op = irOp(w, i)
+  val info = irImmHi(w, i)
+  val target = info & IR_NONE
+  val depth = (info >> 20u64) & 1023u64
+  val frames = info >> 30u64
+  val results = (info >> 16u64) & 15u64
+  val canon = w3cCallCanon(vm, w, i)
+  val paramSig = jTypeMask(w, canon, false)
+  val resSig = jResultMask(w, canon)
+  var n = 0u64
+  for (k in 0u64 until JIT_MAX_PARAMS) {
+    if (k >= irC(w, i)) { break }
+    val v = irArg(w, irImmLo(w, i) +% k)
+    n = irCopy(w, n, irAbiParam(paramSig, k), irHome(w, v), irWide(w, v))
+  }
+  if (op != IR_TCALL) { n = irCopy(w, n, JR_S0, irHome(w, irA(w, i)), true) }
+  irEmitCopyList(code, w, st, n)
+  if (op != IR_TCALL) {
+    // A checked table element is already a function index.
+    if (irOp(w, irA(w, i)) != IR_FUNC_OF) { w3aRefCheck(code, w, st, ir) }
+    w3aFunctab(code, st)
+  }
+  if (op == IR_CALL_REF) {
+    jStepStack(code, st, frames, depth, true)
+    jEmit(code, st, jitEncBlr(JR_S0))
+    jStepStack(code, st, frames, depth, false)
+    n = 0u64
+    for (k in 0u64 until JIT_MAX_ARGS) {
+      if (k >= results) { break }
+      val v = i +% k
+      if ((irAFlags(w, v) & IRA_DEAD) == 0u64) {
+        n = irCopy(w, n, irHome(w, v), irAbiRes(resSig, k), irWide(w, v))
+      }
+    }
+    irEmitCopyList(code, w, st, n)
+    return
+  }
+  // Tail call: leave the frame, then enter the callee with this function's return address.
+  jFrame(code, st, true)
+  st.immValid = 0u64
+  if (op == IR_TCALL_REF) {
+    jEmit(code, st, jitEncBr(JR_S0))
+    return
+  }
+  val to = st.funcEntry[target & 32767u64]
+  jEmit(code, st, JO_B)
+  if (to != 0u64 && target != st.curFn) { jPatchAt(code, st, st.pos -% 1u64, to) }
+  else { jCallPatch(w, st, target) }
+}
+
+// IR_FUNC_OF: the checked function index of element A of table immHi.
+private fun w3aFuncOf(code: &mut Slice<U32>, w: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState, ir: &mut IrState,
+                      i: U64, d: U64) {
+  val hi = irImmHi(w, i)
+  val t = hi & 0xFFFFu64
+  val wide = (hi & W3C_IDX64) != 0u64
+  val canon = irImmLo(w, i) & 511u64
+  val idx = irReadG(code, w, st, irA(w, i), JR_S0)
+  w3aTableLen(code, vm, st, t, JR_S1, JR_S2)
+  jEmit(code, st, jitEncRRR(JO_SUBS_R, wide, JR_ZR, idx, JR_S1, 0u64, 0u64))
+  irBranch(code, w, st, ir, jitEncBcond(JC_HS), JP_TRAP, 8u64)
+  // x15 = zero-extended index, x16 = element.
+  if (wide) { jMov(code, st, JR_S2, idx) }
+  else { jEmit(code, st, jitEncRRR(JO_ORR_R, false, JR_S2, JR_ZR, idx, 0u64, 0u64)) }
+  w3aSlotAddr(code, vm, st, t, JR_S2, JR_S0)
+  jEmit(code, st, jitEncLdStImm(JO_LDR_X, JR_S0, JR_S0, 0u64))
+  jEmit(code, st, jitEncAddSubImm(JO_ADDS_I, true, JR_ZR, JR_S0, 1u64, false))
+  irBranch(code, w, st, ir, jitEncBcond(JC_EQ), JP_TRAP, 9u64)
+  if (st.nFuncs < 4096u64) {
+    jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_S0, st.nFuncs, false))
+  } else {
+    jMovImm(code, st, JR_S1, st.nFuncs)
+    jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, JR_S0, JR_S1, 0u64, 0u64))
+  }
+  irBranch(code, w, st, ir, jitEncBcond(JC_HS), JP_TRAP, 8u64)
+  jMovImm(code, st, JR_S1, (JCTX_VMWORDS +% OFF_FUNCS +% 1u64) *% 8u64)
+  jEmit(code, st, jitEncRRR(JO_ADD_R, true, JR_S1, JR_S1, JR_S0, 0u64, 4u64))
+  jEmit(code, st, jitEncLdStReg(JO_LDRX_R, JR_S1, JR_CTX, JR_S1))
+  jEmit(code, st, jitEncBitfield(JO_UBFM, false, JR_S1, JR_S1, 0u64, 15u64))
+  if (canon < 4096u64) {
+    jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, JR_S1, canon, false))
+  } else {
+    jMovImm(code, st, JR_S2, canon)
+    jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, JR_S1, JR_S2, 0u64, 0u64))
+  }
+  irBranch(code, w, st, ir, jitEncBcond(JC_NE), JP_TRAP, 10u64)
+  st.immValid = 0u64
+  jMov(code, st, d, JR_S0)
+}
+
+// Non-call instructions of this track; the result, if any, goes to `d`.
+fun w3aEmit(code: &mut Slice<U32>, w: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState, ir: &mut IrState,
+            i: U64, d: U64) {
+  val op = irOp(w, i)
+  if (op == IR_FUNC_OF) { w3aFuncOf(code, w, vm, st, ir, i, d); return }
+  if (op == IR_AS_NON_NULL) {
+    val r = irReadG(code, w, st, irA(w, i), JR_S0)
+    jEmit(code, st, jitEncAddSubImm(JO_ADDS_I, true, JR_ZR, r, 1u64, false))
+    w3aTrapNull(code, w, st, ir, JC_NE)
+    jMov(code, st, d, r)
+    return
+  }
+  if (op == IR_TABLE_SIZE) { w3aTableLen(code, vm, st, irImmLo(w, i), d, JR_S2); return }
+  if (op == IR_ELEM_DROP) {
+    jMovImm(code, st, JR_S2, jVmOff(w3cElemDesc(vm, irImmLo(w, i)) +% 1u64))
+    jEmit(code, st, jitEncLdStReg(JO_STRX_R, JR_ZR, JR_CTX, JR_S2))
+    return
+  }
+  // table.get / table.set of a table other than zero: bounds (TRAP_TABLE_OOB), then the slot.
+  val t = irImmLo(w, i)
+  val wide = irC(w, i) != 0u64
+  val idx = irReadG(code, w, st, irA(w, i), JR_S0)
+  w3aTableLen(code, vm, st, t, JR_S1, JR_S2)
+  jEmit(code, st, jitEncRRR(JO_SUBS_R, wide, JR_ZR, idx, JR_S1, 0u64, 0u64))
+  irBranch(code, w, st, ir, jitEncBcond(JC_HS), JP_TRAP, TRAP_TABLE_OOB.toU64())
+  if (wide) { jMov(code, st, JR_S0, idx) }
+  else { jEmit(code, st, jitEncRRR(JO_ORR_R, false, JR_S0, JR_ZR, idx, 0u64, 0u64)) }
+  w3aSlotAddr(code, vm, st, t, JR_S0, JR_S2)
+  st.immValid = 0u64
+  if (op == IR_TABLE_GET) { jEmit(code, st, jitEncLdStImm(JO_LDR_X, d, JR_S2, 0u64)) }
+  else {
+    val v = irReadG(code, w, st, irB(w, i), JR_S1)
+    jEmit(code, st, jitEncLdStImm(JO_STR_X, v, JR_S2, 0u64))
+  }
+}
+
+// x4 = x(a) + x(n) <= limit register x(lim), else TRAP_TABLE_OOB.
+private fun w3aRange(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, a: U64, n: U64, lim: U64) {
+  jEmit(code, st, jitEncRRR(JO_ADDS_R, true, 4u64, a, n, 0u64, 0u64))
+  irBranch(code, w, st, ir, jitEncBcond(JC_HS), JP_TRAP, TRAP_TABLE_OOB.toU64())
+  jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, 4u64, lim, 0u64, 0u64))
+  irBranch(code, w, st, ir, jitEncBcond(JC_HI), JP_TRAP, TRAP_TABLE_OOB.toU64())
+}
+
+private inline fun w3aZext(code: &mut Slice<U32>, st: &mut JitState, r: U64, wide: Bool) {
+  if (!wide) { jEmit(code, st, jitEncRRR(JO_ORR_R, false, r, JR_ZR, r, 0u64, 0u64)) }
+}
+
+// x2 words from x6 to x5, ascending (or descending when `back`); x2 may be zero.
+private fun w3aCopyWords(code: &mut Slice<U32>, st: &mut JitState, back: Bool) {
+  val skip = st.pos
+  jEmit(code, st, jitEncCbz(false, true, 2u64))
+  if (back) {
+    jEmit(code, st, jitEncRRR(JO_ADD_R, true, 5u64, 5u64, 2u64, 0u64, 3u64))
+    jEmit(code, st, jitEncRRR(JO_ADD_R, true, 6u64, 6u64, 2u64, 0u64, 3u64))
+  }
+  val loop = st.pos
+  jEmit(code, st, w3aMem(if (back) { W3A_LDR_PRE_M8 } else { W3A_LDR_POST8 }, 7u64, 6u64))
+  jEmit(code, st, w3aMem(if (back) { W3A_STR_PRE_M8 } else { W3A_STR_POST8 }, 7u64, 5u64))
+  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, 2u64, 2u64, 1u64, false))
+  jEmit(code, st, jitEncBcond(JC_NE))
+  jPatchAt(code, st, st.pos -% 1u64, loop)
+  jPatchAt(code, st, skip, st.pos)
+}
+
+// x(count) copies of x(value) from address x(at) on; x(count) may be zero.
+private fun w3aFillWords(code: &mut Slice<U32>, st: &mut JitState, at: U64, value: U64, count: U64) {
+  val skip = st.pos
+  jEmit(code, st, jitEncCbz(false, true, count))
+  val loop = st.pos
+  jEmit(code, st, w3aMem(W3A_STR_POST8, value, at))
+  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, count, count, 1u64, false))
+  jEmit(code, st, jitEncBcond(JC_NE))
+  jPatchAt(code, st, st.pos -% 1u64, loop)
+  jPatchAt(code, st, skip, st.pos)
+}
+
+// table.fill / table.copy / table.init / table.grow, call-like: A, B, C arrive in x0, x1, x2.
+fun w3aBulk(code: &mut Slice<U32>, w: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState, ir: &mut IrState, i: U64) {
+  val op = irOp(w, i)
+  var n = irCopy(w, 0u64, 0u64, irHome(w, irA(w, i)), irWide(w, irA(w, i)))
+  n = irCopy(w, n, 1u64, irHome(w, irB(w, i)), irWide(w, irB(w, i)))
+  if (op != IR_TABLE_GROW) { n = irCopy(w, n, 2u64, irHome(w, irC(w, i)), irWide(w, irC(w, i))) }
+  irEmitCopyList(code, w, st, n)
+  st.immValid = 0u64
+  val lo = irImmLo(w, i)
+  val hi = irImmHi(w, i)
+  if (op == IR_TABLE_GROW) {
+    // [value x0, delta x1] -> old length, or -1 if the table cannot reach old + delta.
+    val t = lo
+    val meta = w3cTableMeta(vm, t)
+    val wide = hi != 0u64
+    w3aZext(code, st, 1u64, wide)
+    w3aTableLen(code, vm, st, t, 2u64, 3u64)
+    w3aLdrVm(code, st, 3u64, meta +% 2u64, 3u64)
+    jMovImm(code, st, 4u64, VM_TABLE_CAP.toU64())
+    jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, 1u64, 4u64, 0u64, 0u64))
+    val fail0 = st.pos
+    jEmit(code, st, jitEncBcond(JC_HI))
+    jEmit(code, st, jitEncRRR(JO_ADD_R, true, 5u64, 2u64, 1u64, 0u64, 0u64))
+    jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, 5u64, 3u64, 0u64, 0u64))
+    val fail1 = st.pos
+    jEmit(code, st, jitEncBcond(JC_HI))
+    jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, 5u64, 4u64, 0u64, 0u64))
+    val fail2 = st.pos
+    jEmit(code, st, jitEncBcond(JC_HI))
+    w3aSlotAddr(code, vm, st, t, 2u64, 6u64)
+    jMov(code, st, 7u64, 1u64)
+    w3aFillWords(code, st, 6u64, 0u64, 7u64)
+    w3aStrVm(code, st, 5u64, meta +% 1u64, 3u64)
+    if (t == 0u64) { jStrCtx(code, st, 5u64, jVmOff(HDR_TABLE_LEN)) }
+    jMov(code, st, 0u64, 2u64)
+    val done = st.pos
+    jEmit(code, st, JO_B)
+    jPatchAt(code, st, fail0, st.pos)
+    jPatchAt(code, st, fail1, st.pos)
+    jPatchAt(code, st, fail2, st.pos)
+    jEmit(code, st, jitEncMovWide(0x1280_0000u64, wide, 0u64, 0u64, 0u64)) // MOVN: all ones
+    jPatchAt(code, st, done, st.pos)
+    st.immValid = 0u64
+    val home = irHome(w, i)
+    if ((irAFlags(w, i) & IRA_DEAD) == 0u64) { irMove(code, w, st, home, 0u64, wide) }
+    return
+  }
+  if (op == IR_TABLE_FILL) {
+    // [start x0, value x1, count x2]
+    val wide = (hi & 1u64) != 0u64
+    w3aZext(code, st, 0u64, wide)
+    w3aZext(code, st, 2u64, wide)
+    w3aTableLen(code, vm, st, lo, 3u64, 3u64)
+    w3aRange(code, w, st, ir, 0u64, 2u64, 3u64)
+    w3aSlotAddr(code, vm, st, lo, 0u64, 5u64)
+    w3aFillWords(code, st, 5u64, 1u64, 2u64)
+    st.immValid = 0u64
+    return
+  }
+  // [dst x0, src x1, count x2]: both ranges are checked before any slot changes.
+  val init = op == IR_TABLE_INIT
+  val dt = lo & 0xFFFFu64
+  val second = (lo >> 16u64) & 0xFFFFu64
+  w3aZext(code, st, 0u64, (hi & 1u64) != 0u64)
+  w3aZext(code, st, 1u64, !init && (hi & 2u64) != 0u64)
+  w3aZext(code, st, 2u64, !init && (hi & 4u64) != 0u64)
+  w3aTableLen(code, vm, st, dt, 3u64, 3u64)
+  w3aRange(code, w, st, ir, 0u64, 2u64, 3u64)
+  if (init) {
+    val desc = w3cElemDesc(vm, second)
+    w3aLdrVm(code, st, 3u64, desc +% 1u64, 3u64)
+    w3aRange(code, w, st, ir, 1u64, 2u64, 3u64)
+    w3aSlotAddr(code, vm, st, dt, 0u64, 5u64)
+    // Segment storage is disjoint from every table: copy ascending.
+    w3aLdrVm(code, st, 6u64, desc, 6u64)
+    jEmit(code, st, jitEncRRR(JO_ADD_R, true, 6u64, 6u64, 1u64, 0u64, 0u64))
+    jEmit(code, st, jitEncRRR(JO_ADD_R, true, 6u64, JR_CTX, 6u64, 0u64, 3u64))
+    jAddImm(code, st, false, true, 6u64, 6u64, JCTX_VMWORDS *% 8u64)
+    w3aCopyWords(code, st, false)
+    st.immValid = 0u64
+    return
+  }
+  w3aTableLen(code, vm, st, second, 3u64, 3u64)
+  w3aRange(code, w, st, ir, 1u64, 2u64, 3u64)
+  w3aSlotAddr(code, vm, st, dt, 0u64, 5u64)
+  w3aSlotAddr(code, vm, st, second, 1u64, 6u64)
+  // Overlapping ranges move like memmove: descending when the destination is above the source.
+  jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, 5u64, 6u64, 0u64, 0u64))
+  val up = st.pos
+  jEmit(code, st, jitEncBcond(JC_HI))
+  w3aCopyWords(code, st, false)
+  val done = st.pos
+  jEmit(code, st, JO_B)
+  jPatchAt(code, st, up, st.pos)
+  w3aCopyWords(code, st, true)
+  jPatchAt(code, st, done, st.pos)
+  st.immValid = 0u64
+}

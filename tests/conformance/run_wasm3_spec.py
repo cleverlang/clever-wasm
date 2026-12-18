@@ -462,7 +462,7 @@ def run_wast(path, work, driver, legacy=False):
     base = os.path.basename(path)
     js = os.path.join(work, base + ".json")
     res = {"file": base, "counts": Counter(), "reasons": Counter(), "fail_samples": [], "diffs": 0,
-           "native_calls": 0, "calls": 0, "modules": 0, "modules_jit": 0}
+           "native_calls": 0, "calls": 0, "modules": 0, "modules_jit": 0, "interp_calls": []}
     err = convert(path, js, legacy)
     if err:
         res["convert_error"] = err
@@ -611,6 +611,8 @@ def run_wast(path, work, driver, legacy=False):
         rj = [] if out[7] == "-" else [int(x) for x in out[7].split(",")]
         res["calls"] += 1
         res["native_calls"] += native
+        if not native and len(res["interp_calls"]) < 30:
+            res["interp_calls"].append({"line": cmd.get("line"), "field": act["field"]})
         if kind == "action":
             res["counts"][("action", "executed")] += 1
             return
@@ -859,6 +861,8 @@ def main():
             "native_calls": s["native_calls"], "modules": s["modules"], "modules_jit": s["modules_jit"],
             "convert_errors": s["convert_errors"],
             "files": [{"file": f["file"], "counts": jsonable(f["counts"]), "diffs": f["diffs"],
+                       "calls": f["calls"], "native_calls": f["native_calls"], "modules": f["modules"],
+                       "modules_jit": f["modules_jit"], "interp_calls": f["interp_calls"],
                        "fail_samples": f["fail_samples"], **({"convert_error": f["convert_error"]}
                                                             if "convert_error" in f else {})} for f in s["files"]]})
     json.dump(out, open(args.json, "w"), indent=1)
