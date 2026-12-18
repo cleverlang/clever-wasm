@@ -33,8 +33,10 @@ wasmfyi run -e clever-wasm-jit,clever-wasm-interp
 - **`clever-wasm-jit`** (default) compiles the whole module to AArch64 or x86_64 code.
 - **`clever-wasm-interp`** runs the same module in the bytecode interpreter and maps no executable memory.
 
-The JIT declines modules that use SIMD, GC, exceptions, atomics, memory64, multiple memories, custom page
-sizes or stack switching. Those run in the interpreter on either backend. The `compile` response says which
+The JIT declines modules that use SIMD, GC, atomics, memory64, multiple memories, custom page sizes or
+stack switching. Those run in the interpreter on either backend. Modules with exceptions compile:
+`try_table`, `throw` and `throw_ref` run natively, and only functions with a legacy `try` stay interpreted
+(docs/WASM3_JIT_EH.md). The `compile` response says which
 happened: `"tier":"jit"` or `"tier":"interpreter"`. Every module in the current corpus compiles.
 
 Inside a compiled module the choice is per function: tail calls, references, table instructions and
