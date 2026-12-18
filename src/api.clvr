@@ -103,7 +103,7 @@ export fun clever_wasm_aot_emit_c(
 export fun clever_wasm_exception(vmBuf: &Slice<U64>): U64 {
   if (vmBuf.len < VM_MIN_WORDS || vmGet(vmBuf, HDR_MAGIC) != VM_MAGIC) { return 0u64 }
   val e = w3Get(vmBuf, W3X_ESCAPED)
-  if (e == 0u64) { 0u64 } else { vmGet(vmBuf, exnSlotBase(vmBuf, (e -% 1u64).truncU32())) & ~EXN_MARK }
+  if (e == 0u64) { 0u64 } else { vmGet(vmBuf, exnSlotBase(vmBuf, (e -% 1u64).truncU32())) & ~(EXN_MARK | EXN_SHARED) }
 }
 
 // Payload word `i` of that exception.
@@ -142,10 +142,12 @@ export fun clever_wasm_throw_host(vmBuf: &mut Slice<U64>, tag: U32, payload: &Sl
 @noabort(strict)
 export fun clever_wasm_resume_host(vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>, outRes: &mut Slice<U64>): U32 {
   val pending = vmGet(vmBuf, HDR_HOST_FUNC)
-  // An import call, or a call of a function the host ran natively (src/vm_bridge.clvr).
+  // An import call, or a call of a function the host ran natively (src/vm_bridge.clvr), or a
+  // throw that waited for the host to collect the exception store (no results).
+  val collect = pending == HOST_EH_COLLECT +% 1u64
   if (vmBuf.len < VM_MIN_WORDS || vmGet(vmBuf, HDR_MAGIC) != VM_MAGIC ||
-      pending == 0u64 || pending > vmGet(vmBuf, HDR_NUM_FUNCS)) { return ERR_BAD_FUNC_INDEX }
-  val sig = vmGet(vmBuf, OFF_FUNCS +% (pending *% 2u64) -% 1u64)
+      pending == 0u64 || (pending > vmGet(vmBuf, HDR_NUM_FUNCS) && !collect)) { return ERR_BAD_FUNC_INDEX }
+  val sig = if (collect) { 0u64 } else { vmGet(vmBuf, OFF_FUNCS +% (pending *% 2u64) -% 1u64) }
   val base = vmGet(vmBuf, HDR_HOST_BASE)
   val nr = sig >> 48u64
   if (base > VM_VSTACK_CAP.toU64() || base +% nr > VM_VSTACK_CAP.toU64()) { return TRAP_VALUE_STACK_OVERFLOW }
@@ -198,4 +200,27 @@ export fun clever_wasm_bridge_enter(vmBuf: &mut Slice<U64>, save: &mut Slice<U64
 export fun clever_wasm_bridge_leave(vmBuf: &mut Slice<U64>, save: &Slice<U64>, rc: U32): U32 {
   if (vmBuf.len < VM_MIN_WORDS || vmGet(vmBuf, HDR_MAGIC) != VM_MAGIC) { return ERR_BAD_FUNC_INDEX }
   vmBridgeLeave(vmBuf, save, rc)
+}
+
+// Native exception handling (src/jit_eh.clvr): raise (kind 0, `arg` = tag, payload count in bits
+// 8..15 of `kind`, payload in `buf`), raise an exnref again (kind 1) or catch at the throwing
+// site `arg` (kind 2: 1-based handler position or 0, payload to `buf`).
+@noabort(strict)
+export fun clever_wasm_eh_rt(vmBuf: &mut Slice<U64>, kind: U64, arg: U64, buf: &mut Slice<U64>): U64 {
+  if (vmBuf.len < VM_MIN_WORDS || vmGet(vmBuf, HDR_MAGIC) != VM_MAGIC) { return ERR_BAD_FUNC_INDEX.toU64() }
+  vmEhRuntime(vmBuf, kind, arg, buf)
+}
+
+// Exception store and native frames. mode 2: collect, `roots` being every word under native frames
+// that may be an exnref; returns the free slots after it. mode 0 / 1: native code was released / attached; no trampoline is live
+// (W3X_JIT_ATTACHED = 0). Returns, on attach to a module with ref catches, the word index of
+// W3X_JIT_ATTACHED: the host counts its live trampolines there, else 0.
+@noabort(strict)
+export fun clever_wasm_eh_collect(vmBuf: &mut Slice<U64>, roots: &Slice<U64>, mode: U64): U64 {
+  if (vmBuf.len < VM_MIN_WORDS || vmGet(vmBuf, HDR_MAGIC) != VM_MAGIC) { return 0u64 }
+  if (mode >= 2u64) { return vmEhCollect(vmBuf, roots) }
+  w3Set(vmBuf, W3X_JIT_ATTACHED, 0u64)
+  val at = vmGet(vmBuf, HDR_W3X) +% W3X_JIT_ATTACHED
+  if (mode == 0u64 || vmGet(vmBuf, HDR_W3X) == 0u64 || at >= vmBuf.len ||
+      (w3Get(vmBuf, W3X_INFO) & W3_HAS_REF_CATCH) == 0u64) { 0u64 } else { at }
 }

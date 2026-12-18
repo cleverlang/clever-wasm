@@ -128,3 +128,142 @@ fun vmThrowEscaping(vmBuf: &mut Slice<U64>, tag: U32, payload: &Slice<U64>): U32
   w3Set(vmBuf, W3X_ESCAPED, slot.toU64() +% 1u64)
   TRAP_UNCAUGHT_EXN
 }
+
+// ---- Native exception handling runtime (src/jit_eh.clvr) ----
+//
+// Compiled code raises and catches exceptions through one host helper. An exception in flight
+// between native frames is the store slot named by W3X_ESCAPED, exactly as for an exception that
+// escapes an interpreter call, so every tier hands it on unchanged.
+
+const EH_RT_THROW: U64 = 0u64      // arg = tag, payload in `buf`: raise it
+const EH_RT_THROW_REF: U64 = 1u64  // arg = exnref: raise it again
+const EH_RT_CATCH: U64 = 2u64      // arg = pc of the throwing site: select its handler
+
+// Raise a new exception of `tag` with the `n` payload words of `buf`. 0 when it is in flight.
+@noabort(strict)
+fun vmEhThrow(vmBuf: &mut Slice<U64>, tag: U64, buf: &Slice<U64>, n: U64): U64 {
+  val words = exnSlotWords(vmBuf)
+  if (words == 0u64 || n >= words || n > buf.len || tag > 0xFFFF_FFFFu64) { return TRAP_EXN_STORE_FULL.toU64() }
+  // Native frames hold roots the interpreter's collector cannot see: never collect here
+  // (a full store returns to the host, which collects conservatively and retries).
+  val gcOk = w3Get(vmBuf, W3X_EXN_GC_OK)
+  w3Set(vmBuf, W3X_EXN_GC_OK, 0u64)
+  val slot = exnMake(vmBuf, 0u32, tag.truncU32(), 0u64, 0u32)
+  w3Set(vmBuf, W3X_EXN_GC_OK, gcOk)
+  if (slot == EXN_NONE) { return TRAP_EXN_STORE_FULL.toU64() }
+  val b = exnSlotBase(vmBuf, slot)
+  vmSet(vmBuf, b, exnHeader(tag.truncU32(), n.truncU32()))
+  for (k in 0u64 until 64u64) {
+    if (k >= n || k >= buf.len) { break }
+    vmSet(vmBuf, b +% 1u64 +% k, buf[k])
+  }
+  val old = w3Get(vmBuf, W3X_ESCAPED)
+  if (old != 0u64) { exnRelease(vmBuf, (old -% 1u64).truncU32()) }
+  w3Set(vmBuf, W3X_ESCAPED, slot.toU64() +% 1u64)
+  0u64
+}
+
+// Raise the exception `ref` names again. 0 when it is in flight, else the null-exnref trap.
+@noabort(strict)
+fun vmEhThrowRef(vmBuf: &mut Slice<U64>, ref: U64): U64 {
+  if (!exnRefIs(ref) || exnSlotWords(vmBuf) == 0u64 ||
+      (vmGet(vmBuf, exnSlotBase(vmBuf, exnRefSlot(ref))) & EXN_LIVE) == 0u64) {
+    return TRAP_NULL_EXNREF.toU64()
+  }
+  val slot = exnRefSlot(ref).toU64()
+  val old = w3Get(vmBuf, W3X_ESCAPED)
+  if (old != 0u64 && old != slot +% 1u64) { exnRelease(vmBuf, (old -% 1u64).truncU32()) }
+  w3Set(vmBuf, W3X_ESCAPED, slot +% 1u64)
+  0u64
+}
+
+// Catch the exception in flight at the throwing site `pc`: the 1-based position of the first
+// clause that matches it, counting the clauses of the regions around `pc` from the innermost
+// one, as the compiler numbers a site's handlers (jitEhSiteClause). On a match its payload, then
+// for catch_ref / catch_all_ref its exnref, go to `buf` and it is no longer in flight; 0 leaves
+// it in flight for the caller.
+@noabort(strict)
+fun vmEhCatch(vmBuf: &mut Slice<U64>, pc: U64, buf: &mut Slice<U64>): U64 {
+  val esc = w3Get(vmBuf, W3X_ESCAPED)
+  if (esc == 0u64 || esc > EXN_SLOTS.toU64() || pc > 0xFFFF_FFFFu64 || exnSlotWords(vmBuf) == 0u64) { return 0u64 }
+  val slot = (esc -% 1u64).truncU32()
+  val sb = exnSlotBase(vmBuf, slot)
+  val head = vmGet(vmBuf, sb)
+  if ((head & EXN_LIVE) == 0u64) { return 0u64 }
+  val tag = exnHeaderTag(head)
+  val tab = w3Get(vmBuf, W3X_EH_REGIONS)
+  val nR = w3Get(vmBuf, W3X_EH_NREGIONS)
+  var r = if (nR > MAX_EH_REGIONS.toU64()) { MAX_EH_REGIONS.toU64() } else { nR }
+  var ord = 0u64
+  for (step in 0u64 until MAX_EH_REGIONS.toU64()) {
+    if (r == 0u64) { break }
+    r = r -% 1u64
+    if (ehRegionContains(vmGet(vmBuf, tab +% r *% 2u64), pc.truncU32())) {
+      val info = vmGet(vmBuf, tab +% r *% 2u64 +% 1u64)
+      // Compiled functions contain neither delegates nor legacy clauses (jitEhSiteClause).
+      if ((info & EH_DELEGATE) != 0u64) { return 0u64 }
+      val at = info & 0xFFFF_FFFFu64
+      val nC = info >> 32u64
+      for (c in 0u64 until 256u64) {
+        if (c >= nC) { break }
+        val cl = vmGet(vmBuf, OFF_BRTAB +% at +% c *% 2u64 +% 1u64)
+        ord = ord +% 1u64
+        if (ehClauseMatches(cl, tag)) {
+          if (ehClauseIsLegacy(cl)) { return 0u64 }
+          var n = 0u64
+          if (ehClausePushesPayload(cl)) {
+            n = exnHeaderCount(head).toU64()
+            for (k in 0u64 until 64u64) {
+              if (k >= n || k >= buf.len) { break }
+              buf[k] = vmGet(vmBuf, sb +% 1u64 +% k)
+            }
+          }
+          if (ehClauseIsRef(cl)) {
+            val ref = exnShare(vmBuf, slot)
+            if (n < buf.len) { buf[n] = ref }
+          } else { exnRelease(vmBuf, slot) }
+          w3Set(vmBuf, W3X_ESCAPED, 0u64)
+          return ord
+        }
+      }
+    }
+  }
+  0u64
+}
+
+// Collect the exception store below native frames: `roots` holds every word that may be an
+// exnref there (the JIT host scans its stacks and context conservatively), the value stack is
+// taken whole, and the exceptions in flight stay.
+@noabort(strict)
+fun vmEhCollect(vmBuf: &mut Slice<U64>, roots: &Slice<U64>): U64 {
+  if (w3Get(vmBuf, W3X_EXN_POOL) == 0u64 || exnSlotWords(vmBuf) == 0u64 || w3Get(vmBuf, W3X_GC_BASE) != 0u64) { return 0u64 }
+  for (k in 0u64 until 1048576u64) {
+    if (k >= roots.len) { break }
+    exnMarkRef(vmBuf, roots[k])
+  }
+  val esc = w3Get(vmBuf, W3X_ESCAPED)
+  if (esc != 0u64) { exnMarkRef(vmBuf, exnRefMake((esc -% 1u64).truncU32())) }
+  val ht = w3Get(vmBuf, W3X_HOST_THROW)
+  if (ht != 0u64) { exnMarkRef(vmBuf, exnRefMake((ht -% 1u64).truncU32())) }
+  vmCollect(vmBuf, VM_VSTACK_CAP)
+  var free = 0u64
+  for (s in 0u32 until EXN_SLOTS) {
+    if ((vmGet(vmBuf, exnSlotBase(vmBuf, s)) & EXN_LIVE) == 0u64) { free = free +% 1u64 }
+  }
+  free
+}
+
+@noabort(strict)
+private fun exnMarkRef(vmBuf: &mut Slice<U64>, v: U64) {
+  if (!exnRefIs(v)) { return }
+  val b = exnSlotBase(vmBuf, exnRefSlot(v))
+  val h = vmGet(vmBuf, b)
+  if ((h & EXN_LIVE) != 0u64) { vmSet(vmBuf, b, h | EXN_MARK) }
+}
+
+@noabort(strict)
+fun vmEhRuntime(vmBuf: &mut Slice<U64>, kind: U64, arg: U64, buf: &mut Slice<U64>): U64 {
+  if ((kind & 255u64) == EH_RT_CATCH) { return vmEhCatch(vmBuf, arg, buf) }
+  if ((kind & 255u64) == EH_RT_THROW_REF) { return vmEhThrowRef(vmBuf, arg) }
+  vmEhThrow(vmBuf, arg, buf, (kind >> 8u64) & 255u64)
+}

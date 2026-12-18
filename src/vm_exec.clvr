@@ -64,8 +64,10 @@ fun vmExecFromMode(
   if (vmBuf.len < VM_MIN_WORDS) { return ERR_WORKSPACE_TOO_SMALL }
   if (vmGet(vmBuf, HDR_MAGIC) != VM_MAGIC) { return ERR_BAD_FUNC_INDEX }
   // The collector may run when no native frame is below us: the interpreter API, or a root-level
-  // JIT fallback in a module with ref catches or a GC arena (the JITs compile none of its functions).
-  val refModule = (w3Get(vmBuf, W3X_INFO) & W3_HAS_REF_CATCH) != 0u64 || w3Get(vmBuf, W3X_GC_BASE) != 0u64
+  // JIT fallback in a module with a GC arena, or with ref catches and no live JIT trampoline
+  // (W3X_JIT_ATTACHED: native frames would hide exnrefs; the JIT host collects for them).
+  val refModule = ((w3Get(vmBuf, W3X_INFO) & W3_HAS_REF_CATCH) != 0u64 && w3Get(vmBuf, W3X_JIT_ATTACHED) == 0u64) ||
+    w3Get(vmBuf, W3X_GC_BASE) != 0u64
   w3Set(vmBuf, W3X_EXN_GC_OK, if ((pureInterp || refModule) && csp0 == 0u32 && fp0 == 0u32) { 1u64 } else { 0u64 })
   val nFuncs = vmGet(vmBuf, HDR_NUM_FUNCS)
   if (funcIdx.toU64() >= nFuncs) { return ERR_BAD_FUNC_INDEX }
@@ -225,11 +227,20 @@ private fun exnAlloc(vmBuf: &mut Slice<U64>, sp: U32): U32 {
   EXN_NONE
 }
 
-// Without any catch_ref / catch_all_ref clause no exnref can ever be materialized, so a caught
-// or escaping exception is unreachable afterwards and its slot is freed at once.
+// An exception no exnref names (none can exist without a catch_ref / catch_all_ref clause, and
+// EXN_SHARED records every one made) is unreachable once caught or escaped: free its slot at once.
 @noabort(strict)
 fun exnRelease(vmBuf: &mut Slice<U64>, slot: U32) {
-  if ((w3Get(vmBuf, W3X_INFO) & W3_HAS_REF_CATCH) == 0u64) { vmSet(vmBuf, exnSlotBase(vmBuf, slot), 0u64) }
+  val b = exnSlotBase(vmBuf, slot)
+  if ((w3Get(vmBuf, W3X_INFO) & W3_HAS_REF_CATCH) == 0u64 || (vmGet(vmBuf, b) & EXN_SHARED) == 0u64) { vmSet(vmBuf, b, 0u64) }
+}
+
+// The exnref of `slot`, which from now on only the collector frees.
+@noabort(strict)
+fun exnShare(vmBuf: &mut Slice<U64>, slot: U32): U64 {
+  val b = exnSlotBase(vmBuf, slot)
+  vmSet(vmBuf, b, vmGet(vmBuf, b) | EXN_SHARED)
+  exnRefMake(slot)
 }
 
 // Innermost try_table handler of the static region table that covers `pc` and catches `tag`.
@@ -317,7 +328,8 @@ fun ehUnwind(vmBuf: &mut Slice<U64>, slot: U32, csp0: U32): U32 {
       if (!ehLandOk(fp, tgtH, arity, VM_VSTACK_CAP)) { return TRAP_VALUE_STACK_OVERFLOW }
       var at = fp +% tgtH
       if (ehClauseIsLegacy(cl)) {
-        vmSet(vmBuf, OFF_VSTACK +% at.toU64(), exnRefMake(slot))
+        val ref = exnShare(vmBuf, slot)
+        vmSet(vmBuf, OFF_VSTACK +% at.toU64(), ref)
         at = at +% 1u32
       }
       if (ehClausePushesPayload(cl)) {
@@ -327,7 +339,8 @@ fun ehUnwind(vmBuf: &mut Slice<U64>, slot: U32, csp0: U32): U32 {
         at = at +% nPay
       }
       if (ehClauseIsRef(cl)) {
-        vmSet(vmBuf, OFF_VSTACK +% at.toU64(), exnRefMake(slot))
+        val ref = exnShare(vmBuf, slot)
+        vmSet(vmBuf, OFF_VSTACK +% at.toU64(), ref)
         at = at +% 1u32
       } else {
         exnRelease(vmBuf, slot)
@@ -1170,7 +1183,15 @@ fun vmRunFrames(vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>, pc0: U32, end0: U32
         val n = insnAux1(w0)
         if (sp < n) { return TRAP_VALUE_STACK_OVERFLOW }
         slot = exnMake(vmBuf, sp, w1.truncU32(), OFF_VSTACK +% (sp -% n).toU64(), n)
-        if (slot == EXN_NONE) { vmSet(vmBuf, HDR_FUEL_REM, fuel); return TRAP_EXN_STORE_FULL }
+        if (slot == EXN_NONE) {
+          // Native frames below hold roots this collector cannot see: the JIT host collects with
+          // them, then the throw runs again (src/vm_bridge.clvr).
+          if (w3Get(vmBuf, W3X_JIT_ATTACHED) != 0u64) {
+            return vmSuspendHost(vmBuf, HOST_EH_COLLECT, sp, pc -% 1u32, codeEnd, fp, csp, csp0, curNumRes, fuel)
+          }
+          vmSet(vmBuf, HDR_FUEL_REM, fuel)
+          return TRAP_EXN_STORE_FULL
+        }
         sp = sp -% n
       } else {
         if (sp == 0u32) { return TRAP_VALUE_STACK_OVERFLOW }

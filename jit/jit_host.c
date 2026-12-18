@@ -187,6 +187,22 @@ static __attribute__((noinline)) uint32_t resume_imports(CwJitCtx *ctx, uint8_t 
 
 /* ---- thunks called from JIT code (AAPCS64; x19..x28 preserved) ---- */
 
+/* Exception handling (src/jit_eh.clvr): CwJitCtx.reserved[] slots shared with the code. */
+#define CW_CTX_H_EH 3u       /* JCTX_H_EH: raise or catch through clever_wasm_eh_rt          */
+#define CW_CTX_EH_PAYLOAD 5u /* JCTX_EH_PAYLOAD: nine words, the payload then a caught exnref */
+#define CW_CTX_H_EH_CALL 14u /* JCTX_H_EH_CALL: a guarded call through a fresh trampoline    */
+#define CW_CTX_STACK_TOP 15u /* entry_sp of the outermost trampoline while trampolines nest */
+#define CW_CTX_EH_LIVE 16u   /* vm word counting live trampolines (modules with ref catches), else 0 */
+static uint64_t h_eh(CwJitCtx *ctx, uint64_t kind, uint64_t arg);
+static uint32_t h_eh_call(void *entry, CwJitCtx *ctx, uint64_t budget);
+/* Native frames may hide exnrefs from the interpreter's collector: in a module with ref catches,
+ * count live trampolines in the vm (W3X_JIT_ATTACHED), which the interpreter checks. */
+static void eh_attached(CwJitCtx *ctx, uint64_t *vm, uint64_t vm_words, uint64_t on) {
+    uint64_t none = 0;
+    ctx->reserved[CW_CTX_EH_LIVE] = clever_wasm_eh_collect(vm, vm_words, &none, 0, on);
+}
+
+
 static uint32_t h_call(uint32_t f, uint64_t fp, uint64_t depth, CwJitCtx *ctx) {
     uint64_t *vm = ctx_vm(ctx);
     uint64_t sig = vm[OFF_FUNCS + 2u * f + 1u];
@@ -879,6 +895,8 @@ int cw_jit_init(CwJit *j, uint64_t vm_words, uint64_t mem_len) {
     j->ctx->h_fill = (void *)h_fill;
     j->ctx->h_host_call = no_host_fn;
     j->ctx->reserved[CW_CTX_LAZY] = (uintptr_t)h_lazy;
+    j->ctx->reserved[CW_CTX_H_EH] = (uintptr_t)h_eh;
+    j->ctx->reserved[CW_CTX_H_EH_CALL] = (uintptr_t)h_eh_call;
     j->ctx->reserved[0] = 0; /* active PROT_READ|PROT_WRITE bytes */
 #if CW_HOST_LINUX
     j->ctx->interp_mem = interp_mem;
@@ -1001,6 +1019,7 @@ uint32_t cw_jit_load(CwJit *j, const uint8_t *wasm, size_t len) {
     j->ctx->reserved[0] = active;
     if (!sparse) { j->init_begin = 0; j->init_end = active; }
     refresh_memlim(j->ctx);
+    eh_attached(j->ctx, j->vm, j->vm_words, j->image != NULL);
     return rc;
 }
 
@@ -1050,6 +1069,7 @@ static void bridge_mark(CwJit *j) {
 uint32_t cw_jit_compile(CwJit *j, const uint8_t *wasm, size_t len) {
     if (j->image) {
         clever_wasm_bridge_on(j->vm, j->vm_words, 0);
+        eh_attached(j->ctx, j->vm, j->vm_words, 0);
         j->ctx->reserved[CW_CTX_IMAGE] = 0;
         cw_jit_cache_release(j->image);
         j->image = NULL;
@@ -1065,6 +1085,7 @@ uint32_t cw_jit_compile(CwJit *j, const uint8_t *wasm, size_t len) {
     j->image = img;
     j->ctx->reserved[CW_CTX_IMAGE] = (uintptr_t)img;
     bridge_mark(j);
+    eh_attached(j->ctx, j->vm, j->vm_words, 1);
     return 0;
 }
 
@@ -1087,6 +1108,7 @@ void cw_jit_free(CwJit *j) {
 void cw_jit_reset(CwJit *j) {
     CwJitCtx *ctx = j->ctx;
     ctx->reserved[CW_CTX_IMAGE] = 0;
+    ctx->reserved[CW_CTX_EH_LIVE] = 0;
     if (j->image) cw_jit_cache_release(j->image);
     j->image = NULL;
     uint64_t active = ctx->reserved[0];
@@ -1175,6 +1197,16 @@ static __attribute__((noinline)) uint32_t cw_jit_call_slow(
 }
 
 typedef uint32_t (*cw_trampoline_fn)(CwJitCtx *, void *);
+static inline uint32_t run_tramp(CwJitCtx *ctx, const CwJitImage *img, void *entry) {
+    cw_trampoline_fn tramp = (cw_trampoline_fn)(img->code + img->meta[CW_META_FAST_TRAMPOLINE]);
+    uint64_t live = ctx->reserved[CW_CTX_EH_LIVE];
+    if (__builtin_expect(!live, 1)) return tramp(ctx, entry);
+    uint64_t *vm = ctx_vm(ctx);
+    vm[live]++;
+    uint32_t rc = tramp(ctx, entry);
+    vm[live]--;
+    return rc;
+}
 
 static inline void copy_values(uint64_t *dst, const uint64_t *src, uint32_t n) {
     CW_UNROLL_FULL
@@ -1210,8 +1242,8 @@ static __attribute__((noinline)) uint32_t nested_call(CwJit *j, void *entry, con
     const CwJitImage *img = j->image;
     pack_args(ctx, args, np, params);
     ctx->reserved[CW_CTX_IMAGE] = (uintptr_t)img;
-    cw_trampoline_fn tramp = (cw_trampoline_fn)(img->code + img->meta[CW_META_FAST_TRAMPOLINE]);
-    uint32_t rc = tramp(ctx, entry);
+    if (!ctx->reserved[CW_CTX_STACK_TOP]) ctx->reserved[CW_CTX_STACK_TOP] = saved.entry_sp;
+    uint32_t rc = run_tramp(ctx, img, entry);
     uint64_t out[8];
     if (!rc) collect_results(out, ctx, nr, fp);
     ctx->entry_sp = saved.entry_sp;
@@ -1241,8 +1273,7 @@ static inline uint32_t enter(CwJit *j, void *entry, const uint64_t *args, uint32
     } else {
         pack_args(ctx, args, np, params);
         ctx->reserved[CW_CTX_IMAGE] = (uintptr_t)img;
-        cw_trampoline_fn tramp = (cw_trampoline_fn)(img->code + img->meta[CW_META_FAST_TRAMPOLINE]);
-        rc = tramp(ctx, entry);
+        rc = run_tramp(ctx, img, entry);
         ctx->entry_sp = 0;
         if (!rc) collect_results(results, ctx, nr, fp);
     }
@@ -1349,8 +1380,8 @@ static __attribute__((noinline)) uint32_t bridge_run(CwJitCtx *ctx, uint64_t *vm
         ctx->reserved[CW_CTX_BRIDGE_BUDGET] = budget;
         ctx->reserved[CW_CTX_BRIDGE_CHARGE] = charge;
         ctx->reserved[CW_CTX_BRIDGE_NEST] = sreserved[CW_CTX_BRIDGE_NEST - 1u] + 1u;
-        cw_trampoline_fn tramp = (cw_trampoline_fn)(img->code + img->meta[CW_META_FAST_TRAMPOLINE]);
-        uint32_t rc = tramp(ctx, entry);
+        if (!ctx->reserved[CW_CTX_STACK_TOP]) ctx->reserved[CW_CTX_STACK_TOP] = entry_sp;
+        uint32_t rc = run_tramp(ctx, img, entry);
         if (!rc) collect_results(res, ctx, nr, img->fp_results[f]);
         ctx->entry_sp = entry_sp;
         memcpy(ctx->args, sargs, sizeof sargs);
@@ -1390,4 +1421,53 @@ static __attribute__((noinline)) uint32_t bridge_call(CwJitCtx *ctx, uint64_t *v
         return rc;
     }
     return clever_wasm_resume_host(vm, ctx->vm_words, mem, ctx->mem_len, out, out_len);
+}
+
+/* ---- native exception handling (src/jit_eh.clvr) ---- */
+
+/* Collect the exception store below native frames: every word of the native stack (callee-saved
+ * registers spilled first) up to the outermost trampoline, and of the context, may be an exnref. */
+static __attribute__((noinline)) uint64_t eh_collect(CwJitCtx *ctx) {
+    uintptr_t top = ctx->reserved[CW_CTX_STACK_TOP] ? ctx->reserved[CW_CTX_STACK_TOP] : ctx->entry_sp;
+    uint64_t roots[8 + 8 + CW_JIT_MAX_PARAMS + 9];
+    memcpy(roots, ctx->args, sizeof ctx->args);
+    memcpy(roots + 8, ctx->results, sizeof ctx->results);
+    memcpy(roots + 16, ctx->xargs, sizeof ctx->xargs);
+    memcpy(roots + 16 + CW_JIT_MAX_PARAMS, ctx->reserved + CW_CTX_EH_PAYLOAD, 9 * sizeof(uint64_t));
+    __asm__ volatile("" : : "r"(roots) : "memory");
+    __builtin_unwind_init();
+    uintptr_t lo;
+    __asm__ volatile("mov %0, sp" : "=r"(lo));
+    if (!top || lo >= top || (lo & 7u)) return 0;
+    return clever_wasm_eh_collect(ctx_vm(ctx), ctx->vm_words, (uint64_t *)lo, (top - lo) / 8u, 2);
+}
+
+static uint64_t h_eh(CwJitCtx *ctx, uint64_t kind, uint64_t arg) {
+    uint64_t rc = clever_wasm_eh_rt(ctx_vm(ctx), ctx->vm_words, kind, arg, ctx->reserved + CW_CTX_EH_PAYLOAD, 9);
+    /* A full store under native frames: collect conservatively and retry once. */
+    if (rc == 15u && (kind & 255u) == 0u && eh_collect(ctx))
+        rc = clever_wasm_eh_rt(ctx_vm(ctx), ctx->vm_words, kind, arg, ctx->reserved + CW_CTX_EH_PAYLOAD, 9);
+    return rc;
+}
+
+/* A call inside a try_table region: enter the callee's function-table slot `entry` through a fresh
+ * trampoline at the caller's stack budget, so that a trap still unwinds to the outermost
+ * trampoline (the stub rethrows every status but 12) while an exception returns here. The
+ * trampoline reads its arguments from the context and leaves its results there. */
+static uint32_t h_eh_call(void *entry, CwJitCtx *ctx, uint64_t budget) {
+    const CwJitImage *img = (const CwJitImage *)(uintptr_t)ctx->reserved[CW_CTX_IMAGE];
+    if (!img) return 22u;
+    uint64_t frames = budget & 4095u, values = budget >> 12;
+    uint64_t entry_sp = ctx->entry_sp, b = ctx->reserved[CW_CTX_BRIDGE_BUDGET], c = ctx->reserved[CW_CTX_BRIDGE_CHARGE];
+    uint64_t top = ctx->reserved[CW_CTX_STACK_TOP];
+    if (!top) ctx->reserved[CW_CTX_STACK_TOP] = entry_sp;
+    ctx->reserved[CW_CTX_BRIDGE_BUDGET] = budget;
+    ctx->reserved[CW_CTX_BRIDGE_CHARGE] = values > 16u * frames ? values : 16u * frames;
+    cw_trampoline_fn tramp = (cw_trampoline_fn)(img->code + img->meta[CW_META_FAST_TRAMPOLINE]);
+    uint32_t rc = tramp(ctx, entry);
+    ctx->entry_sp = entry_sp;
+    ctx->reserved[CW_CTX_BRIDGE_BUDGET] = b;
+    ctx->reserved[CW_CTX_BRIDGE_CHARGE] = c;
+    ctx->reserved[CW_CTX_STACK_TOP] = top;
+    return rc;
 }

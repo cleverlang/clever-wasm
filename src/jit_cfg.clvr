@@ -15,6 +15,24 @@ private inline fun jcIsBinary(op: U64): Bool =
     (op >= 0x6Au64 && op <= 0x78u64) || (op >= 0x7Cu64 && op <= 0x8Au64) ||
     (op >= 0x92u64 && op <= 0x98u64) || (op >= 0xA0u64 && op <= 0xA6u64)
 
+// A try_table entry in a compiled function: every clause label of its region is a jump target
+// with the label's height plus the payload (src/jit_eh.clvr).
+private fun jcEhMark(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, i: U64, h: U64, r: U64): Bool {
+  val (ok, start, end, at, n) = jitEhRegion(vmBuf, r)
+  if (!ok || start != st.codeStart +% i +% 1u64 || end < start || end > st.codeStart +% st.codeLen) { return false }
+  for (c in 0u64 until EH_MAX_SITE_CLAUSES) {
+    if (c >= n) { break }
+    val (okC, _, _, pc, th, ar) = jitEhClause(vmBuf, at +% 2u64 *% c)
+    if (!okC || th < st.nLocals || th > h || !jcTarget(work, st, i, pc, th +% ar)) { return false }
+    // The label's operands arrive from the runtime: count them even when the handler pops first.
+    if (th +% ar > st.maxH) { st.maxH = th +% ar }
+  }
+  st.ehOps = 1u64
+  if (r < st.ehRegLo) { st.ehRegLo = r }
+  if (r >= st.ehRegHi) { st.ehRegHi = r +% 1u64 }
+  true
+}
+
 inline fun jitInfoPack(join: Bool, h: U64): U64 = (if (join) { JI_JOIN } else { 0u64 }) | JI_REACHED | h
 inline fun jitInfoHeight(inf: U64): U64 = inf & JI_HMASK
 
@@ -52,6 +70,9 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
   st.maxH = nLocals
   st.maxDepth = 0u64
   st.hasCalls = 0u64
+  st.ehOps = 0u64
+  st.ehRegLo = MAX_EH_REGIONS.toU64()
+  st.ehRegHi = 0u64
   if (f >= st.nFuncs || ce <= cs || ce > vmGet(vmBuf, HDR_CODE_LEN)) { return false }
   val len = ce -% cs
   if (len > JIT_MAX_FN_INSNS || nParams > JIT_MAX_PARAMS || nResults > JIT_MAX_ARGS) { return false }
@@ -201,6 +222,28 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
       } else if (op == 0xF2u64 || op == 0xF3u64) {
         if (h < base +% 3u64) { return false }
         h = h -% 3u64
+      } else if (op == OP_REF_LOCALS.toU64()) {
+        // Null reference locals: stores into frame locals only.
+        if (w1 > nLocals || a1 > nLocals -% w1) { return false }
+        for (k in 0u64 until 1024u64) {
+          if (k >= a1) { break }
+          st.localW[(w1 +% k) & 1023u64] = 1u32
+        }
+      } else if (op == OP_TRY_MARK.toU64()) {
+        if (!jcEhMark(vmBuf, work, st, i, h, w1)) { return false }
+      } else if (op == OP_THROW.toU64()) {
+        val tw = jitEhTag(vmBuf, w1)
+        if (tw == IR_NONE || jitEhTagSlots(tw) != a1 || h < base +% a1) { return false }
+        h = h -% a1
+        helper = true
+        st.ehOps = 1u64
+        term = true
+      } else if (op == OP_THROW_REF.toU64()) {
+        if (h < base +% 1u64) { return false }
+        h = h -% 1u64
+        helper = true
+        st.ehOps = 1u64
+        term = true
       } else if (op == OP_SIMD.toU64()) {
         val (pops, pushes) = vsArity(w0)
         if (pops == 0u64 || h < base +% pops || w1 > 0xFFFF_FFFFu64) { return false }
@@ -213,6 +256,7 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
       fall = !term
     }
   }
+  if (st.maxH > maxH) { maxH = st.maxH }
   st.maxH = maxH
   st.maxDepth = maxH -% nLocals
   st.leaf = if (st.hasCalls == 0u64 && !helper) { 1u64 } else { 0u64 }

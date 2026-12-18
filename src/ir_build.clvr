@@ -4,7 +4,16 @@ package clever_wasm
 // A stack slot can have unrelated types at different program points. Keep
 // its type on each SSA definition and infer it across live joins only.
 private inline fun irIsTerm(op: U64): Bool =
-  op == 0u64 || (op >= 0x0Cu64 && op <= 0x0Fu64) || op == 0xF0u64 || op == 0xF1u64 || op == 0xF4u64
+  op == 0u64 || (op >= 0x0Cu64 && op <= 0x0Fu64) || op == 0xF0u64 || op == 0xF1u64 || op == 0xF4u64 ||
+  op == OP_THROW.toU64() || op == OP_THROW_REF.toU64()
+
+// try_table, throw and throw_ref (src/jit_eh.clvr): never inlined, nor lowered in region mode.
+private inline fun irEhOp(op: U64): Bool = op >= OP_THROW.toU64() && op <= OP_TRY_MARK.toU64()
+
+// A local's IR type from its local.get/set/tee value type: references are 64-bit words.
+private inline fun irLocalTy(t: U64): U64 =
+  if (t == 0x7Bu64 || t == VAL_FUNCREF.toU64() || t == VAL_EXTERNREF.toU64() || t == VAL_EXNREF.toU64()) { IR_TY_I64 }
+  else if (t >= 0x7Cu64 && t <= 0x7Fu64) { 128u64 -% t } else { IR_TY_VOID }
 
 private inline fun irUnary(op: U64): Bool =
   op == 0x45u64 || op == 0x50u64 || (op >= 0x67u64 && op <= 0x69u64) ||
@@ -15,7 +24,7 @@ private inline fun irUnary(op: U64): Bool =
 private inline fun irDoubleWord(op: U64): Bool = op >= 0xE3u64 && op <= 0xE6u64
 
 private inline fun irSupported(op: U64): Bool =
-  irIsTerm(op) || irDoubleWord(op) || op == OP_SIMD.toU64() || op == OP_BULK.toU64() || op == 0x10u64 || op == 0x11u64 || op == 0x1Au64 || op == 0x1Bu64 ||
+  irIsTerm(op) || op == OP_TRY_MARK.toU64() || op == OP_REF_LOCALS.toU64() || irDoubleWord(op) || op == OP_SIMD.toU64() || op == OP_BULK.toU64() || op == 0x10u64 || op == 0x11u64 || op == 0x1Au64 || op == 0x1Bu64 ||
   (op >= 0x20u64 && op <= 0x26u64) || (op >= 0xD0u64 && op <= 0xD2u64) || (op >= 0x28u64 && op <= 0x40u64) || op == 0xF2u64 || op == 0xF3u64 ||
   (op >= 0x41u64 && op <= 0xC4u64) || (op >= 0xF5u64 && op <= 0xFCu64)
 
@@ -23,8 +32,8 @@ private inline fun irSupported(op: U64): Bool =
 // stale height before reading an uninitialized operand as an instruction.
 private inline fun irRequiredDepth(op: U64): U64 {
   if (op == OP_SIMD.toU64() || op == OP_BULK.toU64()) { return 0u64 }
-  if (op == 0xD0u64 || op == 0xD2u64) { return 0u64 }
-  if (op == 0xD1u64 || op == 0x25u64) { return 1u64 }
+  if (op == 0xD0u64 || op == 0xD2u64 || op == OP_THROW.toU64() || op == OP_TRY_MARK.toU64() || op == OP_REF_LOCALS.toU64()) { return 0u64 }
+  if (op == 0xD1u64 || op == 0x25u64 || op == OP_THROW_REF.toU64()) { return 1u64 }
   if (op == 0x26u64) { return 2u64 }
   if (irDoubleWord(op)) { return if (op <= 0xE4u64) { 4u64 } else { 2u64 } }
   if (op == 0x1Bu64 || op == 0xF2u64 || op == 0xF3u64) { return 3u64 }
@@ -223,9 +232,16 @@ private fun irDiscover(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &
     if (op >= 0x20u64 && op <= 0x22u64) {
       val x = jInsnW1(vm, pc)
       if (x >= st.nLocals) { return false }
-      val t = insnAux1(word).toU64() & 255u64
-      if (t == 0x7Bu64) { ir.varTy[x & 511u64] = IR_TY_I64.truncU8() }
-      else if (t >= 0x7Cu64 && t <= 0x7Fu64) { ir.varTy[x & 511u64] = (128u64 -% t).truncU8() }
+      val ty = irLocalTy(insnAux1(word).toU64() & 255u64)
+      if (ty != IR_TY_VOID) { ir.varTy[x & 511u64] = ty.truncU8() }
+    } else if (op == OP_REF_LOCALS.toU64()) {
+      val x = jInsnW1(vm, pc)
+      val n = insnAux1(word).toU64()
+      if (x > st.nLocals || n > st.nLocals -% x) { return false }
+      for (k in 0u64 until IR_MAX_VARS) {
+        if (k >= n) { break }
+        ir.varTy[(x +% k) & 1023u64] = IR_TY_I64.truncU8()
+      }
     }
     val info = jwRead(w, JW_INFO +% i)
     if ((info & JI_REACHED) == 0u64) {
@@ -358,7 +374,7 @@ private fun irCheckInline(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir
     if (!hot && !once && st.nCanon != JIT_NCANON && (op == 0x0Cu64 || op == 0x0Du64) && x <= pc) { return false }
     // An inlined call_indirect stays a call. Each copy only multiplies
     // clobbers of both caller-saved banks, so keep such helpers out of line.
-    if (!irSupported(op) || op == OP_SIMD.toU64() || op == OP_BULK.toU64() || op == 0x11u64 ||
+    if (!irSupported(op) || irEhOp(op) || op == OP_REF_LOCALS.toU64() || op == OP_SIMD.toU64() || op == OP_BULK.toU64() || op == 0x11u64 ||
         (needLeaf && op == 0x10u64) ||
         (depth == 3u64 && (op == 0x10u64 || op == 0x40u64 || op == 0xF2u64 || op == 0xF3u64))) { return false }
     if (op >= 0x20u64 && op <= 0x22u64) {
@@ -512,6 +528,125 @@ private fun irTaken(w: &mut Slice<U32>, ir: &mut IrState,
   tramp
 }
 
+// Type of payload word k of the tag whose W3X_TAGS word is `tw`.
+private fun irEhPayloadType(vm: &Slice<U64>, w: &Slice<U32>, tw: U64, k: U64): U64 {
+  val canon = vmGet(vm, OFF_TYPES +% (tw & 511u64)) & 511u64
+  val mask = vmGet(vm, OFF_TYPES +% canon) >> (24u64 & 63u64)
+  val ty = irParamType(w, canon, mask, k)
+  if (ty == IR_TY_VOID) { IR_TY_I64 } else { ty }
+}
+
+// The dispatch block of the site at `pc` with `depth` operands flushed: a br_table on the handler
+// position vmEhCatch returns, to a block per clause that loads the payload into the label's
+// operands and jumps to it, or (position 0) to a trap that lets the exception escape further.
+private fun irEhDispatch(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut IrState, pc: U64,
+                         cs: U64, len: U64, map: U64, vb: U64, base: U64, depth: U64): U64 {
+  var n = 0u64
+  for (k in 0u64 until EH_MAX_SITE_CLAUSES +% 1u64) {
+    if (jitEhSiteClause(vm, st.ehRegLo, st.ehRegHi, pc, k) == IR_NONE) { break }
+    n = n +% 1u64
+  }
+  if (n == 0u64 || n > EH_MAX_SITE_CLAUSES) { ir.failed = 1u64; return IR_NO_BLK }
+  val disp = irNewBlock(w, ir)
+  val miss = irNewBlock(w, ir)
+  val at = irReserveArgs(ir, n +% 1u64)
+  if (ir.failed != 0u64 || at == IR_NONE) { ir.failed = 1u64; return IR_NO_BLK }
+  irSetBlockPos(w, disp, base)
+  irSetBlockStart(w, disp, base +% depth)
+  ir.hasCalls = 1u64
+  val sel = irEmit(w, ir, disp, IR_EH_CATCH, IR_TY_I32, IR_CALL_FLAG | IR_MEM_READ | IR_MEM_WRITE,
+                   IR_NONE, IR_NONE, IR_NONE, pc)
+  irSetTerm(w, miss, TERM_TRAP, IR_NONE, IR_NO_BLK, IR_NO_BLK, TRAP_UNCAUGHT_EXN.toU64())
+  irSetArg(w, at, miss)
+  irAddPred(w, ir, miss, disp)
+  for (j in 0u64 until EH_MAX_SITE_CLAUSES) {
+    if (j >= n || ir.failed != 0u64) { break }
+    val (ok, kind, tag, tpc, th, ar) = jitEhClause(vm, jitEhSiteClause(vm, st.ehRegLo, st.ehRegHi, pc, j))
+    val h = vb +% th
+    val target = irTarget(w, ir, cs, len, map, tpc)
+    if (!ok || h < base || h +% ar > ir.nVars || target == IR_NO_BLK) { ir.failed = 1u64; return IR_NO_BLK }
+    var edge = target
+    if (ar != 0u64) {
+      edge = irNewBlock(w, ir)
+      if (edge == IR_NO_BLK) { return edge }
+      irSetBlockPos(w, edge, base)
+      irSetBlockStart(w, edge, base +% depth)
+      val tw = jitEhTag(vm, tag)
+      // The payload, then the exnref of catch_ref / catch_all_ref.
+      val nPay = if (jitEhCatchRef(kind)) { ar -% 1u64 } else { ar }
+      for (k in 0u64 until EH_BUF_WORDS) {
+        if (k >= ar) { break }
+        val ty = if (k >= nPay) { IR_TY_I64 } else { irEhPayloadType(vm, w, tw, k) }
+        val v = irEmit(w, ir, edge, IR_EH_PAYLOAD, ty, IR_MEM_READ | IR_MEM_WRITE, IR_NONE, IR_NONE, IR_NONE, k)
+        irEmit(w, ir, edge, IR_VSET, IR_TY_VOID, 0u64, v, IR_NONE, h +% k, 0u64)
+      }
+      irJump(w, ir, edge, target)
+    }
+    irSetArg(w, at +% 1u64 +% j, edge)
+    irAddPred(w, ir, edge, disp)
+  }
+  irSetTerm(w, disp, TERM_BR_TAB, sel, at, n +% 1u64, 0u64)
+  if (ir.failed != 0u64) { IR_NO_BLK } else { disp }
+}
+
+// throw: jump to a handler of this function with the payload as operands, else raise the exception
+// for the caller. throw_ref: raise its exception, then dispatch like a guarded call.
+private fun irLowerThrow(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut IrState,
+                         stack: &Array<U64, 512>, b: U64, pc: U64, d: U64, cs: U64, len: U64,
+                         map: U64, vb: U64, base: U64) {
+  val word = jInsnW0(vm, pc)
+  ir.hasCalls = 1u64
+  if ((word & 255u64) == OP_THROW_REF.toU64()) {
+    if (d == 0u64) { ir.failed = 1u64; return }
+    irEmit(w, ir, b, IR_EH_THROW_REF, IR_TY_VOID, IR_CALL_FLAG | IR_MEM_READ | IR_MEM_WRITE | IR_TRAP,
+           stack[(d -% 1u64) & 511u64], IR_NONE, IR_NONE, 0u64)
+    if (jitEhSiteClause(vm, st.ehRegLo, st.ehRegHi, pc, 0u64) == IR_NONE) {
+      irSetTerm(w, b, TERM_TRAP, IR_NONE, IR_NO_BLK, IR_NO_BLK, TRAP_UNCAUGHT_EXN.toU64())
+      return
+    }
+    irFlush(w, ir, b, stack, base, 0u64, d -% 1u64)
+    val disp = irEhDispatch(vm, w, st, ir, pc, cs, len, map, vb, base, d -% 1u64)
+    if (disp != IR_NO_BLK) { irJump(w, ir, b, disp) }
+    return
+  }
+  val n = insnAux1(word).toU64()
+  val tag = jInsnW1(vm, pc)
+  if (d < n || n > EH_MAX_PAYLOAD) { ir.failed = 1u64; return }
+  var viaRuntime = false
+  for (k in 0u64 until EH_MAX_SITE_CLAUSES) {
+    val cl = jitEhSiteClause(vm, st.ehRegLo, st.ehRegHi, pc, k)
+    if (cl == IR_NONE) { break }
+    val (ok, kind, ctag, tpc, th, ar) = jitEhClause(vm, cl)
+    val all = jitEhCatchAll(kind)
+    if (!ok) { ir.failed = 1u64; return }
+    // An exnref needs a stored exception: raise it and dispatch to the same clause.
+    if ((all || ctag == tag) && jitEhCatchRef(kind)) { viaRuntime = true; break }
+    if (all || ctag == tag) {
+      val h = vb +% th
+      val target = irTarget(w, ir, cs, len, map, tpc)
+      if (h < base || h +% ar > base +% d || (!all && ar != n) || target == IR_NO_BLK) { ir.failed = 1u64; return }
+      irFlush(w, ir, b, stack, base, 0u64, h -% base)
+      irFlush(w, ir, b, stack, h, d -% ar, ar)
+      irJump(w, ir, b, target)
+      return
+    }
+  }
+  for (k in 0u64 until EH_MAX_PAYLOAD) {
+    if (k >= n) { break }
+    irEmit(w, ir, b, IR_EH_SET, IR_TY_VOID, IR_MEM_READ | IR_MEM_WRITE, stack[(d -% n +% k) & 511u64], IR_NONE, IR_NONE,
+           k | (tag << (8u64 & 63u64)))
+  }
+  irEmit(w, ir, b, IR_EH_THROW, IR_TY_VOID, IR_CALL_FLAG | IR_MEM_READ | IR_MEM_WRITE | IR_TRAP,
+         IR_NONE, IR_NONE, IR_NONE, tag | (n << (32u64 & 63u64)))
+  if (!viaRuntime) {
+    irSetTerm(w, b, TERM_TRAP, IR_NONE, IR_NO_BLK, IR_NO_BLK, TRAP_UNCAUGHT_EXN.toU64())
+    return
+  }
+  irFlush(w, ir, b, stack, base, 0u64, d -% n)
+  val disp = irEhDispatch(vm, w, st, ir, pc, cs, len, map, vb, base, d -% n)
+  if (disp != IR_NO_BLK) { irJump(w, ir, b, disp) }
+}
+
 private fun irLowerTerm(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut IrState,
                         stack: &Array<U64, 512>, b: U64, pc: U64, d: U64, cs: U64, len: U64,
                         map: U64, vb: U64, base: U64, ret: U64, rb: U64) {
@@ -521,6 +656,10 @@ private fun irLowerTerm(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: 
   val h = insnAux2(word).toU64() +% (if (op == 0x0Eu64) { 0u64 } else { vb })
   if (op == 0u64) {
     irSetTerm(w, b, TERM_TRAP, IR_NONE, IR_NO_BLK, IR_NO_BLK, TRAP_UNREACHABLE.toU64())
+    return
+  }
+  if (op == OP_THROW.toU64() || op == OP_THROW_REF.toU64()) {
+    irLowerThrow(vm, w, st, ir, stack, b, pc, d, cs, len, map, vb, base)
     return
   }
   if (op == 0x0Fu64 || op == 0xF4u64) {
@@ -724,17 +863,19 @@ private fun irLower(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut
         val child = ir.nBlocks
         val locals = ir.nVars
         if (level == 0u64) { hot = (jwRead(w, IRW_BCBLK +% i) & 0x2_0000u64) != 0u64 }
+        // A call inside a try_table region stays a call: its exceptions return to this site.
+        val guarded = level == 0u64 && jitEhSiteClause(vm, st.ehRegLo, st.ehRegHi, pc, 0u64) != IR_NONE
         // A hot call_indirect through an immutable table whose signature
         // has one slot inlines that slot's small body behind an index
         // guard; every other index takes the checked call (ir_interproc.clvr).
-        val guards = if (indirect && hot && ir.regionEnd == 0u64) { ipGuardCount(st, word, x) } else { 0u64 }
+        val guards = if (indirect && hot && ir.regionEnd == 0u64 && !guarded) { ipGuardCount(st, word, x) } else { 0u64 }
         val callee = if (guards == 1u64) { ipFunc(st, x, 0u64) } else { x }
         val slotK = if (ipInlineSlot(guards, ipBodyLen(vm, callee)) &&
                         irCheckInline(vm, w, st, ir, callee, cp, cr, level, curH, hot)) { 0u64 } else { IP_MAX_GUARDS }
         val idxVar = base +% d +% cp
         val callInfo = x | (cr << (16u64 & 63u64)) | ((curH -% st.nLocals) << (20u64 & 63u64)) | (level << (30u64 & 63u64))
         if (slotK < IP_MAX_GUARDS ||
-            (!indirect && ir.regionEnd == 0u64 && irCheckInline(vm, w, st, ir, x, cp, cr, level, curH, hot))) {
+            (!indirect && !guarded && ir.regionEnd == 0u64 && irCheckInline(vm, w, st, ir, x, cp, cr, level, curH, hot))) {
           val slot = level *% 16u64
           frames[slot & 63u64] = cs
           frames[(slot +% 1u64) & 63u64] = len
@@ -800,7 +941,8 @@ private fun irLower(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut
           val info = x | (cr << (16u64 & 63u64)) | ((curH -% st.nLocals) << (20u64 & 63u64)) | (level << (30u64 & 63u64))
           val ty = if (cr == 0u64) { IR_TY_VOID } else { irResType(w, canon, 0u64) }
           val call = irEmit(w, ir, b, if (indirect) { IR_CALL_IND } else { IR_CALL }, ty, IR_CALL_FLAG | IR_TRAP,
-                            if (indirect) { top } else { IR_NONE }, IR_NONE, cp, at | (info << (32u64 & 63u64)))
+                            if (indirect) { top } else { IR_NONE }, if (guarded) { IR_EH_MARK } else { IR_NONE },
+                            cp, at | (info << (32u64 & 63u64)))
           ir.hasCalls = 1u64
           for (k in 0u64 until JIT_MAX_ARGS) {
             if (k >= cr) { break }
@@ -811,6 +953,42 @@ private fun irLower(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut
             stack[d & 511u64] = res
             d = d +% 1u64
           }
+          if (guarded) {
+            // Test the status the call left; the operand stack and the locals cross both edges
+            // as variables.
+            nTouched = irFlushLocals(w, ir, b, locVal, locDirty, touched, nTouched)
+            irFlush(w, ir, b, stack, base, 0u64, d)
+            val status = irEmit(w, ir, b, IR_EH_STATUS, IR_TY_I32, IR_MEM_READ | IR_MEM_WRITE, IR_NONE, IR_NONE, IR_NONE, 0u64)
+            val cont = irNewBlock(w, ir)
+            if (ir.failed != 0u64) { return false }
+            irSetBlockPos(w, cont, base)
+            irSetBlockStart(w, cont, base +% d)
+            val disp = irEhDispatch(vm, w, st, ir, pc, cs, len, map, vb, base, d)
+            if (disp == IR_NO_BLK || ir.failed != 0u64) { return false }
+            irSetTerm(w, b, TERM_BR_IF, status, cont, disp, 1u64)
+            irAddPred(w, ir, cont, b)
+            irAddPred(w, ir, disp, b)
+            b = cont
+            for (k in 0u64 until IR_MAX_VARS) {
+              if (k >= d) { break }
+              stack[k & 511u64] = irEmit(w, ir, b, IR_VGET, IR_TY_VOID, 0u64, IR_NONE, IR_NONE, base +% k, 0u64)
+            }
+          }
+        }
+      } else if (op == OP_TRY_MARK.toU64()) {
+        // Handlers are static: nothing runs at a try_table entry.
+      } else if (op == OP_REF_LOCALS.toU64()) {
+        val n = insnAux1(word).toU64()
+        if (x > st.nLocals || n > st.nLocals -% x) { return false }
+        for (k in 0u64 until IR_MAX_VARS) {
+          if (k >= n) { break }
+          val v = vb +% x +% k
+          if (locVal[v & 1023u64].toU64() == IR_NONE) {
+            touched[nTouched & 1023u64] = v.truncU16()
+            nTouched = nTouched +% 1u64
+          }
+          locVal[v & 1023u64] = irEmit(w, ir, b, IR_CONST, IR_TY_I64, IR_PURE, IR_NONE, IR_NONE, IR_NONE, VM_NULL_REF).truncU16()
+          locDirty[v & 1023u64] = 1u8
         }
       } else if (op == 0x1Au64) { d = d -% 1u64 }
       else if (op == 0x1Bu64) {
@@ -1404,6 +1582,11 @@ private fun irInfer(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut
       val x = if (op == IR_GGET) { i } else { a }
       if (irImmLo(w, i) >= st.nGlobals) { irConstrain(w, x, IR_TY_I64) }
       else { irTypeConstraint(w, seen, irImmLo(w, i) & 511u64, x) }
+    } else if (op == IR_EH_THROW_REF) {
+      irConstrain(w, a, IR_TY_I64)
+    } else if (op == IR_EH_SET) {
+      val k = irImm(w, i) & 255u64
+      irConstrain(w, a, irEhPayloadType(vm, w, jitEhTag(vm, irImm(w, i) >> (8u64 & 63u64)), k))
     } else if (op == IR_TABLE_GET || op == IR_TABLE_SET) {
       irConstrain(w, a, if (c == 0u64) { IR_TY_I32 } else { IR_TY_I64 })
       if (op == IR_TABLE_SET) { irConstrain(w, irB(w, i), IR_TY_I64) }
@@ -1492,7 +1675,7 @@ private fun irReset(vmBuf: &Slice<U64>, st: &JitState, ir: &mut IrState) {
 // the shared simplifier, liveness, allocator and machine selectors apply.
 fun irBeginRegions(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut IrState): Bool {
   if (w.len < JW_WORDS || st.codeLen == 0u64 || st.codeLen > JIT_MAX_FN_INSNS ||
-      st.nLocals > JIT_MAX_LOCALS || st.maxDepth > JIT_MAX_DEPTH) { return false }
+      st.nLocals > JIT_MAX_LOCALS || st.maxDepth > JIT_MAX_DEPTH || st.ehOps != 0u64) { return false }
   val canon = irCanon(vm, st.curFn)
   val mask = vmGet(vm, OFF_TYPES +% canon) >> 24u64
   for (k in 0u64 until JIT_MAX_LOCALS) {
@@ -1510,9 +1693,16 @@ fun irBeginRegions(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut 
     if (op >= 0x20u64 && op <= 0x22u64) {
       val x = jInsnW1(vm, pc)
       if (x >= st.nLocals) { return false }
-      val t = insnAux1(word).toU64() & 255u64
-      if (t == 0x7Bu64) { ir.varTy[x & 1023u64] = IR_TY_I64.truncU8() }
-      else if (t >= 0x7Cu64 && t <= 0x7Fu64) { ir.varTy[x & 1023u64] = (128u64 -% t).truncU8() }
+      val ty = irLocalTy(insnAux1(word).toU64() & 255u64)
+      if (ty != IR_TY_VOID) { ir.varTy[x & 1023u64] = ty.truncU8() }
+    } else if (op == OP_REF_LOCALS.toU64()) {
+      val x = jInsnW1(vm, pc)
+      val n = insnAux1(word).toU64()
+      if (x > st.nLocals || n > st.nLocals -% x) { return false }
+      for (k in 0u64 until IR_MAX_VARS) {
+        if (k >= n) { break }
+        ir.varTy[(x +% k) & 1023u64] = IR_TY_I64.truncU8()
+      }
     }
   }
   true
@@ -1566,7 +1756,7 @@ fun irBuildFunc(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &JitState, ir: &m
     ir.failed = 1u64
     return false
   }
-  ir.tailKind = irTailKind(vmBuf, work, st)
+  ir.tailKind = if (st.ehOps != 0u64) { 0u64 } else { irTailKind(vmBuf, work, st) }
   for (k in 0u64 until 16u64) { ir.selects[k] = IR_NO_BLK }
   ir.nVars = st.nLocals +% st.maxDepth
   if (!irDiscover(vmBuf, work, st, ir) || !irLower(vmBuf, work, st, ir) || !ircCanonCFG(work, ir) || !irDominators(work, ir) ||

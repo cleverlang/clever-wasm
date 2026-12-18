@@ -46,6 +46,11 @@ static uint32_t call_import(CwJitCtx *ctx, uint32_t f, uint64_t fp, uint64_t dep
  * view of linear memory. Runs the callee, then resumes or unwinds the interpreter. */
 static uint32_t bridge_call(CwJitCtx *ctx, uint64_t *vm, uint8_t *mem, uint64_t *out, uint64_t out_len);
 
+/* Exception store full under live native frames (each host defines it): collect conservatively
+ * with every word of the native stack and context as a root. Returns the free slots after it. */
+#define CW_HOST_EH_COLLECT 0xFFFFFFFFull /* HDR_HOST_FUNC of a throw waiting for eh_collect */
+static uint64_t eh_collect(CwJitCtx *ctx);
+
 /* A start function, metered call or interpreter fallback may itself call imports, or (the bridge)
  * functions compiled natively. Resume the same frame with its remaining fuel, without replaying side
  * effects. `ctx` may be a view of the instance context `real` with the interpreter's memory. */
@@ -53,6 +58,11 @@ static uint32_t finish_imports(CwJitCtx *ctx, CwJitCtx *real, uint64_t *vm, uint
                                uint64_t out_len) {
     while (rc == 24u && ctx->vm_words >= OFF_VSTACK + VM_VSTACK_CAP && vm[HDR_HOST_FUNC] != 0) {
         uint64_t f = vm[HDR_HOST_FUNC] - 1u, base = vm[HDR_HOST_BASE];
+        if (vm[HDR_HOST_FUNC] == CW_HOST_EH_COLLECT) {
+            if (!eh_collect(real)) return 15u; /* TRAP_EXN_STORE_FULL */
+            rc = clever_wasm_resume_host(vm, ctx->vm_words, ctx->mem, ctx->mem_len, out, out_len);
+            continue;
+        }
         if (f >= vm[HDR_NUM_IMPORTED_FUNCS]) {
             rc = bridge_call(real, vm, ctx->mem, out, out_len);
             continue;
