@@ -19,7 +19,7 @@ Pure general-purpose compilation — strict IEEE-754, zero FMA contraction, zero
 | **AMD EPYC Zen 5** *(x86_64, idle pinned)* | **`213.59 µs`** | **`215.18 µs`** *(+0.74%)* | **`-21.1%`** | **`-31.6%`** *(Wasmtime)* | `4.63 ms` | **`7.77 MiB`** |
 | **Apple M5 Max** *(ARM64, quiet baseline\*)* | **`169.23 µs`** | **`174.22 µs`** | **`-13.25%`** *(11/11 cats)* | **`-16.34%`** *(JSC, 11/11)* | `3.75 ms` | **`7.05 MiB`** |
 
-*\*Pre-Tier-A quiet M5 Max baseline; Tier-A (`v0.1.0-preview`) adds `brotli -77.4%`, `host-to-wasm -69%`, `wasm-to-host -53%`, `snappy -55.5%`, `flate2 -54.5%`, `lz4-flex -53.5%`, and `chacha20 -43%`. Full tables & reproduction steps: **[`BENCHMARKS.md`](BENCHMARKS.md)**.*
+*\*Pre-Tier-A quiet M5 Max baseline; `v0.1.1` also adds Lazy Tier-2 (`compile` `4.44 → 0.33 ms`, `13.5×` faster), parallel compilation (`minijinja` `227 → 37 ms`), and `#1` JIT `libsodium` performance (`77.3%` of Native C on `wide`, `94.1%` on portable-ISA tests, beating Wasmer LLVM, V8, WAMR LLVM AOT, and Wasmtime). Full tables & charts: **[`BENCHMARKS.md`](BENCHMARKS.md)**.*
 
 ---
 
@@ -71,9 +71,9 @@ clever_wasm_call(vm_buf, 1 << 20, guest_mem, sizeof(guest_mem), fn, args, 1, 1, 
 ## Safety & Spec Coverage
 
 - **Zero traps, zero `unsafe`, zero heap:** `0` trap sites across both JITs (`@noabort(strict)`, `--require-noabort`), `0` `unsafe` blocks, `0` dynamic allocations in `src/*.clvr`.
-- **1,640 certified formal proofs:** Machine-checked CaDiCaL LRAT `bv` + Lean 4 proofs across all **31/31** `src/*.proofs.json` files (`0` failed, `0` vacuous).
+- **1,648 certified formal proofs:** Machine-checked CaDiCaL LRAT `bv` + Lean 4 proofs across all **31/31** `src/*.proofs.json` files (`0` failed, `0` vacuous).
 - **Wasm 2.0 & 3.0 conformance:** `63,583` official `WebAssembly/spec` assertions passing (`0` fail) — `simd128`, `relaxed-simd`, `wide-arithmetic`, `tail-call`, `multi-memory`, `memory64`, `GC`, `exceptions`, `stack-switching`, and Component Model.
-- **Differential fuzzing:** `121,371 / 121,371` combined ARM64 diff-fuzz calls + `500,000` `wasm-smith` modules across ARM64 & x86_64 (`0` disagreements vs interpreter, V8, and Wasmtime).
+- **Differential fuzzing:** `128,000+` 3-mode ARM64 diff-fuzz calls + 4-mode high-pressure stress suite + `520,000+` `wasm-smith` modules across ARM64 & x86_64 (`0` disagreements vs interpreter, V8, and Wasmtime).
 
 ---
 

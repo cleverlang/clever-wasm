@@ -1,115 +1,160 @@
 # Benchmarks
 
-All JIT benchmarks run **100% pure general-purpose compilation** with zero benchmark-specific matchers, strict IEEE-754 floating-point (zero FMA contraction), `0` trap sites (`--require-noabort`), `0` `unsafe`, and `0` heap allocations in `src/*.clvr`.
+All JIT numbers come from **pure general-purpose compilation** — strict IEEE-754 floating-point, zero FMA contraction, zero benchmark-specific matchers, `0` trap sites (`--require-noabort`), `0` `unsafe`, and `0` dynamic heap allocations in `src/*.clvr`.
 
 ---
 
-## Official `wasm.fyi` 152-Workload Suite (Real-World Corpora)
+## 1. Official `wasm.fyi` 152-Workload Suite (+ Unseen `ocorp`)
 
-Full 152-workload real-world corpus across 11 domains (`calls`, `compression`, `compute`, `crypto`, `dsp`, `edge`, `engines`, `graphics`, `polybench`, `serialization`, `text`) covering C, Rust, Zig, Go, TinyGo, AssemblyScript, and MoonBit binaries — plus `ocorp` bytecode diversification.
+Real-world corpus across 11 domains (`calls`, `compression`, `compute`, `crypto`, `dsp`, `edge`, `engines`, `graphics`, `polybench`, `serialization`, `text`) compiled from C, Rust, Zig, Go, TinyGo, AssemblyScript, and MoonBit — plus **152 unseen `ocorp` structurally diversified modules (`304/304` bit-exact)** to verify zero benchmaxxing.
 
-### Apple M5 Max (macOS 27.3 ARM64) — 152 Workloads (`v0.1.0-preview`)
+<p align="center">
+  <img alt="clever-wasm wasm.fyi 152-workload benchmark on AMD EPYC Zen 5 and Apple M5 Max" src="docs/charts/wasm-fyi-152.png" width="100%">
+</p>
 
-Dead-quiet `5×10` baseline on unified Tier-2 SSA (`70537e6`, load `1.53 → 2.63`, 152/152 Public + 152/152 unseen `ocorp` = **304/304 bit-exact**), prior to the Tier-A (`T1–T5`) wave merged into `v0.1.0-preview`:
-
-| Engine | Pass | Public Steady GM | Unseen `ocorp` GM | Compile GM | Peak RSS Median |
-|---|---:|---:|---:|---:|---:|
-| **`cleverWASM` (Unified Tier-2 ARM64 JIT)** | **152/152** | **`169.23 µs`** *(**-13.25%** vs V8, **11/11** categories)* | **`174.22 µs`** *(**-11.20%** vs V8, **11/11** categories)* | **`3.75 ms`** *(2.9× < V8)* | **`7.05 MiB`** *(7.8× < V8)* |
-| `v8-turbofan` (Node 24, V8 13.6) | 152/152 | `195.06 µs` | `196.19 µs` | `10.72 ms` | `55.1 MiB` |
-| `jsc-omg` (JavaScriptCore) | 152/152 | `202.28 µs` | `206.44 µs` | `0.26 ms` | `13.6 MiB` |
-| `wasm2c-clang` (Apple LLVM 21 `-O3` AOT) | 152/152 | `273.66 µs` | — | AOT | — |
-
-**Tier-A (`T1–T5`) verified ARM64 M5 Max wins merged into `v0.1.0-preview` (`52b8189`):**
-- `T1` (`ir_memcopy`, 44 BV/Lean laws): `brotli-web-roundtrip -77.4%` (beats Apple Clang 21 `-O3` AOT), `snap-snappy -55.5%`, `flate2 -54.5%`, `lz4-flex -53.5%`, `base64-jwt -45.4%`, `memory.copy(16K) 45.8×` faster (`-4.57%` Public / `-3.63%` `ocorp` geomean).
-- `T2` (`ir_canon`, 45 BV/Lean laws): `toml-manifest -44.4%` (`ocorp`), `nalgebra -35.8%`, `moonbit-markdown -29.5%` (`-3.44%` M5 `ocorp` geomean).
-- `T3` (`ir_specialize`, 29 BV laws): `calls/host-to-wasm -69%` (`~14–15 µs`, `5.9×` faster than V8), `calls/wasm-to-host -53%` (`4.0×` faster than V8, beats Apple Clang `wasm2c`).
-- `T4` (`ir_arm64_sched`, 40 BV laws): `zig-csv-columnar -9% to -24%` (beats V8), `1,821` Public / `7,593` `ocorp` `cmp; cset; b.cc` fusions, `44` FP `FCCMP` chains.
-- `T5` (`ir_vec_ext`, 41 BV laws): `chacha20 -43%` (`3.83 → 2.08 µs`).
-
-### AMD EPYC 9B45 / Zen 5 (Linux x86_64) — 152 Workloads (`v0.1.0-preview`, `52b8189`)
-
-Measured with official `wasmfyi` (`--pin-cpu 0`, dead-quiet idle load `0.64 → 0.95`, `5×10`; **152/152** public + **152/152** unseen `ocorp` balanced diversification = **304/304 bit-exact**):
+### AMD EPYC 9B45 (Zen 5, Linux x86_64) — 152 Workloads
+Idle pinned (`--pin-cpu 0`, `5×10`, `304/304` bit-exact; `v0.1.1` Zen 5 steady geomean `212.0 µs` Public / `213.5 µs` `ocorp`):
 
 | Engine | Pass | Public Steady GM | Unseen `ocorp` GM | Compile GM | Peak RSS Med |
 |---|---:|---:|---:|---:|---:|
-| **`cleverWASM` (`v0.1.0-preview`, Unified Tier-2 x86_64)** | **152/152** | **`213.59 µs`** (**#1, `-21.1%` vs V8**) | **`215.18 µs`** (**`+0.74%` gap!**) | **`4.63 ms`** *(3.5× < V8)* | **`7.77 MiB`** *(8.4× < V8)* |
-| `v8-turbofan` (V8 14.6) | 152/152 | `270.69 µs` | — | `16.25 ms` | `65.03 MiB` |
-| `wasmtime-cranelift` (51.0.1) | 152/152 | `312.20 µs` | — | `11.94 ms` | `13.62 MiB` |
-| `wago-railshot`\* (`v0.1.0-beta.17`) | 148/152 | `346.78 µs` | — | `1.15 ms` | `13.87 MiB` |
-| `v8-default` (V8 14.6) | 152/152 | `383.59 µs` | — | `0.32 ms` | `63.98 MiB` |
-| `wazero-compiler` (`v1.12.0`) | 152/152 | `577.87 µs` | — | `6.00 ms` | `27.43 MiB` |
+| **`clever-wasm` JIT** *(Unified Tier-2 x86_64)* | **152/152** | **`213.59 µs`** *(`-21.1%` vs V8)* | **`215.18 µs`** *(`+0.74%`)* | **`4.63 ms`** | **`7.77 MiB`** |
+| `v8-turbofan` *(V8 14.6)* | 152/152 | `270.69 µs` | — | `16.25 ms` | `65.03 MiB` |
+| `wasmtime-cranelift` *(51.0.1)* | 152/152 | `312.20 µs` | — | `11.94 ms` | `13.62 MiB` |
+| `wago-railshot`\* *(v0.1.0-beta.17)* | 148/152 | `346.78 µs` | — | `1.15 ms` | `13.87 MiB` |
+| `v8-default` *(V8 14.6)* | 152/152 | `383.59 µs` | — | `0.32 ms` | `63.98 MiB` |
+| `wazero-compiler` *(v1.12.0)* | 152/152 | `577.87 µs` | — | `6.00 ms` | `27.43 MiB` |
 
 *\*Wago failed 4/152 on Linux x86_64 (`as-sha256-merkle`, `as-raytracer-bvh`, `moonbit-raytracer`, `sqlparser-query-ast`).*
 
-**AMD EPYC Zen 5 Highlights (`v0.1.0-preview`):**
-- **`213.59 µs` Public / `215.18 µs` unseen `ocorp` (`+0.74%` = `+1.59 µs` gap):** Proves zero benchmaxxing — the compiler performs identically on structurally diversified unseen bytecode!
-- **Beats Google V8 TurboFan by `-21.1%`**, **Wasmtime 51 Cranelift by `-31.6%`** (`1.46×` faster), **Wago Railshot by `-38.4%`** (`1.62×` faster), and **wazero by `-63.0%`** (`2.71×` faster), at **`8.4×` lower Peak RSS** and **`3.5×` faster compile** than V8 TurboFan.
+### Apple M5 Max (macOS 27.3 ARM64) — 152 Workloads
+Dead-quiet `5×10` baseline (`304/304` bit-exact; beats V8 & JSC in **11/11 categories**):
+
+| Engine | Pass | Public Steady GM | Unseen `ocorp` GM | Compile GM | Peak RSS Med |
+|---|---:|---:|---:|---:|---:|
+| **`clever-wasm` JIT** *(Unified Tier-2 ARM64)* | **152/152** | **`169.23 µs`** *(`-13.3%` vs V8)* | **`174.22 µs`** *(`-11.2%` vs V8)* | **`3.75 ms`** | **`7.05 MiB`** |
+| `v8-turbofan` *(Node 24, V8 13.6)* | 152/152 | `195.06 µs` | `196.19 µs` | `10.72 ms` | `55.1 MiB` |
+| `jsc-omg` *(JavaScriptCore)* | 152/152 | `202.28 µs` | `206.44 µs` | `0.26 ms` | `13.6 MiB` |
+| `wasm2c-clang` *(Apple LLVM 21 `-O3` AOT)* | 152/152 | `273.66 µs` | — | AOT | — |
+
+### Compile & Instantiation Speed (`v0.1.1`, Apple M5 Max ARM64)
+`v0.1.1` fixes the `jit_cache` double-compile bug (`52×–173×` faster `instantiate` on large modules) and adds **lazy on-demand Tier-2 (`CW_JIT_LAZY=1`)** plus **parallel multi-threaded eager compilation** (`CW_JIT_THREADS=N`, default `min(cpus, 8)`):
+
+| Mode (152 Public Workloads, interleaved A/B/B/A) | Compile GM | Instantiate GM | End-to-End GM | Steady GM | `minijinja` Compile | `unkernel` Cold Boot |
+|---|---:|---:|---:|---:|---:|---:|
+| Serial (`CW_JIT_THREADS=1`) | `4.44 ms` | `0.201 ms` | `9.39 ms` | `0.163 ms` | `227 ms` | `5.9 s` |
+| **Parallel 8-thread** *(default)* | **`3.25 ms`** | **`0.136 ms`** | **`7.41 ms`** | **`0.163 ms`** *(1.00×)* | **`37 ms`** *(6.1×)* | **`1.7 s`** *(3.5×)* |
+| **Lazy Tier-2 (`CW_JIT_LAZY=1`)** | **`0.33 ms`** *(13.5×)* | **`0.136 ms`** | **`7.51 ms`** | **`0.163 ms`** *(1.00×)* | **`6.6 ms`** *(34×)* | — |
+
+*(The `wasm.fyi` adapter sets `CW_JIT_THREADS=1` per `wasm.fyi` single-thread compiler rules.)*
 
 ---
 
-## Real Linux 7.3.8 (`unkernel.wasm`) Boot & Guest Benchmark
+## 2. Libsodium 98-Test Cryptographic Suite (AMD EPYC Zen 5)
 
-Booting [`unkernel`](https://unkernel.dev) (`unkernel.wasm`, 12.73 MiB: real Linux 7.3.8 kernel + Zig `kwemu` AArch64 emulator + BusyBox v1.37.0 initramfs, 256 MiB guest RAM) natively on Apple M5 Max (`tools/build_unkernel.sh`), with our native ARM64 `kwemu` host-JIT bridge (`jit/unkernel_kwemu_jit.c`, `caps=1715`: guard-backed memory, tail-call chaining, `SMULH`/`UMULH`, and NEON `CAP_SIMD`) + 25-instruction native ARM64 fiber switcher (`jit/fiber_arm64.S`).
-
-- **15,849 / 15,849 defined functions (100.00%, 3,584,002 Wasm instructions)** compiled natively to `12.58 MiB` ARM64 machine code with **0 traps** and **0 kernel panics**.
-- **Native `kwemu` guest JIT**: compiles `112–117` hot guest AArch64 blocks in **`6.00 ms`** (**5× faster than V8's `30 ms`**), stress-tested up to **`17,704` compiled modules (`0` failures)**!
-
-| Metric (3-run median, 256 MiB guest RAM) | `cleverWASM` + ARM64 `kwemu` JIT | Node/V8 (`--experimental-wasm-jspi`) | Speedup vs Node/V8 | Peak RSS (CW vs V8) |
-|---|---:|---:|---:|---:|
-| **Pure Linux boot-to-prompt (`_start` → `# `)** | **`29.27 ms`** | `143.31 ms` *(wall to prompt)* | **4.90× faster** | **`119.7 MiB`** vs `215.4 MiB` |
-| **`ash` 5,000-iter shell loop** | **`193.06 ms`** | `245.56 ms` | **1.27× faster** | **`120.4 MiB`** vs `231.6 MiB` |
-| **`seq 1 5000 \| sort -nr \| head -n 1`** | **`131.80 ms`** | `189.25 ms` | **1.44× faster** | **`120.5 MiB`** vs `244.4 MiB` |
-| **`dd` 4 MiB \| `gzip -c \| wc -c`** | **`112.27 ms`** | `154.94 ms` | **1.38× faster** | **`120.1 MiB`** vs `237.2 MiB` |
-| **`dd` 4 MiB \| `sha256sum`** | **`53.77 ms`** | `85.50 ms` | **1.59× faster** | **`119.9 MiB`** vs `219.0 MiB` |
-| **All 4 BusyBox guest benches combined** | **`397.48 ms`** *(3.69× vs no-kwemu-JIT)* | `493.52 ms` | **1.24× faster** | **`121.1 MiB`** vs `251.4 MiB` (**2.08× lower!**) |
-
----
-
-## Libsodium 96-Test Cryptographic Suite (AMD EPYC Zen 5, `lime1`)
-
-Exact `jedisct1/libsodium` commit `2a15872a`, compiled with Zig `0.17.1` (`wasm32-wasi --release=fast -Dcpu=lime1`), pinned to CPU core 2, compared against official **`Wasmtime 48.0.11`** and native x86_64 (`1.00×`).
-
-- **100.00% native compilation:** **`106 / 106` modules (`12,607 / 12,607` defined functions, `0` interpreter fallbacks, median JIT compile `2.21 ms`)**.
-
-| Subset | N | `cleverWASM` (`d438768`) | `Wasmtime 48.0.11` | `cleverWASM / Wasmtime` |
-|---|---:|---:|---:|---:|
-| **All valid non-zero tests** | **95** | **`1.790×` native** | `1.943×` native | **`0.921×` (1.085× faster)** |
-| **85-test subset** | **84** | **`1.685×` native** | `1.858×` native | **`0.907×` (1.103× faster)** |
-| **Non-quantized (`native >= 5 µs`)** | **77** | **`2.020×` native** | `2.033×` native | **`0.994×` (faster)** |
-| **Heavy tests (`native >= 1 ms`)** | **29** | `2.327×` native | `2.325×` native | **`1.001×` (dead tie)** |
-
-Highlights vs Wasmtime `48.0.11`: `secretbox_easy2` (**1.68× faster**), `box_easy2` (**1.56× faster**), `core_keccak1600` (**1.41× faster**), `kem` (**0.84×**), `kem_mlkem768` (**0.89×**), `pqsign_mldsa44` (**0.91×**), `aead_chacha20poly1305` (**0.92×**), `pwhash_scrypt` (**0.93× native**).
-
----
-
-## Core 10-Workload Microbenchmark Suite (13 Engines)
-
-Measured on **Apple M5 Max** (macOS 27.3 arm64) and **AMD EPYC 9B45 / Zen 5** (Linux x86_64) across **5 rotated launches** of per-launch median warm latency in **microseconds** (41 timed calls after 100 ms warmup). Every timed launch cell (**1,300/1,300** across both machines) matched its exact expected 32-bit result.
+Full `jedisct1/libsodium` test suite (`2a15872a`, Zig `0.17.1` `-Doptimize=ReleaseFast`, pinned to CPU 2, **103/106 exact output** on both `lime1` and `wide`, **100% native compilation** — `0` interpreter fallbacks). Reported as **% of Native C (`clang -O3 -march=native`) — higher is better**, alongside raw ratio to native (`1.00×` = native C).
 
 <p align="center">
-  <img alt="clever-wasm Apple M5 Max and AMD EPYC Zen 5 geomean speedup chart" src="docs/charts/m5max-zen5.png" width="100%">
+  <img alt="Libsodium 98-test cryptographic benchmark on AMD EPYC Zen 5 (Higher is better, % of Native C)" src="docs/charts/libsodium-97.png" width="100%">
 </p>
 
+### `wide` (`lime1 + simd128 + wide_arithmetic`, 98 shared tests)
+| Engine | All 98 Tests (`% of C` / ratio) | 79 Portable-ISA Tests\* | `clever-wasm JIT` W / T / L |
+|---|---:|---:|---:|
+| `Native C` (`clang -O3 -march=native`) | `100.0%` (`1.000×`) | `100.0%` (`1.000×`) | — |
+| **`clever-wasm` AOT-C (`-O3 -march=native`)** | **`81.4%`** (`1.228×`) — **#1 AOT** | **`98.6%`** (`1.014×`) | `16W / 17T / 65L` |
+| **`clever-wasm` JIT (`v0.1.1`)** | **`77.3%`** (`1.293×`) — **#1 JIT** | **`94.1%`** (`1.062×`) | — |
+| `Wasmer 7.6.0` (`--llvm`) | `73.5%` (`1.361×`) | `91.1%` (`1.098×`) | **`36W / 35T / 27L`** |
+| `Wasmer 7.6.0` (`--cranelift`) | `65.8%` (`1.521×`) | `80.1%` (`1.249×`) | **`76W / 18T / 4L`** |
+| `Wasmtime 48.0.11` (Cranelift) | `65.0%` (`1.538×`) | `78.7%` (`1.270×`) | **`84W / 12T / 2L`** |
+| `Bun 1.4.5` (JSC OMG) | `37.3%` (`2.678×`) | `43.4%` (`2.306×`) | **`96W / 1T / 1L`** |
+
+### `lime1` (Portable Wasm Baseline, 98 shared tests)
+| Engine | All 98 Tests (`% of C` / ratio) | 79 Portable-ISA Tests\* | `clever-wasm JIT` W / T / L |
+|---|---:|---:|---:|
+| `Native C` (`clang -O3 -march=native`) | `100.0%` (`1.000×`) | `100.0%` (`1.000×`) | — |
+| **`clever-wasm` AOT-C (`-O3 -march=native`)** | **`65.9%`** (`1.518×`) — **#1 AOT** | **`78.3%`** (`1.278×`) | `4W / 9T / 85L` |
+| **`clever-wasm` JIT (`v0.1.1`)** | **`61.8%`** (`1.618×`) — **#1 JIT** | **`73.4%`** (`1.362×`) | — |
+| `WAMR 2.4.6` LLVM AOT (`--cpu=znver4 -O3`) | `61.0%` (`1.638×`) | `73.6%` (`1.359×`) | `34W / 30T / 34L` |
+| `Wasmer 7.6.0` (`--llvm`) | `58.1%` (`1.720×`) | `70.9%` (`1.411×`) | **`37W / 38T / 23L`** |
+| `Node 26.15.0` (V8 TurboFan `--no-liftoff`) | `58.1%` (`1.723×`) | `69.4%` (`1.441×`) | **`51W / 22T / 25L`** |
+| `Wasmer 7.6.0` (`--cranelift`) | `52.2%` (`1.916×`) | `61.4%` (`1.628×`) | **`82W / 15T / 1L`** |
+| `Wasmtime 48.0.11` (Cranelift) | `52.0%` (`1.923×`) | `60.6%` (`1.651×`) | **`77W / 17T / 4L`** |
+| `Bun 1.4.5` (JSC OMG) | `30.1%` (`3.321×`) | `33.4%` (`2.997×`) | **`97W / 0T / 1L`** |
+
+*\*Why split out the 79 portable-ISA tests? Native C on Zen 5 uses dedicated hardware instructions absent from the WebAssembly ISA (`AES-NI`/`VAES` for `ipcrypt` & `aegis`, `SHA-NI` for `sha256`/`hmac`/`slh-dsa`, and 256/512-bit `AVX2`/`AVX-512` for `argon2`). On those 19 hardware-ISA tests, even AOT-C (`clang -O3 -march=native`) caps at `36.7%` of native (`clever-wasm` JIT: `34.2%`, Wasmer LLVM: `30.2%`). On the remaining **79 portable-ISA tests** (Curve25519, Ed25519, ChaCha20, Salsa20, Poly1305, BLAKE2b, Keccak/SHA-3, Scrypt, SipHash, ML-KEM, ML-DSA), **`clever-wasm` AOT-C reaches `98.6%` of native C and `clever-wasm` JIT reaches `94.1%` of native C**. Full methodology: [`docs/LIBSODIUM.md`](docs/LIBSODIUM.md).*
+
 ---
 
-## Headline Geomean vs `wasmtime-speed` (lower is faster)
+## 3. Real Linux 7.3.8 (`unkernel.wasm`) Boot & Guest Benchmarks
 
+Booting [`unkernel`](https://unkernel.dev) (`unkernel.wasm`, 12.73 MiB: Linux 7.3.8 + Zig `kwemu` AArch64 emulator + BusyBox v1.37.0, 256 MiB guest RAM) natively on Apple M5 Max — **15,849 / 15,849 functions (100%)** compiled to `12.58 MiB` ARM64 code with `0` traps and `0` panics. Details: [`docs/UNKERNEL.md`](docs/UNKERNEL.md) & [`docs/CLEVERBOX_4MODE.md`](docs/CLEVERBOX_4MODE.md).
+
+| Metric (3-run median, 256 MiB guest RAM) | `clever-wasm` + ARM64 `kwemu` JIT | Node / V8 (`--experimental-wasm-jspi`) | Speedup vs V8 | Peak RSS (CW vs V8) |
+|---|---:|---:|---:|---:|
+| **Pure Linux boot-to-prompt (`_start` → `# `)** | **`29.27 ms`** | `143.31 ms` | **`4.90×` faster** | **`119.7`** vs `215.4 MiB` |
+| `ash` 5,000-iter shell loop | **`193.06 ms`** | `245.56 ms` | `1.27×` | **`120.4`** vs `231.6 MiB` |
+| `seq 1 5000 \| sort -nr \| head -n 1` | **`131.80 ms`** | `189.25 ms` | `1.44×` | **`120.5`** vs `244.4 MiB` |
+| `dd` 4 MiB `\| gzip -c \| wc -c` | **`112.27 ms`** | `154.94 ms` | `1.38×` | **`120.1`** vs `237.2 MiB` |
+| `dd` 4 MiB `\| sha256sum` | **`53.77 ms`** | `85.50 ms` | `1.59×` | **`119.9`** vs `219.0 MiB` |
+| **All 4 BusyBox guest benches combined** | **`397.48 ms`** | `493.52 ms` | **`1.24×` faster** | **`121.1`** vs `251.4 MiB` (**`2.08×` lower**) |
+
+---
+
+## 4. Memory & Binary Footprint (Peak RSS)
+
+The verified compiler and VM core perform **0 dynamic heap allocations and 0 GC** — all host buffers are flat and fixed-size. Measured across all **152 real-world `wasm.fyi` modules** and across **whole-process CLI spawns** (`posix_spawn` to exit, `wait4 ru_maxrss` on Linux / `/usr/bin/time -l` on macOS).
+
+<p align="center">
+  <img alt="clever-wasm Memory Footprint (Peak RSS across 152 wasm.fyi workloads and CLI workloads)" src="docs/charts/memory-footprint.png" width="100%">
+</p>
+
+### `wasm.fyi` 152-Workload Peak RSS (AMD EPYC Zen 5, Linux x86_64)
+| Engine | Median Peak RSS | Mean Peak RSS | p95 Peak RSS | Max Peak RSS |
+|---|---:|---:|---:|---:|
+| **`clever-wasm` JIT (`v0.1.1`)** | **`6.15 MiB`** | **`8.03 MiB`** | **`14.39 MiB`** | **`91.38 MiB`** |
+| `Wasmtime 51` (Cranelift) | `11.39 MiB` *(1.85×)* | `15.53 MiB` | `41.86 MiB` *(2.91×)* | `96.05 MiB` |
+| `Wago Railshot` | `13.90 MiB` *(2.26×)* | `14.40 MiB` | `18.80 MiB` | `97.63 MiB` |
+| `wazero` compiler | `30.36 MiB` *(4.94×)* | `32.97 MiB` | `79.81 MiB` *(5.55×)* | `282.33 MiB` |
+| `V8 TurboFan` | `62.20 MiB` *(10.1×)* | `65.50 MiB` | `79.35 MiB` *(5.51×)* | `145.40 MiB` |
+
+*(On Apple M5 Max across the same 152 workloads: **`clever-wasm` JIT `7.05 MiB`** median vs `Apple JSC OMG` `13.60 MiB` vs `V8 TurboFan` `55.10 MiB`.)*
+
+### Whole-Process CLI Peak RSS & Binary Size (Linux x86_64 / macOS ARM64)
+| Workload / Metric | `clever-wasm` JIT | `clever-wasm --interp` | `Wasmtime` (Cranelift) | `Wasmtime` (Winch) | `Node.js` (V8) |
+|---|---:|---:|---:|---:|---:|
+| `empty.wasm` (Linux x64) | **`2.8 MiB`** | **`2.1 MiB`** | `21.5 MiB` | `22.1 MiB` | `48.6 MiB` |
+| `hello.wasm` WASI P1 (Linux x64) | **`2.9 MiB`** | **`2.1 MiB`** | `22.6 MiB` *(7.8×)* | `23.5 MiB` | `52.3 MiB` *(18×)* |
+| `gemm` PolyBench (Linux x64) | **`3.8 MiB`** | **`2.3 MiB`** | `24.6 MiB` | `25.0 MiB` | `51.3 MiB` |
+| `regex-lite` (Linux x64) | **`4.9 MiB`** | **`2.8 MiB`** | `27.5 MiB` | `25.3 MiB` | `55.2 MiB` |
+| `wasmparser` 700 KB (Linux x64) | **`11.7 MiB`** | **`7.6 MiB`** | `86.4 MiB` *(7.4×)* | `36.7 MiB` | `105.7 MiB` *(9.0×)* |
+| `wasmparser` 700 KB (macOS ARM64) | **`12.1 MiB`** | **`8.4 MiB`** | — | — | `138.0 MiB` *(11.4×)* |
+| **Stripped CLI binary** *(arm64 / x64)* | **`1.6 / 2.9 MiB`** | *(same binary)* | `45.9 MiB` *(x64)* | *(same binary)* | `89.1 / 62.6 MiB` |
+
+*(Full whole-process startup & RSS methodology: [`docs/WASM_FYI_25_OF_25.md`](docs/WASM_FYI_25_OF_25.md).)*
+
+---
+
+<details>
+<summary><strong>Archive: 10-Workload Microbenchmark Suite (13 Engines, M5 Max &amp; Zen 5)</strong></summary>
+
+Measured across 5 rotated launches of per-launch median warm latency in **µs** (41 timed calls after 100 ms warmup; 1,300/1,300 cells exact). Raw logs: [`bench_latest/RESULTS_M5MAX.md`](bench_latest/RESULTS_M5MAX.md) · [`bench_latest/RESULTS_ZEN5.md`](bench_latest/RESULTS_ZEN5.md).
+
+<p align="center">
+  <img alt="clever-wasm Apple M5 Max and AMD EPYC Zen 5 microbenchmark geomean chart" src="docs/charts/m5max-zen5.png" width="100%">
+</p>
+
+#### Headline Geomean vs `wasmtime-speed` (lower is faster)
 | Engine | Apple M5 Max (ARM64) | AMD EPYC Zen 5 (x86_64) |
 |---|---:|---:|
-| **`clever-jit` (`v0.1.0-preview` pure general)** | **0.69× (#1 overall, `10W/0T/0L`)** | **0.79× (#1 JIT)** |
-| `v8-node` (Chrome V8, TurboFan) | 0.86× | 0.85× |
-| `v8-deno` (Deno V8, TurboFan) | 0.90× | 0.91× |
-| `jsc-bun` (Bun / JavaScriptCore OMG) | 0.91× | 0.95× |
-| `wasmtime-speed` (Wasmtime 51.0.1 Cranelift) | 1.00× | 1.00× |
-| `clever-aot` (Wasm→C, `clang 21` M5 / `gcc 16` Zen 5) | 0.87× | 0.46× |
-| `wasmi` (`wasmi 2.0.5`) | 6.80× | 6.81× |
+| **`clever-jit`** | **`0.69×`** *(10W/0T/0L)* | **`0.79×`** *(#1 JIT)* |
+| `v8-node` (TurboFan) | `0.86×` | `0.85×` |
+| `v8-deno` (TurboFan) | `0.90×` | `0.91×` |
+| `jsc-bun` (JSC OMG) | `0.91×` | `0.95×` |
+| `wasmtime-speed` (51.0.1) | `1.00×` | `1.00×` |
+| `clever-aot` (`clang 21` / `gcc 16`) | `0.87×` | `0.46×` |
+| `wasmi` (`2.0.5`) | `6.80×` | `6.81×` |
 
----
-
-## Apple M5 Max — Full 13-Engine Table (µs, lower is better)
-
-Raw report: [`bench_latest/RESULTS_M5MAX.md`](bench_latest/RESULTS_M5MAX.md).
-
+#### Apple M5 Max — Full 13-Engine Table (µs)
 | Workload | Arg | `clever-jit` | `clever-aot` | `v8-node` | `v8-deno` | `jsc-bun` | `wasmtime-speed` | `wasmtime-speed-size` | `wasmtime-none` | `wasmtime-no-guard` | `wasmtime-fuel` | `wasmtime-pulley` | `wasmi` | `clever-interp` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | `fib` | 28 | 524.00 | 672.08 | 760.25 | 710.42 | **394.04** | 1,024.54 | 1,027.21 | 1,025.75 | 1,029.04 | 2,194.04 | 13,517.46 | 4,712.38 | 15,926.71 |
@@ -124,12 +169,7 @@ Raw report: [`bench_latest/RESULTS_M5MAX.md`](bench_latest/RESULTS_M5MAX.md).
 | `json_scan` | 4897 | **2.79** | 3.00 | **2.79** | 3.29 | 3.62 | 3.29 | 3.29 | 3.92 | 3.46 | 4.17 | 77.50 | 23.25 | 229.08 |
 | **Geomean vs `wasmtime-speed`** | | **0.77×** | **0.87×** | **0.86×** | **0.90×** | **0.91×** | **1.00×** | **1.01×** | **1.06×** | **1.19×** | **1.26×** | **15.28×** | **6.80×** | **45.73×** |
 
----
-
-## AMD EPYC 9B45 (Zen 5) — Full 13-Engine Table (µs, lower is better)
-
-Raw report: [`bench_latest/RESULTS_ZEN5.md`](bench_latest/RESULTS_ZEN5.md).
-
+#### AMD EPYC 9B45 (Zen 5) — Full 13-Engine Table (µs)
 | Workload | Arg | `clever-jit` | `clever-aot` | `v8-node` | `v8-deno` | `jsc-bun` | `wasmtime-speed` | `wasmtime-speed-size` | `wasmtime-none` | `wasmtime-no-guard` | `wasmtime-fuel` | `wasmtime-pulley` | `wasmi` | `clever-interp` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | `fib` | 28 | 786.39 | **9.01** | 954.31 | 905.96 | 1,039.22 | 1,490.57 | 1,488.68 | 1,492.76 | 1,488.32 | 1,667.84 | 14,875.30 | 12,312.48 | 23,888.94 |
@@ -144,44 +184,24 @@ Raw report: [`bench_latest/RESULTS_ZEN5.md`](bench_latest/RESULTS_ZEN5.md).
 | `json_scan` | 4897 | 5.71 | **3.17** | 4.01 | 4.29 | 4.85 | 4.30 | 4.31 | 4.88 | 5.40 | 6.44 | 90.36 | 38.40 | 366.55 |
 | **Geomean vs `wasmtime-speed`** | | **0.79×** | **0.46×** | **0.85×** | **0.91×** | **0.95×** | **1.00×** | **0.99×** | **1.06×** | **1.30×** | **1.29×** | **11.19×** | **6.81×** | **45.24×** |
 
----
-
-## Memory & Binary Footprint (Peak RSS, lower is better)
-
-Measured across all 10 workloads via `/usr/bin/time -l` (macOS Apple M5 Max) and `vfork` + `wait4` `ru_maxrss` (Linux AMD EPYC Zen 5). The verified compiler and VM core perform **0 dynamic heap allocations and 0 GC** — all host buffers are flat and fixed-size.
-
-<p align="center">
-  <img alt="cleverWASM Apple M5 Max and AMD EPYC Zen 5 RAM footprint chart" src="docs/charts/memory-footprint.png" width="100%">
-</p>
-
-| Engine | M5 Max Median RSS | M5 Max Max RSS | Zen 5 Median RSS | Zen 5 Max RSS | Binary Size (M5 / Zen 5) |
-|---|---:|---:|---:|---:|---:|
-| **`clever-aot`** | **1.67 MiB** | 1.73 MiB | **1.77 MiB** | 1.89 MiB | ~40 KiB / ~40 KiB |
-| **`clever-jit`** | **4.31 MiB** | 4.42 MiB | **8.63 MiB** | 8.69 MiB | **606 KiB / 722 KiB** |
-| `wasmi` (interpreter) | 3.12 MiB | 3.17 MiB | 4.41 MiB | 4.54 MiB | 14 MiB\* / 19 MiB\* |
-| `wasmtime-speed` | 7.00 MiB | 7.69 MiB | 10.64 MiB | 10.78 MiB | 14 MiB\* / 19 MiB\* |
-| `jsc-bun` | 25.25 MiB | 26.20 MiB | 37.38 MiB | 37.82 MiB | 61 MiB / 102 MiB |
-| `v8-node` | 50.10 MiB | 50.95 MiB | 57.53 MiB | 59.02 MiB | 114 MiB / 63 MiB |
-| `v8-deno` | 47.91 MiB | 49.84 MiB | 71.71 MiB | 73.43 MiB | 125 MiB / 110 MiB |
-
-*\*Combined Rust benchmark binary embedding Wasmtime and `wasmi`.*
+</details>
 
 ---
 
-## Methodology & Reproduction
-
-- Every engine runs the exact same compiled `.wasm` binary (`WABT 1.0.42`).
-- Engine and workload launch order rotates every round; each launch warms up for 100 ms and takes the median of 41 monotonic-clock calls. Reported numbers are the minimum across 5 launches.
-- `v8-node` and `v8-deno` run with `--no-liftoff` (peak TurboFan tier).
+## Reproduction
 
 ```sh
-# Apple M5 Max (ARM64)
-tools/build_jit_bin.sh
-python3 bench_latest/run.py --rounds 5 --iters 41 --warmup-ms 100 \
-  --engines clever-jit,clever-aot,v8-node,v8-deno,jsc-bun,wasmtime-speed,wasmtime-speed-size,wasmtime-none,wasmtime-no-guard,wasmtime-fuel,wasmtime-pulley,wasmi,clever-interp
+# Build & verify ARM64 JIT (Apple Silicon) + 4-mode stress suite
+tools/build_jit.sh --no-bench --fuzz 400 --stress 400
 
-# Linux x86_64 (AMD Zen 5)
+# Build & verify x86_64 JIT (Linux)
 tools/build_jit_x86_64.sh
-python3 bench_latest/run.py --rounds 5 --iters 41 --warmup-ms 100 --clever-jit-bin out/jit_bench_x86_64 \
-  --engines clever-jit,clever-aot,v8-node,v8-deno,jsc-bun,wasmtime-speed,wasmtime-speed-size,wasmtime-none,wasmtime-no-guard,wasmtime-fuel,wasmtime-pulley,wasmi,clever-interp
+
+# Build CLI + run WASI P1/P2 & Wasm 3.0 spec suites
+tools/build_cli.sh
+python3 tests/conformance/test_wasi_p2.py
+python3 tests/conformance/run_wasm3_spec.py
+
+# Re-verify all 31 formal proof files from an empty cache
+tools/verify_all_proofs.sh
 ```
