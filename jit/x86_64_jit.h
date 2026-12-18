@@ -122,6 +122,8 @@ uint32_t cw_jit_load(CwJit *j, const uint8_t *wasm, size_t len);
 /* Optional startup budget for modules with expensive initialization. */
 uint32_t cw_jit_load_with_start_fuel(CwJit *j, const uint8_t *wasm, size_t len, uint64_t fuel);
 uint32_t cw_jit_compile(CwJit *j, const uint8_t *wasm, size_t len);
+/* As in arm64_jit.h. This JIT always compiles a whole module at once. */
+static inline uint32_t cw_jit_finish(CwJit *j) { (void)j; return 0; }
 void cw_jit_free(CwJit *j);
 void cw_jit_set_host_fn(CwJit *j, CwHostFn fn, void *ud);
 void cw_jit_reset(CwJit *j);
