@@ -745,7 +745,8 @@ class Suite:
             res[mode] = run(self.binary, mode, wasm, **kw)
         j, i = res["--jit"], res["--interp"]
         # non-vacuity: the JIT run executed native code, the interpreter run did not
-        if j.mode != "jit" or (expect_native and j.native <= 0):
+        # expect_native None: a module the JIT refuses as a whole (mode=interp) is accepted too
+        if (expect_native is not None and j.mode != "jit") or (expect_native and j.native <= 0):
             errors.append(f"--jit did not run natively (mode={j.mode} native={j.native})")
         if i.mode != "interp" or i.native != 0:
             errors.append(f"--interp was not interpreter-only (mode={i.mode} native={i.native})")
