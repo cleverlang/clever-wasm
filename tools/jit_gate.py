@@ -32,9 +32,12 @@ def sources(*patterns):
 
 
 ARM64_SOURCES = sources("arm64_*.clvr")
-IR_X86_64_SOURCES = sources("ir_x86_64*.clvr")
-IR_ARM64_SOURCES = sources("ir_arm64*.clvr")
-IR_SHARED_SOURCES = [f for f in sources("ir_*.clvr") if f not in IR_X86_64_SOURCES + IR_ARM64_SOURCES]
+# Back-end specific sources outside the ir_arm64* / ir_x86_64* names: NEON / AVX selection and the
+# per-target SIMD128 lowering. jit_simd128_core.clvr is shared by both JITs.
+IR_X86_64_SOURCES = sources("ir_x86_64*.clvr", "ir_avx.clvr", "jit_simd128_x86_64.clvr")
+IR_ARM64_SOURCES = sources("ir_arm64*.clvr", "ir_neon.clvr", "jit_simd128_arm64.clvr")
+IR_SHARED_SOURCES = ([f for f in sources("ir_*.clvr") if f not in IR_X86_64_SOURCES + IR_ARM64_SOURCES] +
+                     sources("jit_simd128_core.clvr"))
 JIT_SOURCES = ARM64_SOURCES + IR_ARM64_SOURCES + IR_SHARED_SOURCES + ["src/jit_cfg.clvr", "src/jit_api.clvr"]
 X86_64_SOURCES = (sources("x86_64_*.clvr", "jit_x86_64_*.clvr") + IR_X86_64_SOURCES + IR_SHARED_SOURCES +
                   ["src/jit_cfg.clvr"])
@@ -120,6 +123,34 @@ def fun_defs():
     return defs
 
 
+def unattributable(defs):
+    """Sources that legitimately own no function of a compiled program, mapped to the reason.
+
+    inline-only: every `fun` is `inline`, so its code is compiled into its callers' functions (and
+    counted in their trap sites); the trust report lists no function of its own. proof-support: no
+    source but law files names any of its functions (e.g. the wide-arithmetic plans that only
+    src/jit_wide_laws.clvr still proves since the Tier-1 compilers were retired), so no program
+    contains it. Both are still checked for `unsafe` and heap constructs."""
+    text = {f: strip_clvr(open(os.path.join(ROOT, f)).read()) for f in sources("*.clvr")}
+    users = {f: "".join(t for g, t in text.items() if g != f) for f in text}
+    out = {}
+    entries = {e for e, _, _ in PROGRAMS.values()}
+    for f, code in text.items():
+        if f in entries:
+            continue
+        funs = re.findall(r"^\s*((?:private\s+|export\s+|inline\s+|pub\s+)*)fun\s+([A-Za-z_][A-Za-z0-9_]*)", code, re.M)
+        if not funs:
+            continue
+        if all("inline" in mods.split() for mods, _ in funs):
+            out[f] = "inline-only"
+        elif not any(re.search(r"\b" + re.escape(n) + r"\b", users[f]) for _, n in funs):
+            out[f] = "proof-support"
+    return out
+
+
+EXEMPT = {}  # filled by safety(): unattributable(...)
+
+
 def report_path(prog, name):
     return os.path.join(GATE, prog, name)
 
@@ -201,9 +232,7 @@ def check_program(prog, defs, problems):
     for k, e in by_file.items():
         if e["remaining_checks"]:
             problems.append(f"{entry}: {k}: {e['remaining_checks']} remaining checks")
-    for f in required:
-        if f not in by_file:
-            problems.append(f"{f}: no function in the program of {entry} (attribution failed)")
+    res["unattributed"] = [f for f in required if f not in by_file]
     ts = res["trust_rows"].get("checked/trap sites", "")
     if ts.strip() != "0":
         problems.append(f"{entry}: trust report: trap sites {ts!r}")
@@ -250,9 +279,19 @@ def safety():
         defs = fun_defs()
         for prog in PROGRAMS:
             res["programs"][prog] = check_program(prog, defs, problems)
+        # A source owns no function of a program only if it is inline-only or proof-support.
+        candidates = unattributable(defs)
+        missing = {f for p in res["programs"].values() for f in p["unattributed"]}
+        missing |= {f for f in sources("*.clvr") if not any(f in p["trust_by_file"] for p in res["programs"].values())}
+        EXEMPT.update({f: candidates[f] for f in missing if f in candidates})
+        res["exempt"] = dict(EXEMPT)
+        for prog, p in res["programs"].items():
+            for f in p["unattributed"]:
+                if f not in EXEMPT:
+                    problems.append(f"{f}: no function in the program of {p['entry']} (attribution failed)")
         # 3. every compiled source is in some program, so none escapes the trap-site check
         for f in sources("*.clvr"):
-            if not any(f in p["trust_by_file"] for p in res["programs"].values()):
+            if f not in EXEMPT and not any(f in p["trust_by_file"] for p in res["programs"].values()):
                 problems.append(f"{f}: in none of the checked programs")
     res["problems"] = problems
     json.dump(res, open(os.path.join(GATE, "safety.json"), "w"), indent=1)
@@ -266,6 +305,10 @@ def safety():
                   f"functions={e.get('functions', 0)} trap_sites={e.get('remaining_checks', '?')}")
         for c, g in p["generated_c"].items():
             print(f"    {c}: " + " ".join(f"{k}={int(v)}" for k, v in g.items() if k != "bytes"))
+    for kind in ("inline-only", "proof-support"):
+        names = sorted(f for f, k in EXEMPT.items() if k == kind)
+        if names:
+            print(f"  {kind} (no function of their own in any program): {', '.join(names)}")
     laws = [f for f in per_file if f.endswith("laws.clvr")]
     print(f"  {len(per_file)} sources ({len(laws)} proof-only law files): unsafe={sum(e['unsafe'] for e in per_file.values())} "
           f"heap={sum(e['heap_constructs'] for e in per_file.values())}")

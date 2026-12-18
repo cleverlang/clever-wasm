@@ -852,7 +852,8 @@ static int cold_build(Module *m, int dir) {
     if (err) { log_err("the engine rejected the kernel: error %u", err); goto out; }
     m->load_ms = now_ms() - t;
     t = now_ms();
-    if ((err = cw_jit_compile(&j, wasm, len))) { log_err("compilation failed: error %u", err); goto out; }
+    /* The cache holds finished code, which any number of processes map read-only. */
+    if ((err = cw_jit_compile(&j, wasm, len)) || (err = cw_jit_finish(&j))) { log_err("compilation failed: error %u", err); goto out; }
     m->compile_ms = now_ms() - t;
 
     t = now_ms();

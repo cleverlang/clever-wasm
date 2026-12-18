@@ -4,6 +4,7 @@
 #   tools/build_jit.sh               the full gate
 #   tools/build_jit.sh --no-bench    skip the benchmarks (the receipts say so)
 #   tools/build_jit.sh --fuzz N      random programs in the differential suite (default 1000)
+#   tools/build_jit.sh --stress N    modules in the high-pressure stress suite (default 400)
 #
 # Hard checks (exit 1 on any failure):
 #   1. both CleverLang translation units compile with --require-noabort, and out/jit_test and
@@ -15,7 +16,9 @@
 #   3. 100% of src/jit_laws.clvr, src/laws.clvr and src/wasm3_mem64_laws.clvr proven from an empty certificate cache (every
 #      SAT refutation, LRAT check and Lean proof redone), none failed, none vacuous
 #   4. 0 disagreements between the JIT and the verified interpreter: the 64 conformance cases,
-#      the adversarial trap cases, the operator matrix and the fuzz suite
+#      the adversarial trap cases, the operator matrix and the fuzz suite; then the high-pressure
+#      stress suite (tests/conformance/run_jit_stress.py) in serial, parallel, lazy and adapter-path
+#      modes
 #   5. the 7 benchmark workloads return identical results in the JIT, the interpreter, AOT-C,
 #      wasmtime and wasmi (timings are reported, never asserted: the machine may be loaded)
 set -euo pipefail
@@ -29,13 +32,15 @@ export CLEVER_BIN CLEVER_PROOF_AUDIT CLEVER_TV=strict PATH="$HOME/.elan/bin:$PAT
 
 bench=1
 fuzz=1000
+stress=400
 seed=21
 while [[ $# -gt 0 ]]; do
   case $1 in
     --no-bench) bench=0 ;;
     --fuzz) fuzz=$2; shift ;;
+    --stress) stress=$2; shift ;;
     --seed) seed=$2; shift ;;
-    *) echo "usage: $0 [--no-bench] [--fuzz N] [--seed S]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--no-bench] [--fuzz N] [--stress N] [--seed S]" >&2; exit 2 ;;
   esac
   shift
 done
@@ -76,6 +81,11 @@ print(f"   conformance {s['conformance']['agree']}/{s['conformance']['calls']}, 
       f"{s['adversarial']['agree']}/{s['adversarial']['calls']}, all {d['agree']}/{d['total']}")
 sys.exit(0 if ok else 1)
 PY
+if [[ $stress -gt 0 ]]; then
+  python3 tests/conformance/run_jit_stress.py --count "$stress" --seed "gate-$seed" --json "$G/jit-stress.json" \
+    --keep "$G/stress-findings" >"$G/jit-stress.log" 2>&1 || fail "stress suite" "$G/jit-stress.log"
+  tail -1 "$G/jit-stress.log" | sed 's/^/   /'
+fi
 
 echo "== 5/6 benchmarks"
 if [[ $bench -eq 1 ]]; then
