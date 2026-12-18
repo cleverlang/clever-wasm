@@ -1,0 +1,278 @@
+package clever_wasm
+
+// Interpreter -> JIT re-entry bridge.
+//
+// A JIT host marks the functions it runs natively in a bitmap reserved at load time
+// (W3X_NATIVE) and turns the bridge on (W3X_NATIVE_ON). An interpreted call to a marked function
+// then suspends exactly like an import call (vmSuspendHost). The host saves the suspended
+// interpreter (`vmBridgeEnter`), runs the callee natively below the interpreter's frames and
+// value stack, restores it (`vmBridgeLeave`) and resumes with clever_wasm_resume_host: with the
+// results in place of the arguments, or, when the callee let an exception escape, with that
+// exception thrown from the call site so the interpreter's try_table handlers see it.
+
+// Words `vmBridgeEnter` saves: HDR_FUEL_REM, HDR_HOST_FUNC .. HDR_HOST_NRES, W3X_EXN_GC_OK.
+const BRIDGE_SAVE_WORDS: U64 = 10u64
+// Ok bit of `vmBridgeEnter`'s result, above the packed native stack budget.
+const BRIDGE_OK: U64 = 0x8000_0000_0000_0000u64
+// A function shorter than this, without a loop or a call, is cheaper to interpret than to enter.
+const BRIDGE_MIN_INSNS: U64 = 24u64
+
+// The bitmap when the bridge is on, else 0. Hoisted out of the interpreter loop.
+@noabort(strict)
+fun vmBridgeMap(vmBuf: &Slice<U64>): U64 =
+  if (w3Get(vmBuf, W3X_NATIVE_ON) != 0u64) { w3Get(vmBuf, W3X_NATIVE) } else { 0u64 }
+
+@noabort(strict)
+fun vmBridgeBit(vmBuf: &Slice<U64>, map: U64, f: U64): Bool =
+  ((vmGet(vmBuf, map +% (f >> 6u64)) >> (f & 63u64)) & 1u64) != 0u64
+
+// Whether an interpreted call of `f` goes native. Read at the call, not kept in a local of
+// vmRunFrames: one more value live across the dispatch loop costs every instruction (+7% on
+// x86_64), and the bridge only changes between runs.
+@noabort(strict)
+fun vmBridgeCalls(vmBuf: &Slice<U64>, f: U64): Bool {
+  val map = vmBridgeMap(vmBuf)
+  map != 0u64 && vmBridgeBit(vmBuf, map, f)
+}
+
+// Whether entering function `f` natively can pay for itself: it loops, calls, or is long.
+@noabort(strict)
+fun vmBridgeWorth(vmBuf: &Slice<U64>, f: U64): Bool {
+  val fw0 = vmGet(vmBuf, OFF_FUNCS +% f *% 2u64)
+  val start = fw0 & 0xFFFF_FFFFu64
+  val end = fw0 >> 32u64
+  if (end <= start) { return false }
+  if (end -% start >= BRIDGE_MIN_INSNS) { return true }
+  for (k in 0u64 until BRIDGE_MIN_INSNS) {
+    val pc = start +% k
+    if (pc >= end) { break }
+    val w0 = vmGet(vmBuf, OFF_CODE +% pc *% 2u64)
+    val w1 = vmGet(vmBuf, OFF_CODE +% pc *% 2u64 +% 1u64)
+    val op = insnOp(w0)
+    if ((op >= 0x10u8 && op <= 0x13u8) || op == OP_CALL_TABLE || op == OP_CALL_REF || op == OP_RETURN_CALL_REF) { return true }
+    if ((op == 0x0Cu8 || op == 0x0Du8 || op == OP_JMP) && (w1 & 0xFFFF_FFFFu64) <= pc) { return true }
+  }
+  false
+}
+
+// Mark defined function `f` as run natively. Returns 1 iff it is now marked.
+@noabort(strict)
+fun vmBridgeMark(vmBuf: &mut Slice<U64>, f: U64): U32 {
+  val map = w3Get(vmBuf, W3X_NATIVE)
+  if (map == 0u64 || f < vmGet(vmBuf, HDR_NUM_IMPORTED_FUNCS) || f >= vmGet(vmBuf, HDR_NUM_FUNCS) ||
+      !vmBridgeWorth(vmBuf, f)) { return 0u32 }
+  val at = map +% (f >> 6u64)
+  vmSet(vmBuf, at, vmGet(vmBuf, at) | (1u64 << (f & 63u64)))
+  1u32
+}
+
+// Turn the bridge on (1) or off (0). Returns the previous setting.
+@noabort(strict)
+fun vmBridgeSet(vmBuf: &mut Slice<U64>, on: U32): U32 {
+  val prev = if (w3Get(vmBuf, W3X_NATIVE_ON) != 0u64) { 1u32 } else { 0u32 }
+  w3Set(vmBuf, W3X_NATIVE_ON, if (on != 0u32 && w3Get(vmBuf, W3X_NATIVE) != 0u64) { 1u64 } else { 0u64 })
+  prev
+}
+
+// Save the interpreter suspended at a call of a marked function and detach it, so that native
+// code (and any interpreter it falls back to) starts from a clean state. A call pushes the
+// caller's frame, a tail call replaces it. Returns BRIDGE_OK | the bytes the callee's depth and
+// value-stack base charge against the fast native stack window << 32 | its native stack budget
+// (src/jit_stack.clvr), or 0 if no such call is pending.
+@noabort(strict)
+fun vmBridgeEnter(vmBuf: &mut Slice<U64>, save: &mut Slice<U64>): U64 {
+  val pending = vmGet(vmBuf, HDR_HOST_FUNC)
+  if (save.len < BRIDGE_SAVE_WORDS || pending <= vmGet(vmBuf, HDR_NUM_IMPORTED_FUNCS) ||
+      pending > vmGet(vmBuf, HDR_NUM_FUNCS)) { return 0u64 }
+  val base = vmGet(vmBuf, HDR_HOST_BASE)
+  val csp = vmGet(vmBuf, HDR_HOST_CSP)
+  if (base > VM_VSTACK_CAP.toU64() || csp > VM_CSTACK_CAP.toU64()) { return 0u64 }
+  save[0u64] = vmGet(vmBuf, HDR_FUEL_REM)
+  for (k in 0u64 until 8u64) { save[1u64 +% k] = vmGet(vmBuf, HDR_HOST_FUNC +% k) }
+  save[9u64] = w3Get(vmBuf, W3X_EXN_GC_OK)
+  // An earlier escaped exception has been handled by now; the callee's own must be told apart.
+  val escaped = w3Get(vmBuf, W3X_ESCAPED)
+  if (escaped != 0u64) {
+    exnRelease(vmBuf, (escaped -% 1u64).truncU32())
+    w3Set(vmBuf, W3X_ESCAPED, 0u64)
+  }
+  vmSet(vmBuf, HDR_HOST_FUNC, 0u64)
+  // Native frames hold values the collector cannot see.
+  w3Set(vmBuf, W3X_EXN_GC_OK, 0u64)
+  val tail = vmGet(vmBuf, HDR_HOST_PC) == vmGet(vmBuf, HDR_HOST_END)
+  val d = if (tail) { csp } else { csp +% 1u64 }
+  BRIDGE_OK | (jStackCharge(d, base) << 32u64) | jStackExtra(d, base)
+}
+
+// Reattach the interpreter saved by `vmBridgeEnter` after the native callee finished with `rc`.
+// An escaping exception becomes a throw from the call site. Returns WASM_OK if the host should
+// now resume the interpreter (the results, if any, already in place of the arguments).
+@noabort(strict)
+fun vmBridgeLeave(vmBuf: &mut Slice<U64>, save: &Slice<U64>, rc: U32): U32 {
+  if (save.len < BRIDGE_SAVE_WORDS) { return ERR_BAD_FUNC_INDEX }
+  vmSet(vmBuf, HDR_FUEL_REM, save[0u64])
+  for (k in 0u64 until 8u64) { vmSet(vmBuf, HDR_HOST_FUNC +% k, save[1u64 +% k]) }
+  w3Set(vmBuf, W3X_EXN_GC_OK, save[9u64])
+  if (rc == TRAP_UNCAUGHT_EXN) {
+    val escaped = w3Get(vmBuf, W3X_ESCAPED)
+    if (escaped == 0u64) { return rc }
+    w3Set(vmBuf, W3X_ESCAPED, 0u64)
+    w3Set(vmBuf, W3X_HOST_THROW, escaped)
+    return WASM_OK
+  }
+  rc
+}
+
+// An exception a host function throws while no interpreter call is suspended (a native caller):
+// it escapes from that call at once, reported like one the interpreter let escape.
+@noabort(strict)
+fun vmThrowEscaping(vmBuf: &mut Slice<U64>, tag: U32, payload: &Slice<U64>): U32 {
+  val slot = exnMake(vmBuf, 0u32, tag, 0u64, 0u32)
+  if (slot == EXN_NONE) { return TRAP_EXN_STORE_FULL }
+  val b = exnSlotBase(vmBuf, slot)
+  vmSet(vmBuf, b, exnHeader(tag, payload.len.truncU32()))
+  for (k in 0u64 until payload.len) { vmSet(vmBuf, b +% 1u64 +% k, payload[k]) }
+  val old = w3Get(vmBuf, W3X_ESCAPED)
+  if (old != 0u64) { exnRelease(vmBuf, (old -% 1u64).truncU32()) }
+  w3Set(vmBuf, W3X_ESCAPED, slot.toU64() +% 1u64)
+  TRAP_UNCAUGHT_EXN
+}
+
+// ---- Native exception handling runtime (src/jit_eh.clvr) ----
+//
+// Compiled code raises and catches exceptions through one host helper. An exception in flight
+// between native frames is the store slot named by W3X_ESCAPED, exactly as for an exception that
+// escapes an interpreter call, so every tier hands it on unchanged.
+
+const EH_RT_THROW: U64 = 0u64      // arg = tag, payload in `buf`: raise it
+const EH_RT_THROW_REF: U64 = 1u64  // arg = exnref: raise it again
+const EH_RT_CATCH: U64 = 2u64      // arg = pc of the throwing site: select its handler
+
+// Raise a new exception of `tag` with the `n` payload words of `buf`. 0 when it is in flight.
+@noabort(strict)
+fun vmEhThrow(vmBuf: &mut Slice<U64>, tag: U64, buf: &Slice<U64>, n: U64): U64 {
+  val words = exnSlotWords(vmBuf)
+  if (words == 0u64 || n >= words || n > buf.len || tag > 0xFFFF_FFFFu64) { return TRAP_EXN_STORE_FULL.toU64() }
+  // Native frames hold roots the interpreter's collector cannot see: never collect here
+  // (a full store returns to the host, which collects conservatively and retries).
+  val gcOk = w3Get(vmBuf, W3X_EXN_GC_OK)
+  w3Set(vmBuf, W3X_EXN_GC_OK, 0u64)
+  val slot = exnMake(vmBuf, 0u32, tag.truncU32(), 0u64, 0u32)
+  w3Set(vmBuf, W3X_EXN_GC_OK, gcOk)
+  if (slot == EXN_NONE) { return TRAP_EXN_STORE_FULL.toU64() }
+  val b = exnSlotBase(vmBuf, slot)
+  vmSet(vmBuf, b, exnHeader(tag.truncU32(), n.truncU32()))
+  for (k in 0u64 until 64u64) {
+    if (k >= n || k >= buf.len) { break }
+    vmSet(vmBuf, b +% 1u64 +% k, buf[k])
+  }
+  val old = w3Get(vmBuf, W3X_ESCAPED)
+  if (old != 0u64) { exnRelease(vmBuf, (old -% 1u64).truncU32()) }
+  w3Set(vmBuf, W3X_ESCAPED, slot.toU64() +% 1u64)
+  0u64
+}
+
+// Raise the exception `ref` names again. 0 when it is in flight, else the null-exnref trap.
+@noabort(strict)
+fun vmEhThrowRef(vmBuf: &mut Slice<U64>, ref: U64): U64 {
+  if (!exnRefIs(ref) || exnSlotWords(vmBuf) == 0u64 ||
+      (vmGet(vmBuf, exnSlotBase(vmBuf, exnRefSlot(ref))) & EXN_LIVE) == 0u64) {
+    return TRAP_NULL_EXNREF.toU64()
+  }
+  val slot = exnRefSlot(ref).toU64()
+  val old = w3Get(vmBuf, W3X_ESCAPED)
+  if (old != 0u64 && old != slot +% 1u64) { exnRelease(vmBuf, (old -% 1u64).truncU32()) }
+  w3Set(vmBuf, W3X_ESCAPED, slot +% 1u64)
+  0u64
+}
+
+// Catch the exception in flight at the throwing site `pc`: the 1-based position of the first
+// clause that matches it, counting the clauses of the regions around `pc` from the innermost
+// one, as the compiler numbers a site's handlers (jitEhSiteClause). On a match its payload, then
+// for catch_ref / catch_all_ref its exnref, go to `buf` and it is no longer in flight; 0 leaves
+// it in flight for the caller.
+@noabort(strict)
+fun vmEhCatch(vmBuf: &mut Slice<U64>, pc: U64, buf: &mut Slice<U64>): U64 {
+  val esc = w3Get(vmBuf, W3X_ESCAPED)
+  if (esc == 0u64 || esc > EXN_SLOTS.toU64() || pc > 0xFFFF_FFFFu64 || exnSlotWords(vmBuf) == 0u64) { return 0u64 }
+  val slot = (esc -% 1u64).truncU32()
+  val sb = exnSlotBase(vmBuf, slot)
+  val head = vmGet(vmBuf, sb)
+  if ((head & EXN_LIVE) == 0u64) { return 0u64 }
+  val tag = exnHeaderTag(head)
+  val tab = w3Get(vmBuf, W3X_EH_REGIONS)
+  val nR = w3Get(vmBuf, W3X_EH_NREGIONS)
+  var r = if (nR > MAX_EH_REGIONS.toU64()) { MAX_EH_REGIONS.toU64() } else { nR }
+  var ord = 0u64
+  for (step in 0u64 until MAX_EH_REGIONS.toU64()) {
+    if (r == 0u64) { break }
+    r = r -% 1u64
+    if (ehRegionContains(vmGet(vmBuf, tab +% r *% 2u64), pc.truncU32())) {
+      val info = vmGet(vmBuf, tab +% r *% 2u64 +% 1u64)
+      // Compiled functions contain neither delegates nor legacy clauses (jitEhSiteClause).
+      if ((info & EH_DELEGATE) != 0u64) { return 0u64 }
+      val at = info & 0xFFFF_FFFFu64
+      val nC = info >> 32u64
+      for (c in 0u64 until 256u64) {
+        if (c >= nC) { break }
+        val cl = vmGet(vmBuf, OFF_BRTAB +% at +% c *% 2u64 +% 1u64)
+        ord = ord +% 1u64
+        if (ehClauseMatches(cl, tag)) {
+          if (ehClauseIsLegacy(cl)) { return 0u64 }
+          var n = 0u64
+          if (ehClausePushesPayload(cl)) {
+            n = exnHeaderCount(head).toU64()
+            for (k in 0u64 until 64u64) {
+              if (k >= n || k >= buf.len) { break }
+              buf[k] = vmGet(vmBuf, sb +% 1u64 +% k)
+            }
+          }
+          if (ehClauseIsRef(cl)) {
+            val ref = exnShare(vmBuf, slot)
+            if (n < buf.len) { buf[n] = ref }
+          } else { exnRelease(vmBuf, slot) }
+          w3Set(vmBuf, W3X_ESCAPED, 0u64)
+          return ord
+        }
+      }
+    }
+  }
+  0u64
+}
+
+// Collect the exception store below native frames: `roots` holds every word that may be an
+// exnref there (the JIT host scans its stacks and context conservatively), the value stack is
+// taken whole, and the exceptions in flight stay.
+@noabort(strict)
+fun vmEhCollect(vmBuf: &mut Slice<U64>, roots: &Slice<U64>): U64 {
+  if (w3Get(vmBuf, W3X_EXN_POOL) == 0u64 || exnSlotWords(vmBuf) == 0u64 || w3Get(vmBuf, W3X_GC_BASE) != 0u64) { return 0u64 }
+  for (k in 0u64 until 1048576u64) {
+    if (k >= roots.len) { break }
+    exnMarkRef(vmBuf, roots[k])
+  }
+  val esc = w3Get(vmBuf, W3X_ESCAPED)
+  if (esc != 0u64) { exnMarkRef(vmBuf, exnRefMake((esc -% 1u64).truncU32())) }
+  val ht = w3Get(vmBuf, W3X_HOST_THROW)
+  if (ht != 0u64) { exnMarkRef(vmBuf, exnRefMake((ht -% 1u64).truncU32())) }
+  vmCollect(vmBuf, VM_VSTACK_CAP)
+  var free = 0u64
+  for (s in 0u32 until EXN_SLOTS) {
+    if ((vmGet(vmBuf, exnSlotBase(vmBuf, s)) & EXN_LIVE) == 0u64) { free = free +% 1u64 }
+  }
+  free
+}
+
+@noabort(strict)
+private fun exnMarkRef(vmBuf: &mut Slice<U64>, v: U64) {
+  if (!exnRefIs(v)) { return }
+  val b = exnSlotBase(vmBuf, exnRefSlot(v))
+  val h = vmGet(vmBuf, b)
+  if ((h & EXN_LIVE) != 0u64) { vmSet(vmBuf, b, h | EXN_MARK) }
+}
+
+@noabort(strict)
+fun vmEhRuntime(vmBuf: &mut Slice<U64>, kind: U64, arg: U64, buf: &mut Slice<U64>): U64 {
+  if ((kind & 255u64) == EH_RT_CATCH) { return vmEhCatch(vmBuf, arg, buf) }
+  if ((kind & 255u64) == EH_RT_THROW_REF) { return vmEhThrowRef(vmBuf, arg) }
+  vmEhThrow(vmBuf, arg, buf, (kind >> 8u64) & 255u64)
+}

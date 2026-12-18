@@ -1322,7 +1322,7 @@ private fun armRecursiveReg(w: &Slice<U32>, st: &JitState, ir: &IrState): U64 {
         val info = irImmHi(w, i)
         val step = st.nLocals +% ((info >> 20u64) & 1023u64)
         if (op != IR_CALL || (info & IR_NONE) != st.curFn || (info >> 30u64) != 0u64 ||
-            step > 255u64) { return 0u64 }
+            step > 255u64 || irB(w, i) == IR_EH_MARK) { return 0u64 }
         found = true
       }
     }
@@ -1395,7 +1395,9 @@ private fun armRecursiveSlow(code: &mut Slice<U32>, st: &mut JitState, ir: &IrSt
 }
 
 private fun irCall(code: &mut Slice<U32>, w: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState, ir: &mut IrState, i: U64) {
-  if (spHostCall(w, vm, ir, i, st.needsDN)) {
+  // A call inside a try_table region enters its callee through the EH call stub (src/jit_eh.clvr).
+  val guarded = irB(w, i) == IR_EH_MARK
+  if (!guarded && spHostCall(w, vm, ir, i, st.needsDN)) {
     spHostEnter(code, w, st, i)
     irBranch(code, w, st, ir, jitEncCbz(true, false, 0u64), JP_TRAP, 0u64)
     spHostResults(code, w, st, i)
@@ -1407,7 +1409,7 @@ private fun irCall(code: &mut Slice<U32>, w: &mut Slice<U32>, vm: &Slice<U64>, s
   val frames = info >> (30u64 & 63u64)
   val results = (info >> (16u64 & 63u64)) & 15u64
   val indirect = irOp(w, i) == IR_CALL_IND
-  val devirt = if (indirect) { jCallTarget(st, 0x11u64, target) } else { target }
+  val devirt = if (indirect && guarded) { st.nFuncs } else if (indirect) { jCallTarget(st, 0x11u64, target) } else { target }
   val isDirect = !indirect || devirt < st.nFuncs
   val paramSig = if (indirect) { jTypeMask(w, target, false) } else { jParamFp(w, vm, target) }
   val resSig = if (indirect) { jResultMask(w, target) } else { jResSig(w, vm, target) }
@@ -1436,7 +1438,14 @@ private fun irCall(code: &mut Slice<U32>, w: &mut Slice<U32>, vm: &Slice<U64>, s
       st.immValid = 0u64
     } else { irIndirect(code, w, st, ir, target) }
   }
-  if (irScratch(w, ARM_REC_REG) != 0u64) {
+  if (guarded) {
+    if (st.ehStub == 0u64) { st.fnFailed = 1u64; return }
+    jStepStack(code, st, frames, depth, true)
+    if (indirect) { jMov(code, st, JR_S1, JR_S0) } else { jEhSlot(code, st, target) }
+    jEmit(code, st, JO_BL)
+    jPatchAt(code, st, st.pos -% 1u64, st.ehStub)
+    jStepStack(code, st, frames, depth, false)
+  } else if (irScratch(w, ARM_REC_REG) != 0u64) {
     armSelfCall(code, w, st, ir, i, st.nLocals +% depth, results)
     if (armReturnSelf(w, i, results)) { return }
   } else {
@@ -1536,6 +1545,29 @@ private fun irHelperCall(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut Jit
     jEmit(code, st, jitEncRRR(JO_ORR_R, false, if (home < 32u64) { home } else { 0u64 }, JR_ZR, 0u64, 0u64, 0u64))
     if (home >= 32u64) { irMove(code, w, st, home, 0u64, false) }
   }
+}
+
+// Exception helpers (src/jit_eh.clvr): x0 = context, x1 = kind, x2 = tag, site pc or exnref.
+private fun irEhCall(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, i: U64) {
+  val op = irOp(w, i)
+  if (op == IR_EH_THROW_REF) {
+    val n = irCopy(w, 0u64, 2u64, irHome(w, irA(w, i)), true)
+    irEmitCopyList(code, w, st, n)
+  } else { jMovImm(code, st, 2u64, irImm(w, i) & 0xFFFF_FFFFu64) }
+  val kind = if (op == IR_EH_CATCH) { JEH_CATCH } else if (op == IR_EH_THROW_REF) { JEH_THROW_REF }
+             else { jitEhKind(JEH_THROW, irImm(w, i) >> (32u64 & 63u64)) }
+  jMovImm(code, st, 1u64, kind)
+  jMov(code, st, 0u64, JR_CTX)
+  jLdrCtx(code, st, JR_S0, JCTX_H_EH)
+  jEmit(code, st, jitEncBlr(JR_S0))
+  if (op != IR_EH_CATCH) {
+    // Raising returns 0 with the exception in flight, else the trap code.
+    irBranch(code, w, st, ir, jitEncCbz(true, false, 0u64), JP_TRAP, 0u64)
+    return
+  }
+  val home = irHome(w, i)
+  jEmit(code, st, jitEncRRR(JO_ORR_R, false, if (home < 32u64) { home } else { 0u64 }, JR_ZR, 0u64, 0u64, 0u64))
+  if (home >= 32u64) { irMove(code, w, st, home, 0u64, false) }
 }
 
 private fun irColdMoves(code: &mut Slice<U32>, st: &mut JitState,
@@ -1648,7 +1680,7 @@ private fun irEmitInst(code: &mut Slice<U32>, w: &mut Slice<U32>, vm: &Slice<U64
   if (irIsCall(op)) {
     val save = (irBFlags(w, irBlock(w, i)) & IRB_COLD) == 0u64 && irScratch(w, 2048u64) != 0u64
     var mask = 0xFFFF_FFFFu64
-    if (save && (op == IR_CALL || op == IR_CALL_IND)) {
+    if (save && (op == IR_CALL || op == IR_CALL_IND) && irB(w, i) != IR_EH_MARK) {
       val target = irImmHi(w, i) & IR_NONE
       val callee = jCallTarget(st, if (op == IR_CALL) { 0x10u64 } else { 0x11u64 }, target)
       if (callee < st.nFuncs) { mask = jDirectClobber(w, callee, irC(w, i), jParamFp(w, vm, callee)) }
@@ -1658,6 +1690,7 @@ private fun irEmitInst(code: &mut Slice<U32>, w: &mut Slice<U32>, vm: &Slice<U64
     if (cold != 0u64) { irColdMoves(code, st, ir, cold, false) }
     if (save) { irSaveRestoreCallerRegs(code, w, st, irOrd(w, i), mask, false) }
     if (op == IR_CALL || op == IR_CALL_IND) { irCall(code, w, vm, st, ir, i) }
+    else if (irEhHelper(op)) { irEhCall(code, w, st, ir, i) }
     else { irHelperCall(code, w, st, ir, i) }
     if (save) { irSaveRestoreCallerRegs(code, w, st, irOrd(w, i), mask, true) }
     if (cold != 0u64) { irColdMoves(code, st, ir, cold, true) }
@@ -1737,6 +1770,27 @@ private fun irEmitInst(code: &mut Slice<U32>, w: &mut Slice<U32>, vm: &Slice<U64
   else if (op == IR_FOLD) { irMove(code, w, st, irHome(w, i), ivResult(w, i), irWide(w, i)); return }
   else if (op == IR_MAP || op == IR_PACK) { irNeon(code, w, st, ir, i, d) }
   else if (op == IR_COPY) { irMove(code, w, st, irHome(w, i), irHome(w, irA(w, i)), irWide(w, i)); return }
+  else if (op == IR_EH_STATUS) {
+    jEmit(code, st, jitEncLdStImm(JO_LDR_W, d, JR_CTX, JCTX_EH_STATUS >> 2u64))
+    jEmit(code, st, jitEncLdStImm(JO_STR_W, JR_ZR, JR_CTX, JCTX_EH_STATUS >> 2u64))
+  } else if (op == IR_EH_PAYLOAD) {
+    val off = jitEhPayloadOff(irImm(w, i))
+    val wide = irWide(w, i)
+    val load = if (fp) { if (wide) { 0xFD40_0000u64 } else { 0xBD40_0000u64 } } else if (wide) { JO_LDR_X } else { JO_LDR_W }
+    jEmit(code, st, jitEncLdStImm(load, d, JR_CTX, if (wide) { off >> 3u64 } else { off >> 2u64 }))
+  } else if (op == IR_EH_SET) {
+    // A payload word is zero-extended, as the interpreter stores it.
+    val a = irA(w, i)
+    val off = jitEhPayloadOff(irImm(w, i) & 7u64)
+    if (irFp(w, a)) {
+      val r0 = irReadF(code, w, st, a, 7u64)
+      jEmit(code, st, jitEncFmovFromFp(irWide(w, a), JR_S0, r0))
+    } else {
+      val r0 = irReadG(code, w, st, a, JR_S0)
+      jEmit(code, st, jitEncRRR(JO_ORR_R, irWide(w, a), JR_S0, JR_ZR, r0, 0u64, 0u64))
+    }
+    jStrCtx(code, st, JR_S0, off)
+  }
   else { st.fnFailed = 1u64; return }
   if (r == IR_REG_NONE && irTy(w, i) != IR_TY_VOID) {
     irMove(code, w, st, irHome(w, i), if (fp) { 32u64 +% d } else { d }, irWide(w, i))
@@ -2265,8 +2319,9 @@ private fun irEmitPass(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Sli
           val depth = (info >> (20u64 & 63u64)) & 1023u64
           val frames = info >> (30u64 & 63u64)
           val callee = jCallTarget(st, if (op == IR_CALL) { 0x10u64 } else { 0x11u64 }, target)
-          val fast = if (frames == 0u64 && callee < st.nFuncs) { jwRead(work, jSummary(callee) +% 9u64) } else { 0u64 }
-          if (spHostCall(work, vmBuf, ir, i, st.needsDN)) {
+          val guarded = irB(work, i) == IR_EH_MARK
+          val fast = if (frames == 0u64 && callee < st.nFuncs && !guarded) { jwRead(work, jSummary(callee) +% 9u64) } else { 0u64 }
+          if (!guarded && spHostCall(work, vmBuf, ir, i, st.needsDN)) {
             // The prologue also covers the import's own stack checks.
             hasFast = true
             val need = spHostNeed(info, irC(work, i), st.nLocals)

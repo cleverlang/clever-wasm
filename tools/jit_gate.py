@@ -38,9 +38,10 @@ IR_X86_64_SOURCES = sources("ir_x86_64*.clvr", "ir_avx.clvr", "jit_simd128_x86_6
 IR_ARM64_SOURCES = sources("ir_arm64*.clvr", "ir_neon.clvr", "jit_simd128_arm64.clvr")
 IR_SHARED_SOURCES = ([f for f in sources("ir_*.clvr") if f not in IR_X86_64_SOURCES + IR_ARM64_SOURCES] +
                      sources("jit_simd128_core.clvr"))
-JIT_SOURCES = ARM64_SOURCES + IR_ARM64_SOURCES + IR_SHARED_SOURCES + ["src/jit_cfg.clvr", "src/jit_api.clvr"]
+# Exception handling and the re-entry bridge (src/jit_eh.clvr) are shared by both JITs.
+JIT_SOURCES = ARM64_SOURCES + IR_ARM64_SOURCES + IR_SHARED_SOURCES + ["src/jit_cfg.clvr", "src/jit_eh.clvr", "src/jit_api.clvr"]
 X86_64_SOURCES = (sources("x86_64_*.clvr", "jit_x86_64_*.clvr") + IR_X86_64_SOURCES + IR_SHARED_SOURCES +
-                  ["src/jit_cfg.clvr"])
+                  ["src/jit_cfg.clvr", "src/jit_eh.clvr"])
 OTHER_ENTRIES = ["src/component_model.clvr", "src/webgpu_state.clvr", "src/webgpu_wgsl_msl.clvr"]
 # program: (entry, sources the compiled program must contain, C linked by the build scripts). Each back
 # end is in one JIT program only, so a source is checked against the program that compiles it; a source

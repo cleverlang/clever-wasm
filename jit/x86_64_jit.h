@@ -39,6 +39,7 @@ extern "C" {
 #define CW_META_NFUNCS 2u
 #define CW_META_NATIVE 3u
 #define CW_META_TRAMPOLINE 4u
+#define CW_META_BRIDGE 4u /* the same word: offset of the interpreter -> JIT bridge thunk */
 #define CW_META_FUNCTAB 5u
 #define CW_META_TRAP_EXIT 6u
 #define CW_META_FAST_TRAMPOLINE 7u

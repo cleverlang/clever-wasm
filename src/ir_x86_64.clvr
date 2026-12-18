@@ -2756,7 +2756,7 @@ private fun irxLeafFact(w: &Slice<U32>, st: &JitState, ir: &IrState, i: U64): U6
   val info = irImmHi(w, i)
   val f = info & IR_NONE
   if (ir.regionEnd != 0u64 || irOp(w, i) != IR_CALL || f >= 2048u64 || f >= st.nFuncs ||
-      f == st.curFn || (info >> 30u64) != 0u64) { return 0u64 }
+      f == st.curFn || (info >> 30u64) != 0u64 || irB(w, i) == IR_EH_MARK) { return 0u64 }
   // In functions with loops, reserve the shared entry guard for calls
   // inside a loop. Setup calls retain their own exact resource checks.
   if (ir.hasLoops != 0u64 && irLoopDepth(w, irBlock(w, i)) == 0u64) { return 0u64 }
@@ -2776,7 +2776,7 @@ private fun irxGuardLeaves(w: &Slice<U32>, vm: &Slice<U64>, st: &mut JitState, i
     if (i >= ir.nInsts) { break }
     if ((irAFlags(w, i) & IRA_DEAD) == 0u64 && irIsCall(irOp(w, i))) {
       val fact = irxLeafFact(w, st, ir, i)
-      if (spHostCall(w, vm, ir, i, jwRead(w, X_MOD_FP))) {
+      if (irB(w, i) != IR_EH_MARK && spHostCall(w, vm, ir, i, jwRead(w, X_MOD_FP))) {
         // The prologue also covers the import's own stack checks.
         val info = irImmHi(w, i)
         val need = spHostNeed(info, irC(w, i), st.nLocals)
@@ -2809,7 +2809,10 @@ private fun irxCall(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64>, s
   val frames = info >> (30u64 & 63u64)
   val results = (info >> (16u64 & 63u64)) & 15u64
   val indirect = irOp(w, i) == IR_CALL_IND
-  if (spHostCall(w, vm, ir, i, jwRead(w, X_MOD_FP))) {
+  // A call inside a try_table region enters its callee through the EH stub (src/jit_eh.clvr).
+  val guarded = irB(w, i) == IR_EH_MARK
+  if (guarded && st.ehStub == 0u64) { st.fnFailed = 1u64; return }
+  if (!guarded && spHostCall(w, vm, ir, i, jwRead(w, X_MOD_FP))) {
     spxHostEnter(code, w, st, i, IRX_CTX)
     irxBranch(code, w, st, ir, XC_NE, JP_TRAP, 0u64)
     spxHostResults(code, w, st, i, IRX_CTX)
@@ -2842,14 +2845,15 @@ private fun irxCall(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64>, s
     xPatchRel32(code, st, site, jwRead(w, JW_SLOW +% target) +% (fact >> 16u64))
   } else if (indirect && entry == 0u64) {
     irxIndirect(code, w, st, ir, target)
-    xCallReg(code, st, XR_S0)
+    if (guarded) { irxEhEnter(code, st) } else { xCallReg(code, st, XR_S0) }
   } else {
     val callee = if (indirect) { entry & IR_NONE } else { target }
-    val site = xCallRel(code, st)
+    val site = if (guarded) { xLeaRip(code, st, XR_S0) } else { xCallRel(code, st) }
     val to = st.funcEntry[callee & 32767u64]
     if (to != 0u64 && callee != st.curFn) {
       xPatchRel32(code, st, site, jwRead(w, JW_SLOW +% callee))
     } else { xCallPatch(w, st, site, callee | 32768u64) }
+    if (guarded) { irxEhEnter(code, st) }
   }
   if (fact == 0u64) { irxAdjust(code, st, frames, depth, false) }
   if (entry != 0u64) {
@@ -2891,6 +2895,43 @@ private fun irxDataInit(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitSt
   xAluRR(code, st, true, 1u64, XR_RDI, XR_MEMBASE)
   xB(code, st, 0xF3u64)
   xB(code, st, 0xA4u64)
+}
+
+// Enter the callee in r10 through the EH stub (src/jit_eh.clvr).
+private fun irxEhEnter(code: &mut Slice<U8>, st: &mut JitState) {
+  val site = xCallRel(code, st)
+  xPatchRel32(code, st, site, st.ehStub)
+}
+
+// Exception helpers (src/jit_eh.clvr): h_eh(ctx, kind, tag | site pc | exnref).
+private fun irxEhCall(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, i: U64) {
+  irxRedZoneFree(w, st)
+  val op = irOp(w, i)
+  if (op == IR_EH_THROW_REF) {
+    val n = irxCopy(w, 0u64, XR_RDX, irxHome(w, irA(w, i)), true)
+    irxEmitCopyList(code, w, st, n)
+  } else { xMovImm(code, st, XR_RDX, irImm(w, i) & 0xFFFF_FFFFu64) }
+  val kind = if (op == IR_EH_CATCH) { JEH_CATCH } else if (op == IR_EH_THROW_REF) { JEH_THROW_REF }
+             else { jitEhKind(JEH_THROW, irImm(w, i) >> (32u64 & 63u64)) }
+  xMovImm(code, st, XR_RSI, kind)
+  xMov64(code, st, XR_RDI, XR_CTX)
+  val fp = jwRead(w, X_MOD_FP) != 0u64
+  if (fp) {
+    xAluRI(code, st, true, 5u64, XR_RSP, 96u64)
+    xSaveXmm(code, st, false, 0xFC00u64, 0u64)
+  }
+  xCallMem(code, st, XR_CTX, JCTX_H_EH)
+  if (fp) {
+    xSaveXmm(code, st, true, 0xFC00u64, 0u64)
+    xAluRI(code, st, true, 0u64, XR_RSP, 96u64)
+  }
+  if (op != IR_EH_CATCH) {
+    // Raising returns 0 with the exception in flight, else the trap code.
+    xTestRR(code, st, false, XR_RAX, XR_RAX)
+    irxBranch(code, w, st, ir, XC_NE, JP_TRAP, 0u64)
+    return
+  }
+  irxMove(code, w, st, irxHome(w, i), XR_RAX, false)
 }
 
 private fun irxHelperCall(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, i: U64) {
@@ -3101,7 +3142,7 @@ private fun irxEmitInst(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64
   if (irIsCall(op)) {
     val save = (irBFlags(w, irBlock(w, i)) & IRB_COLD) == 0u64 && irScratch(w, 2048u64) != 0u64
     var mask = 0xFFFF_FFFFu64
-    if (save && op == IR_CALL) {
+    if (save && op == IR_CALL && irB(w, i) != IR_EH_MARK) {
       val f = irImmHi(w, i) & IR_NONE
       if (f < 2048u64 && leaf[f & 2047u64] != 0u64) {
         mask = leaf[f & 2047u64]
@@ -3131,6 +3172,7 @@ private fun irxEmitInst(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64
     if (cold != 0u64) { irxColdMoves(code, w, st, ir, cold, false) }
     if (save) { irxSaveRestoreCallerRegs(code, w, st, irOrd(w, i), mask, false) }
     if (op == IR_CALL || op == IR_CALL_IND) { irxCall(code, w, vm, st, ir, i) }
+    else if (irEhHelper(op)) { irxEhCall(code, w, st, ir, i) }
     else { irxHelperCall(code, w, st, ir, i) }
     if (save) { irxSaveRestoreCallerRegs(code, w, st, irOrd(w, i), mask, true) }
     if (cold != 0u64) { irxColdMoves(code, w, st, ir, cold, true) }
@@ -3208,6 +3250,21 @@ private fun irxEmitInst(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64
   else if (op == IR_FOLD) { irxMove(code, w, st, irxHome(w, i), ivResult(w, i), irWide(w, i)); return }
   else if (op == IR_MAP || op == IR_PACK) { irxVector(code, w, st, ir, i, d) }
   else if (op == IR_COPY) { irxMove(code, w, st, irxHome(w, i), irxHome(w, irA(w, i)), irWide(w, i)); return }
+  else if (op == IR_EH_STATUS) {
+    irxMove(code, w, st, irxHome(w, i), IRX_CTX +% (JCTX_EH_STATUS >> 3u64), false)
+    xMovImm(code, st, XR_S1, 0u64)
+    xStCtx(code, st, JCTX_EH_STATUS, XR_S1)
+    return
+  } else if (op == IR_EH_PAYLOAD) {
+    irxMove(code, w, st, irxHome(w, i), IRX_CTX +% (jitEhPayloadOff(irImm(w, i)) >> 3u64), irWide(w, i))
+    return
+  } else if (op == IR_EH_SET) {
+    // A payload word is zero-extended, as the interpreter stores it.
+    val a = irA(w, i)
+    irxMove(code, w, st, XR_S1, irxHome(w, a), irWide(w, a))
+    xStCtx(code, st, jitEhPayloadOff(irImm(w, i) & 7u64), XR_S1)
+    return
+  }
   else { st.fnFailed = 1u64; return }
   if (fp && (irAFlags(w, i) & IRX_OBSERVED) != 0u64 && irxArithmetic(w, i)) {
     val wide = irWide(w, i)
