@@ -182,7 +182,7 @@ static __attribute__((noinline)) uint32_t resume_imports(CwJitCtx *ctx, uint8_t 
     view.mem = mem;
     view.host_ud = ctx;
     view.h_host_call = interp_host;
-    return finish_imports(&view, ctx_vm(ctx), 24u, res, res_len);
+    return finish_imports(&view, ctx, ctx_vm(ctx), 24u, res, res_len);
 }
 
 /* ---- thunks called from JIT code (AAPCS64; x19..x28 preserved) ---- */
@@ -990,7 +990,7 @@ uint32_t cw_jit_load(CwJit *j, const uint8_t *wasm, size_t len) {
     int sparse = load_zero_backed(j, wasm, len);
     j->fresh = 0;
     uint32_t rc = sparse ? 0 : clever_wasm_load(wasm, len, j->vm, j->vm_words, j->mem, j->mem_len);
-    rc = finish_imports(j->ctx, j->vm, rc, j->ctx->results, 8);
+    rc = finish_imports(j->ctx, j->ctx, j->vm, rc, j->ctx->results, 8);
     if (!rc) {
         j->loaded = wasm;
         j->loaded_len = len;
@@ -1022,8 +1022,34 @@ int cw_jit_set_mem_pages(CwJit *j, uint32_t target_pages) {
     return 0;
 }
 
+/* ---- interpreter -> JIT re-entry bridge (src/vm_bridge.clvr, src/jit_eh.clvr) ---- */
+
+#define CW_CTX_BRIDGE_BUDGET 20u /* JCTX_BRIDGE_BUDGET: stack budget a trampoline entry starts at */
+#define CW_CTX_BRIDGE_CHARGE 21u /* JCTX_BRIDGE_CHARGE: its charge against the fast stack window   */
+#define CW_CTX_BRIDGE_NEST 22u   /* bridge entries live on this stack                               */
+#define CW_BRIDGE_MAX_NEST 32u   /* deeper alternations of interpreted and native frames interpret  */
+#define CW_BRIDGE_SAVE 10u       /* BRIDGE_SAVE_WORDS                                               */
+
+/* Let the interpreter call the attached image's native functions (CW_JIT_BRIDGE=0: never). */
+static void bridge_mark(CwJit *j) {
+    const CwJitImage *img = j->image;
+    uint64_t *vm = j->vm;
+    if (!img || j->vm_words <= OFF_VSTACK || env_long("CW_JIT_BRIDGE", 1) == 0) return;
+    uint32_t marked = 0, n = img->meta[CW_META_NFUNCS];
+    for (uint64_t f = vm[HDR_NUM_IMPORTED_FUNCS]; f < n && f < CW_JIT_MAX_FUNCS; f++) {
+        uint32_t flags = img->meta[CW_META_FLAGS(f)];
+        uint64_t sig = vm[OFF_FUNCS + 2u * f + 1u];
+        uint32_t np = (sig >> 16) & 0xffffu, nr = (uint32_t)(sig >> 48);
+        if ((flags & (CW_FLAG_NATIVE | CW_FLAG_LAZY)) && np <= CW_JIT_MAX_PARAMS && nr <= 8u &&
+            np == ((flags >> 8) & 255u) && nr == ((flags >> 16) & 255u))
+            marked += clever_wasm_bridge_mark(vm, j->vm_words, (uint32_t)f);
+    }
+    if (marked) clever_wasm_bridge_on(vm, j->vm_words, 1);
+}
+
 uint32_t cw_jit_compile(CwJit *j, const uint8_t *wasm, size_t len) {
     if (j->image) {
+        clever_wasm_bridge_on(j->vm, j->vm_words, 0);
         j->ctx->reserved[CW_CTX_IMAGE] = 0;
         cw_jit_cache_release(j->image);
         j->image = NULL;
@@ -1037,6 +1063,8 @@ uint32_t cw_jit_compile(CwJit *j, const uint8_t *wasm, size_t len) {
         return st;
     }
     j->image = img;
+    j->ctx->reserved[CW_CTX_IMAGE] = (uintptr_t)img;
+    bridge_mark(j);
     return 0;
 }
 
@@ -1128,9 +1156,12 @@ static __attribute__((noinline)) uint32_t cw_jit_call_slow(
             out_len = 0;
         }
     }
+    /* Fuel meters interpreted instructions only: a metered call never enters native code. */
+    uint32_t bridged = fuel ? clever_wasm_bridge_on(j->vm, j->vm_words, 0) : 0;
     uint32_t rc = clever_wasm_call(j->vm, j->vm_words, mem, j->mem_len, func, nargs ? args : &none, nargs,
                                    nargs, fuel ? fuel : UINT64_MAX, out, out_len);
     if (rc == 24u) rc = resume_imports(j->ctx, mem, out, out_len);
+    if (bridged) clever_wasm_bridge_on(j->vm, j->vm_words, 1);
     rc = publish_growth(j->ctx, rc);
     uint32_t nr = (uint32_t)j->vm[HDR_LAST_NRES];
     if (rc == 0) {
@@ -1285,4 +1316,78 @@ uint32_t cw_jit_call(CwJit *j, uint32_t func, const uint64_t *args, uint32_t nar
         nargs == fn.nparams && canonical(args, nargs, fn.i32_mask))
         return enter(j, fn.entry, args, nargs, results, fn.nresults, nresults, fn.fp_results, fn.fp_params);
     return cw_jit_call_slow(j, func, args, nargs, fuel, results, nresults);
+}
+
+/* Run function `f` for the bridge: natively at the interpreter's depth and value-stack base when it
+ * has an entry and canonical arguments, else in the interpreter with the bridge off (also once
+ * CW_BRIDGE_MAX_NEST alternations deep, bounding this stack). */
+static __attribute__((noinline)) uint32_t bridge_run(CwJitCtx *ctx, uint64_t *vm, uint8_t *mem, uint32_t f, const uint64_t *args,
+                           uint32_t np, uint32_t nr, uint64_t info, uint64_t *res) {
+    const CwJitImage *img = (const CwJitImage *)(uintptr_t)ctx->reserved[CW_CTX_IMAGE];
+    uint32_t budget = (uint32_t)info, charge = (uint32_t)(info >> 32) & 0x7fffffffu;
+    uint64_t sig = vm[OFF_FUNCS + 2u * f + 1u];
+    void *entry = NULL;
+    if (img && f < img->meta[CW_META_NFUNCS] && ctx->reserved[CW_CTX_BRIDGE_NEST] < CW_BRIDGE_MAX_NEST) {
+        uint32_t flags = img->meta[CW_META_FLAGS(f)];
+        if (flags & CW_FLAG_LAZY) {
+            lazy_compile(img, vm, ctx->vm_words, f, LAZY_DEMAND);
+            flags = img->meta[CW_META_FLAGS(f)];
+        }
+        uint64_t mask = (flags >> 24) | img->narrow[sig & 511u];
+        if ((flags & CW_FLAG_NATIVE) && np == ((flags >> 8) & 255u) && nr == ((flags >> 16) & 255u) &&
+            canonical(args, np, mask))
+            entry = img->code + img->meta[CW_META_ENTRY(f)];
+    }
+    if (entry) {
+        /* As nested_call: a host callback below may still read its arguments or write its results.
+         * Every caller has consumed the overflow arguments before reaching the interpreter. */
+        uint64_t entry_sp = ctx->entry_sp, sargs[8], sres[8], sreserved[34];
+        memcpy(sargs, ctx->args, sizeof sargs);
+        memcpy(sres, ctx->results, sizeof sres);
+        memcpy(sreserved, ctx->reserved + 1, sizeof sreserved);
+        pack_args(ctx, args, np, img->fp_params[f]);
+        ctx->reserved[CW_CTX_BRIDGE_BUDGET] = budget;
+        ctx->reserved[CW_CTX_BRIDGE_CHARGE] = charge;
+        ctx->reserved[CW_CTX_BRIDGE_NEST] = sreserved[CW_CTX_BRIDGE_NEST - 1u] + 1u;
+        cw_trampoline_fn tramp = (cw_trampoline_fn)(img->code + img->meta[CW_META_FAST_TRAMPOLINE]);
+        uint32_t rc = tramp(ctx, entry);
+        if (!rc) collect_results(res, ctx, nr, img->fp_results[f]);
+        ctx->entry_sp = entry_sp;
+        memcpy(ctx->args, sargs, sizeof sargs);
+        memcpy(ctx->results, sres, sizeof sres);
+        memcpy(ctx->reserved + 1, sreserved, sizeof sreserved);
+        return rc;
+    }
+    uint64_t a[CW_JIT_MAX_PARAMS] = {0};
+    memcpy(a, args, np * sizeof *a);
+    uint32_t prev = clever_wasm_bridge_on(vm, ctx->vm_words, 0);
+    uint32_t rc = clever_wasm_jit_interp_call(vm, ctx->vm_words, mem, ctx->mem_len, f, a, CW_JIT_MAX_PARAMS, np,
+                                              budget >> 12, budget & 4095u, res, 8);
+    if (rc == 24u) rc = resume_imports(ctx, mem, res, 8);
+    clever_wasm_bridge_on(vm, ctx->vm_words, prev);
+    return rc;
+}
+
+static __attribute__((noinline)) uint32_t bridge_call(CwJitCtx *ctx, uint64_t *vm, uint8_t *mem, uint64_t *out, uint64_t out_len) {
+    uint64_t save[CW_BRIDGE_SAVE], res[8] = {0};
+    uint32_t f = (uint32_t)(vm[HDR_HOST_FUNC] - 1u);
+    uint64_t info = clever_wasm_bridge_enter(vm, ctx->vm_words, save, CW_BRIDGE_SAVE);
+    if (!info) {
+        vm[HDR_HOST_FUNC] = 0;
+        return 22u;
+    }
+    uint64_t sig = vm[OFF_FUNCS + 2u * f + 1u];
+    uint32_t np = (sig >> 16) & 0xffffu, nr = (uint32_t)(sig >> 48), base = (uint32_t)info >> 12;
+    uint32_t rc = 22u;
+    if (np <= CW_JIT_MAX_PARAMS && nr <= 8u && base + np <= VM_VSTACK_CAP && base + nr <= VM_VSTACK_CAP) {
+        rc = publish_growth(ctx, 0);
+        if (!rc) rc = publish_growth(ctx, bridge_run(ctx, vm, mem, f, vm + OFF_VSTACK + base, np, nr, info, res));
+    }
+    if (!rc) memcpy(vm + OFF_VSTACK + base, res, nr * sizeof *res);
+    rc = clever_wasm_bridge_leave(vm, ctx->vm_words, save, CW_BRIDGE_SAVE, rc);
+    if (rc) {
+        vm[HDR_HOST_FUNC] = 0;
+        return rc;
+    }
+    return clever_wasm_resume_host(vm, ctx->vm_words, mem, ctx->mem_len, out, out_len);
 }

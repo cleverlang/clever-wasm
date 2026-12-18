@@ -116,14 +116,18 @@ export fun clever_wasm_exception_word(vmBuf: &Slice<U64>, i: U32): U64 {
 
 // Let the pending host call throw instead of returning: the next `clever_wasm_resume_host` unwinds
 // from the call with an exception of tag index `tag`. A tag the module does not have (an index
-// beyond its tags) is caught by the catch-all clauses only and escapes unchanged.
+// beyond its tags) is caught by the catch-all clauses only and escapes unchanged. With no interpreter
+// call pending (the import was called from native code) the exception escapes that call at once:
+// the result is then TRAP_UNCAUGHT_EXN, which the host returns from the import.
 @noabort(strict)
 export fun clever_wasm_throw_host(vmBuf: &mut Slice<U64>, tag: U32, payload: &Slice<U64>): U32 {
   if (vmBuf.len < VM_MIN_WORDS || vmGet(vmBuf, HDR_MAGIC) != VM_MAGIC || payload.len > 0xFFFFu64) { return ERR_BAD_FUNC_INDEX }
   val pending = vmGet(vmBuf, HDR_HOST_FUNC)
-  if (pending == 0u64 || pending > vmGet(vmBuf, HDR_NUM_IMPORTED_FUNCS)) { return ERR_BAD_FUNC_INDEX }
+  if (pending > vmGet(vmBuf, HDR_NUM_IMPORTED_FUNCS)) { return ERR_BAD_FUNC_INDEX }
   if (w3Get(vmBuf, W3X_EXN_POOL) == 0u64) { return TRAP_UNCAUGHT_EXN }
   if (payload.len >= exnSlotWords(vmBuf)) { return TRAP_EXN_STORE_FULL }
+  // A native caller has no handlers of its own: the exception escapes the call at once.
+  if (pending == 0u64) { return vmThrowEscaping(vmBuf, tag, payload) }
   val np = (vmGet(vmBuf, OFF_FUNCS +% (pending *% 2u64) -% 1u64) >> 16u64) & 0xFFFFu64
   val slot = exnMake(vmBuf, (vmGet(vmBuf, HDR_HOST_BASE) +% np).truncU32(), tag, 0u64, 0u32)
   if (slot == EXN_NONE) { return TRAP_EXN_STORE_FULL }
@@ -138,8 +142,9 @@ export fun clever_wasm_throw_host(vmBuf: &mut Slice<U64>, tag: U32, payload: &Sl
 @noabort(strict)
 export fun clever_wasm_resume_host(vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>, outRes: &mut Slice<U64>): U32 {
   val pending = vmGet(vmBuf, HDR_HOST_FUNC)
+  // An import call, or a call of a function the host ran natively (src/vm_bridge.clvr).
   if (vmBuf.len < VM_MIN_WORDS || vmGet(vmBuf, HDR_MAGIC) != VM_MAGIC ||
-      pending == 0u64 || pending > vmGet(vmBuf, HDR_NUM_IMPORTED_FUNCS)) { return ERR_BAD_FUNC_INDEX }
+      pending == 0u64 || pending > vmGet(vmBuf, HDR_NUM_FUNCS)) { return ERR_BAD_FUNC_INDEX }
   val sig = vmGet(vmBuf, OFF_FUNCS +% (pending *% 2u64) -% 1u64)
   val base = vmGet(vmBuf, HDR_HOST_BASE)
   val nr = sig >> 48u64
@@ -162,4 +167,35 @@ export fun clever_wasm_resume_host(vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>, 
     return vmRunFrames(vmBuf, mem, hPc, hEnd, hFp, hSp, hDepth, root, hRes, fuel, outRes)
   }
   vmRunFrames(vmBuf, mem, pc, end, fp, (base +% nr).truncU32(), depth, root, nRes, fuel, outRes)
+}
+
+// ---- Interpreter -> JIT re-entry bridge (src/vm_bridge.clvr) ----
+
+// Mark defined function `f` as one the host runs natively. Returns 1 iff it is now marked.
+@noabort(strict)
+export fun clever_wasm_bridge_mark(vmBuf: &mut Slice<U64>, f: U32): U32 {
+  if (vmBuf.len < VM_MIN_WORDS || vmGet(vmBuf, HDR_MAGIC) != VM_MAGIC) { return 0u32 }
+  vmBridgeMark(vmBuf, f.toU64())
+}
+
+// Turn the bridge on (1) or off (0); returns the previous setting.
+@noabort(strict)
+export fun clever_wasm_bridge_on(vmBuf: &mut Slice<U64>, on: U32): U32 {
+  if (vmBuf.len < VM_MIN_WORDS || vmGet(vmBuf, HDR_MAGIC) != VM_MAGIC) { return 0u32 }
+  vmBridgeSet(vmBuf, on)
+}
+
+// Detach the interpreter suspended at a call of a marked function (status 24 with such a call
+// pending) into `save`. Returns 2^63 | charge << 32 | the callee's native stack budget, or 0.
+@noabort(strict)
+export fun clever_wasm_bridge_enter(vmBuf: &mut Slice<U64>, save: &mut Slice<U64>): U64 {
+  if (vmBuf.len < VM_MIN_WORDS || vmGet(vmBuf, HDR_MAGIC) != VM_MAGIC) { return 0u64 }
+  vmBridgeEnter(vmBuf, save)
+}
+
+// Reattach it after the callee returned `rc`. WASM_OK: resume with clever_wasm_resume_host.
+@noabort(strict)
+export fun clever_wasm_bridge_leave(vmBuf: &mut Slice<U64>, save: &Slice<U64>, rc: U32): U32 {
+  if (vmBuf.len < VM_MIN_WORDS || vmGet(vmBuf, HDR_MAGIC) != VM_MAGIC) { return ERR_BAD_FUNC_INDEX }
+  vmBridgeLeave(vmBuf, save, rc)
 }

@@ -41,13 +41,23 @@ static uint32_t call_import(CwJitCtx *ctx, uint32_t f, uint64_t fp, uint64_t dep
     return ctx->h_host_call(ctx->host_ud, f, ctx->args, np, ctx->results, nr);
 }
 
-/* A start function, metered call or interpreter fallback may itself call imports.
- * Resume the same frame with its remaining fuel, without replaying side effects. */
-static uint32_t finish_imports(CwJitCtx *ctx, uint64_t *vm, uint32_t rc, uint64_t *out, uint64_t out_len) {
-    while (rc == 24u && ctx->h_host_call && ctx->vm_words >= OFF_VSTACK + VM_VSTACK_CAP &&
-           vm[HDR_HOST_FUNC] != 0) {
+/* Interpreter -> JIT re-entry (each host defines it): the interpreter is suspended at a call of a
+ * function the host runs natively. `ctx` is the instance's own context, `mem` the interpreter's
+ * view of linear memory. Runs the callee, then resumes or unwinds the interpreter. */
+static uint32_t bridge_call(CwJitCtx *ctx, uint64_t *vm, uint8_t *mem, uint64_t *out, uint64_t out_len);
+
+/* A start function, metered call or interpreter fallback may itself call imports, or (the bridge)
+ * functions compiled natively. Resume the same frame with its remaining fuel, without replaying side
+ * effects. `ctx` may be a view of the instance context `real` with the interpreter's memory. */
+static uint32_t finish_imports(CwJitCtx *ctx, CwJitCtx *real, uint64_t *vm, uint32_t rc, uint64_t *out,
+                               uint64_t out_len) {
+    while (rc == 24u && ctx->vm_words >= OFF_VSTACK + VM_VSTACK_CAP && vm[HDR_HOST_FUNC] != 0) {
         uint64_t f = vm[HDR_HOST_FUNC] - 1u, base = vm[HDR_HOST_BASE];
-        if (f >= vm[HDR_NUM_IMPORTED_FUNCS] || f >= 32768u) return 24u;
+        if (f >= vm[HDR_NUM_IMPORTED_FUNCS]) {
+            rc = bridge_call(real, vm, ctx->mem, out, out_len);
+            continue;
+        }
+        if (!ctx->h_host_call || f >= 32768u) return 24u;
         uint64_t sig = vm[OFF_FUNCS + 2u * f + 1u];
         uint32_t np = (sig >> 16) & 0xffffu, nr = sig >> 48;
         if (base > VM_VSTACK_CAP || np > VM_VSTACK_CAP - base || nr > VM_VSTACK_CAP - base) return 7u;
