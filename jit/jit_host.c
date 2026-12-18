@@ -235,6 +235,18 @@ static uint32_t h_fill(uint32_t d, uint32_t v, uint32_t n, CwJitCtx *ctx) {
     return clever_wasm_jit_mem_fill(ctx_vm(ctx), ctx->vm_words, ctx->mem, ctx->mem_len, d, v, n);
 }
 
+/* Wasm 3.0 gc / stack switching (jit/jit_w3_gc_host.h): a resume runs the interpreter on its
+ * memory view, then finishes its imports and publishes growth like h_call. */
+static uint8_t *cw_gc_enter(CwJitCtx *ctx) { return interp_memory(ctx); }
+
+static uint32_t cw_gc_leave(CwJitCtx *ctx, uint8_t *mem, uint32_t rc, uint64_t *out, uint64_t n) {
+    if (rc == 24u) rc = resume_imports(ctx, mem, out, n);
+    return publish_growth(ctx, rc);
+}
+
+#define CW_GC_FN(name) clever_wasm_jit_##name
+#include "jit_w3_gc_host.h"
+
 /* ---- image ---- */
 
 #include "jit_host_types.h"
@@ -879,6 +891,7 @@ int cw_jit_init(CwJit *j, uint64_t vm_words, uint64_t mem_len) {
     j->ctx->h_fill = (void *)h_fill;
     j->ctx->h_host_call = no_host_fn;
     j->ctx->reserved[CW_CTX_LAZY] = (uintptr_t)h_lazy;
+    j->ctx->reserved[CW_CTX_GC] = (uintptr_t)h_gc;
     j->ctx->reserved[0] = 0; /* active PROT_READ|PROT_WRITE bytes */
 #if CW_HOST_LINUX
     j->ctx->interp_mem = interp_mem;

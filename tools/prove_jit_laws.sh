@@ -28,7 +28,7 @@ OUT="$ROOT/out/proofs"
 CACHE="${PROVE_CACHE:-$ROOT/out/prove-cache}"
 mkdir -p "$OUT" "$CACHE"
 
-files=(src/jit_laws.clvr src/laws.clvr src/wasm3*_laws.clvr)
+files=(src/jit_laws.clvr src/laws.clvr src/wasm3*_laws.clvr src/jit_w3_gc_laws.clvr)
 if [[ "${1:-}" == "--jit-only" ]]; then files=(src/jit_laws.clvr); fi
 
 status=0

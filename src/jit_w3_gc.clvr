@@ -1,0 +1,606 @@
+package clever_wasm
+
+// ---------------------------------------------------------------------------------------------
+// Native Wasm 3.0 `gc` and stack switching for both JIT tiers (Track W3-4): analysis, lowering
+// and the runtime half. The selectors are src/jit_w3_gc_arm64.clvr and src/jit_w3_gc_x86_64.clvr,
+// the laws src/jit_w3_gc_laws.clvr. Zero `unsafe`, zero heap allocation, `@noabort(strict)`.
+//
+// The JITs compile from the interpreter's decoded bytecode. An OP_GC (0xED) instruction carries
+// a 0xFB sub-opcode or a GI_* operation, an OP_CONT (0xFD) one a CT_* operation (src/vm_gc.clvr,
+// src/vm_cont.clvr). Native code keeps the interpreter's object model: a heap reference is
+// GC_REF_TAG | handle, and the handle table at the end of the arena maps it to an object in vmBuf.
+//
+//   inline   ref.i31, i31.get_s/u, ref.eq, ref.as_non_null, br_on_null / br_on_non_null,
+//            any.convert_extern / extern.convert_any (no code), struct.get(_s/_u), struct.set,
+//            array.len, array.get(_s/_u), array.set, with the interpreter's null (18) and
+//            bounds (27) traps in its order.
+//   runtime  allocation, the bulk array operations, ref.test / ref.cast / br_on_cast(_fail) and
+//            the stack-switching instructions are an IR_GC_CALL. Native code stores the operands
+//            to CwJitCtx.xargs; the host thunk (jit/jit_w3_gc_host.h) has w3gcCall execute the
+//            very instruction the interpreter would (gcExec / contExec) on the value stack above
+//            the native frame (budget >> 12), so both tiers share each semantic detail.
+//
+// Collection. Objects move but handles never do, so a conservatively scanned native stack and
+// register file is a sound root set. gcExec runs with W3X_EXN_GC_OK clear; an allocation that
+// finds the arena full returns TRAP_GC_HEAP_FULL with nothing changed, the thunk collects with
+// the scanned roots (w3gcCollect) and runs the instruction once more.
+//
+// Stack switching. Interpreted code never calls native code, so a native frame is never inside
+// a continuation: native `suspend` and `switch` find no handler (trap 29) exactly like the
+// interpreter at the same place. `resume` pushes the interpreter's prompt frame for this native
+// frame at the native call depth, with the scanned native roots stored below it, and runs the
+// continuation in the interpreter until it returns or suspends to one of the resume's labels
+// (contSuspend records the prompt in W3X_CONT_HIT). The outcome selects the IR edge: 0 falls
+// through with the continuation's results, k + 1 branches to the k-th label clause with the
+// tag's operands and the new continuation.
+// ---------------------------------------------------------------------------------------------
+
+// Instruction kinds of w3gcArity.
+const W3GC_OK: U64      = 1u64   // native code runs it
+const W3GC_HELPER: U64  = 2u64   // through the runtime (the function is not a leaf)
+const W3GC_RESUME: U64  = 4u64   // resume: runs interpreter code and may branch to its labels
+
+// Operand and result words of one runtime call (CwJitCtx.xargs; word 0 returns the value).
+const W3GC_MAX_ARGS: U64 = 64u64
+// The runtime call of a resume asks the host for the native roots first (pc word bit 32).
+const W3GC_ROOTS: U64 = 0x1_0000_0000u64
+const W3GC_I31_MASK: U64 = 0xFFFF_FFFF_8000_0000u64   // i31Is: the tag and bit 31
+
+// Value-stack words of one value of element code `ec`.
+@noabort(strict)
+fun w3gcSlots(ec: U32): U64 = if ((ec & 0xFFu32) == EC_V128) { 2u64 } else { 1u64 }
+
+@noabort(strict)
+fun w3gcIsResume(sub: U32): Bool = sub == CT_RESUME || sub == CT_RESUME_THROW || sub == CT_RESUME_THROW_REF
+
+// (pops, pushes, kind) of the decoded OP_GC / OP_CONT instruction (w0, w1); kind 0 when native
+// code cannot run it. Results leave word 0 of the runtime call free.
+@noabort(strict)
+fun w3gcArity(w0: U64, w1: U64): (U64, U64, U64) {
+  val op = w0 & 0xFFu64
+  val sub = insnAux1(w0)
+  val a2 = insnAux2(w0).toU64()
+  val a3 = insnAux3(w0)
+  val vs = w3gcSlots(a3)
+  val call = W3GC_OK | W3GC_HELPER
+  if (op == OP_GC.toU64()) {
+    if (sub == GC_ARRAY_LEN || sub == GC_REF_I31 || sub == GC_I31_GET_S || sub == GC_I31_GET_U ||
+        sub == GI_AS_NONNULL) { return (1u64, 1u64, W3GC_OK) }
+    if (sub == GI_NONNULL_KEEP) { return (1u64, 2u64, W3GC_OK) }
+    if (sub == GI_REF_EQ) { return (2u64, 1u64, W3GC_OK) }
+    if (sub == GC_STRUCT_GET) { return (1u64, vs, W3GC_OK) }
+    if (sub == GC_STRUCT_SET) { return (vs +% 1u64, 0u64, W3GC_OK) }
+    if (sub == GC_ARRAY_GET) { return (2u64, vs, W3GC_OK) }
+    if (sub == GC_ARRAY_SET) { return (vs +% 2u64, 0u64, W3GC_OK) }
+    if (sub == GC_REF_TEST || sub == GC_REF_CAST) { return (1u64, 1u64, call) }
+    if (sub == GI_TEST_KEEP) { return (1u64, 2u64, call) }
+    var pops = W3GC_MAX_ARGS +% 1u64
+    if (sub == GC_STRUCT_NEW) { pops = w1 & 0xFFFF_FFFFu64 }
+    else if (sub == GC_ARRAY_NEW) { pops = vs +% 1u64 }
+    else if (sub == GC_ARRAY_NEW_DEF) { pops = 1u64 }
+    else if (sub == GC_ARRAY_NEW_FIXED) { pops = (w1 & 0xFFFF_FFFFu64) *% vs }
+    else if (sub == GC_ARRAY_NEW_DATA || sub == GC_ARRAY_NEW_ELEM) { pops = 2u64 }
+    else if (sub == GC_ARRAY_FILL) { pops = vs +% 3u64 }
+    else if (sub == GC_ARRAY_COPY) { pops = 5u64 }
+    else if (sub == GC_ARRAY_INIT_DATA || sub == GC_ARRAY_INIT_ELEM) { pops = 4u64 }
+    if (pops > W3GC_MAX_ARGS) { return (0u64, 0u64, 0u64) }
+    val pushes = if (sub >= GC_ARRAY_FILL && sub <= GC_ARRAY_INIT_ELEM) { 0u64 } else { 1u64 }
+    return (pops, pushes, call)
+  }
+  if (op == OP_CONT.toU64()) {
+    val pushes = (a3.toU64() >> 12u64) & 0xFFFu64
+    var pops = W3GC_MAX_ARGS +% 1u64
+    var kind = call
+    if (sub == CT_NEW || sub == CT_BIND || sub == CT_SWITCH) { pops = a2 +% 1u64 }
+    else if (sub == CT_SUSPEND) { pops = a2 }
+    else if (w3gcIsResume(sub)) {
+      pops = a2 +% 1u64
+      kind = kind | W3GC_RESUME
+    }
+    if (pops > W3GC_MAX_ARGS || pushes >= W3GC_MAX_ARGS) { return (0u64, 0u64, 0u64) }
+    return (pops, pushes, kind)
+  }
+  (0u64, 0u64, 0u64)
+}
+
+// Does the instruction end its IR block (a resume with handler clauses)?
+@noabort(strict)
+fun w3gcBranches(w0: U64, w1: U64): Bool =
+  (w0 & 0xFFu64) == OP_CONT.toU64() && w3gcIsResume(insnAux1(w0)) && (w1 >> 32u64) != 0u64
+
+// Handler clause k of a resume whose clause word is w1: (is a label clause, target pc, arity,
+// label height). The entries are pairs like those of try_table.
+@noabort(strict)
+fun w3gcClause(vmBuf: &Slice<U64>, w1: U64, k: U64): (Bool, U64, U64, U64) {
+  val at = OFF_BRTAB +% (w1 & 0xFFFF_FFFFu64) +% k *% 2u64
+  val ent = vmGet(vmBuf, at)
+  ((vmGet(vmBuf, at +% 1u64) & 0xFFu64) == HC_LABEL.toU64(),
+   ent & 0xFFFF_FFFFu64, (ent >> 32u64) & 0xFFFFu64, (ent >> 48u64) & 0xFFFFu64)
+}
+
+// Check the handler table of a resume and register its targets: each label clause at its label
+// height plus its operands, and the fall-through at height `h` after the results. Returns
+// (ok, the highest of those heights): a label's entry height exceeds every height of the resume.
+@noabort(strict)
+fun w3gcTargets(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, i: U64, w0: U64, w1: U64,
+                base: U64, h: U64): (Bool, U64) {
+  if (!w3gcBranches(w0, w1)) { return (true, h) }
+  val n = w1 >> 32u64
+  val off = w1 & 0xFFFF_FFFFu64
+  if (n > 1024u64 || off +% n *% 2u64 > vmGet(vmBuf, HDR_BRTAB_LEN) || off +% n *% 2u64 > VM_BRTAB_CAP.toU64()) { return (false, h) }
+  var peak = h
+  for (k in 0u64 until 1024u64) {
+    if (k >= n) { break }
+    val (label, t, ar, th) = w3gcClause(vmBuf, w1, k)
+    if (label) {
+      if (th < base || ar == 0u64 || ar >= W3GC_MAX_ARGS || !jcTarget(work, st, i, t, th +% ar)) { return (false, h) }
+      if (th +% ar > peak) { peak = th +% ar }
+    }
+  }
+  (jcTarget(work, st, i, st.codeStart +% i +% 1u64, h), peak)
+}
+
+// OP_REF_LOCALS: `n` reference locals from `x` (below `limit`) are i64 words. False if out of range.
+@noabort(strict)
+fun w3gcRefLocalsTy(ir: &mut IrState, n: U64, x: U64, limit: U64, mask: U64): Bool {
+  if (x >= limit || n > limit -% x || n > 1024u64) { return false }
+  for (k in 0u64 until 1024u64) {
+    if (k >= n) { break }
+    ir.varTy[(x +% k) & mask & 1023u64] = IR_TY_I64.truncU8()
+  }
+  true
+}
+
+// ---- Lowering helpers ----
+
+@noabort(strict)
+private fun gK(w: &mut Slice<U32>, ir: &mut IrState, b: U64, ty: U64, bits: U64): U64 =
+  irEmit(w, ir, b, IR_CONST, ty, IR_PURE, IR_NONE, IR_NONE, IR_NONE, bits)
+
+@noabort(strict)
+private fun gBin(w: &mut Slice<U32>, ir: &mut IrState, b: U64, ty: U64, op: U64, x: U64, y: U64): U64 =
+  irEmit(w, ir, b, if (op <= 0x66u64) { IR_CMP } else { IR_BINOP }, ty, IR_PURE, x, y, op, 0u64)
+
+@noabort(strict)
+private fun gUn(w: &mut Slice<U32>, ir: &mut IrState, b: U64, ty: U64, op: U64, x: U64): U64 =
+  irEmit(w, ir, b, IR_UNOP, ty, IR_PURE, x, IR_NONE, op, 0u64)
+
+// Trap `code` unless x < y (unsigned, at x's width).
+@noabort(strict)
+private fun gCheck(w: &mut Slice<U32>, ir: &mut IrState, b: U64, x: U64, y: U64, code: U32) {
+  irEmit(w, ir, b, IR_GC_CHECK, IR_TY_VOID, IR_TRAP, x, y, IR_NONE, code.toU64())
+}
+
+// Trap `code` if the i32 x is nonzero.
+@noabort(strict)
+private fun gTrapIf(w: &mut Slice<U32>, ir: &mut IrState, b: U64, x: U64, code: U32) {
+  val one = gK(w, ir, b, IR_TY_I32, 1u64)
+  gCheck(w, ir, b, x, one, code)
+}
+
+// Object word offset of reference `r` (trap 18 unless it denotes a live object).
+@noabort(strict)
+private fun gObj(w: &mut Slice<U32>, ir: &mut IrState, b: U64, r: U64): U64 =
+  irEmit(w, ir, b, IR_GC_OBJ, IR_TY_I64, IR_MEM_READ | IR_TRAP, r, IR_NONE, IR_NONE, 0u64)
+
+// vmBuf word at index x + disp.
+@noabort(strict)
+private fun gLoad(w: &mut Slice<U32>, ir: &mut IrState, b: U64, ty: U64, x: U64, disp: U64): U64 =
+  irEmit(w, ir, b, IR_VM_LOAD, ty, IR_MEM_READ, x, IR_NONE, IR_NONE, disp)
+
+@noabort(strict)
+private fun gStore(w: &mut Slice<U32>, ir: &mut IrState, b: U64, x: U64, v: U64, disp: U64) {
+  irEmit(w, ir, b, IR_VM_STORE, IR_TY_VOID, IR_MEM_WRITE, x, v, IR_NONE, disp)
+}
+
+// Value type of a loaded field word: references and vector halves are i64, packed fields i32;
+// a plain field takes the type its users give it.
+@noabort(strict)
+private fun gFieldTy(ec: U32): U64 {
+  val k = ec & 0xFFu32
+  if (k == EC_REF || k == EC_V128) { IR_TY_I64 } else if (k == EC_I8 || k == EC_I16) { IR_TY_I32 } else { IR_TY_VOID }
+}
+
+// fieldWiden of a packed i32 value: zero-extend with a mask, sign-extend with a shift pair.
+@noabort(strict)
+private fun gWiden(w: &mut Slice<U32>, ir: &mut IrState, b: U64, ec: U32, v: U64): U64 {
+  val k = ec & 0xFFu32
+  if (k != EC_I8 && k != EC_I16) { return v }
+  val bits = if (k == EC_I8) { 8u64 } else { 16u64 }
+  if ((ec & EC_SIGNED) == 0u32) {
+    val mask = gK(w, ir, b, IR_TY_I32, (1u64 << bits) -% 1u64)
+    return gBin(w, ir, b, IR_TY_I32, 0x71u64, v, mask)
+  }
+  val sh = gK(w, ir, b, IR_TY_I32, 32u64 -% bits)
+  val up = gBin(w, ir, b, IR_TY_I32, 0x74u64, v, sh)
+  gBin(w, ir, b, IR_TY_I32, 0x75u64, up, sh)
+}
+
+// Packed element zi of the array at o: (word index, bit position) of its 8- or 16-bit lane.
+@noabort(strict)
+private fun gLane(w: &mut Slice<U32>, ir: &mut IrState, b: U64, o: U64, zi: U64, k: U32): (U64, U64) {
+  val per = if (k == EC_I8) { 3u64 } else { 2u64 }
+  val perK = gK(w, ir, b, IR_TY_I64, per)
+  val q = gBin(w, ir, b, IR_TY_I64, 0x88u64, zi, perK)
+  val at = gBin(w, ir, b, IR_TY_I64, 0x7Cu64, o, q)
+  val maskK = gK(w, ir, b, IR_TY_I64, (1u64 << per) -% 1u64)
+  val lane = gBin(w, ir, b, IR_TY_I64, 0x83u64, zi, maskK)
+  val shK = gK(w, ir, b, IR_TY_I64, if (k == EC_I8) { 3u64 } else { 4u64 })
+  val pos = gBin(w, ir, b, IR_TY_I64, 0x86u64, lane, shK)
+  (at, pos)
+}
+
+// Object and zero-extended index of an array access: the null trap precedes the bounds trap.
+@noabort(strict)
+private fun gArrayAt(w: &mut Slice<U32>, ir: &mut IrState, b: U64, r: U64, idx: U64): (U64, U64) {
+  val o = gObj(w, ir, b, r)
+  val len = gLoad(w, ir, b, IR_TY_I32, o, 1u64)
+  gCheck(w, ir, b, idx, len, TRAP_ARRAY_OOB)
+  val zi = gUn(w, ir, b, IR_TY_I64, 0xADu64, idx)
+  (o, zi)
+}
+
+// Element word of index zi (two per v128 element) of the array at o.
+@noabort(strict)
+private fun gElem(w: &mut Slice<U32>, ir: &mut IrState, b: U64, o: U64, zi: U64, k: U32): U64 {
+  val scaled = if (k == EC_V128) { gBin(w, ir, b, IR_TY_I64, 0x7Cu64, zi, zi) } else { zi }
+  gBin(w, ir, b, IR_TY_I64, 0x7Cu64, o, scaled)
+}
+
+// Runtime call for the instruction at `pc` with the `n` operands below depth `d`.
+@noabort(strict)
+private fun gCall(w: &mut Slice<U32>, ir: &mut IrState, b: U64, stack: &Array<U64, 512>, d: U64, n: U64,
+                  pcw: U64, ty: U64): U64 {
+  if (n > d || n > W3GC_MAX_ARGS || pcw > 0xFFFF_FFFFu64) { ir.failed = 1u64; return IR_NONE }
+  val at = irReserveArgs(ir, n)
+  if (at == IR_NONE) { return IR_NONE }
+  for (k in 0u64 until W3GC_MAX_ARGS) {
+    if (k >= n) { break }
+    irSetArg(w, at +% k, stack[(d -% n +% k) & 511u64])
+  }
+  ir.hasCalls = 1u64
+  irEmit(w, ir, b, IR_GC_CALL, ty, IR_CALL_FLAG | IR_MEM_READ | IR_MEM_WRITE | IR_TRAP, IR_NONE, IR_NONE, n,
+         at | (pcw << 32u64))
+}
+
+// Word k of CwJitCtx.xargs, written by the last runtime call.
+@noabort(strict)
+private fun gRes(w: &mut Slice<U32>, ir: &mut IrState, b: U64, k: U64): U64 =
+  irEmit(w, ir, b, IR_GC_RES, IR_TY_VOID, IR_MEM_READ, IR_NONE, IR_NONE, IR_NONE, k)
+
+// ---- Lowering ----
+
+// Lower the OP_GC instruction at `pc` on the operand stack of depth `d`. Returns the new depth.
+@noabort(strict)
+private fun w3gcLowerGc(vm: &Slice<U64>, w: &mut Slice<U32>, ir: &mut IrState, b: U64, pc: U64,
+                        stack: &mut Array<U64, 512>, d: U64): U64 {
+  val w0 = jInsnW0(vm, pc)
+  val w1 = jInsnW1(vm, pc)
+  val (pops, pushes, kind) = w3gcArity(w0, w1)
+  if (kind == 0u64 || pops > d || d -% pops +% pushes > 511u64) { ir.failed = 1u64; return d }
+  val sub = insnAux1(w0)
+  val a2 = insnAux2(w0).toU64()
+  val ec = insnAux3(w0)
+  val k = ec & 0xFFu32
+  val p = d -% pops
+  val top = stack[(d -% 1u64) & 511u64]
+  if (sub == GC_REF_I31) {
+    val z = gUn(w, ir, b, IR_TY_I64, 0xADu64, top)
+    val low = gK(w, ir, b, IR_TY_I64, 0x7FFF_FFFFu64)
+    val m = gBin(w, ir, b, IR_TY_I64, 0x83u64, z, low)
+    val tag = gK(w, ir, b, IR_TY_I64, I31_TAG)
+    stack[p & 511u64] = gBin(w, ir, b, IR_TY_I64, 0x84u64, m, tag)
+  } else if (sub == GC_I31_GET_S || sub == GC_I31_GET_U) {
+    // i31Is as one masked compare: the tag and a clear bit 31.
+    val mask = gK(w, ir, b, IR_TY_I64, W3GC_I31_MASK)
+    val t = gBin(w, ir, b, IR_TY_I64, 0x83u64, top, mask)
+    val tag = gK(w, ir, b, IR_TY_I64, I31_TAG)
+    val bad = gBin(w, ir, b, IR_TY_I32, 0x52u64, t, tag)
+    gTrapIf(w, ir, b, bad, TRAP_NULL_REF)
+    val v = gUn(w, ir, b, IR_TY_I32, 0xA7u64, top)
+    if (sub == GC_I31_GET_U) {
+      val low = gK(w, ir, b, IR_TY_I32, 0x7FFF_FFFFu64)
+      stack[p & 511u64] = gBin(w, ir, b, IR_TY_I32, 0x71u64, v, low)
+    } else {
+      val one = gK(w, ir, b, IR_TY_I32, 1u64)
+      val up = gBin(w, ir, b, IR_TY_I32, 0x74u64, v, one)
+      stack[p & 511u64] = gBin(w, ir, b, IR_TY_I32, 0x75u64, up, one)
+    }
+  } else if (sub == GI_REF_EQ) {
+    stack[p & 511u64] = gBin(w, ir, b, IR_TY_I32, 0x51u64, stack[p & 511u64], top)
+  } else if (sub == GI_AS_NONNULL) {
+    val nul = gK(w, ir, b, IR_TY_I64, VM_NULL_REF)
+    val isNull = gBin(w, ir, b, IR_TY_I32, 0x51u64, top, nul)
+    gTrapIf(w, ir, b, isNull, TRAP_NULL_REF)
+  } else if (sub == GI_NONNULL_KEEP) {
+    val nul = gK(w, ir, b, IR_TY_I64, VM_NULL_REF)
+    stack[(p +% 1u64) & 511u64] = gBin(w, ir, b, IR_TY_I32, 0x52u64, top, nul)
+  } else if (sub == GC_ARRAY_LEN) {
+    val o = gObj(w, ir, b, top)
+    stack[p & 511u64] = gLoad(w, ir, b, IR_TY_I32, o, 1u64)
+  } else if (sub == GC_STRUCT_GET) {
+    val o = gObj(w, ir, b, top)
+    val raw = gLoad(w, ir, b, gFieldTy(ec), o, GC_HDR_WORDS +% a2)
+    stack[p & 511u64] = gWiden(w, ir, b, ec, raw)
+    if (k == EC_V128) { stack[(p +% 1u64) & 511u64] = gLoad(w, ir, b, IR_TY_I64, o, GC_HDR_WORDS +% 1u64 +% a2) }
+  } else if (sub == GC_STRUCT_SET) {
+    val o = gObj(w, ir, b, stack[p & 511u64])
+    gStore(w, ir, b, o, stack[(p +% 1u64) & 511u64], GC_HDR_WORDS +% a2)
+    if (k == EC_V128) { gStore(w, ir, b, o, top, GC_HDR_WORDS +% 1u64 +% a2) }
+  } else if (sub == GC_ARRAY_GET) {
+    val (o, zi) = gArrayAt(w, ir, b, stack[p & 511u64], top)
+    if (k == EC_I8 || k == EC_I16) {
+      val (at, pos) = gLane(w, ir, b, o, zi, k)
+      val word = gLoad(w, ir, b, IR_TY_I64, at, GC_HDR_WORDS)
+      val shifted = gBin(w, ir, b, IR_TY_I64, 0x88u64, word, pos)
+      val lane = gUn(w, ir, b, IR_TY_I32, 0xA7u64, shifted)
+      stack[p & 511u64] = gWiden(w, ir, b, ec, lane)
+    } else {
+      val at = gElem(w, ir, b, o, zi, k)
+      stack[p & 511u64] = gLoad(w, ir, b, gFieldTy(ec), at, GC_HDR_WORDS)
+      if (k == EC_V128) { stack[(p +% 1u64) & 511u64] = gLoad(w, ir, b, IR_TY_I64, at, GC_HDR_WORDS +% 1u64) }
+    }
+  } else if (sub == GC_ARRAY_SET) {
+    val (o, zi) = gArrayAt(w, ir, b, stack[p & 511u64], stack[(p +% 1u64) & 511u64])
+    val v = stack[(p +% 2u64) & 511u64]
+    if (k == EC_I8 || k == EC_I16) {
+      val (at, pos) = gLane(w, ir, b, o, zi, k)
+      val word = gLoad(w, ir, b, IR_TY_I64, at, GC_HDR_WORDS)
+      val ones = gK(w, ir, b, IR_TY_I64, if (k == EC_I8) { 0xFFu64 } else { 0xFFFFu64 })
+      val all = gK(w, ir, b, IR_TY_I64, 0xFFFF_FFFF_FFFF_FFFFu64)
+      val field = gBin(w, ir, b, IR_TY_I64, 0x86u64, ones, pos)
+      val keep = gBin(w, ir, b, IR_TY_I64, 0x85u64, field, all)
+      val wide = gUn(w, ir, b, IR_TY_I64, 0xADu64, v)
+      val lane = gBin(w, ir, b, IR_TY_I64, 0x83u64, wide, ones)
+      val rest = gBin(w, ir, b, IR_TY_I64, 0x83u64, word, keep)
+      val placed = gBin(w, ir, b, IR_TY_I64, 0x86u64, lane, pos)
+      val merged = gBin(w, ir, b, IR_TY_I64, 0x84u64, rest, placed)
+      gStore(w, ir, b, at, merged, GC_HDR_WORDS)
+    } else {
+      val at = gElem(w, ir, b, o, zi, k)
+      gStore(w, ir, b, at, v, GC_HDR_WORDS)
+      if (k == EC_V128) { gStore(w, ir, b, at, top, GC_HDR_WORDS +% 1u64) }
+    }
+  } else if (sub == GI_TEST_KEEP) {
+    // [ref] -> [ref i32]: the reference stays.
+    stack[(p +% 1u64) & 511u64] = gCall(w, ir, b, stack, d, 1u64, pc, IR_TY_I32)
+  } else if (sub == GC_REF_TEST) {
+    stack[p & 511u64] = gCall(w, ir, b, stack, d, 1u64, pc, IR_TY_I32)
+  } else if (sub == GC_REF_CAST) {
+    gCall(w, ir, b, stack, d, 1u64, pc, IR_TY_VOID)
+  } else {
+    val r = gCall(w, ir, b, stack, d, pops, pc, if (pushes == 0u64) { IR_TY_VOID } else { IR_TY_I64 })
+    if (pushes != 0u64) { stack[p & 511u64] = r }
+  }
+  p +% pushes
+}
+
+// Lower the OP_CONT instruction at `pc`. A resume with handler clauses ends block `b` with a
+// branch table on the runtime's outcome and continues in a new block. Returns (block, depth).
+@noabort(strict)
+private fun w3gcLowerCont(vm: &Slice<U64>, w: &mut Slice<U32>, ir: &mut IrState, b: U64, pc: U64,
+                          stack: &mut Array<U64, 512>, d: U64, cs: U64, len: U64, map: U64, vb: U64,
+                          base: U64): (U64, U64) {
+  val w0 = jInsnW0(vm, pc)
+  val w1 = jInsnW1(vm, pc)
+  val (pops, pushes, kind) = w3gcArity(w0, w1)
+  if (kind == 0u64 || pops > d || d -% pops +% pushes > 511u64) { ir.failed = 1u64; return (b, d) }
+  val sub = insnAux1(w0)
+  val p = d -% pops
+  val resume = (kind & W3GC_RESUME) != 0u64
+  val r = gCall(w, ir, b, stack, d, pops, pc,
+                if (resume) { IR_TY_I32 } else if (sub == CT_NEW || sub == CT_BIND) { IR_TY_I64 } else { IR_TY_VOID })
+  if (sub == CT_NEW || sub == CT_BIND) {
+    stack[p & 511u64] = r
+    return (b, p +% 1u64)
+  }
+  if (!w3gcBranches(w0, w1)) {
+    // Results after the outcome word (suspend and switch always trap here, see above).
+    for (k in 0u64 until W3GC_MAX_ARGS) {
+      if (k >= pushes) { break }
+      stack[(p +% k) & 511u64] = gRes(w, ir, b, 1u64 +% k)
+    }
+    return (b, p +% pushes)
+  }
+  if (ir.regionEnd != 0u64 || vb != 0u64) { ir.failed = 1u64; return (b, d) }
+  val n = w1 >> 32u64
+  var labels = 0u64
+  for (k in 0u64 until 1024u64) {
+    if (k >= n) { break }
+    val (label, _, _, _) = w3gcClause(vm, w1, k)
+    if (label) { labels = labels +% 1u64 }
+  }
+  irFlush(w, ir, b, stack, base, 0u64, p)
+  val cont = irNewBlock(w, ir)
+  val at = irReserveArgs(ir, labels +% 2u64)
+  if (cont == IR_NO_BLK || at == IR_NONE) { ir.failed = 1u64; return (b, d) }
+  irSetBlockPos(w, cont, base)
+  irSetBlockStart(w, cont, base +% p)
+  irSetArg(w, at, cont)
+  irAddPred(w, ir, cont, b)
+  var e = 1u64
+  for (k in 0u64 until 1024u64) {
+    if (k >= n || ir.failed != 0u64) { break }
+    val (label, t, ar, th) = w3gcClause(vm, w1, k)
+    if (label) {
+      val dst = irTarget(w, ir, cs, len, map, t)
+      val tb = irNewBlock(w, ir)
+      if (dst == IR_NO_BLK || tb == IR_NO_BLK || th < base || ar >= W3GC_MAX_ARGS) { ir.failed = 1u64; return (b, d) }
+      irSetBlockPos(w, tb, base)
+      irSetBlockStart(w, tb, base +% p)
+      // The tag's operands and the new continuation, at the label's height.
+      for (j in 0u64 until W3GC_MAX_ARGS) {
+        if (j >= ar) { break }
+        val v = gRes(w, ir, tb, 1u64 +% j)
+        irEmit(w, ir, tb, IR_VSET, IR_TY_VOID, 0u64, v, IR_NONE, vb +% th +% j, 0u64)
+      }
+      irJump(w, ir, tb, dst)
+      irSetArg(w, at +% e, tb)
+      irAddPred(w, ir, tb, b)
+      e = e +% 1u64
+    }
+  }
+  irSetArg(w, at +% labels +% 1u64, cont)
+  irSetTerm(w, b, TERM_BR_TAB, r, at, labels +% 2u64, 0u64)
+  for (k in 0u64 until 512u64) {
+    if (k >= p) { break }
+    stack[k & 511u64] = irEmit(w, ir, cont, IR_VGET, IR_TY_VOID, 0u64, IR_NONE, IR_NONE, base +% k, 0u64)
+  }
+  for (k in 0u64 until W3GC_MAX_ARGS) {
+    if (k >= pushes) { break }
+    stack[(p +% k) & 511u64] = gRes(w, ir, cont, 1u64 +% k)
+  }
+  (cont, p +% pushes)
+}
+
+// Lower one OP_GC / OP_CONT instruction. Returns (current block, depth).
+@noabort(strict)
+fun w3gcLower(vm: &Slice<U64>, w: &mut Slice<U32>, ir: &mut IrState, b: U64, pc: U64,
+              stack: &mut Array<U64, 512>, d: U64, cs: U64, len: U64, map: U64, vb: U64, base: U64): (U64, U64) {
+  if ((jInsnW0(vm, pc) & 0xFFu64) == OP_GC.toU64()) { (b, w3gcLowerGc(vm, w, ir, b, pc, stack, d)) }
+  else { w3gcLowerCont(vm, w, ir, b, pc, stack, d, cs, len, map, vb, base) }
+}
+
+// The pc word the native code passes for the runtime call of IR_GC_CALL `i`: the instruction's
+// pc, and W3GC_ROOTS for a resume, whose roots the host scans before the call.
+@noabort(strict)
+fun w3gcPcWord(vm: &Slice<U64>, w: &Slice<U32>, i: U64): U64 {
+  val pc = irImmHi(w, i)
+  val (_, _, kind) = w3gcArity(jInsnW0(vm, pc), jInsnW1(vm, pc))
+  pc | (if ((kind & W3GC_RESUME) != 0u64) { W3GC_ROOTS } else { 0u64 })
+}
+
+// ---- Runtime (called through the host thunk) ----
+
+@noabort(strict)
+private fun aGet(a: &Slice<U64>, k: U64): U64 = if (k < a.len) { a[k] } else { 0u64 }
+
+@noabort(strict)
+private fun aSet(a: &mut Slice<U64>, k: U64, v: U64) { if (k < a.len) { a[k] = v } }
+
+// Native frame of budget word `budget`: (value-stack base, call depth). See jStepStack.
+@noabort(strict)
+fun w3gcFrameBase(budget: U64): U32 = ((budget >> J_STACK_SHIFT) & 0xF_FFFFu64).truncU32()
+@noabort(strict)
+fun w3gcFrameDepth(budget: U64): U32 = (budget & J_STACK_DEPTH_MASK).truncU32()
+@noabort(strict)
+fun w3gcFrame(budget: U64): (U32, U32) = (w3gcFrameBase(budget), w3gcFrameDepth(budget))
+
+// Execute the OP_GC / OP_CONT instruction at pc (low 32 bits of `pcw`) for a native frame. The
+// operands are args[0 .. pops); `roots` (resume only) are the native frames' reference words.
+// On WASM_OK args[0] is the value, or for a resume the outcome followed by its values.
+// A resume that calls an import returns ERR_UNSUPPORTED_RUNTIME with the host call pending
+// (src/vm_exec.clvr vmSuspendHost); after the host has finished it, w3gcFinish completes it.
+@noabort(strict)
+fun w3gcCall(vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>, pcw: U64, budget: U64, args: &mut Slice<U64>,
+             roots: &Slice<U64>): U32 {
+  val pc = pcw & 0xFFFF_FFFFu64
+  if (pc >= vmGet(vmBuf, HDR_CODE_LEN) || args.len < W3GC_MAX_ARGS) { return ERR_UNSUPPORTED_RUNTIME }
+  val w0 = vmGet(vmBuf, OFF_CODE +% pc *% 2u64)
+  val w1 = vmGet(vmBuf, OFF_CODE +% pc *% 2u64 +% 1u64)
+  val (pops, pushes, kind) = w3gcArity(w0, w1)
+  if ((kind & W3GC_HELPER) == 0u64) { return ERR_UNSUPPORTED_RUNTIME }
+  val (base0, depth) = w3gcFrame(budget)
+  val resume = (kind & W3GC_RESUME) != 0u64
+  val nRoots = if (resume) { roots.len } else { 0u64 }
+  if (!stackFits(base0, nRoots +% pops +% 1u64, VM_VSTACK_CAP)) { return TRAP_VALUE_STACK_OVERFLOW }
+  for (k in 0u64 until nRoots) { vmSet(vmBuf, OFF_VSTACK +% base0.toU64() +% k, aGet(roots, k)) }
+  val base = base0 +% nRoots.truncU32()
+  for (k in 0u64 until W3GC_MAX_ARGS) {
+    if (k >= pops) { break }
+    vmSet(vmBuf, OFF_VSTACK +% base.toU64() +% k, aGet(args, k))
+  }
+  val sp = base +% pops.truncU32()
+  if ((w0 & 0xFFu64) == OP_GC.toU64()) {
+    val ok = w3Get(vmBuf, W3X_EXN_GC_OK)
+    w3Set(vmBuf, W3X_EXN_GC_OK, 0u64)
+    val (nsp, tr) = gcExec(vmBuf, w0, w1, sp)
+    w3Set(vmBuf, W3X_EXN_GC_OK, ok)
+    if (tr != WASM_OK) { return tr }
+    aSet(args, 0u64, if (pushes != 0u64 && nsp > 0u32) { vmGet(vmBuf, OFF_VSTACK +% (nsp -% 1u32).toU64()) } else { 0u64 })
+    return WASM_OK
+  }
+  // A continuation instruction in a frame of its own: pc after it, no code (a return lands at
+  // the prompt), frame base `base`, at the native call depth.
+  regSave(vmBuf, (pc +% 1u64).truncU32(), 0u32, base, sp, depth, pushes.truncU32())
+  if (!resume) {
+    val ok = w3Get(vmBuf, W3X_EXN_GC_OK)
+    w3Set(vmBuf, W3X_EXN_GC_OK, 0u64)
+    val tr = contExec(vmBuf, w0, w1, depth)
+    w3Set(vmBuf, W3X_EXN_GC_OK, ok)
+    if (tr != WASM_OK) { return if (tr == CONT_HOST_CALL) { ERR_UNSUPPORTED_RUNTIME } else { tr } }
+    val (_, _, _, rSp, _, _) = regLoad(vmBuf)
+    aSet(args, 0u64, if (rSp > 0u32) { vmGet(vmBuf, OFF_VSTACK +% (rSp -% 1u32).toU64()) } else { 0u64 })
+    return WASM_OK
+  }
+  // The roots are on the value stack: the interpreter may collect until w3gcFinish.
+  w3Set(vmBuf, W3X_EXN_GC_OK, 1u64)
+  w3Set(vmBuf, W3X_CONT_HIT, 0u64)
+  val fuel = 0xFFFF_FFFF_FFFF_FFFFu64
+  val tr = contExec(vmBuf, w0, w1, depth)
+  if (tr != WASM_OK && tr != CONT_HOST_CALL) { return tr }
+  val (rPc, rEnd, rFp, rSp, rCsp, rNres) = regLoad(vmBuf)
+  if (tr == CONT_HOST_CALL) {
+    return vmSuspendHost(vmBuf, w3Get(vmBuf, W3X_R_AUX), rSp, rPc, rEnd, rFp, rCsp, depth, rNres, fuel)
+  }
+  vmRunFrames(vmBuf, mem, rPc, rEnd, rFp, rSp, rCsp, depth, rNres, fuel, args)
+}
+
+// Complete the runtime call of `w3gcCall` that returned `rc` (after any host calls). For a resume
+// decide its outcome: a suspension to this frame's prompt took label clause k (args[0] = k + 1,
+// then the label's values), otherwise the continuation returned (args[0] = 0, then its results).
+@noabort(strict)
+fun w3gcFinish(vmBuf: &mut Slice<U64>, pcw: U64, budget: U64, args: &mut Slice<U64>, rc: U32): U32 {
+  if ((pcw & W3GC_ROOTS) == 0u64) { return rc }
+  val hit = w3Get(vmBuf, W3X_CONT_HIT)
+  w3Set(vmBuf, W3X_CONT_HIT, 0u64)
+  w3Set(vmBuf, W3X_EXN_GC_OK, 0u64)
+  val pc = pcw & 0xFFFF_FFFFu64
+  if (rc != WASM_OK) { return rc }
+  if (pc >= vmGet(vmBuf, HDR_CODE_LEN) || args.len < W3GC_MAX_ARGS) { return ERR_UNSUPPORTED_RUNTIME }
+  val w0 = vmGet(vmBuf, OFF_CODE +% pc *% 2u64)
+  val w1 = vmGet(vmBuf, OFF_CODE +% pc *% 2u64 +% 1u64)
+  val (_, pushes, kind) = w3gcArity(w0, w1)
+  if ((kind & W3GC_RESUME) == 0u64) { return ERR_UNSUPPORTED_RUNTIME }
+  val (_, depth) = w3gcFrame(budget)
+  if (hit == depth.toU64() +% 1u64) {
+    val (rPc, _, rFp, _, _, _) = regLoad(vmBuf)
+    var e = 0u64
+    for (k in 0u64 until 1024u64) {
+      if (k >= (w1 >> 32u64)) { break }
+      val (label, t, ar, th) = w3gcClause(vmBuf, w1, k)
+      if (label) {
+        e = e +% 1u64
+        if (t == rPc.toU64()) {
+          if (ar >= W3GC_MAX_ARGS) { return ERR_UNSUPPORTED_RUNTIME }
+          for (j in 0u64 until W3GC_MAX_ARGS) {
+            if (j >= ar) { break }
+            aSet(args, j +% 1u64, vmGet(vmBuf, OFF_VSTACK +% rFp.toU64() +% th +% j))
+          }
+          aSet(args, 0u64, e)
+          return WASM_OK
+        }
+      }
+    }
+    return ERR_UNSUPPORTED_RUNTIME
+  }
+  // The continuation's results are args[0 .. pushes): make room for the outcome.
+  for (k in 0u64 until W3GC_MAX_ARGS) {
+    if (k >= pushes) { break }
+    val j = pushes -% 1u64 -% k
+    aSet(args, j +% 1u64, aGet(args, j))
+  }
+  aSet(args, 0u64, 0u64)
+  WASM_OK
+}
+
+// Collect for the runtime call at `pcw` that found the arena full: its operands are on the value
+// stack (see w3gcCall) and `roots` are the words of the native frames.
+@noabort(strict)
+fun w3gcCollect(vmBuf: &mut Slice<U64>, pcw: U64, budget: U64, roots: &Slice<U64>) {
+  val pc = pcw & 0xFFFF_FFFFu64
+  if (pc >= vmGet(vmBuf, HDR_CODE_LEN)) { return }
+  val (pops, _, _) = w3gcArity(vmGet(vmBuf, OFF_CODE +% pc *% 2u64), vmGet(vmBuf, OFF_CODE +% pc *% 2u64 +% 1u64))
+  val (base, _) = w3gcFrame(budget)
+  if (stackFits(base, pops, VM_VSTACK_CAP)) { vmCollectRoots(vmBuf, base +% pops.truncU32(), roots) }
+}

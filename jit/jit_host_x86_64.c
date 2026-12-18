@@ -129,6 +129,24 @@ static uint32_t h_call(uint32_t f, uint64_t fp, uint64_t depth, CwJitCtx *ctx) {
     return restore_guard(ctx, rc);
 }
 
+/* Wasm 3.0 gc / stack switching (jit/jit_w3_gc_host.h): a resume runs the interpreter on the
+ * full reservation, then finishes its imports and restores the guard like h_call. */
+static uint8_t *cw_gc_enter(CwJitCtx *ctx) { return resize_mapping(ctx, ctx->mem_len) ? NULL : ctx->mem; }
+
+static uint32_t cw_gc_leave(CwJitCtx *ctx, uint8_t *mem, uint32_t rc, uint64_t *out, uint64_t n) {
+    (void)mem;
+    uint64_t *vm = ctx_vm(ctx);
+    rc = finish_imports(ctx, vm, rc, out, n);
+    uint64_t bytes = vm[HDR_MEM_PAGES] * WASM_PAGE;
+    if (bytes > ctx->mem_len) bytes = ctx->mem_len;
+    if (rc != 0) ctx->padding[0] = ctx->mem_len;
+    else if (bytes > ctx->padding[0]) ctx->padding[0] = bytes;
+    return restore_guard(ctx, rc);
+}
+
+#define CW_GC_FN(name) clever_wasm_jit_x86_64_##name
+#include "jit_w3_gc_host.h"
+
 static uint64_t h_grow(uint32_t delta, CwJitCtx *ctx) {
     uint64_t *vm = ctx_vm(ctx);
     uint64_t old_pages = vm[HDR_MEM_PAGES];
@@ -275,6 +293,7 @@ int cw_jit_init(CwJit *j, uint64_t vm_words, uint64_t mem_len) {
     j->ctx->h_copy = (void *)h_copy;
     j->ctx->h_fill = (void *)h_fill;
     j->ctx->h_host_call = no_host_fn;
+    j->ctx->reserved[CW_CTX_GC] = (uintptr_t)h_gc;
     return 0;
 }
 

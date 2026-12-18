@@ -17,12 +17,13 @@ private inline fun irDoubleWord(op: U64): Bool = op >= 0xE3u64 && op <= 0xE6u64
 private inline fun irSupported(op: U64): Bool =
   irIsTerm(op) || irDoubleWord(op) || op == OP_SIMD.toU64() || op == OP_BULK.toU64() || op == 0x10u64 || op == 0x11u64 || op == 0x1Au64 || op == 0x1Bu64 ||
   (op >= 0x20u64 && op <= 0x26u64) || (op >= 0xD0u64 && op <= 0xD2u64) || (op >= 0x28u64 && op <= 0x40u64) || op == 0xF2u64 || op == 0xF3u64 ||
-  (op >= 0x41u64 && op <= 0xC4u64) || (op >= 0xF5u64 && op <= 0xFCu64)
+  (op >= 0x41u64 && op <= 0xC4u64) || (op >= 0xF5u64 && op <= 0xFCu64) || op == OP_GC.toU64() || op == OP_CONT.toU64() || op == OP_REF_LOCALS.toU64()
 
 // Calls and terminators check their variable arity separately. Reject a
 // stale height before reading an uninitialized operand as an instruction.
 private inline fun irRequiredDepth(op: U64): U64 {
-  if (op == OP_SIMD.toU64() || op == OP_BULK.toU64()) { return 0u64 }
+  if (op == OP_SIMD.toU64() || op == OP_BULK.toU64() || op == OP_GC.toU64() || op == OP_CONT.toU64() ||
+      op == OP_REF_LOCALS.toU64()) { return 0u64 }
   if (op == 0xD0u64 || op == 0xD2u64) { return 0u64 }
   if (op == 0xD1u64 || op == 0x25u64) { return 1u64 }
   if (op == 0x26u64) { return 2u64 }
@@ -220,6 +221,7 @@ private fun irDiscover(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &
     val word = jInsnW0(vm, pc)
     val op = word & 255u64
     if (!irSupported(op)) { return false }
+    if (op == OP_REF_LOCALS.toU64() && !w3gcRefLocalsTy(ir, insnAux1(word).toU64(), jInsnW1(vm, pc), st.nLocals, 511u64)) { return false }
     if (op >= 0x20u64 && op <= 0x22u64) {
       val x = jInsnW1(vm, pc)
       if (x >= st.nLocals) { return false }
@@ -265,7 +267,7 @@ private fun irDiscover(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &
   true
 }
 
-private fun irFlush(w: &mut Slice<U32>, ir: &mut IrState, b: U64, stack: &Array<U64, 512>,
+fun irFlush(w: &mut Slice<U32>, ir: &mut IrState, b: U64, stack: &Array<U64, 512>,
                     dst: U64, src: U64, n: U64) {
   if (dst > ir.nVars || n > ir.nVars -% dst || src > IR_MAX_VARS) { ir.failed = 1u64; return }
   for (k in 0u64 until IR_MAX_VARS) {
@@ -361,6 +363,7 @@ private fun irCheckInline(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir
     if (!irSupported(op) || op == OP_SIMD.toU64() || op == OP_BULK.toU64() || op == 0x11u64 ||
         (needLeaf && op == 0x10u64) ||
         (depth == 3u64 && (op == 0x10u64 || op == 0x40u64 || op == 0xF2u64 || op == 0xF3u64))) { return false }
+    if (op == OP_REF_LOCALS.toU64() && !w3gcRefLocalsTy(ir, insnAux1(word).toU64(), ir.nVars +% x, ir.nVars +% base, 511u64)) { return false }
     if (op >= 0x20u64 && op <= 0x22u64) {
       if (x >= base) { return false }
       val ty = insnAux1(word).toU64() & 255u64
@@ -418,6 +421,11 @@ private fun irCheckInline(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir
           if (((m >> (16u64 & 63u64)) & IR_NONE) != a || m >> (48u64 & 63u64) != n) { return false }
         }
         h = h -% args +% n
+      } else if (op == OP_GC.toU64() || op == OP_CONT.toU64()) {
+        // Only the inline gc accessors: a runtime call names its own instruction.
+        val (pops, pushes, kind) = w3gcArity(word, x)
+        if (kind != W3GC_OK || h < base +% pops) { return false }
+        h = h -% pops +% pushes
       } else {
         val pop = irRequiredDepth(op)
         if (h < base +% pop || ((op == 0x23u64 || op == 0x24u64) && x >= st.nGlobals) ||
@@ -474,7 +482,7 @@ private fun irCheckInline(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir
   true
 }
 
-private fun irTarget(w: &mut Slice<U32>, ir: &mut IrState, cs: U64, len: U64, map: U64, pc: U64): U64 {
+fun irTarget(w: &mut Slice<U32>, ir: &mut IrState, cs: U64, len: U64, map: U64, pc: U64): U64 {
   val i = pc -% cs
   if (ir.regionEnd != 0u64) {
     if (i >= JIT_MAX_FN_INSNS || (jwRead(w, JW_INFO +% i) & JI_REACHED) == 0u64) {
@@ -488,12 +496,12 @@ private fun irTarget(w: &mut Slice<U32>, ir: &mut IrState, cs: U64, len: U64, ma
   if (i < len && irIsStart(w, map +% i) != 0u64) { irBcBlk(w, map +% i) } else { IR_NO_BLK }
 }
 
-private fun irJump(w: &mut Slice<U32>, ir: &mut IrState, b: U64, dst: U64) {
+fun irJump(w: &mut Slice<U32>, ir: &mut IrState, b: U64, dst: U64) {
   irSetTerm(w, b, TERM_JMP, IR_NONE, dst, IR_NO_BLK, 0u64)
   irAddPred(w, ir, dst, b)
 }
 
-private fun irTaken(w: &mut Slice<U32>, ir: &mut IrState,
+fun irTaken(w: &mut Slice<U32>, ir: &mut IrState,
                     target: U64, h: U64, base: U64, arity: U64, depth: U64): U64 {
   if (target >= ir.nBlocks || h < base || h +% arity > base +% depth) { ir.failed = 1u64; return IR_NO_BLK }
   if (arity == 0u64 || h +% arity == base +% depth) { return target }
@@ -713,6 +721,12 @@ private fun irLower(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut
         }
         nTouched = irFlushLocals(w, ir, b, locVal, locDirty, touched, nTouched)
         irLowerTerm(vm, w, st, ir, stack, b, pc, d, cs, len, map, vb, base, ret, rb)
+      } else if (op == OP_GC.toU64() || op == OP_CONT.toU64()) {
+        // Wasm 3.0 gc and stack switching (src/jit_w3_gc.clvr). A resume ends the block.
+        if (w3gcBranches(word, x)) { nTouched = irFlushLocals(w, ir, b, locVal, locDirty, touched, nTouched) }
+        val (nb, nd) = w3gcLower(vm, w, ir, b, pc, stack, d, cs, len, map, vb, base)
+        b = nb
+        d = nd
       } else if (op == 0x10u64 || op == 0x11u64) {
         val indirect = op == 0x11u64
         val cp = insnAux1(word).toU64()
@@ -816,6 +830,18 @@ private fun irLower(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut
       else if (op == 0x1Bu64) {
         d = d -% 3u64
         push = ircSelect(w, ir, b, stack[d & 511u64], left, top)
+      } else if (op == OP_REF_LOCALS.toU64()) {
+        // Reference locals start null (src/vm_exec.clvr).
+        for (k in 0u64 until 1024u64) {
+          if (k >= insnAux1(word).toU64()) { break }
+          val v = vb +% x +% k
+          if (locVal[v & 1023u64].toU64() == IR_NONE) {
+            touched[nTouched & 1023u64] = v.truncU16()
+            nTouched = nTouched +% 1u64
+          }
+          locVal[v & 1023u64] = irEmit(w, ir, b, IR_CONST, IR_TY_I64, IR_PURE, IR_NONE, IR_NONE, IR_NONE, VM_NULL_REF).truncU16()
+          locDirty[v & 1023u64] = 1u8
+        }
       } else if (op >= 0x20u64 && op <= 0x22u64) {
         val v = vb +% x
         val old = locVal[v & 1023u64].toU64()
@@ -1437,6 +1463,7 @@ private fun irInfer(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut
     if (i >= ir.nInsts) { break }
     val op = irOp(w, i)
     if (op == IR_FRAME_READ || op == IR_PHI || op == IR_GGET || op == IR_COPY || op == IR_SELECT || op == IR_CALL_RES ||
+        op == IR_VM_LOAD || op == IR_GC_RES || op == IR_GC_CALL ||
         ((op == IR_CALL || op == IR_CALL_IND) && (irImmHi(w, i) & 0xF_0000u64) != 0u64)) {
       val root = irRoot(w, i)
       val ty = irTy(w, root)
@@ -1507,6 +1534,7 @@ fun irBeginRegions(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut 
     val word = jInsnW0(vm, pc)
     val op = word & 255u64
     if (!irSupported(op)) { return false }
+    if (op == OP_REF_LOCALS.toU64() && !w3gcRefLocalsTy(ir, insnAux1(word).toU64(), jInsnW1(vm, pc), st.nLocals, 1023u64)) { return false }
     if (op >= 0x20u64 && op <= 0x22u64) {
       val x = jInsnW1(vm, pc)
       if (x >= st.nLocals) { return false }

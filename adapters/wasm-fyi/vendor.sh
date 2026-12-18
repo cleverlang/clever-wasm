@@ -18,7 +18,7 @@ for u in cw_interp:api cw_jit:jit_api cw_jit_x86_64:jit_x86_64_api; do
   CLEVER_TV=strict "$CLEVER_BIN" c "src/${u#*:}.clvr" --require-noabort -o "$out/vendor/gen/${u%%:*}.c"
   "$CLEVER_BIN" header "src/${u#*:}.clvr" -o "$out/vendor/gen/${u%%:*}.h"
 done
-cp jit/{arm64_jit,x86_64_jit,jit_host_fast_call,jit_host_imports,jit_host_types,wasi_p1}.h jit/{jit_host,jit_cache,jit_host_x86_64,jit_cache_x86_64,wasi_p1}.c "$out/vendor/jit/"
+cp jit/{arm64_jit,x86_64_jit,jit_host_fast_call,jit_host_imports,jit_host_types,jit_w3_gc_host,wasi_p1}.h jit/{jit_host,jit_cache,jit_host_x86_64,jit_cache_x86_64,wasi_p1}.c "$out/vendor/jit/"
 cp LICENSE "$out/vendor/LICENSE"
 git rev-parse HEAD > "$out/vendor/COMMIT"
 cp "$here"/{adapter.c,adapter.json,build.sh,README.md} "$out/"
