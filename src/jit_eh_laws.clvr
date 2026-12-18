@@ -1,0 +1,150 @@
+package clever_wasm
+
+// Machine-checked laws for natively compiled exception handling and the interpreter -> JIT
+// re-entry bridge (src/jit_eh.clvr, src/vm_bridge.clvr). Verified by
+// `clever prove src/jit_eh_laws.clvr` (bit-blasted, CaDiCaL refutation, LRAT certificate re-checked
+// by the Clever kernel) and `clever laws --vacuity`.
+
+// ---- IR opcodes: this track owns 60..79 ----
+
+// Every exception helper and value op lies in the reserved range, clear of the other tracks'.
+law jit_eh_opcode_range(op: U64):
+  !(irEhHelper(op) || op == IR_EH_STATUS || op == IR_EH_PAYLOAD || op == IR_EH_SET) || (op >= 60u64 && op <= 79u64)
+  proof by bv
+
+// The guarded-call mark in a call's B operand is never an instruction index.
+law jit_eh_mark_not_value(i: U64):
+  i >= IR_MAX_INSTS || i != IR_EH_MARK
+  proof by bv
+
+// ---- Helper calls (vmEhRuntime) ----
+
+// vmEhRuntime reads back exactly the operation and the payload count a compiled site encodes.
+law jit_eh_kind_round_trip(op: U64, n: U64):
+  op > JEH_CATCH || n > EH_MAX_PAYLOAD ||
+    ((jitEhKind(op, n) & 255u64) == op && ((jitEhKind(op, n) >> 8u64) & 255u64) == n)
+  proof by bv
+
+// ---- The context exchange buffer ----
+
+// Each of the nine exchange words lies in the buffer: 8-aligned, past the status word, before the
+// guarded-call hook and the bridge words.
+law jit_eh_payload_in_buffer(k: U64):
+  k >= EH_BUF_WORDS || {
+    val off = jitEhPayloadOff(k)
+    off >= JCTX_EH_PAYLOAD && off +% 8u64 <= JCTX_EH_PAYLOAD +% EH_BUF_WORDS *% 8u64 && (off & 7u64) == 0u64 &&
+      off > JCTX_EH_STATUS && off +% 8u64 <= JCTX_H_EH_CALL && off +% 8u64 <= JCTX_BRIDGE_BUDGET
+  }
+  proof by bv
+
+// Distinct words never share a slot.
+law jit_eh_payload_distinct(j: U64, k: U64):
+  j >= EH_BUF_WORDS || k >= EH_BUF_WORDS || j == k || jitEhPayloadOff(j) != jitEhPayloadOff(k)
+  proof by bv
+
+// The buffer holds the largest payload compiled code exchanges and one exnref after it.
+law jit_eh_buffer_holds_payload(n: U64):
+  n > EH_MAX_PAYLOAD || n +% 1u64 <= EH_BUF_WORDS
+  proof by bv
+
+// ---- Catch clauses ----
+
+// A label receives the payload unless catch_all, then one exnref exactly for the _ref kinds; the
+// dispatch block's split of its operands (payload first, exnref last) recovers both.
+law jit_eh_clause_arity(kind: U64, slots: U64):
+  kind > CATCH_ALL_REF.toU64() || slots > EH_MAX_PAYLOAD || {
+    val ar = jitEhArity(kind, slots)
+    val ref = jitEhCatchRef(kind)
+    val nPay = if (ref) { ar -% 1u64 } else { ar }
+    nPay == (if (jitEhCatchAll(kind)) { 0u64 } else { slots }) && (!ref || ar >= 1u64) && ar <= EH_BUF_WORDS
+  }
+  proof by bv
+
+// The four try_table kinds are told apart by the two predicates.
+law jit_eh_clause_kinds(kind: U64):
+  kind > CATCH_ALL_REF.toU64() ||
+    ((jitEhCatchAll(kind) == (kind == CATCH_ALL.toU64() || kind == CATCH_ALL_REF.toU64())) &&
+     (jitEhCatchRef(kind) == (kind == CATCH_TAG_REF.toU64() || kind == CATCH_ALL_REF.toU64())) &&
+     (jitEhArity(kind, 0u64) <= 1u64))
+  proof by bv
+
+// ---- Tag table ----
+
+// A tag word reads back its type, payload slots and parameter count, and is never taken for an
+// absent entry (a no-parameter tag of type 0 used to encode as 0).
+law jit_eh_tag_word(ti: U64, slots: U64, params: U64):
+  ti > 0xFFFFu64 || slots > 0xFFFFu64 || params > 0xFFFFu64 || {
+    val w = ehTagWord(ti, slots, params)
+    (w & TAG_PRESENT) != 0u64 && jitEhTagSlots(w) == slots && ((w >> 32u64) & 0xFFFFu64) == params &&
+      (w & 0xFFFFu64) == ti && (w & 0xFFFF_FFFFu64) == (ti | (slots << 16u64))
+  }
+  proof by bv
+
+// ---- The exception store ----
+
+// A fresh exception is neither marked nor shared, and the header the host reads (MARK and SHARED
+// masked) is the one it was made with.
+law jit_eh_header_flags(tag: U32, n: U32, m: U64):
+  (m & ~(EXN_MARK | EXN_SHARED)) != 0u64 || {
+    val h = exnHeader(tag, n)
+    (h & (EXN_MARK | EXN_SHARED)) == 0u64 && ((h | m) & ~(EXN_MARK | EXN_SHARED)) == h &&
+      exnHeaderTag(h | m) == tag && exnHeaderCount(h | m) == (n & 0xFFFFu32)
+  }
+  proof by bv
+
+// The exnref a handler materialises names its slot to the conservative collector.
+law jit_eh_exnref_roots(slot: U32):
+  slot >= EXN_SLOTS || (exnRefIs(exnRefMake(slot)) && exnRefSlot(exnRefMake(slot)) == slot)
+  proof by bv
+
+// A throw waiting for the host's collection is never mistaken for a pending call.
+law jit_eh_collect_sentinel(f: U32):
+  f >= MAX_FUNCS || f.toU64() +% 1u64 != HOST_EH_COLLECT +% 1u64
+  proof by bv
+
+// ---- x86_64 EH stub ----
+
+// Bytes between a guarded call and its callee's entry: the stub's three saved words, the inner
+// call, the trampoline-shaped frame (six registers and a pad) and the call into the callee.
+const X_EH_STUB_FRAME: U64 = 24u64 +% 8u64 +% 48u64 +% 8u64 +% 8u64
+
+// The callee is entered with the SysV alignment its caller had.
+law jit_eh_x86_stub_alignment(sp: U64):
+  (sp & 15u64) != 8u64 || sp < X_EH_STUB_FRAME || ((sp -% X_EH_STUB_FRAME) & 15u64) == 8u64
+  proof by bv
+
+// ---- Interpreter -> JIT re-entry bridge ----
+
+// The trampoline budget the bridge passes carries the interpreter's depth and value-stack base
+// apart, and the host splits them back for an interpreted callee.
+law jit_bridge_budget_round_trip(frames: U64, values: U64):
+  frames > J_STACK_DEPTH_MASK || values > 0xFFFF_FFFFu64 || {
+    val b = jStackExtra(frames, values)
+    (b & J_STACK_DEPTH_MASK) == frames && (b >> J_STACK_SHIFT) == values
+  }
+  proof by bv
+
+// The interpreter's limits fit the budget fields: every depth up to the call-stack cap.
+law jit_bridge_depth_fits(d: U64):
+  d > JIT_CSTACK_CAP || d <= J_STACK_DEPTH_MASK
+  proof by bv
+
+// Fast-window soundness: when the bridge's charge and a native frame's own charge both fit the
+// window, the frames and values they stand for stay within the interpreter's caps.
+law jit_bridge_fast_window(f1: U64, v1: U64, f2: U64, v2: U64):
+  f1 > 0xF_FFFFu64 || v1 > 0xF_FFFFu64 || f2 > 0xF_FFFFu64 || v2 > 0xF_FFFFu64 ||
+    jStackCharge(f1, v1) +% jStackCharge(f2, v2) > J_STACK_FAST ||
+    (f1 +% f2 < JIT_CSTACK_CAP && v1 +% v2 <= JIT_VSTACK_CAP)
+  proof by bv
+
+// ---- Control stack (MAX_CTRL_STACK = 4096) ----
+
+// Every admitted control frame index survives the 4095 masks of the validator and the compiler.
+law w3_ctrl_stack_mask(x: U32):
+  x >= MAX_CTRL_STACK || (x & 4095u32) == x
+  proof by bv
+
+// The bound is a power of two, so the masks are exact.
+law w3_ctrl_stack_pow2(x: U32):
+  x != MAX_CTRL_STACK || ((x & (x -% 1u32)) == 0u32 && x -% 1u32 == 4095u32)
+  proof by bv
