@@ -11,6 +11,7 @@ package clever_wasm
 //   4. 3-input LEA, scaled-index LEA, small-constant multiply, and zext32 addressing soundness
 //   5. BMI1 `andn` and BMI2 `rorx` rotate-left equivalence (i32 & i64)
 //   6. Signed range-check fusion, call-save weight saturation, and condition-code involutions
+//   7. Red-zone slot bias layout and known-bits mask elimination
 
 // ==== 1. Flat IR arena disjointness & bounds inside x86_64 workspace =========================
 
@@ -413,4 +414,55 @@ law irx_import_frame(n: U16, k: U16):
     np > JIT_MAX_PARAMS || ((frame & 15u64) == 8u64 &&
       (np <= JIT_MAX_ARGS || slot >= np || slot *% 8u64 +% 8u64 <= frame))
   }
+  proof by bv
+
+// ==== 7. Red-zone slot bias, known-bits masks ================================================
+
+// A leaf frame biases slot s to [rsp + 8s - 128]. Slots 0..31 then take a
+// disp8, slots 0..15 lie in the 128-byte red zone and every other slot
+// below the XMM save area at [rsp + 8n]. Unbiased, slots 0..15 take a
+// disp8. The bias and its retry flag follow the spill-cache words.
+law irx_redzone_slot_layout(s: U64, n: U64):
+  n > 480u64 || s >= n ||
+    (IRX_SPILL_POS < IRX_SLOT_BIAS && IRX_SLOT_BIAS < IRX_RED_STATE && IRX_RED_STATE < IRW_DOMSPAN &&
+     IRX_EDGE_COUNT < IRX_SLOT_BIAS && IRW_UNDO +% IR_MAX_BLOCKS *% 2u64 <= IRX_EDGE_COUNT &&
+     xjitDisp8Fits(irxBiasedDisp(s, 128u64)) == (s < 32u64) && xjitDisp32Fits(irxBiasedDisp(s, 128u64)) &&
+     xjitDisp8Fits(irxBiasedDisp(s, 0u64)) == (s < 16u64) &&
+     (if (s < 16u64) { irxBiasedDisp(s, 128u64) >= 0u64 -% 128u64 && irxBiasedDisp(s, 128u64) <= 0u64 -% 8u64 }
+      else { irxBiasedDisp(s, 128u64) +% 8u64 <= n *% 8u64 -% 120u64 && irxBiasedDisp(s, 128u64) < 0x8000_0000u64 }))
+  proof by bv
+
+inline fun irxLawFits(v: U64, n: U64): Bool = n >= 64u64 || (v >> n) == 0u64
+
+// Bounds of an and / or / xor and of a logical right shift by a constant.
+law irx_known_bits_merge(a: U64, b: U64, x: U64, y: U64, s: U64):
+  s >= 64u64 || !irxLawFits(a, x) || !irxLawFits(b, y) ||
+    (irxLawFits(a & b, irxBitsMerge(7u64, s, x, y)) &&
+     irxLawFits(a | b, irxBitsMerge(8u64, s, x, y)) &&
+     irxLawFits(a ^ b, irxBitsMerge(9u64, s, x, y)) &&
+     irxLawFits(a >> s, irxBitsMerge(12u64, s, x, y)))
+  proof by bv
+
+// Leaf bounds: a constant needs its bit length, zero-extending loads
+// 8 / 16 / 32 bits and a comparison one.
+law irx_known_bits_leaf(c: U64, v: U64, k: Bool):
+  irxLawFits(c, 64u64 -% i64Clz(c)) && irxLawFits(v & 0xFFu64, 8u64) &&
+    irxLawFits(v & 0xFFFFu64, 16u64) && irxLawFits(v & 0xFFFF_FFFFu64, 32u64) &&
+    irxLawFits(if (k) { 1u64 } else { 0u64 }, 1u64)
+  proof by bv
+
+inline fun irxLawLowMask(p: U64): U64 = if (p >= 64u64) { 0xFFFF_FFFF_FFFF_FFFFu64 } else { (1u64 << p) -% 1u64 }
+
+// The mask test of the and-with-constant lowering: m & (m + 1) == 0
+// leaves exactly the masks of popcnt(m) low ones.
+law irx_known_bits_low_mask(m: U64):
+  (m & (m +% 1u64)) != 0u64 || m == irxLawLowMask(i64Popcnt(m))
+  proof by bv
+
+// An operand of at most n significant bits under a mask of p >= n low
+// ones is a copy.
+law irx_known_bits_mask_copy(a: U64, p: U8, n: U8):
+  p.toU64() > 64u64 || n > p ||
+    ((a & irxLawLowMask(n.toU64())) & irxLawLowMask(p.toU64())) == (a & irxLawLowMask(n.toU64())) &&
+    irxLawFits(a & irxLawLowMask(n.toU64()), n.toU64())
   proof by bv
