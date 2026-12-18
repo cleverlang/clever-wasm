@@ -488,6 +488,10 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "--backend=interp")) use_jit = 0;
         else if (strcmp(argv[i], "--backend=jit")) { fprintf(stderr, "usage: %s [--backend=jit|interp]\n", argv[0]); return 2; }
     }
+    /* wasm.fyi times single-threaded compilation (GOVERNANCE.md: one compiler thread). The host
+     * compiles with up to 8 threads by default, and CW_JIT_FORCE_THREADS would override a 1. */
+    setenv("CW_JIT_THREADS", "1", 1);
+    unsetenv("CW_JIT_FORCE_THREADS");
     char *line = NULL, op[32];
     size_t cap = 0;
     ssize_t n;
