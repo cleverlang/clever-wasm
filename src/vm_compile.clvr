@@ -416,8 +416,11 @@ fun compileCode(
       val (sub, p1, okS) = decodeU32(buf, p, bodyEnd)
       if (!okS) { return (pos, ERR_BAD_LEB128) }
       if (sub == ATOMIC_FENCE) {
-        // Single agent: sequential consistency holds trivially; the fence is a no-op.
+        // A no-op for the single-agent interpreter; kept so that native code emits the barrier
+        // (ARM64 DMB ISH, x86_64 MFENCE).
         p = p1 +% 1u64
+        val (_, e) = emitInsn(cs, vmBuf, packInsn0(OP_ATOMIC, sub, 0u32, 0u32), 0u64)
+        if (e != WASM_OK) { return (pos, e) }
       } else {
         val (mIdx, _, off, p2, okM) = decodeMemArg(buf, p1, bodyEnd)
         if (!okM) { return (pos, ERR_BAD_LEB128) }
@@ -996,10 +999,11 @@ fun vmLoad(buf: &Slice<U8>, vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>): U32 {
   vmSet(vmBuf, HDR_W3X, w3x)
   w3Set(vmBuf, W3X_EXN_GC_OK, 1u64)
 
-  // Wasm 3.0 memories: a single i32 memory keeps the legacy layout; anything else is extended.
-  val (nMems, any64) = vmMemScan(buf, vmBuf, 0u64)
+  // Wasm 3.0 memories: a single i32 memory of 64 KiB pages keeps the legacy layout; anything else
+  // (several memories, memory64, custom 1-byte pages) is extended.
+  val (nMems, any64, small) = vmMemScan(buf, vmBuf, 0u64)
   vmSet(vmBuf, HDR_NUM_MEMS, nMems.toU64())
-  val ext = nMems > 1u32 || any64
+  val ext = nMems > 1u32 || any64 || small
   if (ext) {
     if (nMems > VM_MAX_MEMS) { return ERR_CAPACITY_EXCEEDED }
     val meta = reserveWords(cs, VM_MAX_MEMS.toU64() *% MX_WORDS)
@@ -1007,9 +1011,11 @@ fun vmLoad(buf: &Slice<U8>, vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>): U32 {
     for (w in 0u64 until 128u64) { vmSet(vmBuf, meta +% w, 0u64) }
     vmSet(vmBuf, HDR_MEM_META, meta)
     vmSet(vmBuf, HDR_MEM_EXT, MEM_EXT_LAYOUT)
-    val (_, _) = vmMemScan(buf, vmBuf, meta)
+    val (_, _, _) = vmMemScan(buf, vmBuf, meta)
     val lErr = vmMemLayout(vmBuf, mem, meta, nMems)
     if (lErr != WASM_OK) { return lErr }
+    // Record memory 0's 1-byte pages as the legacy layout does: hosts size memory 0 from it.
+    if (nMems > 0u32 && mxPageLog2(vmBuf, 0u32) == 0u64) { w3Set(vmBuf, W3X_SMALL_PAGES, 1u64) }
   }
 
   var pos = 8u64
@@ -1392,9 +1398,10 @@ fun vmLoad(buf: &Slice<U8>, vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>): U32 {
     pos = secEnd
   }
 
-  // Native code assumes 64 KiB pages, and the exception store's collector must see every frame that
-  // could hold an exnref: such modules stay interpreted.
-  if (w3Get(vmBuf, W3X_SMALL_PAGES) != 0u64 || cs.hasRefCatch || (feats & FEAT_INTERP_ONLY) != 0u32) { vmInterpOnly(vmBuf) }
+  // The legacy layout's native code assumes 64 KiB pages (1-byte pages use the extended layout, whose
+  // native checks shift by each memory's page size), and the exception store's collector must see
+  // every frame that could hold an exnref: such modules stay interpreted.
+  if ((w3Get(vmBuf, W3X_SMALL_PAGES) != 0u64 && !vmMemxLayout(vmBuf)) || cs.hasRefCatch || (feats & FEAT_INTERP_ONLY) != 0u32) { vmInterpOnly(vmBuf) }
   vmSet(vmBuf, HDR_CODE_LEN, cs.codeLen.toU64())
   vmSet(vmBuf, HDR_BRTAB_LEN, cs.brTabLen.toU64())
   vmSet(vmBuf, HDR_MAGIC, VM_MAGIC)

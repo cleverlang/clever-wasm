@@ -1,0 +1,289 @@
+package clever_wasm
+
+// Machine-checked laws (`proof by bv`) for Wasm 3.0 JIT track W3-3: native `multi-memory`,
+// `memory64` and `threads` atomics on ARM64 and x86_64 (src/jit_w3_mem.clvr,
+// src/jit_w3_mem_x86_64.clvr).
+//
+// The emitters' check sequences are stated as arithmetic (`w3mNative*` in src/jit_w3_mem.clvr)
+// and proved equal to the interpreter's shipped checks (`mxEaOk`, `mxCurOf`, `checkRangeBounds`,
+// `atomicAligned`, `atomicRmwNew`, `atomicCmpxchgNew`, `atomicWaitResult`) and to unbounded (U128)
+// arithmetic:
+//
+//   1. effective address and bounds: exact over U128, carry always trapped, the i32 / i64 forms
+//   2. current size and slot safety: min(pages, cap) << lg, every admitted access inside `mem`
+//   3. atomics: alignment mask, trap order (alignment, then bounds), the split large-offset form
+//   4. read-modify-write and cmpxchg at every width, as the native register sequences compute them
+//   5. memory.atomic.wait results
+//   6. bulk memory ranges
+//   7. instruction encodings (ARM64 LDAR/STLR/LDAXR/STLXR/CASAL/LSE/TST/CMP, x86_64 opcode bytes)
+//   8. IR descriptor / immediate packing and the reserved IR opcode range 100..119
+//
+// Each guarded law is written `!guard || claim`; `clever laws --vacuity` checks every guard can be
+// both true and false.
+
+// ==== 1. Effective address and bounds ==========================================================
+
+// The native sequence (ADDS / SUBS / CMP) traps exactly when the interpreter's `mxEaOk` fails, on
+// i64 memories for every address and offset.
+law w3m_access_i64_exact(addr: U64, off: U64, width: U64, cur: U64):
+  (w3mNativeAccessTrap(addr, off, width, cur, true) == 0u32) == mxEaOk(addr, off, width, cur)
+  proof by bv
+
+// On i32 memories the carry check is omitted: a zero-extended address and a validated offset are
+// both below 2^32, so the sum cannot carry and the result is still `mxEaOk`.
+law w3m_access_i32_exact(addr: U64, off: U64, width: U64, cur: U64):
+  !(addr < 0x1_0000_0000u64 && off < 0x1_0000_0000u64) ||
+    (w3mNativeAccessTrap(addr, off, width, cur, false) == 0u32) == mxEaOk(addr, off, width, cur)
+  proof by bv
+
+// Unbounded statement: an access is admitted iff addr + off + width <= cur over U128.
+law w3m_access_exact_u128(addr: U64, off: U64, width: U64, cur: U64):
+  (w3mNativeAccessTrap(addr, off, width, cur, true) == 0u32) ==
+    (addr.toU128() + off.toU128() + width.toU128() <= cur.toU128())
+  proof by bv
+
+// A 64-bit carry out of addr + off always traps, whatever the memory size.
+law w3m_access_carry_traps(addr: U64, off: U64, width: U64, cur: U64):
+  addr.toU128() + off.toU128() <= 0xFFFF_FFFF_FFFF_FFFFu128 ||
+    w3mNativeAccessTrap(addr, off, width, cur, true) == TRAP_MEM_OOB
+  proof by bv
+
+// An admitted access never wraps: [ea, ea + width) lies in [0, cur).
+law w3m_access_no_wrap(addr: U64, off: U64, width: U64, cur: U64):
+  w3mNativeAccessTrap(addr, off, width, cur, true) != 0u32 ||
+    ((addr +% off).toU128() == addr.toU128() + off.toU128() &&
+     (addr +% off).toU128() + width.toU128() <= cur.toU128())
+  proof by bv
+
+// ==== 2. Current size and slot safety ============================================================
+
+// CMP / CSEL / LSL computes the interpreter's `mxCurOf` whenever the slot capacity fits 48 bits,
+// which the loader guarantees (cap << lg <= mem.len).
+law w3m_cur_exact(pages: U64, cap: U64, lg: U64):
+  cap > 0xFFFF_FFFF_FFFFu64 || w3mNativeCur(pages, cap, lg) == mxCurOf(pages, cap, lg)
+  proof by bv
+
+// Both page sizes: 64 KiB pages shift by 16, custom 1-byte pages not at all.
+law w3m_cur_page_sizes(pages: U64, cap: U64):
+  cap > 0xFFFF_FFFF_FFFFu64 ||
+    (w3mNativeCur(pages, cap, 16u64).toU128() ==
+       (if (pages < cap) { pages } else { cap }).toU128() * 0x1_0000u128 &&
+     w3mNativeCur(pages, cap, 0u64) == (if (pages < cap) { pages } else { cap }))
+  proof by bv
+
+// The current size never exceeds the slot: min(pages, cap) << lg <= cap << lg.
+law w3m_cur_within_slot(pages: U64, cap: U64, lg: U64):
+  cap > 0xFFFF_FFFF_FFFFu64 || w3mNativeCur(pages, cap, lg) <= cap << (lg & 16u64)
+  proof by bv
+
+// So every admitted access of memory k lies inside its slot [base, base + slotBytes) and, the
+// slot lying inside the host's `mem` (vmMemLayout), inside `mem`.
+law w3m_slot_access_in_mem(base: U64, slotBytes: U64, memLen: U64, cur: U64, ea: U64, width: U64):
+  !(cur <= slotBytes && base.toU128() + slotBytes.toU128() <= memLen.toU128() && w3mNativeInBounds(ea, width, cur)) ||
+    (base.toU128() + ea.toU128() + width.toU128() <= base.toU128() + slotBytes.toU128() &&
+     base.toU128() + ea.toU128() + width.toU128() <= memLen.toU128())
+  proof by bv
+
+// Single-memory atomics use min(pages << 16, mem_len), the bound `vmAccess` uses for memory 0.
+law w3m_legacy_atomic_limit(pages: U64, memLen: U64, ea: U64, width: U64):
+  !(pages <= 0x1_0000u64) ||
+    w3mNativeInBounds(ea, width, if ((pages << 16u64) < memLen) { pages << 16u64 } else { memLen }) ==
+      mxEaOk(ea, 0u64, width, if ((pages << 16u64) <= memLen) { pages << 16u64 } else { memLen })
+  proof by bv
+
+// ==== 3. Atomics: alignment and trap order =======================================================
+
+// TST ea, #(2^lg - 1) is the interpreter's natural-alignment check.
+law w3m_align_mask_exact(ea: U64, lg: U64):
+  lg > 3u64 || ((ea & w3mAlignMask(lg)) == 0u64) == atomicAligned(ea, lg.truncU32())
+  proof by bv
+
+// The native trap of an atomic access is the interpreter's: alignment of the wrapped effective
+// address first (TRAP_UNALIGNED_ATOMIC), then the bounds (TRAP_MEM_OOB), on i64 memories.
+law w3m_atomic_trap_order_i64(addr: U64, off: U64, lg: U64, cur: U64):
+  lg > 3u64 ||
+    w3mNativeAtomicTrap(addr, off, lg, cur, true) ==
+      (if (!atomicAligned(mxEa(addr, off), lg.truncU32())) { TRAP_UNALIGNED_ATOMIC }
+       else if (!mxEaOk(addr, off, 1u64 << lg, cur)) { TRAP_MEM_OOB } else { 0u32 })
+  proof by bv
+
+// The same on i32 memories (no carry check emitted).
+law w3m_atomic_trap_order_i32(addr: U64, off: U64, lg: U64, cur: U64):
+  !(lg <= 3u64 && addr < 0x1_0000_0000u64 && off < 0x1_0000_0000u64) ||
+    w3mNativeAtomicTrap(addr, off, lg, cur, false) ==
+      (if (!atomicAligned(mxEa(addr, off), lg.truncU32())) { TRAP_UNALIGNED_ATOMIC }
+       else if (!mxEaOk(addr, off, 1u64 << lg, cur)) { TRAP_MEM_OOB } else { 0u32 })
+  proof by bv
+
+// A memory64 cmpxchg / wait whose offset does not fit the immediate is split: IR_MX_EA adds the
+// offset (alignment, then carry) and the access checks ea + 0. The split traps exactly as the
+// single access would.
+law w3m_atomic_split_exact(addr: U64, off: U64, lg: U64, cur: U64):
+  lg > 3u64 ||
+    (if (w3mNativeEaTrap(addr, off, lg, true) != 0u32) { w3mNativeEaTrap(addr, off, lg, true) }
+     else { w3mNativeAtomicTrap(addr +% off, 0u64, lg, cur, true) }) ==
+      w3mNativeAtomicTrap(addr, off, lg, cur, true)
+  proof by bv
+
+// ==== 4. Read-modify-write and cmpxchg ===========================================================
+
+// Sub-word and 32-bit RMW run in W registers on the zero-extended loaded value and store the low
+// 2^lg bytes (STLXRB / STLXRH / STLXR, LSE B / H / W forms, x86_64 byte / word / dword forms):
+// exactly the interpreter's 64-bit operation wrapped to the width.
+law w3m_rmw_w32_exact(g: U32, old: U64, v: U64, lg: U32):
+  lg > 2u32 ||
+    (atomicRmwNew(g, old & atomicWidthMask(lg), v & 0xFFFF_FFFFu64, 2u32) & atomicWidthMask(lg)) ==
+      atomicRmwNew(g, old, v, lg)
+  proof by bv
+
+// sub = add of the negated operand (x86_64 NEG + LOCK XADD, ARM64 LSE NEG + LDADDAL).
+law w3m_rmw_sub_neg(old: U64, v: U64, lg: U32):
+  lg > 3u32 || atomicRmwNew(AG_ADD, old, 0u64 -% v, lg) == atomicRmwNew(AG_SUB, old, v, lg)
+  proof by bv
+
+// and = clear of the complemented operand (ARM64 LSE MVN + LDCLRAL).
+law w3m_rmw_and_clr(old: U64, v: U64, lg: U32):
+  lg > 3u32 || (old & ~(~v)) & atomicWidthMask(lg) == atomicRmwNew(AG_AND, old, v, lg)
+  proof by bv
+
+// cmpxchg: comparing the zero-extended loaded value with CMP .., UXTB / UXTH / W / X and storing
+// the replacement's low bytes on equality (else leaving memory unchanged) writes the
+// interpreter's `atomicCmpxchgNew`.
+law w3m_cmpxchg_exact(old: U64, e: U64, r: U64, lg: U32):
+  lg > 3u32 ||
+    (if (w3mNativeCasEq(old & atomicWidthMask(lg), e, lg.toU64())) { r & atomicWidthMask(lg) }
+     else { old & atomicWidthMask(lg) }) == atomicCmpxchgNew(old, e, r, lg)
+  proof by bv
+
+// ==== 5. memory.atomic.wait =====================================================================
+
+// The native compare-and-sign-test is the interpreter's single-agent wait result, at both widths.
+law w3m_wait_exact(loaded: U64, e: U64, timeout: U64, is64: Bool):
+  w3mNativeWait(loaded, e, timeout, is64) == atomicWaitResult(loaded, e, timeout, is64)
+  proof by bv
+
+// ==== 6. Bulk memory ranges ======================================================================
+
+// ADDS end, r, n / CMP end, cur is `checkRangeBounds` (memory.copy / fill / init in any memory).
+law w3m_range_exact(r: U64, n: U64, cur: U64):
+  w3mNativeRangeOk(r, n, cur) == checkRangeBounds(r, n, cur)
+  proof by bv
+
+law w3m_range_exact_u128(r: U64, n: U64, cur: U64):
+  w3mNativeRangeOk(r, n, cur) == (r.toU128() + n.toU128() <= cur.toU128())
+  proof by bv
+
+// ==== 7. Instruction encodings ===================================================================
+
+// Encodings checked against clang -march=armv8.1-a + objdump: ldar x0/w0/h/b, [x1]; stlr x2 /
+// stlrb w2, [x16]; ldaxr x3 / ldaxrh / ldaxrb, [x16]; stlxr w4, x5 / stlxrb, [x16].
+law w3m_enc_arm_acquire_release(z: U64):
+  z != 0u64 ||
+    (w3aLdar(3u64, 0u64, 1u64) == 0xC8DF_FC20u64 && w3aLdar(2u64, 0u64, 1u64) == 0x88DF_FC20u64 &&
+     w3aLdar(1u64, 0u64, 1u64) == 0x48DF_FC20u64 && w3aLdar(0u64, 0u64, 1u64) == 0x08DF_FC20u64 &&
+     w3aStlr(3u64, 2u64, 16u64) == 0xC89F_FE02u64 && w3aStlr(0u64, 2u64, 16u64) == 0x089F_FE02u64 &&
+     w3aLdaxr(3u64, 3u64, 16u64) == 0xC85F_FE03u64 && w3aLdaxr(1u64, 3u64, 16u64) == 0x485F_FE03u64 &&
+     w3aLdaxr(0u64, 3u64, 16u64) == 0x085F_FE03u64 &&
+     w3aStlxr(3u64, 4u64, 5u64, 16u64) == 0xC804_FE05u64 && w3aStlxr(0u64, 4u64, 5u64, 16u64) == 0x0804_FE05u64)
+  proof by bv
+
+// LSE: ldaddal x1, x2, [x16]; ldaddalb w1, w2; ldclral w; ldeoralh; ldsetal x; swpal w; casal x17,
+// x2, [x16] and its b / h / w forms.
+law w3m_enc_arm_lse(z: U64):
+  z != 0u64 ||
+    (w3aLse(0u64, 3u64, 1u64, 2u64, 16u64) == 0xF8E1_0202u64 && w3aLse(0u64, 0u64, 1u64, 2u64, 16u64) == 0x38E1_0202u64 &&
+     w3aLse(1u64, 2u64, 1u64, 2u64, 16u64) == 0xB8E1_1202u64 && w3aLse(2u64, 1u64, 1u64, 2u64, 16u64) == 0x78E1_2202u64 &&
+     w3aLse(3u64, 3u64, 1u64, 2u64, 16u64) == 0xF8E1_3202u64 && w3aLse(8u64, 2u64, 1u64, 2u64, 16u64) == 0xB8E1_8202u64 &&
+     w3aCasal(3u64, 17u64, 2u64, 16u64) == 0xC8F1_FE02u64 && w3aCasal(0u64, 17u64, 2u64, 16u64) == 0x08F1_FE02u64 &&
+     w3aCasal(1u64, 17u64, 2u64, 16u64) == 0x48F1_FE02u64 && w3aCasal(2u64, 17u64, 2u64, 16u64) == 0x88F1_FE02u64)
+  proof by bv
+
+// tst x16, #1 / #3 / #7; cmp w9, w17, uxtb / uxth; clrex; dmb ish.
+law w3m_enc_arm_checks(z: U64):
+  z != 0u64 ||
+    (w3aTstLow(16u64, 1u64) == 0xF240_021Fu64 && w3aTstLow(16u64, 2u64) == 0xF240_061Fu64 &&
+     w3aTstLow(16u64, 3u64) == 0xF240_0A1Fu64 &&
+     w3aCmpExt(9u64, 17u64, 0u64) == 0x6B31_013Fu64 && w3aCmpExt(9u64, 17u64, 1u64) == 0x6B31_213Fu64 &&
+     W3A_CLREX == 0xD503_3F5Fu64 && W3A_DMB_ISH == 0xD503_3BBFu64)
+  proof by bv
+
+// Every register field lands where the architecture reads it (Rt bits 0..4, Rn 5..9, Rs 16..20,
+// size 30..31) and the fixed opcode bits are untouched.
+law w3m_enc_arm_fields(size: U64, s: U64, t: U64, n: U64):
+  (w3aStlxr(size, s, t, n) & 31u64) == (t & 31u64) && ((w3aStlxr(size, s, t, n) >> 5u64) & 31u64) == (n & 31u64) &&
+    ((w3aStlxr(size, s, t, n) >> 16u64) & 31u64) == (s & 31u64) && (w3aStlxr(size, s, t, n) >> 30u64) == (size & 3u64) &&
+    (w3aCasal(size, s, t, n) & 0x3FE0_FC00u64) == 0x08E0_FC00u64 &&
+    (w3aLdaxr(size, t, n) & 0x3FFF_FC00u64) == 0x085F_FC00u64 &&
+    (w3aLdar(size, t, n) & 0x3FFF_FC00u64) == 0x08DF_FC00u64 &&
+    (w3aStlr(size, t, n) & 0x3FFF_FC00u64) == 0x089F_FC00u64 &&
+    (w3aLse(0u64, size, s, t, n) & 0x3FE0_FC00u64) == 0x38E0_0000u64
+  proof by bv
+
+// The LSE opcode of each RMW group: add 0, and 1 (clear of ~v), xor 2, or 3 (set), xchg 8 (swap).
+law w3m_enc_arm_lse_groups(z: U64):
+  z != 0u64 ||
+    (w3aLseOpc(AG_ADD.toU64()) == 0u64 && w3aLseOpc(AG_SUB.toU64()) == 0u64 && w3aLseOpc(AG_AND.toU64()) == 1u64 &&
+     w3aLseOpc(AG_XOR.toU64()) == 2u64 && w3aLseOpc(AG_OR.toU64()) == 3u64 && w3aLseOpc(AG_XCHG.toU64()) == 8u64)
+  proof by bv
+
+// x86_64: XCHG 86/87, LOCK XADD 0F C0/C1, LOCK CMPXCHG 0F B0/B1 (byte form for 1 byte, else the
+// 16/32/64-bit form), LOCK F0, operand size 66, MFENCE 0F AE F0.
+law w3m_enc_x86(width: U64):
+  !(width == 1u64 || width == 2u64 || width == 4u64 || width == 8u64) ||
+    (w3xOpByte(width, W3X_XCHG) == (if (width == 1u64) { 0x86u64 } else { 0x87u64 }) &&
+     w3xOpByte(width, W3X_XADD) == (if (width == 1u64) { 0xC0u64 } else { 0xC1u64 }) &&
+     w3xOpByte(width, W3X_CMPXCHG) == (if (width == 1u64) { 0xB0u64 } else { 0xB1u64 }) &&
+     W3X_LOCK == 0xF0u64 && W3X_OPSIZE == 0x66u64 &&
+     (W3X_MFENCE & 255u64) == 0x0Fu64 && ((W3X_MFENCE >> 8u64) & 255u64) == 0xAEu64 &&
+     (W3X_MFENCE >> 16u64) == 0xF0u64)
+  proof by bv
+
+// x86_64 atomic loads are zero-extending loads of exactly 2^lg bytes (MOVZX r32, byte / word;
+// MOV r32; MOV r64).
+law w3m_x86_atomic_load_width(lg: U64):
+  lg > 3u64 || (w3mWidth(w3xZextLoadOp(lg)) == (1u64 << lg) &&
+                (w3xZextLoadOp(lg) == 0x2Du64 || w3xZextLoadOp(lg) == 0x2Fu64 ||
+                 w3xZextLoadOp(lg) == 0x28u64 || w3xZextLoadOp(lg) == 0x29u64))
+  proof by bv
+
+// ==== 8. IR descriptors and opcodes ==============================================================
+
+// A descriptor keeps its load / store opcode, memory index and flags, and fits the 16-bit C field.
+law w3m_desc_roundtrip(lo: U64, k: U64, is64: Bool, xl: Bool, shared: Bool):
+  !(lo <= 255u64 && k <= 15u64) ||
+    (w3mLo(w3mDesc(lo, k, is64, xl, shared)) == lo && w3mK(w3mDesc(lo, k, is64, xl, shared)) == k &&
+     w3mIs64(w3mDesc(lo, k, is64, xl, shared)) == is64 && w3mXl(w3mDesc(lo, k, is64, xl, shared)) == xl &&
+     w3mShared(w3mDesc(lo, k, is64, xl, shared)) == shared && w3mDesc(lo, k, is64, xl, shared) <= 0xFFFFu64 &&
+     (w3mDesc(lo, k, is64, xl, shared) & W3M_EXT) == 0u64 && (w3mDesc(lo, k, is64, xl, shared) & W3M_SRC64) == 0u64)
+  proof by bv
+
+// memory.init keeps both ctx displacements and packs the memory index and address type losslessly.
+law w3m_init_pack_roundtrip(size: U64, payload: U64, k: U64, is64: Bool):
+  !(k <= 15u64 && (size & 7u64) == 0u64 && size < 0x8000_0000u64 && (payload & 7u64) == 0u64 &&
+    payload < 0x8000_0000u64) ||
+    (w3mInitK(w3mInitLo(size, k), w3mInitHi(payload, k, is64)) == k &&
+     (w3mInitLo(size, k) & 0x7FFF_FFF8u64) == size && (w3mInitHi(payload, k, is64) & 0x7FFF_FFF8u64) == payload &&
+     ((w3mInitHi(payload, k, is64) & 2u64) != 0u64) == is64 && (w3mInitLo(size, k) & W3M_EXT) != 0u64 &&
+     w3mInitHi(payload, k, is64) <= 0xFFFF_FFFFu64)
+  proof by bv
+
+// The track's IR opcodes lie in its reserved range 100..119, and their operand shape is the one
+// the register allocator relies on (C implies B implies A). A descriptor or load opcode kept in
+// the B / C field of a load, IR_MX_EA or RMW is not an SSA operand.
+law w3m_ir_range(op: U64):
+  !(op >= IR_MX_LOAD && op <= IR_W3M_LAST) ||
+    (op >= 100u64 && op <= 119u64 && (!irHasC(op) || irHasB(op)) && (!irHasB(op) || irHasA(op)))
+  proof by bv
+
+law w3m_ir_ops_reserved(z: U64):
+  z != 0u64 ||
+    (IR_MX_LOAD == 100u64 && IR_MX_EA == 110u64 && IR_W3M_LAST == 119u64 &&
+     irHasA(IR_MX_LOAD) && !irHasB(IR_MX_LOAD) && irHasA(IR_AT_LOAD) && !irHasB(IR_AT_LOAD) &&
+     irHasA(IR_MX_EA) && !irHasB(IR_MX_EA) &&
+     irHasA(IR_MX_STORE) && irHasB(IR_MX_STORE) && !irHasC(IR_MX_STORE) &&
+     irHasA(IR_AT_STORE) && irHasB(IR_AT_STORE) && irHasA(IR_AT_RMW) && irHasB(IR_AT_RMW) && !irHasC(IR_AT_RMW) &&
+     !irHasA(IR_MX_SIZE) && !irHasA(IR_AT_FENCE) &&
+     irHasA(IR_AT_CMPXCHG) && irHasB(IR_AT_CMPXCHG) && irHasC(IR_AT_CMPXCHG) &&
+     irHasA(IR_AT_WAIT) && irHasB(IR_AT_WAIT) && irHasC(IR_AT_WAIT) &&
+     irHasA(IR_AT_NOTIFY) && irHasB(IR_AT_NOTIFY) && !irHasC(IR_AT_NOTIFY))
+  proof by bv

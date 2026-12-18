@@ -74,7 +74,9 @@ typedef struct CwJitCtx {
     uint64_t results[8];  /* 128  */
     uint64_t vm_words;    /* 192  interpreter vmBuf length (words)                  */
     uint64_t reserved[36]; /* [0] active memory bytes; [1] the image last entered (trap routing, lazy
-                              compilation); [2] uint64_t (*)(CwJitCtx *, uint32_t f), called by a lazy stub */
+                              compilation); [2] uint64_t (*)(CwJitCtx *, uint32_t f), called by a lazy stub;
+                              [3] extended-layout memory.grow helper (h_growx); [4..6] registers an
+                              atomic LL/SC loop saves (src/jit_w3_mem.clvr) */
     uint8_t *interp_mem;  /* 488  writable alias for interpreter growth (Darwin: lazy mach_vm_remap; Linux: memfd view) */
     CwHostFn h_host_call;
     void *host_ud;
@@ -123,7 +125,9 @@ typedef struct CwJitImage {
  *   CW_JIT_THREADS=N   threads for eager compilation, 1..16. Default min(8, CPUs), and fewer for
  *                      small modules; 1 compiles serially on the calling thread
  *   CW_JIT_FORCE_THREADS=1  use them (at least two) for any module: for tests, whose modules
- *                      are too small to be worth a thread */
+ *                      are too small to be worth a thread
+ *   CW_JIT_NO_LSE=1    compile Wasm atomics to ARMv8.0 LDAXR / STLXR loops even when the CPU has
+ *                      FEAT_LSE (LDADDAL / CASAL / SWPAL); read once per process */
 
 typedef struct CwJit {
     uint64_t *block;      /* CwJitCtx followed by the interpreter vmBuf */

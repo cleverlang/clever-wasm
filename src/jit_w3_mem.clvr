@@ -1,0 +1,744 @@
+package clever_wasm
+
+// Wasm 3.0 JIT track W3-3: native `multi-memory`, `memory64` and `threads` atomics (0xFE).
+//
+// Shared by both JITs: the analysis rules (jitAnalyze), the SSA lowering of OP_MEMX / OP_ATOMIC
+// bytecode (irLower), the type constraints (irInfer) and the ARM64 emitter. The x86_64 emitter
+// lives in src/jit_w3_mem_x86_64.clvr; the laws in src/jit_w3_mem_laws.clvr.
+//
+// Memory model. A module in the extended layout (src/vm_mem.clvr: MEM_EXT_LAYOUT) partitions the
+// host's `mem` into one slot per memory: memory k lives at byte MX_BASE(k), holds MX_PAGES(k)
+// pages of 2^lg bytes (lg = 16, or 0 for custom 1-byte pages; memory 0: HDR_MEM_PAGES) and never
+// grows past MX_CAP(k). The loader guarantees sum(cap << lg) <= mem.len, so every admitted
+// access lies inside its own slot and inside `mem` (law w3m_slot_access_in_mem). Native code checks every access exactly like `mxEaOk`:
+//   ea = addr + offset (a carry traps), width <= curBytes, ea <= curBytes - width,
+//   curBytes = min(pages, cap) << lg,
+// loading pages, cap and base from the instance's own vmBuf words (one image serves every
+// instance of a module). The host maps the whole of `mem` read-write for such a module.
+// Single-memory i32 modules keep the guard-page fast path: none of this code runs for them
+// except the atomics, whose explicit check uses min(pages << 16, mem_len) as `vmAccess` does.
+//
+// Atomics follow `vmAtomic` exactly: alignment of the wrapped effective address first
+// (TRAP_UNALIGNED_ATOMIC), then the bounds (TRAP_MEM_OOB), then the operation. ARM64 uses
+// LDAR/STLR, LSE LDADDAL/LDCLRAL/LDSETAL/LDEORAL/SWPAL/CASAL when the host reports FEAT_LSE, and
+// LDAXR/STLXR loops (with CLREX on a failed compare) on ARMv8.0. memory.atomic.wait / notify have
+// the engine's verified single-agent semantics (`atomicWaitResult`): no other agent shares an
+// instance's memory, so notify wakes 0 waiters and wait returns "not-equal", "timed-out" or traps.
+
+// ---- Descriptor words ----
+
+// Marks an extended-layout IR_MEM_GROW / IR_MEM_COPY / IR_MEM_FILL / IR_MEM_INIT in immLo.
+const W3M_EXT: U64 = 0x8000_0000u64
+const W3M_I64: U64 = 0x1000u64      // the memory has i64 addresses
+const W3M_XL: U64 = 0x2000u64       // extended layout (memory table), else the legacy memory 0
+const W3M_SHARED: U64 = 0x4000u64   // the memory is shared
+const W3M_SRC64: U64 = 0x1_0000u64  // memory.copy: the source memory has i64 addresses
+
+// Work word: bit 0 = the host CPU implements FEAT_LSE (ARMv8.1 atomics).
+const JW_ARM_LSE: U64 = JW_COLD +% 5u64
+// CwJitCtx.reserved[3]: h_growx(delta, ctx, memidx); reserved[4..6]: LL/SC register saves.
+const JCTX_H_GROWX: U64 = 224u64
+const JCTX_W3M_SAVE: U64 = 232u64
+
+inline fun w3mDesc(lo: U64, k: U64, is64: Bool, xl: Bool, shared: Bool): U64 =
+  (lo & 255u64) | ((k & 15u64) << 8u64) | (if (is64) { W3M_I64 } else { 0u64 }) |
+    (if (xl) { W3M_XL } else { 0u64 }) | (if (shared) { W3M_SHARED } else { 0u64 })
+inline fun w3mLo(desc: U64): U64 = desc & 255u64
+inline fun w3mK(desc: U64): U64 = (desc >> 8u64) & 15u64
+inline fun w3mIs64(desc: U64): Bool = (desc & W3M_I64) != 0u64
+inline fun w3mXl(desc: U64): Bool = (desc & W3M_XL) != 0u64
+inline fun w3mShared(desc: U64): Bool = (desc & W3M_SHARED) != 0u64
+
+// memory.init in the extended layout keeps IR_MEM_INIT's two ctx byte offsets (both multiples
+// of 8 below 2^31) and packs the memory index and address type into their spare bits.
+inline fun w3mInitLo(size: U64, k: U64): U64 = W3M_EXT | (size & 0x7FFF_FFF8u64) | (k & 7u64)
+inline fun w3mInitHi(payload: U64, k: U64, is64: Bool): U64 =
+  (payload & 0x7FFF_FFF8u64) | ((k >> 3u64) & 1u64) | (if (is64) { 2u64 } else { 0u64 })
+inline fun w3mInitK(lo: U64, hi: U64): U64 = (lo & 7u64) | ((hi & 1u64) << 3u64)
+
+// Bytes accessed by a load (0x28..0x35) or store (0x36..0x3E) opcode.
+inline fun w3mWidth(op: U64): U64 =
+  if (op == 0x2Cu64 || op == 0x2Du64 || op == 0x30u64 || op == 0x31u64 || op == 0x3Au64 || op == 0x3Cu64) { 1u64 }
+  else if (op == 0x2Eu64 || op == 0x2Fu64 || op == 0x32u64 || op == 0x33u64 || op == 0x3Bu64 || op == 0x3Du64) { 2u64 }
+  else if (op == 0x29u64 || op == 0x2Bu64 || op == 0x37u64 || op == 0x39u64) { 8u64 }
+  else { 4u64 }
+
+inline fun w3mLoadType(op: U64): U64 =
+  if (op == 0x2Au64) { IR_TY_F32 } else if (op == 0x2Bu64) { IR_TY_F64 }
+  else if (op == 0x29u64 || op >= 0x30u64) { IR_TY_I64 } else { IR_TY_I32 }
+
+inline fun w3mStoreType(op: U64): U64 =
+  if (op == 0x38u64) { IR_TY_F32 } else if (op == 0x39u64) { IR_TY_F64 }
+  else if (op == 0x37u64 || op >= 0x3Cu64) { IR_TY_I64 } else { IR_TY_I32 }
+
+inline fun w3mAtomicType(sub: U64): U64 = if (atomicIs64(sub.truncU32())) { IR_TY_I64 } else { IR_TY_I32 }
+
+// The descriptor of an instruction of this track (see src/ir_types.clvr).
+fun w3mDescOf(w: &Slice<U32>, i: U64): U64 {
+  val op = irOp(w, i)
+  if (op == IR_MX_LOAD || op == IR_AT_LOAD || op == IR_MX_EA) { return irB(w, i) }
+  if (op == IR_AT_CMPXCHG || op == IR_AT_WAIT) { return irImmHi(w, i) }
+  if (op == IR_AT_FENCE) { return 0u64 }
+  irC(w, i)
+}
+
+// ---- The emitted checks as arithmetic ----
+// Each function below is the value computed by an instruction sequence both emitters produce; the
+// laws in src/jit_w3_mem_laws.clvr prove them equal to the interpreter's checks.
+
+// ADDS (ARM64) / ADD + JC or SBB (x86_64) of the offset: a carry is possible, and checked, only for
+// i64 memories (an i32 address and offset are both below 2^32).
+inline fun w3mNativeCarry(addr: U64, off: U64, is64: Bool): Bool = is64 && addr +% off < addr
+
+// SUBS t, cur, #width (trap on borrow) then CMP ea, t (trap when higher).
+inline fun w3mNativeInBounds(ea: U64, width: U64, cur: U64): Bool = cur >= width && ea <= cur -% width
+
+// TST ea, #(2^lg - 1).
+inline fun w3mAlignMask(lg: U64): U64 = (1u64 << (lg & 3u64)) -% 1u64
+
+// Trap of a plain access (0: none).
+fun w3mNativeAccessTrap(addr: U64, off: U64, width: U64, cur: U64, is64: Bool): U32 =
+  if (w3mNativeCarry(addr, off, is64) || !w3mNativeInBounds(addr +% off, width, cur)) { TRAP_MEM_OOB } else { 0u32 }
+
+// IR_MX_EA: alignment of the wrapped sum first, then the carry kept from the addition.
+fun w3mNativeEaTrap(addr: U64, off: U64, lg: U64, is64: Bool): U32 =
+  if (((addr +% off) & w3mAlignMask(lg)) != 0u64) { TRAP_UNALIGNED_ATOMIC }
+  else if (w3mNativeCarry(addr, off, is64)) { TRAP_MEM_OOB } else { 0u32 }
+
+// Trap of a 2^lg-byte atomic access.
+fun w3mNativeAtomicTrap(addr: U64, off: U64, lg: U64, cur: U64, is64: Bool): U32 {
+  val t = w3mNativeEaTrap(addr, off, lg, is64)
+  if (t != 0u32) { t }
+  else if (!w3mNativeInBounds(addr +% off, 1u64 << (lg & 3u64), cur)) { TRAP_MEM_OOB } else { 0u32 }
+}
+
+// CMP pages, cap; CSEL (lo); LSL #lg (lg = 16 or 0).
+inline fun w3mNativeCur(pages: U64, cap: U64, lg: U64): U64 = (if (pages < cap) { pages } else { cap }) << (lg & 16u64)
+
+// memory.copy / fill / init: ADDS end, r, n (trap on carry) then CMP end, cur (trap when higher).
+inline fun w3mNativeRangeOk(r: U64, n: U64, cur: U64): Bool = r +% n >= r && r +% n <= cur
+
+// cmpxchg compare of the zero-extended loaded value: CMP Wn, Wm, UXTB / UXTH (lg 0 / 1),
+// CMP Wn, Wm (lg 2), CMP Xn, Xm (lg 3); x86_64 CMPXCHG at the access width.
+inline fun w3mNativeCasEq(loaded: U64, e: U64, lg: U64): Bool =
+  if (lg == 0u64) { (loaded & 0xFFFF_FFFFu64) == (e & 0xFFu64) }
+  else if (lg == 1u64) { (loaded & 0xFFFF_FFFFu64) == (e & 0xFFFFu64) }
+  else if (lg == 2u64) { (loaded & 0xFFFF_FFFFu64) == (e & 0xFFFF_FFFFu64) }
+  else { loaded == e }
+
+// memory.atomic.wait: compare at the width (not equal: 1), then the timeout's sign bit
+// (clear: 2 "timed-out"; set: 0, the caller traps with TRAP_WAIT_DEADLOCK).
+inline fun w3mNativeWait(loaded: U64, e: U64, timeout: U64, is64: Bool): U32 =
+  if (if (is64) { loaded != e } else { (loaded & 0xFFFF_FFFFu64) != (e & 0xFFFF_FFFFu64) }) { 1u32 }
+  else if ((timeout >> 63u64) == 0u64) { 2u32 } else { 0u32 }
+
+// ---- Module and analysis rules ----
+
+inline fun w3mIsOp(op: U64): Bool = op == OP_MEMX.toU64() || op == OP_ATOMIC.toU64()
+
+// The native code handles every module except those the loader marks interpreter-only (GC,
+// table64, stack switching, legacy exceptions, function subtyping, catch_ref).
+fun w3mModuleOk(vmBuf: &Slice<U64>): Bool = (vmGet(vmBuf, HDR_MEM_EXT) & MEM_EXT_INTERP) == 0u64
+
+// Memory k of an extended-layout module exists and its descriptor words lie in vmBuf at a
+// displacement both targets encode (64 KiB or 1-byte pages: the shift is baked per memory).
+fun w3mMemOk(vmBuf: &Slice<U64>, k: U64): Bool {
+  val n = vmGet(vmBuf, HDR_NUM_MEMS)
+  if (k >= n || k >= VM_MAX_MEMS.toU64()) { return false }
+  val meta = vmGet(vmBuf, HDR_MEM_META)
+  val last = meta +% (k +% 1u64) *% MX_WORDS
+  meta != 0u64 && last >= meta && last <= vmBuf.len && last < 0x0FFF_0000u64
+}
+
+// SIMD loads and stores address memory 0 through the legacy fast path only.
+fun w3mSimdOk(vmBuf: &Slice<U64>, w0: U64): Bool {
+  if (!vmMemxLayout(vmBuf)) { return true }
+  val sub = vsSub(w0)
+  if (relaxedIs(sub) || sub > 255u32) { return true }
+  val k = simdKind(sub)
+  k < SK_LOAD || k > SK_STORELANE
+}
+
+// Stack effect of one OP_MEMX / OP_ATOMIC instruction at height h (jitAnalyze).
+// Returns (new height, accepted, calls a host helper).
+fun w3mAnalyze(vmBuf: &Slice<U64>, w0: U64, w1: U64, h: U64, base: U64): (U64, Bool, Bool) {
+  val op = w0 & 255u64
+  val a1 = (w0 >> 8u64) & 0xFFFFu64
+  val k = (w0 >> 24u64) & 0xFFFFu64
+  val xl = vmMemxLayout(vmBuf)
+  if (xl && !w3mMemOk(vmBuf, k)) { return (h, false, false) }
+  if (!xl && (k != 0u64 || vmGet(vmBuf, HDR_HAS_MEM) == 0u64)) { return (h, false, false) }
+  if (op == OP_MEMX.toU64()) {
+    if (!xl) { return (h, false, false) }
+    if (a1 >= 0x28u64 && a1 <= 0x35u64) { return (h, h >= base +% 1u64, false) }
+    if (a1 >= 0x36u64 && a1 <= 0x3Eu64) { return (h -% 2u64, h >= base +% 2u64, false) }
+    if (a1 == 0x3Fu64) { return (h +% 1u64, true, false) }
+    if (a1 == 0x40u64) { return (h, h >= base +% 1u64, true) }
+    val copy = a1 == MX_KIND_COPY.toU64()
+    if (copy && !w3mMemOk(vmBuf, (w0 >> 40u64) & 0xFF_FFFFu64)) { return (h, false, false) }
+    if (a1 == MX_KIND_INIT.toU64() && w1 > 0xFFFF_FFFFu64) { return (h, false, false) }
+    if (copy || a1 == MX_KIND_INIT.toU64() || a1 == MX_KIND_FILL.toU64()) {
+      return (h -% 3u64, h >= base +% 3u64, true)
+    }
+    return (h, false, false)
+  }
+  if (op != OP_ATOMIC.toU64() || a1 > 0xFFu64) { return (h, false, false) }
+  val sub = a1.truncU32()
+  if (sub == ATOMIC_FENCE) { return (h, true, false) }
+  if (!atomicSubValid(sub) || (!xl && w1 > 0xFFFF_FFFFu64)) { return (h, false, false) }
+  val (pop, push) = atomicStackEffect(sub)
+  (h -% pop.toU64() +% push.toU64(), h >= base +% pop.toU64(), false)
+}
+
+// memory.grow / init / copy / fill call a helper (bounded tail recursion keeps them out).
+inline fun w3mHelperOp(w0: U64): Bool =
+  (w0 & 255u64) == OP_MEMX.toU64() && (((w0 >> 8u64) & 0xFFFFu64) == 0x40u64 || ((w0 >> 8u64) & 0xFFFFu64) >= 0x100u64)
+
+// ---- SSA lowering ----
+
+private fun w3mInit(vm: &Slice<U64>, w: &mut Slice<U32>, ir: &mut IrState, b: U64,
+                    stack: &mut Array<U64, 512>, d: U64, x: U64, k: U64, is64: Bool): U64 {
+  val start = vmGet(vm, HDR_DATA)
+  if (x > 0xFFFF_FFFFu64 || start >= vm.len || d < 3u64) { ir.failed = 1u64; return d }
+  // As the single-memory lowering: both ctx displacements stay positive signed 32-bit values.
+  val maxWord = (0x7FFF_FFFFu64 >> 3u64) -% JCTX_VMWORDS
+  val desc = start +% x *% 2u64
+  if (desc < start || desc >= vm.len || desc +% 1u64 >= vm.len || desc >= maxWord) { ir.failed = 1u64; return d }
+  val payload = vmGet(vm, desc)
+  if (payload > maxWord || payload > vm.len || vmGet(vm, desc +% 1u64) > (vm.len -% payload) *% 8u64) {
+    ir.failed = 1u64
+    return d
+  }
+  val n = d -% 3u64
+  ir.hasCalls = 1u64
+  irEmit(w, ir, b, IR_MEM_INIT, IR_TY_VOID, IR_MEM_WRITE | IR_CALL_FLAG | IR_TRAP,
+         stack[n & 511u64], stack[(n +% 1u64) & 511u64], stack[(n +% 2u64) & 511u64],
+         w3mInitLo(jVmOff(desc +% 1u64), k) | (w3mInitHi(jVmOff(payload), k, is64) << 32u64))
+  n
+}
+
+// Lower the OP_MEMX / OP_ATOMIC instruction at `pc` on operand stack `stack` of depth d.
+// Returns the new depth; ir.failed is set when the instruction cannot be lowered.
+fun w3mLower(vm: &Slice<U64>, w: &mut Slice<U32>, ir: &mut IrState, b: U64, pc: U64,
+             stack: &mut Array<U64, 512>, d: U64): U64 {
+  val word = jInsnW0(vm, pc)
+  val x = jInsnW1(vm, pc)
+  val op = word & 255u64
+  val a1 = insnAux1(word).toU64()
+  val k = insnAux2(word).toU64() & 15u64
+  val xl = vmMemxLayout(vm)
+  val is64 = xl && mxIs64(vm, k.truncU32())
+  val shared = vmMemShared(vm, k.truncU32())
+  val top = (d -% 1u64) & 511u64
+  val left = (d -% 2u64) & 511u64
+  if (op == OP_MEMX.toU64()) {
+    val desc = w3mDesc(a1, k, is64, true, shared)
+    if (a1 >= 0x28u64 && a1 <= 0x35u64 && d >= 1u64) {
+      stack[top] = irEmit(w, ir, b, IR_MX_LOAD, w3mLoadType(a1), IR_MEM_READ | IR_TRAP, stack[top], desc, a1, x)
+      return d
+    }
+    if (a1 >= 0x36u64 && a1 <= 0x3Eu64 && d >= 2u64) {
+      irEmit(w, ir, b, IR_MX_STORE, IR_TY_VOID, IR_MEM_WRITE | IR_TRAP, stack[left], stack[top], desc, x)
+      return d -% 2u64
+    }
+    val at = if (is64) { IR_TY_I64 } else { IR_TY_I32 }
+    if (a1 == 0x3Fu64 && d < 511u64) {
+      stack[d & 511u64] = irEmit(w, ir, b, IR_MX_SIZE, at, IR_MEM_READ, IR_NONE, IR_NONE, desc, 0u64)
+      return d +% 1u64
+    }
+    if (a1 == 0x40u64 && d >= 1u64) {
+      ir.hasCalls = 1u64
+      stack[top] = irEmit(w, ir, b, IR_MEM_GROW, at, IR_CALL_FLAG | IR_MEM_WRITE | IR_TRAP,
+                          stack[top], IR_NONE, IR_NONE, W3M_EXT | desc)
+      return d
+    }
+    if (a1 == MX_KIND_INIT.toU64()) { return w3mInit(vm, w, ir, b, stack, d, x, k, is64) }
+    if ((a1 == MX_KIND_COPY.toU64() || a1 == MX_KIND_FILL.toU64()) && d >= 3u64) {
+      val n = d -% 3u64
+      val copy = a1 == MX_KIND_COPY.toU64()
+      val ks = insnAux3(word).toU64() & 15u64
+      val s64 = copy && mxIs64(vm, ks.truncU32())
+      ir.hasCalls = 1u64
+      irEmit(w, ir, b, if (copy) { IR_MEM_COPY } else { IR_MEM_FILL }, IR_TY_VOID,
+             IR_CALL_FLAG | IR_MEM_WRITE | IR_TRAP, stack[n & 511u64], stack[(n +% 1u64) & 511u64], stack[(n +% 2u64) & 511u64],
+             W3M_EXT | w3mDesc(if (copy) { ks } else { 0u64 }, k, is64, true, false) | (if (s64) { W3M_SRC64 } else { 0u64 }))
+      return n
+    }
+    ir.failed = 1u64
+    return d
+  }
+  val rw = IR_MEM_READ | IR_MEM_WRITE
+  if (a1 == ATOMIC_FENCE.toU64()) {
+    irEmit(w, ir, b, IR_AT_FENCE, IR_TY_VOID, rw, IR_NONE, IR_NONE, IR_NONE, 0u64)
+    return d
+  }
+  val sub = a1.truncU32()
+  val (pop32, _) = atomicStackEffect(sub)
+  val pop = pop32.toU64()
+  if (!atomicSubValid(sub) || d < pop || pop == 0u64) { ir.failed = 1u64; return d }
+  val desc = w3mDesc(a1, k, is64, xl, shared)
+  val g = atomicGroup(sub)
+  val flags = rw | IR_TRAP
+  val p = d -% pop
+  if (sub == ATOMIC_WAIT32 || sub == ATOMIC_WAIT64 || (sub >= ATOMIC_FIRST && g == AG_CMPXCHG)) {
+    // Three operands: the offset shares the immediate with the descriptor. A larger memory64
+    // offset is added (and checked) by IR_MX_EA first.
+    var addr = stack[p & 511u64]
+    var off = x
+    if (x > 0xFFFF_FFFFu64) {
+      addr = irEmit(w, ir, b, IR_MX_EA, IR_TY_I64, flags, addr, desc, IR_NONE, x)
+      off = 0u64
+    }
+    val cx = sub >= ATOMIC_FIRST
+    val r = irEmit(w, ir, b, if (cx) { IR_AT_CMPXCHG } else { IR_AT_WAIT }, if (cx) { w3mAtomicType(a1) } else { IR_TY_I32 },
+                   flags, addr, stack[(p +% 1u64) & 511u64], stack[(p +% 2u64) & 511u64], off | (desc << 32u64))
+    stack[p & 511u64] = r
+    return p +% 1u64
+  }
+  if (sub == ATOMIC_NOTIFY) {
+    stack[p & 511u64] = irEmit(w, ir, b, IR_AT_NOTIFY, IR_TY_I32, flags, stack[p & 511u64], stack[(p +% 1u64) & 511u64], desc, x)
+    return p +% 1u64
+  }
+  if (g == AG_LOAD) {
+    stack[p & 511u64] = irEmit(w, ir, b, IR_AT_LOAD, w3mAtomicType(a1), flags, stack[p & 511u64], desc, IR_NONE, x)
+    return p +% 1u64
+  }
+  if (g == AG_STORE) {
+    irEmit(w, ir, b, IR_AT_STORE, IR_TY_VOID, flags, stack[p & 511u64], stack[(p +% 1u64) & 511u64], desc, x)
+    return p
+  }
+  stack[p & 511u64] = irEmit(w, ir, b, IR_AT_RMW, w3mAtomicType(a1), flags, stack[p & 511u64], stack[(p +% 1u64) & 511u64], desc, x)
+  p +% 1u64
+}
+
+// Is instruction i an extended-layout grow / init / copy / fill?
+inline fun w3mExtCall(w: &Slice<U32>, i: U64): Bool {
+  val op = irOp(w, i)
+  (op == IR_MEM_GROW || irBulk(op)) && (irImmLo(w, i) & W3M_EXT) != 0u64
+}
+
+// Operand and result type constraints (irInfer). Returns false for instructions of other tracks.
+fun w3mInfer(w: &mut Slice<U32>, i: U64): Bool {
+  val op = irOp(w, i)
+  val lo = irImmLo(w, i)
+  if (w3mExtCall(w, i)) {
+    if (op == IR_MEM_INIT) {
+      irConstrain(w, irA(w, i), if ((irImmHi(w, i) & 2u64) != 0u64) { IR_TY_I64 } else { IR_TY_I32 })
+      irConstrain(w, irB(w, i), IR_TY_I32)
+      irConstrain(w, irC(w, i), IR_TY_I32)
+      return true
+    }
+    val at = if (w3mIs64(lo)) { IR_TY_I64 } else { IR_TY_I32 }
+    irConstrain(w, irA(w, i), at)
+    if (op == IR_MEM_GROW) { irConstrain(w, i, at); return true }
+    val s64 = (lo & W3M_SRC64) != 0u64
+    if (op == IR_MEM_COPY) {
+      irConstrain(w, irB(w, i), if (s64) { IR_TY_I64 } else { IR_TY_I32 })
+      irConstrain(w, irC(w, i), if (s64 && w3mIs64(lo)) { IR_TY_I64 } else { IR_TY_I32 })
+    } else {
+      irConstrain(w, irB(w, i), IR_TY_I32)
+      irConstrain(w, irC(w, i), at)
+    }
+    return true
+  }
+  if (op < IR_MX_LOAD || op > IR_W3M_LAST) { return false }
+  val desc = w3mDescOf(w, i)
+  val sub = w3mLo(desc)
+  val at = if (w3mIs64(desc)) { IR_TY_I64 } else { IR_TY_I32 }
+  if (irW3mHasA(op)) { irConstrain(w, irA(w, i), at) }
+  if (op == IR_MX_STORE) { irConstrain(w, irB(w, i), w3mStoreType(sub)) }
+  else if (op == IR_AT_STORE || op == IR_AT_RMW || op == IR_AT_CMPXCHG) {
+    irConstrain(w, irB(w, i), w3mAtomicType(sub))
+    if (op == IR_AT_CMPXCHG) { irConstrain(w, irC(w, i), w3mAtomicType(sub)) }
+  } else if (op == IR_AT_WAIT) {
+    irConstrain(w, irB(w, i), if (sub == ATOMIC_WAIT64.toU64()) { IR_TY_I64 } else { IR_TY_I32 })
+    irConstrain(w, irC(w, i), IR_TY_I64)
+  } else if (op == IR_AT_NOTIFY) { irConstrain(w, irB(w, i), IR_TY_I32) }
+  true
+}
+
+// ---- ARM64 encodings (checked against the assembler in src/jit_w3_mem_laws.clvr) ----
+
+// size = log2 of the access width in bytes (0..3).
+inline fun w3aLdar(size: U64, t: U64, n: U64): U64 = 0x08DF_FC00u64 | ((size & 3u64) << 30u64) | ((n & 31u64) << 5u64) | (t & 31u64)
+inline fun w3aStlr(size: U64, t: U64, n: U64): U64 = 0x089F_FC00u64 | ((size & 3u64) << 30u64) | ((n & 31u64) << 5u64) | (t & 31u64)
+inline fun w3aLdaxr(size: U64, t: U64, n: U64): U64 = 0x085F_FC00u64 | ((size & 3u64) << 30u64) | ((n & 31u64) << 5u64) | (t & 31u64)
+inline fun w3aStlxr(size: U64, s: U64, t: U64, n: U64): U64 =
+  0x0800_FC00u64 | ((size & 3u64) << 30u64) | ((s & 31u64) << 16u64) | ((n & 31u64) << 5u64) | (t & 31u64)
+inline fun w3aCasal(size: U64, s: U64, t: U64, n: U64): U64 =
+  0x08E0_FC00u64 | ((size & 3u64) << 30u64) | ((s & 31u64) << 16u64) | ((n & 31u64) << 5u64) | (t & 31u64)
+// LSE LD<op>AL / SWPAL: opc 0 add, 1 clr (and-not), 2 eor, 3 set (or), 8 swap.
+inline fun w3aLse(opc: U64, size: U64, s: U64, t: U64, n: U64): U64 =
+  0x38E0_0000u64 | ((size & 3u64) << 30u64) | ((s & 31u64) << 16u64) | ((opc & 15u64) << 12u64) |
+    ((n & 31u64) << 5u64) | (t & 31u64)
+// TST Xn, #(2^lg - 1) for lg in 1..3 (ANDS XZR with an N=1 logical immediate of lg ones).
+inline fun w3aTstLow(n: U64, lg: U64): U64 = 0xF240_001Fu64 | (((lg -% 1u64) & 63u64) << 10u64) | ((n & 31u64) << 5u64)
+// CMP Wn, Wm, UXTB (lg 0) / UXTH (lg 1).
+inline fun w3aCmpExt(n: U64, m: U64, lg: U64): U64 =
+  0x6B20_001Fu64 | ((m & 31u64) << 16u64) | ((lg & 1u64) << 13u64) | ((n & 31u64) << 5u64)
+const W3A_CLREX: U64 = 0xD503_3F5Fu64
+const W3A_DMB_ISH: U64 = 0xD503_3BBFu64
+
+// LSE opcode of an RMW group (the value operand is negated for sub, inverted for and).
+inline fun w3aLseOpc(g: U64): U64 =
+  if (g == AG_AND.toU64()) { 1u64 } else if (g == AG_XOR.toU64()) { 2u64 } else if (g == AG_OR.toU64()) { 3u64 }
+  else if (g == AG_XCHG.toU64()) { 8u64 } else { 0u64 }
+
+// ---- ARM64 emission ----
+
+// ldr t, [x28, #vmBuf word]
+private fun w3aLdVm(code: &mut Slice<U32>, st: &mut JitState, t: U64, word: U64) {
+  val off = jVmOff(word)
+  if ((off >> 3u64) < 4096u64) { jEmit(code, st, jitEncLdStImm(JO_LDR_X, t, JR_CTX, off >> 3u64)) }
+  else {
+    jMovImm(code, st, t, off)
+    jEmit(code, st, jitEncLdStReg(JO_LDRX_R, t, JR_CTX, t))
+  }
+}
+
+inline fun w3mPagesWord(meta: U64, k: U64): U64 = if (k == 0u64) { HDR_MEM_PAGES } else { mxMetaWord(meta, k.truncU32(), MX_PAGES) }
+
+// t = current byte size of the memory of `desc` (scratch s): min(pages, cap) << 16 in the extended
+// layout (mxCurBytes), min(pages << 16, mem_len) for the legacy memory (vmAccess).
+private fun w3aCur(code: &mut Slice<U32>, st: &mut JitState, vm: &Slice<U64>, desc: U64, t: U64, s: U64) {
+  val k = w3mK(desc)
+  val meta = vmGet(vm, HDR_MEM_META)
+  if (w3mXl(desc)) {
+    w3aLdVm(code, st, t, w3mPagesWord(meta, k))
+    w3aLdVm(code, st, s, mxMetaWord(meta, k.truncU32(), MX_CAP))
+    jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, t, s, 0u64, 0u64))
+    jEmit(code, st, jitEncCsel(JO_CSEL, true, t, t, s, JC_LO))
+    if (mxPageLog2(vm, k.truncU32()) == 16u64) {
+      jEmit(code, st, jitEncBitfield(JO_UBFM, true, t, t, jitLslImmr(16u64, 64u64), jitLslImms(16u64, 64u64)))
+    }
+  } else {
+    w3aLdVm(code, st, t, HDR_MEM_PAGES)
+    jEmit(code, st, jitEncBitfield(JO_UBFM, true, t, t, jitLslImmr(16u64, 64u64), jitLslImms(16u64, 64u64)))
+    jLdrCtx(code, st, s, JCTX_MEMLEN)
+    jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, t, s, 0u64, 0u64))
+    jEmit(code, st, jitEncCsel(JO_CSEL, true, t, t, s, JC_LO))
+  }
+}
+
+// Bounds of the `width`-byte access at effective address `ea` (a register other than x15 and
+// x17): traps unless width <= curBytes && ea <= curBytes - width. Returns the register holding
+// the physical offset from x27 (x16 when memory k > 0 adds its slot base).
+private fun w3aBound(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState,
+                     vm: &Slice<U64>, desc: U64, ea: U64, width: U64): U64 {
+  w3aCur(code, st, vm, desc, JR_S1, JR_S2)
+  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_S1, JR_S1, width, false))
+  irBranch(code, w, st, ir, jitEncBcond(JC_LO), JP_TRAP, TRAP_MEM_OOB.toU64())
+  jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, ea, JR_S1, 0u64, 0u64))
+  irBranch(code, w, st, ir, jitEncBcond(JC_HI), JP_TRAP, TRAP_MEM_OOB.toU64())
+  val k = w3mK(desc)
+  if (!w3mXl(desc) || k == 0u64) { return ea }
+  w3aLdVm(code, st, JR_S1, mxMetaWord(vmGet(vm, HDR_MEM_META), k.truncU32(), MX_BASE))
+  jEmit(code, st, jitEncRRR(JO_ADD_R, true, JR_S0, ea, JR_S1, 0u64, 0u64))
+  JR_S0
+}
+
+// x16 (or the address register itself when the offset is 0) = addr + off. A carry out of 64 bits
+// traps for plain accesses; for atomics it is kept in w17 until the alignment check has run.
+private fun w3aEa(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState,
+                  a: U64, off: U64, is64: Bool, atomicLg: U64): U64 {
+  var ea = a
+  if (off != 0u64) {
+    if (jitImm12Ok(off)) { jEmit(code, st, jitEncAddSubImm(JO_ADDS_I, true, JR_S0, a, jitImmField(off), off >= 4096u64)) }
+    else {
+      jMovImm(code, st, JR_S1, off)
+      jEmit(code, st, jitEncRRR(JO_ADDS_R, true, JR_S0, a, JR_S1, 0u64, 0u64))
+    }
+    ea = JR_S0
+    if (is64) {
+      if (atomicLg == 0u64) { irBranch(code, w, st, ir, jitEncBcond(JC_HS), JP_TRAP, TRAP_MEM_OOB.toU64()) }
+      else { jEmit(code, st, jitEncCsel(JO_CSINC, false, JR_S1, JR_ZR, JR_ZR, JC_LO)) }
+    }
+  }
+  if (atomicLg != 0u64) {
+    // atomicLg = 1 + log2(width)
+    if (atomicLg > 1u64) {
+      jEmit(code, st, w3aTstLow(ea, atomicLg -% 1u64))
+      irBranch(code, w, st, ir, jitEncBcond(JC_NE), JP_TRAP, TRAP_UNALIGNED_ATOMIC.toU64())
+    }
+    if (is64 && off != 0u64) { irBranch(code, w, st, ir, jitEncCbz(true, false, JR_S1), JP_TRAP, TRAP_MEM_OOB.toU64()) }
+  }
+  ea
+}
+
+// x16 = absolute address of a checked atomic access of instruction i (address A, offset `off`).
+private fun w3aAtomicAddr(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState,
+                          vm: &Slice<U64>, i: U64, desc: U64, off: U64, lg: U64) {
+  val a = irReadG(code, w, st, irA(w, i), JR_S0)
+  val ea = w3aEa(code, w, st, ir, a, off, w3mIs64(desc), lg +% 1u64)
+  val phys = w3aBound(code, w, st, ir, vm, desc, ea, 1u64 << (lg & 3u64))
+  jEmit(code, st, jitEncRRR(JO_ADD_R, true, JR_S0, phys, JR_MEMBASE, 0u64, 0u64))
+}
+
+private fun w3aTrapCode(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, tc: U64) {
+  jEmit(code, st, jitEncMovWide(JO_MOVZ, false, 0u64, tc, 0u64))
+  irBranch(code, w, st, ir, JO_B, JP_TRAP, 0u64)
+}
+
+// Pick n (<= 3) scratch registers for an LL/SC loop, avoiding x, y and z (x15, x17, then
+// x9..x14, which are saved to the context first). Returns them packed 8 bits each, and the mask
+// of saved picks.
+private fun w3aTemps(code: &mut Slice<U32>, st: &mut JitState, n: U64, x: U64, y: U64, z: U64): (U64, U64) {
+  var got = 0u64
+  var packed = 0u64
+  var saved = 0u64
+  for (c in 0u64 until 8u64) {
+    if (got >= n) { break }
+    val r = if (c == 0u64) { JR_S2 } else if (c == 1u64) { JR_S1 } else { 7u64 +% c }
+    if (r != x && r != y && r != z) {
+      if (r < 15u64) {
+        jStrCtx(code, st, r, JCTX_W3M_SAVE +% 8u64 *% got)
+        saved = saved | (1u64 << (got & 63u64))
+      }
+      packed = packed | (r << ((8u64 *% got) & 63u64))
+      got = got +% 1u64
+    }
+  }
+  if (got < n) { st.fnFailed = 1u64 }
+  (packed, saved)
+}
+
+private fun w3aRestore(code: &mut Slice<U32>, st: &mut JitState, packed: U64, saved: U64) {
+  for (j in 0u64 until 3u64) {
+    if (((saved >> j) & 1u64) != 0u64) { jLdrCtx(code, st, (packed >> ((8u64 *% j) & 63u64)) & 31u64, JCTX_W3M_SAVE +% 8u64 *% j) }
+  }
+}
+
+private fun w3aRmw(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState,
+                   i: U64, d: U64, sub: U64, lg: U64) {
+  val g = atomicGroup(sub.truncU32()).toU64()
+  val v = irReadG(code, w, st, irB(w, i), JR_S1)
+  val wide = lg == 3u64
+  if (jwRead(w, JW_ARM_LSE) == 1u64) {
+    var rs = v
+    if (g == AG_SUB.toU64()) { jEmit(code, st, jitEncRRR(JO_SUB_R, true, JR_S1, JR_ZR, v, 0u64, 0u64)); rs = JR_S1 }
+    if (g == AG_AND.toU64()) { jEmit(code, st, jitEncRRR(JO_ORN_R, true, JR_S1, JR_ZR, v, 0u64, 0u64)); rs = JR_S1 }
+    val rt = if (d == rs) { JR_S2 } else { d }
+    jEmit(code, st, w3aLse(w3aLseOpc(g), lg, rs, rt, JR_S0))
+    jMov(code, st, d, rt)
+    return
+  }
+  val xchg = g == AG_XCHG.toU64()
+  val (packed, saved) = w3aTemps(code, st, if (xchg) { 2u64 } else { 3u64 }, v, d, d)
+  val o = packed & 255u64
+  val s = (packed >> 8u64) & 255u64
+  val t = if (xchg) { v } else { (packed >> 16u64) & 255u64 }
+  jClearSlots(st)
+  val top = st.pos
+  jEmit(code, st, w3aLdaxr(lg, o, JR_S0))
+  if (!xchg) {
+    val base = if (g == AG_ADD.toU64()) { JO_ADD_R } else if (g == AG_SUB.toU64()) { JO_SUB_R }
+               else if (g == AG_AND.toU64()) { JO_AND_R } else if (g == AG_OR.toU64()) { JO_ORR_R } else { JO_EOR_R }
+    jEmit(code, st, jitEncRRR(base, wide, t, o, v, 0u64, 0u64))
+  }
+  jEmit(code, st, w3aStlxr(lg, s, t, JR_S0))
+  jEmit(code, st, jitPatchField(jitEncCbz(true, false, s), top -% st.pos))
+  jMov(code, st, d, o)
+  w3aRestore(code, st, packed, saved)
+}
+
+private fun w3aCmpxchg(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState,
+                       i: U64, d: U64, lg: U64) {
+  val r = irReadG(code, w, st, irC(w, i), JR_S2)
+  val e = irReadG(code, w, st, irB(w, i), JR_S1)
+  if (jwRead(w, JW_ARM_LSE) == 1u64) {
+    jMov(code, st, JR_S1, e)
+    jEmit(code, st, w3aCasal(lg, JR_S1, r, JR_S0))
+    jMov(code, st, d, JR_S1)
+    return
+  }
+  // d is written after the loop, so it may share a register with e or r.
+  val (packed, saved) = w3aTemps(code, st, 2u64, e, r, d)
+  val o = packed & 255u64
+  val s = (packed >> 8u64) & 255u64
+  jClearSlots(st)
+  val top = st.pos
+  jEmit(code, st, w3aLdaxr(lg, o, JR_S0))
+  if (lg >= 2u64) { jEmit(code, st, jitEncRRR(JO_SUBS_R, lg == 3u64, JR_ZR, o, e, 0u64, 0u64)) }
+  else { jEmit(code, st, w3aCmpExt(o, e, lg)) }
+  val fail = st.pos
+  jEmit(code, st, jitEncBcond(JC_NE))
+  jEmit(code, st, w3aStlxr(lg, s, r, JR_S0))
+  jEmit(code, st, jitPatchField(jitEncCbz(true, false, s), top -% st.pos))
+  val done = st.pos
+  jEmit(code, st, JO_B)
+  jPatchAt(code, st, fail, st.pos)
+  jEmit(code, st, W3A_CLREX)
+  jPatchAt(code, st, done, st.pos)
+  jMov(code, st, d, o)
+  w3aRestore(code, st, packed, saved)
+}
+
+// Instructions IR_MX_LOAD .. IR_MX_EA; d is the result register (x15 / v7 when spilled).
+fun w3mArm(code: &mut Slice<U32>, w: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState, ir: &mut IrState, i: U64, d: U64) {
+  val op = irOp(w, i)
+  val desc = w3mDescOf(w, i)
+  val meta = vmGet(vm, HDR_MEM_META)
+  val lo = w3mLo(desc)
+  if (op == IR_AT_FENCE) { jEmit(code, st, W3A_DMB_ISH); return }
+  if (op == IR_MX_SIZE) {
+    w3aLdVm(code, st, d, if (w3mXl(desc)) { w3mPagesWord(meta, w3mK(desc)) } else { HDR_MEM_PAGES })
+    return
+  }
+  if (op == IR_MX_LOAD || op == IR_MX_STORE) {
+    val load = op == IR_MX_LOAD
+    val a = irReadG(code, w, st, irA(w, i), JR_S0)
+    val ea = w3aEa(code, w, st, ir, a, irImm(w, i), w3mIs64(desc), 0u64)
+    val phys = w3aBound(code, w, st, ir, vm, desc, ea, w3mWidth(lo))
+    val fp = lo == 0x2Au64 || lo == 0x2Bu64 || lo == 0x38u64 || lo == 0x39u64
+    var reg = if (load) { jitLoadOpc(lo) } else { jitStoreOpc(lo) }
+    if (fp) { reg = reg | 0x0400_0000u64 }
+    var r = d
+    if (!load) {
+      val b = irB(w, i)
+      if (fp) { r = irReadF(code, w, st, b, 7u64) }
+      else if (irOp(w, b) == IR_CONST && irImm(w, b) == 0u64) { r = JR_ZR }
+      else { r = irReadG(code, w, st, b, JR_S2) }
+    }
+    jEmit(code, st, jitEncLdStReg(reg, r, JR_MEMBASE, phys))
+    return
+  }
+  if (op == IR_MX_EA) {
+    // Alignment, then the carry of addr + off, exactly as the atomic would check them.
+    val lg = atomicWidthLog2(lo.truncU32()).toU64()
+    val a = irReadG(code, w, st, irA(w, i), JR_S0)
+    val ea = w3aEa(code, w, st, ir, a, irImm(w, i), true, lg +% 1u64)
+    jMov(code, st, d, ea)
+    st.immValid = 0u64
+    return
+  }
+  val lg = atomicWidthLog2(lo.truncU32()).toU64()
+  val off = if (op == IR_AT_CMPXCHG || op == IR_AT_WAIT) { irImmLo(w, i) } else { irImm(w, i) }
+  w3aAtomicAddr(code, w, st, ir, vm, i, desc, off, lg)
+  if (op == IR_AT_LOAD) { jEmit(code, st, w3aLdar(lg, d, JR_S0)) }
+  else if (op == IR_AT_STORE) {
+    val v = irReadG(code, w, st, irB(w, i), JR_S1)
+    jEmit(code, st, w3aStlr(lg, v, JR_S0))
+  } else if (op == IR_AT_RMW) { w3aRmw(code, w, st, ir, i, d, lo, lg) }
+  else if (op == IR_AT_CMPXCHG) { w3aCmpxchg(code, w, st, ir, i, d, lg) }
+  else if (op == IR_AT_NOTIFY) { jMovImm(code, st, d, 0u64) }
+  else if (op == IR_AT_WAIT) {
+    if (!w3mShared(desc)) { w3aTrapCode(code, w, st, ir, TRAP_WAIT_UNSHARED.toU64()); st.immValid = 0u64; return }
+    val wide = lg == 3u64
+    jEmit(code, st, w3aLdar(lg, JR_S1, JR_S0))
+    val e = irReadG(code, w, st, irB(w, i), JR_S2)
+    jEmit(code, st, jitEncRRR(JO_SUBS_R, wide, JR_ZR, JR_S1, e, 0u64, 0u64))
+    val ne = st.pos
+    jEmit(code, st, jitEncBcond(JC_NE))
+    val t = irReadG(code, w, st, irC(w, i), JR_S2)
+    val timed = st.pos
+    jEmit(code, st, jitBitBranch(false, t, 63u64))
+    w3aTrapCode(code, w, st, ir, TRAP_WAIT_DEADLOCK.toU64())
+    jPatchAt(code, st, timed, st.pos)
+    jMovImm(code, st, d, 2u64)
+    val done = st.pos
+    jEmit(code, st, JO_B)
+    jPatchAt(code, st, ne, st.pos)
+    jMovImm(code, st, d, 1u64)
+    jPatchAt(code, st, done, st.pos)
+  }
+  st.immValid = 0u64
+}
+
+// Extended-layout memory.grow / init / copy / fill (call-like: x0..x17 are free).
+fun w3mArmCall(code: &mut Slice<U32>, w: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState, ir: &mut IrState, i: U64) {
+  val op = irOp(w, i)
+  val meta = vmGet(vm, HDR_MEM_META)
+  val lo = irImmLo(w, i)
+  var n = irCopy(w, 0u64, 0u64, irHome(w, irA(w, i)), irWide(w, irA(w, i)))
+  if (irBulk(op)) {
+    n = irCopy(w, n, 1u64, irHome(w, irB(w, i)), irWide(w, irB(w, i)))
+    n = irCopy(w, n, 2u64, irHome(w, irC(w, i)), irWide(w, irC(w, i)))
+  }
+  irEmitCopyList(code, w, st, n)
+  if (op == IR_MEM_GROW) {
+    val is64 = w3mIs64(lo)
+    if (!is64) { jEmit(code, st, imZext(0u64)) }
+    jMov(code, st, 1u64, JR_CTX)
+    jMovImm(code, st, 2u64, w3mK(lo))
+    jLdrCtx(code, st, JR_S0, JCTX_H_GROWX)
+    jEmit(code, st, jitEncBlr(JR_S0))
+    val home = irHome(w, i)
+    jEmit(code, st, jitEncRRR(JO_ORR_R, is64, if (home < 32u64) { home } else { 0u64 }, JR_ZR, 0u64, 0u64, 0u64))
+    if (home >= 32u64) { irMove(code, w, st, home, 0u64, is64) }
+    st.immValid = 0u64
+    return
+  }
+  if (op == IR_MEM_INIT) {
+    val hi = irImmHi(w, i)
+    val k = w3mInitK(lo, hi)
+    val desc = w3mDesc(0u64, k, (hi & 2u64) != 0u64, true, false)
+    if ((hi & 2u64) == 0u64) { jEmit(code, st, imZext(0u64)) }
+    // Data range: src + n <= segment length (both i32).
+    jMovImm(code, st, JR_S0, lo & 0x7FFF_FFF8u64)
+    jEmit(code, st, jitEncLdStReg(JO_LDRX_R, JR_S0, JR_CTX, JR_S0))
+    jEmit(code, st, imZext(2u64))
+    jEmit(code, st, jitEncAddExt(JR_S1, 2u64, 1u64, 2u64, 0u64))
+    jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, JR_S1, JR_S0, 0u64, 0u64))
+    irBranch(code, w, st, ir, jitEncBcond(JC_HI), JP_TRAP, TRAP_MEM_OOB.toU64())
+    w3aRange(code, w, st, ir, vm, desc, 0u64)
+    jMovImm(code, st, JR_S0, hi & 0x7FFF_FFF8u64)
+    jEmit(code, st, jitEncAddExt(1u64, JR_S0, 1u64, 2u64, 0u64))
+    jEmit(code, st, jitEncRRR(JO_ADD_R, true, 1u64, JR_CTX, 1u64, 0u64, 0u64))
+    jEmit(code, st, jitEncRRR(JO_ADD_R, true, 0u64, JR_MEMBASE, 0u64, 0u64, 0u64))
+    w3aByteCopy(code, st)
+    st.immValid = 0u64
+    return
+  }
+  val copy = op == IR_MEM_COPY
+  val dst = w3mDesc(0u64, w3mK(lo), w3mIs64(lo), true, false)
+  val s64 = (lo & W3M_SRC64) != 0u64
+  if (!w3mIs64(lo)) { jEmit(code, st, imZext(0u64)) }
+  if (copy) {
+    if (!s64) { jEmit(code, st, imZext(1u64)) }
+    if (!(s64 && w3mIs64(lo))) { jEmit(code, st, imZext(2u64)) }
+    w3aRange(code, w, st, ir, vm, w3mDesc(0u64, w3mLo(lo), s64, true, false), 1u64)
+  } else if (!w3mIs64(lo)) { jEmit(code, st, imZext(2u64)) }
+  w3aRange(code, w, st, ir, vm, dst, 0u64)
+  imNeonBulkBody(code, st, copy)
+  st.immValid = 0u64
+}
+
+// Range [x<r>, x<r> + x2) of the memory of `desc`: traps unless it lies in the memory
+// (checkRangeBounds over U64 with an explicit carry); then x<r> += the memory's slot base.
+private fun w3aRange(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState,
+                     vm: &Slice<U64>, desc: U64, r: U64) {
+  w3aCur(code, st, vm, desc, JR_S0, JR_S1)
+  jEmit(code, st, jitEncRRR(JO_ADDS_R, true, JR_S1, r, 2u64, 0u64, 0u64))
+  irBranch(code, w, st, ir, jitEncBcond(JC_HS), JP_TRAP, TRAP_MEM_OOB.toU64())
+  jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, JR_S1, JR_S0, 0u64, 0u64))
+  irBranch(code, w, st, ir, jitEncBcond(JC_HI), JP_TRAP, TRAP_MEM_OOB.toU64())
+  val k = w3mK(desc)
+  if (k != 0u64) {
+    w3aLdVm(code, st, JR_S0, mxMetaWord(vmGet(vm, HDR_MEM_META), k.truncU32(), MX_BASE))
+    jEmit(code, st, jitEncRRR(JO_ADD_R, true, r, r, JR_S0, 0u64, 0u64))
+  }
+}
+
+// Copy w2 bytes from [x1] to [x0] (memory.init: the payload never overlaps linear memory).
+private fun w3aByteCopy(code: &mut Slice<U32>, st: &mut JitState) {
+  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, 2u64, 16u64, false))
+  val tail = st.pos
+  jEmit(code, st, jitEncBcond(JC_LO))
+  val bulk = st.pos
+  jEmit(code, st, 0x3CC1_0427u64) // LDR Q7, [X1], #16
+  jEmit(code, st, 0x3C81_0407u64) // STR Q7, [X0], #16
+  jAddImm(code, st, true, false, 2u64, 2u64, 16u64)
+  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, 2u64, 16u64, false))
+  jEmit(code, st, jitEncBcond(JC_HS))
+  jPatchAt(code, st, st.pos -% 1u64, bulk)
+  jPatchAt(code, st, tail, st.pos)
+  val done = st.pos
+  jEmit(code, st, jitEncCbz(false, false, 2u64))
+  val bytes = st.pos
+  jEmit(code, st, 0x3840_1420u64 | JR_S0) // LDRB W16, [X1], #1
+  jEmit(code, st, 0x3800_1400u64 | JR_S0) // STRB W16, [X0], #1
+  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, 2u64, 2u64, 1u64, false))
+  jEmit(code, st, jitEncBcond(JC_NE))
+  jPatchAt(code, st, st.pos -% 1u64, bytes)
+  jPatchAt(code, st, done, st.pos)
+}

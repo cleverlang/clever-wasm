@@ -749,10 +749,13 @@ static void wasm_digest(Module *m, int dir, const struct stat *st) {
 }
 
 /* Both the file name and the checked image header distinguish the ISA
- * subset. A copied cache cannot enable SHA3 on a baseline AArch64 host. */
+ * subset. A copied cache cannot enable SHA3 or LSE atomics on a baseline AArch64 host. */
 static const char *cache_arch(void) {
 #if defined(__aarch64__)
-    if (cw_jit_arm_features() & 1u) return CW_UNK_ARCH "+sha3";
+    uint32_t f = cw_jit_arm_features() & 3u;
+    if (f == 3u) return CW_UNK_ARCH "+sha3+lse"; /* fits CacheHeader.arch[16] */
+    if (f == 1u) return CW_UNK_ARCH "+sha3";
+    if (f == 2u) return CW_UNK_ARCH "+lse";
 #endif
     return CW_UNK_ARCH;
 }
