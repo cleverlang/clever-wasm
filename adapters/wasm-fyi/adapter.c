@@ -274,7 +274,10 @@ static void read_imports(Module *m) {
     }
 }
 
-static uint32_t host_call(void *ud, uint32_t f, const uint64_t *a, uint32_t n, uint64_t *r, uint32_t nr) {
+/* Compiled code calls this once per import call (calls/wasm-to-host: about five cycles a call). Its
+ * own cache line keeps that cost from depending on how much host code the linker puts before it. */
+__attribute__((aligned(64))) static uint32_t host_call(void *ud, uint32_t f, const uint64_t *a, uint32_t n,
+                                                       uint64_t *r, uint32_t nr) {
     const Module *m = ud;
     if ((int)f >= m->nimports || !n || !nr) return RC_UNSUPPORTED; /* a start function calling an unknown import */
     r[0] = m->import[f] ? (uint32_t)(a[0] + a[1]) : (uint32_t)a[0];

@@ -491,6 +491,7 @@ uint32_t cw_jit_load_with_start_fuel(CwJit *j, const uint8_t *wasm, size_t len, 
 #define CW_CTX_BRIDGE_CHARGE 21u /* JCTX_BRIDGE_CHARGE: its charge against the fast stack window   */
 #define CW_CTX_BRIDGE_NEST 22u   /* bridge entries live on this stack                               */
 #define CW_CTX_BRIDGE_OWNER 23u  /* the CwJit whose image the bridge enters                         */
+#define CW_CTX_BRIDGE_TARGET 24u /* JCTX_BRIDGE_TARGET: the function the bridge thunk jumps to       */
 #define CW_BRIDGE_MAX_NEST 32u   /* deeper alternations of interpreted and native frames interpret  */
 #define CW_BRIDGE_SAVE 10u       /* BRIDGE_SAVE_WORDS                                               */
 
@@ -788,7 +789,8 @@ static __attribute__((noinline)) uint32_t bridge_run(CwJitCtx *ctx, uint64_t *vm
     uint32_t budget = (uint32_t)info, charge = (uint32_t)(info >> 32) & 0x7fffffffu, flags = 0;
     uint64_t sig = vm[OFF_FUNCS + 2u * f + 1u];
     uint8_t *entry = NULL;
-    if (img && f < img->meta[CW_META_NFUNCS] && ctx->reserved[CW_CTX_BRIDGE_NEST] < CW_BRIDGE_MAX_NEST) {
+    if (img && img->meta[CW_META_BRIDGE] && f < img->meta[CW_META_NFUNCS] &&
+        ctx->reserved[CW_CTX_BRIDGE_NEST] < CW_BRIDGE_MAX_NEST) {
         flags = img->meta[CW_META_FLAGS(f)];
         if ((flags & CW_FLAG_NATIVE) && np == ((flags >> 8) & 255u) && nr == ((flags >> 16) & 255u))
             entry = img->code + img->meta[CW_META_ENTRY(f)];
@@ -810,6 +812,7 @@ static __attribute__((noinline)) uint32_t bridge_run(CwJitCtx *ctx, uint64_t *vm
         ctx->reserved[CW_CTX_BRIDGE_BUDGET] = budget;
         ctx->reserved[CW_CTX_BRIDGE_CHARGE] = charge;
         ctx->reserved[CW_CTX_BRIDGE_NEST] = sreserved[CW_CTX_BRIDGE_NEST - 1u] + 1u;
+        ctx->reserved[CW_CTX_BRIDGE_TARGET] = (uint64_t)(uintptr_t)entry;
         if (!ctx->reserved[CW_CTX_STACK_TOP]) ctx->reserved[CW_CTX_STACK_TOP] = entry_sp;
         cw_fast_trampoline_fn tramp = (cw_fast_trampoline_fn)(void *)(img->code + img->meta[CW_META_FAST_TRAMPOLINE]);
         unsigned csr = (flags & 8u) ? _mm_getcsr() : 0x1f80u;
@@ -817,7 +820,8 @@ static __attribute__((noinline)) uint32_t bridge_run(CwJitCtx *ctx, uint64_t *vm
         if (restore_csr) _mm_setcsr(0x1f80u);
         const CwJit *outer = atomic_load_explicit(&running, memory_order_relaxed);
         atomic_store_explicit(&running, j, memory_order_release);
-        uint32_t rc = run_tramp(ctx, tramp, entry, 0, 1u);
+        /* The trampoline calls the bridge thunk, which sets the budget and jumps to `entry`. */
+        uint32_t rc = run_tramp(ctx, tramp, img->code + img->meta[CW_META_BRIDGE], 0, 1u);
         atomic_store_explicit(&running, outer, memory_order_release);
         if (restore_csr) _mm_setcsr(csr);
         if (!rc) for (uint32_t k = 0; k < nr; k++) res[k] = ctx->results[k];

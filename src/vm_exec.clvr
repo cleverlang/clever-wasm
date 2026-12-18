@@ -129,6 +129,20 @@ fun vmSuspendHost(vmBuf: &mut Slice<U64>, callee: U64, base: U32, pc: U32, end: 
   ERR_UNSUPPORTED_RUNTIME
 }
 
+// A throw found the exception store full. Native frames below hold roots this collector cannot
+// see: the JIT host collects with them, then the throw at `pc` runs again (src/vm_bridge.clvr).
+// Kept out of vmRunFrames: inlined, it slows every interpreted instruction.
+@cold
+@noabort(strict)
+fun vmExnStoreFull(vmBuf: &mut Slice<U64>, sp: U32, pc: U32, end: U32, fp: U32, csp: U32, root: U32,
+                   nr: U32, fuel: U64): U32 {
+  if (w3Get(vmBuf, W3X_JIT_ATTACHED) != 0u64) {
+    return vmSuspendHost(vmBuf, HOST_EH_COLLECT, sp, pc, end, fp, csp, root, nr, fuel)
+  }
+  vmSet(vmBuf, HDR_FUEL_REM, fuel)
+  TRAP_EXN_STORE_FULL
+}
+
 // The decoder supplies the two immediates in wire order. All ranges are
 // checked before writing, including zero-length accesses after a drop.
 @noabort(strict)
@@ -428,7 +442,6 @@ fun vmRunFrames(vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>, pc0: U32, end0: U32
                 outRes: &mut Slice<U64>): U32 {
   val nFuncs = vmGet(vmBuf, HDR_NUM_FUNCS)
   val nImports = vmGet(vmBuf, HDR_NUM_IMPORTED_FUNCS)
-  val natMap = vmBridgeMap(vmBuf)
   var fp = fp0
   var sp = sp0
   var pc = pc0
@@ -654,7 +667,7 @@ fun vmRunFrames(vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>, pc0: U32, end0: U32
           vmSet(vmBuf, OFF_VSTACK +% fp.toU64() +% j, vmGet(vmBuf, OFF_VSTACK +% argsBase.toU64() +% j))
         }
       }
-      if (callee < nImports || (natMap != 0u64 && vmBridgeBit(vmBuf, natMap, callee))) {
+      if (callee < nImports || vmBridgeCalls(vmBuf, callee)) {
         val resume = if (tail) { codeEnd } else { pc }
         return vmSuspendHost(vmBuf, callee, newFp, resume, codeEnd, fp, csp, csp0, curNumRes, fuel)
       }
@@ -1184,13 +1197,7 @@ fun vmRunFrames(vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>, pc0: U32, end0: U32
         if (sp < n) { return TRAP_VALUE_STACK_OVERFLOW }
         slot = exnMake(vmBuf, sp, w1.truncU32(), OFF_VSTACK +% (sp -% n).toU64(), n)
         if (slot == EXN_NONE) {
-          // Native frames below hold roots this collector cannot see: the JIT host collects with
-          // them, then the throw runs again (src/vm_bridge.clvr).
-          if (w3Get(vmBuf, W3X_JIT_ATTACHED) != 0u64) {
-            return vmSuspendHost(vmBuf, HOST_EH_COLLECT, sp, pc -% 1u32, codeEnd, fp, csp, csp0, curNumRes, fuel)
-          }
-          vmSet(vmBuf, HDR_FUEL_REM, fuel)
-          return TRAP_EXN_STORE_FULL
+          return vmExnStoreFull(vmBuf, sp, pc -% 1u32, codeEnd, fp, csp, csp0, curNumRes, fuel)
         }
         sp = sp -% n
       } else {
