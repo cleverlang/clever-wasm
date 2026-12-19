@@ -40,18 +40,24 @@ private fun jcTarget(work: &mut Slice<U32>, st: &mut JitState, i: U64, t: U64, h
   if (t < st.codeStart || h > JI_HMASK) { return false }
   val ti = t -% st.codeStart
   if (ti >= st.codeLen) { return false }
-  val inf = jwRead(work, JW_INFO +% ti)
+  val inf = jwRead(work, jwInfoAt(ti))
   if ((inf & JI_REACHED) != 0u64) {
     if ((inf & JI_HMASK) != h) { return false }
   } else if (ti <= i) {
     return false
   }
-  jwWrite(work, JW_INFO +% ti, jitInfoPack(true, h) | (if ((inf & JI_REACHED) != 0u64) { JI_MULTI_PRED } else { 0u64 }))
+  jwWrite(work, jwInfoAt(ti), jitInfoPack(true, h) | (if ((inf & JI_REACHED) != 0u64) { JI_MULTI_PRED } else { 0u64 }))
   true
 }
 
+// Record why function st.curFn gets no native code, and fail.
+fun jWhy(work: &mut Slice<U32>, st: &JitState, why: U64): Bool {
+  jwWrite(work, JW_WHY +% (st.curFn & 32767u64), why)
+  false
+}
+
 // Analyze function `f`. On success fills JW_INFO for the function and st.{codeStart, codeLen,
-// nParams, nLocals, nResults, leaf, maxH, maxDepth, localW}. SSA computes
+// nParams, nLocals, nResults, leaf, maxH, maxDepth} and JW_LSET. SSA computes
 // its own intervals, weights and register choices after building the graph.
 fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: U64): Bool {
   val fw0 = vmGet(vmBuf, OFF_FUNCS +% (f *% 2u64))
@@ -73,20 +79,22 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
   st.ehOps = 0u64
   st.ehRegLo = MAX_EH_REGIONS.toU64()
   st.ehRegHi = 0u64
+  jwWrite(work, JW_WHY +% (f & 32767u64), WHY_ANALYSIS)
   if (f >= st.nFuncs || ce <= cs || ce > vmGet(vmBuf, HDR_CODE_LEN)) { return false }
   val len = ce -% cs
-  if (len > JIT_MAX_FN_INSNS || nParams > JIT_MAX_PARAMS || nResults > JIT_MAX_ARGS) { return false }
-  if (nLocals > JIT_MAX_LOCALS || nParams > nLocals) { return false }
+  if (nParams > JIT_MAX_PARAMS || nResults > JIT_MAX_ARGS) { return jWhy(work, st, WHY_SIGNATURE) }
+  if (work.len < JW_TAIL || (len > JIT_NEAR_INSNS && !jwTailFits(work.len, len))) { return jWhy(work, st, WHY_WORKSPACE) }
+  if (nLocals > JIT_MAX_LOCALS || nParams > nLocals) { return jWhy(work, st, WHY_STACK) }
   if (OFF_CODE +% (ce *% 2u64) > vmBuf.len) { return false }
   if ((vmGet(vmBuf, OFF_CODE +% ((ce -% 1u64) *% 2u64)) & 0xFFu64) != 0xF4u64) { return false }
   st.codeLen = len
   for (i in 0u64 until JIT_MAX_FN_INSNS) {
     if (i >= len) { break }
-    jwWrite(work, JW_INFO +% i, 0u64)
+    jwWrite(work, jwInfoAt(i), 0u64)
   }
   for (x in 0u64 until JIT_MAX_LOCALS) {
     if (x >= nLocals) { break }
-    st.localW[x & 1023u64] = 0u32
+    jwWrite(work, JW_LSET +% x, 0u64)
   }
   var helper = false
   val brLen = vmGet(vmBuf, HDR_BRTAB_LEN)
@@ -96,11 +104,11 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
   var maxH = nLocals
   for (i in 0u64 until JIT_MAX_FN_INSNS) {
     if (i >= len) { break }
-    val inf = jwRead(work, JW_INFO +% i)
+    val inf = jwRead(work, jwInfoAt(i))
     var active = fall
     if (fall) {
       if ((inf & JI_REACHED) != 0u64 && (inf & JI_HMASK) != h) { return false }
-      jwWrite(work, JW_INFO +% i, jitInfoPack((inf & JI_JOIN) != 0u64, h) | (if ((inf & JI_REACHED) != 0u64) { JI_MULTI_PRED } else { 0u64 }))
+      jwWrite(work, jwInfoAt(i), jitInfoPack((inf & JI_JOIN) != 0u64, h) | (if ((inf & JI_REACHED) != 0u64) { JI_MULTI_PRED } else { 0u64 }))
     } else if ((inf & JI_REACHED) != 0u64) {
       h = inf & JI_HMASK
       active = true
@@ -114,7 +122,7 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
       val a2 = (w0 >> 24u64) & 0xFFFFu64
       val a3 = (w0 >> 40u64) & 0xFF_FFFFu64
       var term = false
-      if (op >= 0x20u64 && op <= 0x22u64) { st.localW[w1 & 1023u64] = 1u32 }
+      if (op >= 0x20u64 && op <= 0x22u64) { if (w1 < nLocals) { jwWrite(work, JW_LSET +% w1, 1u64) } }
       if (op == 0x40u64 || op == 0xF2u64 || op == 0xF3u64) { helper = true }
       if (op == 0x00u64) {
         term = true
@@ -130,7 +138,7 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
         if (h < base +% 1u64) { return false }
         h = h -% 1u64
         if (a3 +% a2 >= brLen || a3 +% a2 >= VM_BRTAB_CAP.toU64()) { return false }
-        for (k in 0u64 until 2049u64) {
+        for (k in 0u64 until VM_BRTAB_CAP.toU64()) {
           if (k > a2) { break }
           val ent = vmGet(vmBuf, OFF_BRTAB +% a3 +% k)
           val ar = (ent >> 32u64) & 0xFFFFu64
@@ -147,11 +155,13 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
         if (w1 >= st.nFuncs) { return false }
         val cfw1 = vmGet(vmBuf, OFF_FUNCS +% (w1 *% 2u64) +% 1u64)
         if (((cfw1 >> 16u64) & 0xFFFFu64) != a1 || ((cfw1 >> 48u64) & 0xFFFFu64) != a2) { return false }
-        if (a1 > JIT_MAX_PARAMS || a2 > JIT_MAX_ARGS || h < base +% a1) { return false }
+        if (a1 > JIT_MAX_PARAMS || a2 > JIT_MAX_ARGS) { return jWhy(work, st, WHY_SIGNATURE) }
+        if (h < base +% a1) { return false }
         st.hasCalls = 1u64
         h = h -% a1 +% a2
       } else if (op == 0x11u64) {
-        if (a1 > JIT_MAX_PARAMS || a2 > JIT_MAX_ARGS || h < base +% a1 +% 1u64) { return false }
+        if (a1 > JIT_MAX_PARAMS || a2 > JIT_MAX_ARGS) { return jWhy(work, st, WHY_SIGNATURE) }
+        if (h < base +% a1 +% 1u64) { return false }
         st.hasCalls = 1u64
         h = h -% a1 -% 1u64 +% a2
       } else if (op == 0x1Au64) {
@@ -176,7 +186,8 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
         // The pinned VM area contains the live length and slots of
         // table zero. Nonzero tables retain their own descriptors.
         val pop = if (op == 0x26u64) { 2u64 } else { 1u64 }
-        if (w1 != 0u64 || h < base +% pop) { return false }
+        if (w1 != 0u64) { return jWhy(work, st, WHY_OPCODE) }
+        if (h < base +% pop) { return false }
         if (op == 0x26u64) { h = h -% 2u64 }
       } else if (op == 0xD0u64 || op == 0xD2u64) {
         h = h +% 1u64
@@ -206,7 +217,7 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
       } else if (op == OP_BULK.toU64()) {
         // Single-memory memory.init / data.drop. Both read the runtime
         // descriptor, whose length can be cleared by another function.
-        if ((a1 != 8u64 && a1 != 9u64) || a2 != 0u64 || a3 != 0u64) { return false }
+        if ((a1 != 8u64 && a1 != 9u64) || a2 != 0u64 || a3 != 0u64) { return jWhy(work, st, WHY_OPCODE) }
         if (a1 == 8u64) {
           if (h < base +% 3u64) { return false }
           h = h -% 3u64
@@ -225,15 +236,15 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
       } else if (op == OP_REF_LOCALS.toU64()) {
         // Null reference locals: stores into frame locals only.
         if (w1 > nLocals || a1 > nLocals -% w1) { return false }
-        for (k in 0u64 until 1024u64) {
+        for (k in 0u64 until JIT_MAX_LOCALS) {
           if (k >= a1) { break }
-          st.localW[(w1 +% k) & 1023u64] = 1u32
+          jwWrite(work, JW_LSET +% w1 +% k, 1u64)
         }
       } else if (op == OP_TRY_MARK.toU64()) {
-        if (!jcEhMark(vmBuf, work, st, i, h, w1)) { return false }
+        if (!jcEhMark(vmBuf, work, st, i, h, w1)) { return jWhy(work, st, WHY_EXCEPTION) }
       } else if (op == OP_THROW.toU64()) {
         val tw = jitEhTag(vmBuf, w1)
-        if (tw == IR_NONE || jitEhTagSlots(tw) != a1 || h < base +% a1) { return false }
+        if (tw == IR_NONE || jitEhTagSlots(tw) != a1 || h < base +% a1) { return jWhy(work, st, WHY_EXCEPTION) }
         h = h -% a1
         helper = true
         st.ehOps = 1u64
@@ -246,13 +257,13 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
         term = true
       } else if (op == OP_SIMD.toU64()) {
         val (pops, pushes) = vsArity(w0)
-        if (pops == 0u64 || h < base +% pops || w1 > 0xFFFF_FFFFu64) { return false }
+        if (pops == 0u64 || h < base +% pops || w1 > 0xFFFF_FFFFu64) { return jWhy(work, st, WHY_OPCODE) }
         h = h -% pops +% pushes
       } else {
-        return false
+        return jWhy(work, st, WHY_OPCODE)
       }
       if (h > maxH) { maxH = h }
-      if (h > JIT_VSTACK_CAP || h -% base > JIT_MAX_DEPTH) { return false }
+      if (h > JIT_VSTACK_CAP) { return jWhy(work, st, WHY_STACK) }
       fall = !term
     }
   }

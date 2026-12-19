@@ -17,6 +17,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -28,7 +29,7 @@ uint32_t cw_jit_arm_features(void);
 #define CW_JIT_CTX_WORDS 128u
 #define CW_JIT_MAX_PARAMS 64u
 #define CW_JIT_MAX_FUNCS 32768u
-#define CW_JIT_META_WORDS (8u + 2u * CW_JIT_MAX_FUNCS)
+#define CW_JIT_META_WORDS (8u + 3u * CW_JIT_MAX_FUNCS)
 #define CW_JIT_TYPE_BASE 2293760u /* JW_WORDS in src/arm64_enc.clvr */
 #define CW_JW_COLD (CW_JIT_TYPE_BASE + 2560u + CW_JIT_MAX_FUNCS * 10u)
 /* Module state between the calls of the lazy and the parallel driver (JW_SAVE in src/arm64_fn.clvr) */
@@ -36,7 +37,9 @@ uint32_t cw_jit_arm_features(void);
 #define CW_JW_POS CW_JW_SAVE
 #define CW_JW_ENTRY (CW_JW_SAVE + 8192u)
 #define CW_JW_WAITING (CW_JW_ENTRY + 2u * CW_JIT_MAX_FUNCS)
-#define CW_JIT_WORK_WORDS (CW_JW_WAITING + CW_JIT_MAX_FUNCS)
+/* Then the reason of each function, four tables of 16384 frame slots and 512 region variables
+ * (JW_WHY..JW_TAIL). CW_JIT_TAIL_WORDS per instruction of the longest function follow. */
+#define CW_JIT_WORK_WORDS (CW_JW_WAITING + 2u * CW_JIT_MAX_FUNCS + 4u * 16384u + 512u)
 #define CW_JIT_DEFAULT_VM_WORDS 1048576u
 #define CW_JIT_DEFAULT_MEM_BYTES (4u * 1024u * 1024u)
 #define CW_JIT_DEFAULT_CODE_WORDS (1u << 22) /* 16 MiB default (scales to 128 MiB for >=1 MiB modules) */
@@ -52,8 +55,25 @@ uint32_t cw_jit_arm_features(void);
 #define CW_META_FAST_TRAMPOLINE 7u
 #define CW_META_ENTRY(f) (8u + (f))
 #define CW_META_FLAGS(f) (8u + CW_JIT_MAX_FUNCS + (f))
+#define CW_META_WHY(f) (8u + 2u * CW_JIT_MAX_FUNCS + (f))
 #define CW_FLAG_NATIVE 1u
 #define CW_FLAG_LAZY 32u /* not compiled yet: the entry is a stub that compiles it */
+
+/* Why a function of an image is not native (meta word CW_META_WHY, WHY_* in src/ir_region.clvr). */
+enum {
+    CW_WHY_NATIVE, CW_WHY_MOVED, CW_WHY_OPCODE, CW_WHY_SIGNATURE, CW_WHY_EXCEPTION, CW_WHY_STACK,
+    CW_WHY_WORKSPACE, CW_WHY_CODE_SPACE, CW_WHY_REGION, CW_WHY_ANALYSIS, CW_WHY_LAZY
+};
+static inline const char *cw_jit_why_name(uint32_t why) {
+    static const char *const names[] = {"native", "inlined into its only caller", "unsupported instruction",
+        "more than 64 parameters or 8 results", "unsupported exception shape", "value stack", "work buffer",
+        "code buffer", "region overflow", "bytecode analysis", "not compiled yet"};
+    return why < sizeof names / sizeof *names ? names[why] : "unknown";
+}
+/* Function tables of the compiler, in words of `work` per instruction of the longest function */
+#define CW_JIT_REGION_TEST (CW_JIT_WORK_WORDS - 2u) /* JW_REGION_TEST in src/ir_region.clvr */
+#define CW_JIT_TAIL_WORDS 8u           /* JT_WORDS in src/arm64_fn.clvr */
+#define CW_JIT_MAX_FN_INSNS (1u << 24) /* JIT_MAX_FN_INSNS in src/arm64_enc.clvr */
 
 #define CW_HAS_HOST_CALL 1
 /* Dispatch by function import ordinal. Return zero on success or a Wasm error/trap.
@@ -113,6 +133,7 @@ typedef struct CwJitImage {
     uint8_t *wasm_copy;   /* cache key */
     unsigned refs;
     uint32_t *work;       /* compiler state of a lazy image, NULL once every function is compiled */
+    size_t work_words;
 } CwJitImage;
 
 /* How an image is compiled. One compiler and one kind of code; only the moment and the thread differ.
@@ -164,6 +185,10 @@ uint32_t cw_jit_call(CwJit *j, uint32_t func, const uint64_t *args, uint32_t nar
                      uint64_t fuel, uint64_t *results, uint32_t *nresults);
 /* Whether `func` has native code. Yes for a lazy function until its first call has shown otherwise. */
 int cw_jit_native(const CwJit *j, uint32_t func);
+/* Why function f runs in the interpreter (CW_WHY_*), CW_WHY_NATIVE when it does not. */
+uint32_t cw_jit_why(const CwJit *j, uint32_t f);
+/* One line per reason and, of the functions the interpreter runs, the largest: for --stats. */
+void cw_jit_print_interpreted(const CwJit *j, uint32_t first, FILE *out);
 /* Compile whatever is still lazy, for a host that copies or inspects the code. */
 uint32_t cw_jit_finish(CwJit *j);
 

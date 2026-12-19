@@ -32,6 +32,7 @@
 #define CW_JIT_XARGS 1
 #include "jit_host_imports.h"
 #include "jit_host_fast_call.h"
+#include "jit_host_stats.h"
 
 static uint64_t *ctx_vm(CwJitCtx *ctx) { return (uint64_t *)(void *)ctx + CW_JIT_CTX_WORDS; }
 
@@ -231,7 +232,16 @@ int cw_jit_image_build(CwJitImage *img, const uint8_t *wasm, size_t len, const u
         return -1;
     }
     nohugepage(map, bytes);
-    const size_t work_bytes = CW_JIT_WORK_WORDS * sizeof(uint32_t);
+    /* The compiler's tables for one function follow the module's: the longest function decides. */
+    uint64_t most = 0;
+    if (vm_words > OFF_FUNCS + 2u * (uint64_t)CW_JIT_MAX_FUNCS)
+        for (uint32_t f = 0; f < vm[HDR_NUM_FUNCS] && f < CW_JIT_MAX_FUNCS; f++) {
+            uint64_t range = vm[OFF_FUNCS + 2u * f], n = (range >> 32) - (range & 0xffffffffu);
+            if (n > most) most = n;
+        }
+    if (most > CW_JIT_MAX_FN_INSNS) most = CW_JIT_MAX_FN_INSNS;
+    const size_t work_words = CW_JIT_WORK_WORDS + (size_t)most * CW_JIT_TAIL_WORDS;
+    const size_t work_bytes = work_words * sizeof(uint32_t);
     uint32_t *work = mmap(NULL, work_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (work == MAP_FAILED) {
         munmap(map, bytes);
@@ -240,11 +250,13 @@ int cw_jit_image_build(CwJitImage *img, const uint8_t *wasm, size_t len, const u
     }
     nohugepage(work, work_bytes);
     fp_types(wasm, len, work + CW_JIT_TYPE_BASE, img->narrow);
+    const char *regions = getenv("CW_JIT_REGIONS"); /* for tests */
+    work[CW_JIT_REGION_TEST] = regions ? (uint32_t)strtoul(regions, NULL, 10) : 0u;
     work[CW_JIT_AVX512] = __builtin_cpu_supports("avx512f") && !getenv("CW_JIT_NO_AVX512");
     work[CW_JIT_AVX512VL] = work[CW_JIT_AVX512] && __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512bw") &&
                             __builtin_cpu_supports("avx512dq") && !getenv("CW_JIT_NO_AVX512VL");
     uint32_t rc = clever_wasm_jit_x86_64_compile(wasm, len, vm, vm_words, (uint8_t *)map, bytes, img->meta,
-                                                 CW_JIT_META_WORDS, work, CW_JIT_WORK_WORDS);
+                                                 CW_JIT_META_WORDS, work, work_words);
     munmap(work, work_bytes);
     img->status = rc;
     if (rc != 0) {

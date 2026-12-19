@@ -2756,7 +2756,7 @@ private fun irxLeafFact(w: &Slice<U32>, st: &JitState, ir: &IrState, i: U64): U6
   val info = irImmHi(w, i)
   val f = info & IR_NONE
   if (ir.regionEnd != 0u64 || irOp(w, i) != IR_CALL || f >= 2048u64 || f >= st.nFuncs ||
-      f == st.curFn || (info >> 30u64) != 0u64 || irB(w, i) == IR_EH_MARK) { return 0u64 }
+      f == st.curFn || (info >> 30u64) != 0u64 || irCallGuarded(w, ir, i)) { return 0u64 }
   // In functions with loops, reserve the shared entry guard for calls
   // inside a loop. Setup calls retain their own exact resource checks.
   if (ir.hasLoops != 0u64 && irLoopDepth(w, irBlock(w, i)) == 0u64) { return 0u64 }
@@ -2776,7 +2776,7 @@ private fun irxGuardLeaves(w: &Slice<U32>, vm: &Slice<U64>, st: &mut JitState, i
     if (i >= ir.nInsts) { break }
     if ((irAFlags(w, i) & IRA_DEAD) == 0u64 && irIsCall(irOp(w, i))) {
       val fact = irxLeafFact(w, st, ir, i)
-      if (irB(w, i) != IR_EH_MARK && spHostCall(w, vm, ir, i, jwRead(w, X_MOD_FP))) {
+      if (!irCallGuarded(w, ir, i) && spHostCall(w, vm, ir, i, jwRead(w, X_MOD_FP))) {
         // The prologue also covers the import's own stack checks.
         val info = irImmHi(w, i)
         val need = spHostNeed(info, irC(w, i), st.nLocals)
@@ -2805,12 +2805,12 @@ private fun irxCall(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64>, s
   irxRedZoneFree(w, st)
   val info = irImmHi(w, i)
   val target = info & IR_NONE
-  val depth = (info >> (20u64 & 63u64)) & 1023u64
+  val depth = irCallDepth(w, st, ir, i)
   val frames = info >> (30u64 & 63u64)
   val results = (info >> (16u64 & 63u64)) & 15u64
   val indirect = irOp(w, i) == IR_CALL_IND
   // A call inside a try_table region enters its callee through the EH stub (src/jit_eh.clvr).
-  val guarded = irB(w, i) == IR_EH_MARK
+  val guarded = irCallGuarded(w, ir, i)
   if (guarded && st.ehStub == 0u64) { st.fnFailed = 1u64; return }
   if (!guarded && spHostCall(w, vm, ir, i, jwRead(w, X_MOD_FP))) {
     spxHostEnter(code, w, st, i, IRX_CTX)
@@ -3142,7 +3142,7 @@ private fun irxEmitInst(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64
   if (irIsCall(op)) {
     val save = (irBFlags(w, irBlock(w, i)) & IRB_COLD) == 0u64 && irScratch(w, 2048u64) != 0u64
     var mask = 0xFFFF_FFFFu64
-    if (save && op == IR_CALL && irB(w, i) != IR_EH_MARK) {
+    if (save && op == IR_CALL && !irCallGuarded(w, ir, i)) {
       val f = irImmHi(w, i) & IR_NONE
       if (f < 2048u64 && leaf[f & 2047u64] != 0u64) {
         mask = leaf[f & 2047u64]
@@ -3494,9 +3494,9 @@ private fun irxLatchFirst(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut Jit
   true
 }
 
-private fun irxBindRegion(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState, pc: U64) {
-  var at = jwRead(w, JW_REGION +% pc)
-  jwWrite(w, JW_REGION +% pc, IR_BOUND_LABEL | st.pos)
+private fun irxBindRegion(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState, pc: U64, label: U64) {
+  var at = jwRead(w, jwLabelAt(pc))
+  jwWrite(w, jwLabelAt(pc), IR_BOUND_LABEL | label)
   for (k in 0u64 until XJIT_MAX_CODE_BYTES) {
     if (at == 0u64) { return }
     if (at >= st.pos) { break }
@@ -3506,10 +3506,26 @@ private fun irxBindRegion(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut Jit
       if (p >= code.len) { st.fnFailed = 1u64; return }
       next = next | (code[p].toU64() << ((j *% 8u64) & 63u64))
     }
-    xPatchRel32(code, st, at, st.pos)
+    xPatchRel32(code, st, at, label)
     at = next
   }
   st.fnFailed = 1u64
+}
+
+// As irLinkRegion on ARM64.
+private fun irxLinkRegion(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState, ir: &IrState) {
+  if (ir.regionStart != 0u64) { irxBindRegion(code, w, st, irRegionLo(ir), irBlockPos(w, 0u64)) }
+  for (k in 0u64 until IR_MAX_PATCHES) {
+    if (k >= ir.nPatches || st.fnFailed != 0u64) { break }
+    val kt = irPatchWord(w, k *% 2u64 +% 1u64)
+    if (jitPatchKind(kt) == JP_REGION) {
+      val at = irPatchWord(w, k *% 2u64)
+      val slot = jwLabelAt(jitPatchTarget(kt))
+      val tag = jwRead(w, slot)
+      if (tag >= IR_BOUND_LABEL) { xPatchRel32(code, st, at, tag -% IR_BOUND_LABEL) }
+      else { xPatchU32(code, st, at, tag); jwWrite(w, slot, at) }
+    }
+  }
 }
 
 private fun irxTerm(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState,
@@ -3518,14 +3534,10 @@ private fun irxTerm(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState,
   val s0 = irSucc0(w, b)
   val s1 = irSucc1(w, b)
   if (t == TERM_REGION) {
-    val slot = JW_REGION +% irPair(s0, s1)
-    val tag = jwRead(w, slot)
-    val at = xJmpRel(code, st)
-    if (tag >= IR_BOUND_LABEL) { xPatchRel32(code, st, at, tag -% IR_BOUND_LABEL) }
-    else {
-      xPatchU32(code, st, at, tag)
-      jwWrite(w, slot, at)
-    }
+    if (ir.nPatches >= IR_MAX_PATCHES) { st.fnFailed = 1u64; return }
+    irSetPatchWord(w, ir.nPatches *% 2u64, xJmpRel(code, st))
+    irSetPatchWord(w, ir.nPatches *% 2u64 +% 1u64, jitPatchPack(JP_REGION, irPair(s0, s1)))
+    ir.nPatches = ir.nPatches +% 1u64
   } else if (t == TERM_JMP) { irxJumpEdge(code, w, st, ir, b, s0, fall) }
   else if (t == TERM_BR_IF) {
     val c = irCondVal(w, b)
@@ -3800,11 +3812,8 @@ fun irxEmit(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st:
     if (b == IR_NO_BLK) { break }
     // Start every loop header on a 16-byte fetch boundary.
     if (irLoopHeader(work, b) == b) { irxAlignLoop(code, st, ir.explicitSimd) }
-    if (ir.regionEnd != 0u64 && b == (if (ir.regionStart == 0u64) { 1u64 } else { 0u64 })) {
-      irxBindRegion(code, work, st, ir.regionStart)
-      if (ranges != 0u64) { irxRangeInit(code, st, ranges) }
-    }
     irSetBlockPos(work, b, st.pos)
+    if (ir.regionStart != 0u64 && b == 0u64 && ranges != 0u64) { irxRangeInit(code, st, ranges) }
     // Other edges reach the label with their own flags and registers.
     jwWrite(work, IRX_FLAGS_VAL, IR_NONE)
     jwWrite(work, IRX_SPILL_LOC, IR_NONE)
@@ -3874,13 +3883,17 @@ fun irxEmit(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st:
         irxFpConst(code, st, wide, t & 15u64, if (wide) { F64_CANON_NAN } else { F32_CANON_NAN.toU64() })
         val done = xJmpRel(code, st)
         xPatchRel32(code, st, done, at +% 4u64)
-      } else { xPatchRel32(code, st, at, target) }
+      } else if (kind != JP_REGION) { xPatchRel32(code, st, at, target) }
     }
     xFpPool(code, st)
     if (st.litN != 0u64) { vxPool(code, st) }
   }
   if (st.failed != 0u64 || st.fnFailed != 0u64) { return false }
-  if (ir.regionEnd == 0u64 && ir.hasCalls == 0u64 && ir.inlined == 0u64 && ir.tailKind == 0u64 &&
+  if (ir.regionEnd != 0u64) {
+    irxLinkRegion(code, work, st, ir)
+    return st.fnFailed == 0u64
+  }
+  if (ir.hasCalls == 0u64 && ir.inlined == 0u64 && ir.tailKind == 0u64 &&
       st.curFn < 2048u64 && st.fastDelta > 0u64 && st.fastDelta < IR_NONE) {
     jwWrite(work, X_LEAF_GUARD +% st.curFn, (st.fastDelta << 16u64) | ir.maxH)
   }
@@ -3932,7 +3945,7 @@ fun irCompileFnX64(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U6
                    leaf: &mut Array<U64, 2048>, f: U64, sig: U64): Bool {
   var ir = irInitState()
   if (f != st.curFn) { return false }
-  if (!irBuildFunc(vmBuf, work, st, ir)) { return irxRegions(code, work, vmBuf, st, ir, leaf, sig) }
+  if (!irBuildFunc(vmBuf, work, st, ir) || jwRead(work, JW_REGION_TEST) != 0u64) { return irxRegions(code, work, vmBuf, st, ir, leaf, sig) }
   irxRefineGlobalWritten(work, ir, leaf)
   irOptimizeFunc(work, st, ir)
   if (ir.explicitSimd && ir.failed == 0u64) { irxQNormalize(work, ir) }
@@ -3994,26 +4007,54 @@ fun irxCompileBody(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U6
   false
 }
 
+// Compile the region graph in `ir`, or the frame setup (src/ir_region.clvr).
+private fun irxRegion(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState,
+                      ir: &mut IrState, leaf: &mut Array<U64, 2048>, sig: U64): Bool {
+  val start = st.pos
+  val calls = st.nCallPatches
+  if (ir.regionStart != 0u64) { irxRefineGlobalWritten(w, ir, leaf) }
+  irOptimizeFunc(w, st, ir)
+  if (ir.explicitSimd && ir.failed == 0u64) { irxQNormalize(w, ir) }
+  irxNumericOutputs(w, ir)
+  ir.hasCalls = 1u64
+  if (ir.failed != 0u64 || !irxRegAlloc(w, vm, sig, ir) || ir.nSpills > IR_FRAME_BASE) { return false }
+  irVectorTemps(w, ir, true)
+  irFinishLayout(w, ir)
+  irMarkTailDup(w, ir)
+  if (ir.failed != 0u64 || ir.nSpills > IR_FRAME_BASE) { return false }
+  ir.usedCalleeGpr = irxSaved(ir)
+  ir.maxCalleeFpr = IRX_FSAVED
+  if (irxEmit(code, w, vm, st, ir, leaf, sig)) { return true }
+  st.pos = start
+  st.nCallPatches = calls
+  st.failed = 0u64
+  st.fnFailed = 0u64
+  false
+}
+
 private fun irxRegions(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState,
                       ir: &mut IrState, leaf: &mut Array<U64, 2048>, sig: U64): Bool {
-  if (!irBeginRegions(vm, w, st, ir)) { return false }
+  if (st.noRoom != 0u64) { return jWhy(w, st, WHY_CODE_SPACE) }
+  if (!irBeginRegions(vm, w, st)) { return false }
+  if (!irBuildSetup(vm, w, st, ir) || !irxRegion(code, w, vm, st, ir, leaf, sig)) {
+    return jWhy(w, st, if (st.noRoom != 0u64) { WHY_CODE_SPACE } else { WHY_REGION })
+  }
   var lo = 0u64
-  for (k in 0u64 until JIT_MAX_FN_INSNS) {
+  var budget = irRegionBudget(w)
+  for (k in 0u64 until JIT_MAX_FN_INSNS *% 32u64) {
     if (lo >= st.codeLen) { break }
-    if ((jwRead(w, JW_INFO +% lo) & JI_REACHED) == 0u64) { lo = lo +% 1u64 }
+    if ((jwRead(w, jwInfoAt(lo)) & JI_REACHED) == 0u64) { lo = lo +% 1u64 }
     else {
-      if (!irBuildRegion(vm, w, st, ir, lo)) { return false }
-      irOptimizeFunc(w, st, ir)
-      irxNumericOutputs(w, ir)
-      ir.hasCalls = 1u64
-      if (!irxRegAlloc(w, vm, sig, ir) || ir.nSpills > IR_FRAME_BASE) { return false }
-      ir.usedCalleeGpr = irxSaved(ir)
-      ir.maxCalleeFpr = IRX_FSAVED
-      if (!irxEmit(code, w, vm, st, ir, leaf, sig)) { return false }
-      lo = ir.regionEnd
+      val hi = irCutRegion(vm, w, st, ir, lo, budget)
+      if (irBuildRegion(vm, w, st, ir, lo, hi) && irxRegion(code, w, vm, st, ir, leaf, sig)) {
+        lo = hi
+        budget = irRegionBudget(w)
+      } else if (st.noRoom != 0u64) { return jWhy(w, st, WHY_CODE_SPACE) }
+      else if (hi -% lo <= 1u64) { return jWhy(w, st, WHY_REGION) }
+      else { budget = (hi -% lo) >> 1u64 }
     }
   }
-  if (lo != st.codeLen || !irRegionsBound(w, st)) { return false }
+  if (lo < st.codeLen || !irRegionsBound(w, st)) { return jWhy(w, st, WHY_REGION) }
   st.funcNative[st.curFn & 32767u64] = 1u8
   true
 }

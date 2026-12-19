@@ -55,6 +55,7 @@
 #include "jit_host_imports.h"
 
 #include "jit_host_fast_call.h"
+#include "jit_host_stats.h"
 
 static pthread_once_t cw_trap_once = PTHREAD_ONCE_INIT;
 
@@ -309,13 +310,29 @@ uint32_t cw_jit_arm_features(void) {
 #endif
 }
 
-static uint32_t *work_map(void) {
-    void *p = mmap(NULL, CW_JIT_WORK_WORDS * sizeof(uint32_t), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+static uint64_t fn_insns(const uint64_t *vm, uint32_t f) {
+    uint64_t range = vm[OFF_FUNCS + 2u * f];
+    return (range >> 32) - (range & 0xffffffffu);
+}
+
+/* The compiler's tables for one function follow the module's, so the longest function decides
+ * how much to reserve. Only the pages a function uses are ever touched. */
+static size_t work_size(const uint64_t *vm, uint64_t vm_words) {
+    uint64_t most = 0;
+    if (vm_words > OFF_FUNCS + 2u * (uint64_t)CW_JIT_MAX_FUNCS)
+        for (uint32_t f = 0; f < vm[HDR_NUM_FUNCS] && f < CW_JIT_MAX_FUNCS; f++)
+            if (fn_insns(vm, f) > most) most = fn_insns(vm, f);
+    if (most > CW_JIT_MAX_FN_INSNS) most = CW_JIT_MAX_FN_INSNS;
+    return CW_JIT_WORK_WORDS + (size_t)most * CW_JIT_TAIL_WORDS;
+}
+
+static uint32_t *work_map(size_t words) {
+    void *p = mmap(NULL, words * sizeof(uint32_t), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     return p == MAP_FAILED ? NULL : p;
 }
 
-static void work_unmap(uint32_t *work) {
-    if (work) munmap(work, CW_JIT_WORK_WORDS * sizeof(uint32_t));
+static void work_unmap(uint32_t *work, size_t words) {
+    if (work) munmap(work, words * sizeof(uint32_t));
 }
 
 /* ---- when and on which thread to compile ----
@@ -365,7 +382,7 @@ static unsigned compile_threads(const uint64_t *vm) {
 
 typedef struct {
     uint32_t *code, *meta, *work;
-    size_t words;
+    size_t words, work_words;
     const uint64_t *vm;
     uint64_t vm_words;
     int published; /* the instruction caches already hold the code */
@@ -414,11 +431,6 @@ struct Team {
 #define SEGMENT_NEED(insns) ((insns) * 3u + 512u)   /* jRangeNeed */
 #define SEGMENT_AMPLE(insns) ((insns) * 3u + 8192u) /* jRangeAmple */
 
-static uint64_t fn_insns(const uint64_t *vm, uint32_t f) {
-    uint64_t range = vm[OFF_FUNCS + 2u * f];
-    return (range >> 32) - (range & 0xffffffffu);
-}
-
 /* Give back what is left of the current segment. With t->lock held. */
 static void release_segment(Worker *w) {
     Team *t = w->team;
@@ -456,12 +468,12 @@ static int take_segment(Worker *w, uint64_t need, uint64_t size) {
 static void compile_chunks(Worker *w) {
     Team *t = w->team;
     const Build *b = t->b;
-    clever_wasm_jit_merge(w->work, CW_JIT_WORK_WORDS, b->work, CW_JIT_WORK_WORDS);
+    clever_wasm_jit_merge(w->work, b->work_words, b->work, b->work_words);
     for (uint32_t i; (i = atomic_fetch_add_explicit(&t->next_chunk, 1, memory_order_relaxed)) < t->nchunks;) {
         uint32_t lo = t->chunks[i].lo, hi = t->chunks[i].hi;
         while (lo < hi && !atomic_load_explicit(&t->failed, memory_order_relaxed)) {
             uint32_t f = clever_wasm_jit_compile_range(b->vm, b->vm_words, b->code, w->seg.end, w->work,
-                                                       CW_JIT_WORK_WORDS, lo, hi, t->wave, w->seg.at);
+                                                       b->work_words, lo, hi, t->wave, w->seg.at);
             uint32_t at = w->seg.at, pos = w->work[CW_JW_POS];
             if (pos > at) {
                 if (w->ndone && w->done[w->ndone - 1].end == at) w->done[w->ndone - 1].end = pos;
@@ -486,8 +498,8 @@ static void compile_chunks(Worker *w) {
 /* All entries are final. Bind this thread's calls, then publish its code. */
 static void link_code(Worker *w) {
     const Build *b = w->team->b;
-    clever_wasm_jit_merge(w->work, CW_JIT_WORK_WORDS, b->work, CW_JIT_WORK_WORDS);
-    if (!clever_wasm_jit_link(b->code, b->words, w->work, CW_JIT_WORK_WORDS))
+    clever_wasm_jit_merge(w->work, b->work_words, b->work, b->work_words);
+    if (!clever_wasm_jit_link(b->code, b->words, w->work, b->work_words))
         atomic_store_explicit(&w->team->failed, 1, memory_order_relaxed);
 #if CW_HOST_DARWIN
     for (uint32_t i = 0; i < w->ndone; i++)
@@ -556,7 +568,7 @@ static uint64_t make_chunks(Team *t) {
 static uint32_t merge_team(Team *t) {
     uint32_t left = 0;
     for (unsigned i = 0; i < t->n; i++)
-        left = clever_wasm_jit_merge(t->b->work, CW_JIT_WORK_WORDS, t->w[i].work, CW_JIT_WORK_WORDS);
+        left = clever_wasm_jit_merge(t->b->work, t->b->work_words, t->w[i].work, t->b->work_words);
     return left;
 }
 
@@ -574,10 +586,11 @@ static int team_start(Team *t, const Build *b, unsigned threads) {
     for (; t->n < threads; t->n++) {
         Worker *w = &t->w[t->n];
         w->team = t;
-        w->work = work_map();
+        w->work = work_map(b->work_words);
         w->done = malloc(MAX_SPANS * sizeof *w->done);
         if (!w->work || !w->done) break;
         memcpy(w->work + CW_JIT_TYPE_BASE, b->work + CW_JIT_TYPE_BASE, 2560u * sizeof(uint32_t));
+        w->work[CW_JIT_REGION_TEST] = b->work[CW_JIT_REGION_TEST];
         memcpy(w->work + CW_JW_COLD, b->work + CW_JW_COLD, (CW_JW_ENTRY - CW_JW_COLD) * sizeof(uint32_t));
         if (t->n && pthread_create(&w->thread, &attr, team_thread, w)) break;
     }
@@ -589,7 +602,7 @@ static void team_stop(Team *t) {
     if (t->n > 1) team_run(t, NULL);
     for (unsigned i = 1; i < t->n; i++) pthread_join(t->w[i].thread, NULL);
     for (unsigned i = 0; i < MAX_THREADS; i++) { /* the last one may be half made */
-        work_unmap(t->w[i].work);
+        work_unmap(t->w[i].work, t->b->work_words);
         free(t->w[i].done);
     }
     free(t->chunks);
@@ -601,7 +614,7 @@ static void team_stop(Team *t) {
 
 static uint32_t build_parallel(Build *b, unsigned threads) {
     uint32_t rc = clever_wasm_jit_prepare_loaded(b->vm, b->vm_words, b->code, b->words, b->meta, CW_JIT_META_WORDS,
-                                                 b->work, CW_JIT_WORK_WORDS, cw_jit_arm_features(), 0);
+                                                 b->work, b->work_words, cw_jit_arm_features(), 0);
     if (rc) return rc;
     uint32_t first = (b->work[CW_JW_POS] + 31u) & ~31u, last = 0, left = 1;
     Team *t = calloc(1, sizeof *t);
@@ -621,11 +634,11 @@ static uint32_t build_parallel(Build *b, unsigned threads) {
     else {
         last = t->next_word;
         rc = clever_wasm_jit_finish(b->vm, b->vm_words, b->code, b->words, b->meta, CW_JIT_META_WORDS,
-                                    b->work, CW_JIT_WORK_WORDS, last);
+                                    b->work, b->work_words, last);
     }
     if (!rc) {
         team_run(t, link_code);
-        if (!clever_wasm_jit_link(b->code, b->words, b->work, CW_JIT_WORK_WORDS) || atomic_load(&t->failed)) rc = 25u;
+        if (!clever_wasm_jit_link(b->code, b->words, b->work, b->work_words) || atomic_load(&t->failed)) rc = 25u;
     }
 #if CW_HOST_DARWIN
     if (!rc) {
@@ -645,7 +658,7 @@ static uint32_t build_eager(Build *b, unsigned threads) {
     uint32_t rc = threads > 1 ? build_parallel(b, threads) : 25u;
     if (rc != 25u && rc != 22u) return rc;
     return clever_wasm_jit_compile_loaded(b->vm, b->vm_words, b->code, b->words, b->meta, CW_JIT_META_WORDS,
-                                          b->work, CW_JIT_WORK_WORDS, cw_jit_arm_features());
+                                          b->work, b->work_words, cw_jit_arm_features());
 }
 
 /* ---- lazy ----
@@ -680,14 +693,14 @@ static void lazy_job(void *arg) {
     uint32_t *work = img->work, before = work[CW_JW_POS];
     size_t words = img->code_bytes / 4u;
     code_write_begin();
-    uint32_t entry = clever_wasm_jit_compile_one(job->vm, job->vm_words, img->code, words, work, CW_JIT_WORK_WORDS,
+    uint32_t entry = clever_wasm_jit_compile_one(job->vm, job->vm_words, img->code, words, work, img->work_words,
                                                  job->f, job->mode);
     if (entry) {
         /* The code has to be visible before the first branch to it is. */
         flush_words(img->code, before, work[CW_JW_POS] - before);
         uint32_t stub = img->meta[CW_META_ENTRY(job->f)];
         clever_wasm_jit_publish_one(job->vm, job->vm_words, img->code, words, img->meta, CW_JIT_META_WORDS, work,
-                                    CW_JIT_WORK_WORDS, job->f);
+                                    img->work_words, job->f);
         flush_words(img->code, stub, 1);
         flush_words(img->code, img->meta[CW_META_FUNCTAB] + job->f, 1);
         for (uint32_t k = work[CW_JW_WAITING + job->f]; k; k = work[2u * k - 1u]) flush_words(img->code, work[2u * k - 2u], 1);
@@ -738,7 +751,7 @@ static uint32_t lazy_finish(const CwJitImage *image, const uint64_t *vm, uint64_
                 rc = 25u;
     pthread_mutex_lock(&lazy_lock);
     if (!rc) {
-        work_unmap(img->work);
+        work_unmap(img->work, img->work_words);
         img->work = NULL;
     }
     pthread_mutex_unlock(&lazy_lock);
@@ -765,17 +778,19 @@ int cw_jit_image_build_loaded(CwJitImage *img, const uint8_t *wasm, size_t len, 
         img->status = 22u;
         return -1;
     }
-    uint32_t *work = work_map();
+    size_t work_words = work_size(vm, vm_words);
+    uint32_t *work = work_map(work_words);
     if (!work) {
         munmap(map, bytes);
         img->status = 22u;
         return -1;
     }
     fp_types(wasm, len, work + CW_JIT_TYPE_BASE, img->narrow);
-    Build b = {.code = map, .words = words, .meta = img->meta, .work = work, .vm = vm, .vm_words = vm_words};
+    work[CW_JIT_REGION_TEST] = (uint32_t)env_long("CW_JIT_REGIONS", 0);
+    Build b = {.code = map, .words = words, .meta = img->meta, .work = work, .work_words = work_words, .vm = vm, .vm_words = vm_words};
     code_write_begin();
     uint32_t rc = lazy ? clever_wasm_jit_prepare_loaded(vm, vm_words, map, words, img->meta, CW_JIT_META_WORDS, work,
-                                                        CW_JIT_WORK_WORDS, cw_jit_arm_features(), 1)
+                                                        work_words, cw_jit_arm_features(), 1)
                        : build_eager(&b, threads);
     code_write_end();
     if (!rc) {
@@ -787,8 +802,9 @@ int cw_jit_image_build_loaded(CwJitImage *img, const uint8_t *wasm, size_t len, 
             img->fp_params[f] = sig;
         }
     }
+    img->work_words = work_words;
     if (lazy && !rc) img->work = work;
-    else work_unmap(work);
+    else work_unmap(work, work_words);
     img->status = rc;
     if (rc != 0) {
         munmap(map, bytes);
@@ -797,7 +813,7 @@ int cw_jit_image_build_loaded(CwJitImage *img, const uint8_t *wasm, size_t len, 
     size_t used = (size_t)img->meta[CW_META_WORDS] * 4u;
     if (used > bytes || (!b.published && code_publish(map, bytes, used))) {
         munmap(map, bytes);
-        work_unmap(img->work);
+        work_unmap(img->work, img->work_words);
         img->work = NULL;
         img->status = 22u;
         return -1;
@@ -815,7 +831,7 @@ int cw_jit_image_build(CwJitImage *img, const uint8_t *wasm, size_t len, const u
 void cw_jit_image_free(CwJitImage *img) {
     if (img->code) munmap(img->code, img->code_bytes);
     img->code = NULL;
-    work_unmap(img->work);
+    work_unmap(img->work, img->work_words);
     img->work = NULL;
 }
 
