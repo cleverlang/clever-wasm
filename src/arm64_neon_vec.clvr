@@ -7,11 +7,19 @@ package clever_wasm
 data ArmStream(
   val step: U64, val bound: U64, val scale: U64, val needle: U64,
   val x: U64, val y: U64, val dst: U64, val add: U64, val mul: U64,
-  val pointer: U64, val sum: U64
+  // Operand order of the clones (anOrder): for two NaNs it decides the result.
+  val pointer: U64, val sum: U64, val order: U64
 )
 
 private inline fun anOther(w: &Slice<U32>, v: U64, a: U64): U64 =
   if (irA(w, v) == a) { irB(w, v) } else if (irB(w, v) == a) { irA(w, v) } else { IR_NONE }
+
+// Bit 0: the multiplication is (second load or scale) * (first load). Bit 1: the addition is
+// product + (sum or second load).
+private inline fun anOrder(w: &Slice<U32>, product: U64, plus: U64, a: U64): U64 =
+  (if (irA(w, product) == a) { 0u64 } else { 1u64 }) | (if (irB(w, plus) == product) { 0u64 } else { 2u64 })
+
+inline fun anLeft(swap: Bool, l: U64, r: U64): U64 = if (swap) { r } else { l }
 
 private fun anBack(w: &Slice<U32>, phi: U64, latch: U64, v: U64): Bool {
   for (j in 0u64 until 2u64) {
@@ -70,6 +78,7 @@ private fun anStep(w: &Slice<U32>, b: U64, first: Bool, s: &mut ArmStream): Bool
   var dst = 0u64
   var scale = IR_NONE
   var needle = 0u64
+  var order = 0u64
   if (byte) {
     if (!reduce || irC(w, a) != 0x2Du64 || y != IR_NONE || test == IR_NONE || product != IR_NONE ||
         irA(w, test) != a || irOp(w, irB(w, test)) != IR_CONST || anOther(w, plus, s.sum) != test) { return false }
@@ -79,6 +88,7 @@ private fun anStep(w: &Slice<U32>, b: U64, first: Bool, s: &mut ArmStream): Bool
     val load = if (s.step == 8u64) { 0x2Bu64 } else if (s.add == 0x92u64) { 0x2Au64 } else { 0x28u64 }
     if (y == IR_NONE || product == IR_NONE || irC(w, a) != load || irC(w, y) != load) { return false }
     yoff = irImmLo(w, y)
+    if (s.add != 0x6Au64) { order = anOrder(w, product, plus, a) }
     if (reduce) {
       if (anOther(w, product, a) != y || anOther(w, plus, s.sum) != product) { return false }
     } else {
@@ -91,8 +101,9 @@ private fun anStep(w: &Slice<U32>, b: U64, first: Bool, s: &mut ArmStream): Bool
     }
   }
   if (first) {
-    s.x = xoff; s.y = yoff; s.dst = dst; s.scale = scale; s.needle = needle
-  } else if (s.x != xoff || s.y != yoff || s.dst != dst || s.scale != scale || s.needle != needle) { return false }
+    s.x = xoff; s.y = yoff; s.dst = dst; s.scale = scale; s.needle = needle; s.order = order
+  } else if (s.x != xoff || s.y != yoff || s.dst != dst || s.scale != scale || s.needle != needle ||
+             s.order != order) { return false }
   s.pointer = next
   if (reduce) { s.sum = plus }
   true
@@ -106,8 +117,10 @@ inline fun anByteWord(k: U64): U64 =
   else if (k == 2u64) { jitEncVec2(0x6F09_0400u64, 7u64, 7u64) }  // ushr #7
   else { jitEncVec2(0x4E31_B800u64, 7u64, 7u64) }                 // addv b7
 
-inline fun anFoldWord(wide: Bool, sum: U64, lane: U64): U64 =
-  jitEncFpBin(0x1E20_2800u64, wide, sum, sum, if (lane == 0u64) { 7u64 } else { 6u64 })
+inline fun anFoldWord(wide: Bool, rev: Bool, sum: U64, lane: U64): U64 {
+  val x = if (lane == 0u64) { 7u64 } else { 6u64 }
+  jitEncFpBin(0x1E20_2800u64, wide, sum, anLeft(rev, sum, x), anLeft(rev, x, sum))
+}
 
 private fun anEmit(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, ir: &IrState,
                    s: &ArmStream, p: U64, acc: U64) {
@@ -115,6 +128,8 @@ private fun anEmit(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, ir:
   val bound = irReg(w, s.bound)
   val wide = s.step == 8u64
   val fp = s.add != 0x6Au64
+  val mulRev = (s.order & 1u64) != 0u64
+  val addRev = (s.order & 2u64) != 0u64
   val desc = irPair(s.dst, s.x) | (s.y << 32u64)
   // bound <= minBytes - maxOffset, p < bound - chunk. Neither
   // subtraction nor the induction update may wrap a Wasm32 address.
@@ -143,19 +158,19 @@ private fun anEmit(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, ir:
     } else if (s.scale != IR_NONE) {
       val r = irReg(w, s.scale)
       jEmit(code, st, if (fp) { jitBroadcast(wide, 6u64, r) } else { jitEncVec2(0x4E04_0C00u64, 6u64, r) })
-      jEmit(code, st, jitEncVec3(jitMapOp(s.mul), 7u64, 7u64, 6u64))
+      jEmit(code, st, jitEncVec3(jitMapOp(s.mul), 7u64, anLeft(mulRev, 7u64, 6u64), anLeft(mulRev, 6u64, 7u64)))
       jEmit(code, st, jitEncLdStImm(0x3DC0_0000u64, 6u64, JR_S0, (s.y >> 4u64) +% q))
-      jEmit(code, st, jitEncVec3(jitMapOp(s.add), 7u64, 7u64, 6u64))
+      jEmit(code, st, jitEncVec3(jitMapOp(s.add), 7u64, anLeft(addRev, 6u64, 7u64), anLeft(addRev, 7u64, 6u64)))
       jEmit(code, st, jitEncLdStImm(0x3D80_0000u64, 7u64, JR_S0, (s.dst >> 4u64) +% q))
     } else {
       jEmit(code, st, jitEncLdStImm(0x3DC0_0000u64, 6u64, JR_S0, (s.y >> 4u64) +% q))
-      jEmit(code, st, jitEncVec3(jitMapOp(s.mul), 7u64, 7u64, 6u64))
+      jEmit(code, st, jitEncVec3(jitMapOp(s.mul), 7u64, anLeft(mulRev, 7u64, 6u64), anLeft(mulRev, 6u64, 7u64)))
       if (fp) {
         // Products round independently. Add in scalar iteration order.
         for (lane in 0u64 until 4u64) {
           if (wide && lane == 2u64) { break }
           if (lane != 0u64) { jEmit(code, st, jitScalarLane(wide, 6u64, 7u64, lane)) }
-          jEmit(code, st, anFoldWord(wide, acc, lane))
+          jEmit(code, st, anFoldWord(wide, addRev, acc, lane))
         }
       } else { jEmit(code, st, jitEncVec2(0x4EB1_B800u64, 7u64, 7u64)) }
     }
@@ -193,8 +208,7 @@ fun armStreamPrefix(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, ir
   for (kind in 0u64 until 2u64) {
     if (kind != 0u64 && step != 4u64) { break }
     val add = if (step == 8u64) { 0xA0u64 } else if (kind == 1u64) { 0x92u64 } else { 0x6Au64 }
-    if (add != 0x6Au64 && st.needsDN == 0u64) { return }
-    var s = ArmStream(step, bound, IR_NONE, 0u64, 0u64, 0u64, 0u64, add, add +% 2u64, ptr, sum)
+    var s = ArmStream(step, bound, IR_NONE, 0u64, 0u64, 0u64, 0u64, add, add +% 2u64, ptr, sum, 0u64)
     var b = h
     for (k in 0u64 until 4u64) {
       if (k != 0u64) {

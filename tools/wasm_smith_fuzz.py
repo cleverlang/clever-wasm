@@ -4,6 +4,7 @@
     tools/wasm_smith_fuzz.py [--arch arm64|x86_64] [--count 50000] [--start 0] [--jobs N] [--cpus 0,1,3]
                              [--seed TEXT] [--no-asan] [--wasmtime PATH] [--profiles mvp,gc,...]
                              [--keep DIR] [--tmp DIR] [--continuous]
+                             [--raw-nans]
     tools/wasm_smith_fuzz.py --planted [--count 10000]
 
 Module i is a pure function of (--seed, i), so any reported index can be regenerated with
@@ -29,10 +30,12 @@ skipped by a bounds guard or reads a zero, and a load with the wrong sign extens
 
 A difference from V8 or Wasmtime is rechecked after every demote / promote (scalar and vector) in the module got the NaN
 canonicalization that wasm-smith gives all other float instructions: the payload of those NaNs is
-unspecified (the interpreter returns the canonical one), so a difference that this removes is counted
-under `v8_nan_payload` / `wasmtime_nan_payload`, not reported. The x86_64 JIT also returns the NaN of
-the hardware there, so its differences from the interpreter get the same recheck (`jit_nan_payload`):
-all calls of the module must then agree in all engines. The ARM64 JIT must agree without it.
+unspecified, so a difference that this removes is counted under `v8_nan_payload` /
+`wasmtime_nan_payload`, not reported. The interpreter and the JIT must agree without it, on both
+architectures: both return the NaN of the hardware (src/nan_ops.clvr).
+
+With --raw-nans wasm-smith canonicalizes nothing and only steps 1, 2, 5 and 6 run: the NaN of every
+float instruction is then compared between the interpreter and the JIT.
 The same recheck puts an explicit alignment test before memory.atomic.notify: at an unaligned address
 beyond 2^32 Wasmtime reports the other of the two traps (`wasmtime_unaligned_and_out_of_bounds`).
 
@@ -286,6 +289,8 @@ def smith(opts, i, profile, path, tmp):
     rng = rng_for(opts.seed, i, "input")
     data = hashlib.shake_256(f"{opts.seed}:{i}".encode()).digest(rng.choice([1024, 4096, 8192, 16384]))
     flags = PROFILES[profile][1] + ["--max-instructions", str(rng.choice([60, 200, 400, 1000]))]
+    if opts.raw_nans:
+        flags[flags.index("--canonicalize-nans") + 1] = "false"
     flags += ["--allow-start-export", "true" if rng.random() < 0.2 else "false"]
     # Guarded addresses, divisors and conversions: without them most random functions trap within a
     # few instructions, and a wrong result in the rest of the body is never seen.
@@ -620,9 +625,7 @@ def run_batch(opts, indices):
 
         suspects, cleared, v8_text = [], {}, ""
         suspect = lambda kind, ident, **d: suspects.append((kind, ident, d))
-        exact = opts.arch != "x86_64"
-        ours, verdict, loaded = read_driver(out, c, lambda kind, ident, **d:
-                                            (found if exact or kind != "jit_vs_interpreter" else suspect)(kind, ident, **d))
+        ours, verdict, loaded = read_driver(out, c, found)
 
         if opts.node and v8plan:
             v8_text, err = run_v8(opts, v8plan, tmp)
@@ -904,6 +907,7 @@ def main():
     ap.add_argument("--no-asan", dest="asan", action="store_false")
     ap.add_argument("--wasmtime", metavar="PATH", help="also compare with this wasmtime command")
     ap.add_argument("--no-v8", dest="v8", action="store_false")
+    ap.add_argument("--raw-nans", action="store_true", help="no NaN canonicalization; interpreter against JIT only")
     ap.add_argument("--planted", action="store_true", help="check that errors planted in the JIT are found")
     ap.add_argument("--planted-emit", action="store_true", help="only write the C of the planted errors")
     ap.add_argument("--only", help="names of planted errors to run")
@@ -924,6 +928,8 @@ def main():
     if opts.tmp:
         os.makedirs(opts.tmp, exist_ok=True)
         tempfile.tempdir = os.environ["TMPDIR"] = os.path.abspath(opts.tmp)
+    if opts.raw_nans:
+        opts.node = opts.wasmtime = None
     if opts.planted:
         opts.node = opts.wasmtime = None
         opts.asan = False

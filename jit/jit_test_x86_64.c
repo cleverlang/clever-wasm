@@ -10,7 +10,7 @@
 
 #define HDR_NUM_GLOBALS 3u
 #define HDR_MEM_PAGES 5u
-#define OFF_GLOBALS 32u
+#define OFF_GLOBALS 64u
 
 static uint8_t *read_file(const char *path, size_t *len) {
     FILE *f = fopen(path, "rb");
@@ -43,42 +43,7 @@ typedef struct {
     uint64_t fuel;
     unsigned iters;
     int require_native;
-    unsigned result_width, nranges;
-    struct { unsigned width, start, count; } ranges[4];
 } Opts;
-
-/* The interpreter returns a canonical NaN. Only fixtures with arithmetic
- * on noncanonical inputs opt in to other quiet payloads. Never infer a
- * floating point type from arbitrary memory or an integer return value. */
-static int arithmetic_nan(uint64_t ref, uint64_t got, unsigned width) {
-    uint64_t sign = width == 4 ? UINT32_C(0x80000000) : UINT64_C(0x8000000000000000);
-    uint64_t quiet = width == 4 ? UINT32_C(0x7fc00000) : UINT64_C(0x7ff8000000000000);
-    return (ref & ~sign) == quiet && (got & quiet) == quiet;
-}
-
-/* Allow unaligned streams and preserve the exact comparison of every
- * byte outside complete, explicitly typed arithmetic output lanes. */
-static int compare_memory(const uint8_t *ref, const uint8_t *got, uint64_t bytes, const Opts *o) {
-    if (!memcmp(ref, got, bytes)) return 1;
-    for (uint64_t off = 0; off < bytes;) {
-        if (ref[off] == got[off]) { off++; continue; }
-        unsigned k = 0;
-        for (; k < o->nranges; k++) {
-            unsigned w = o->ranges[k].width, start = o->ranges[k].start;
-            if (off < start || (off - start) / w >= o->ranges[k].count) continue;
-            uint64_t base = off - (off - start) % w;
-            if (base + w > bytes) continue;
-            uint64_t a = 0, b = 0;
-            memcpy(&a, ref + base, w);
-            memcpy(&b, got + base, w);
-            if (!arithmetic_nan(a, b, w)) continue;
-            off = base + w;
-            break;
-        }
-        if (k == o->nranges) return 0;
-    }
-    return 1;
-}
 
 /* Opt-in callback for testing global visibility on normal and trapping returns. */
 static uint32_t global_callback(void *ud, uint32_t f, const uint64_t *args, uint32_t np,
@@ -124,19 +89,18 @@ static int run_call(CwJit *ji, CwJit *jj, const uint8_t *wasm, size_t len, const
     int match = si == sj;
     if (match && si == 0) {
         match = ni == nj;
-        for (uint32_t k = 0; match && k < ni && k < 8; k++) match = ri[k] == rj[k] ||
-            (k == 0 && o->result_width && arithmetic_nan(ri[k], rj[k], o->result_width));
+        for (uint32_t k = 0; match && k < ni && k < 8; k++) match = ri[k] == rj[k];
     }
     uint64_t pi = ji->vm[HDR_MEM_PAGES], pj = jj->vm[HDR_MEM_PAGES];
     int mem_match = pi == pj;
     if (mem_match) {
         uint64_t bytes = pi * 65536u;
         if (bytes > ji->mem_len || pi > 65536u) bytes = ji->mem_len;
-        mem_match = compare_memory(ji->mem, jj->mem, bytes, o);
+        mem_match = !memcmp(ji->mem, jj->mem, bytes);
     }
     uint64_t ng = ji->vm[HDR_NUM_GLOBALS];
     int glob_match = ng == jj->vm[HDR_NUM_GLOBALS] &&
-                     !memcmp(ji->vm + OFF_GLOBALS, jj->vm + OFF_GLOBALS, (ng > 512 ? 512 : ng) * 8u);
+                     !memcmp(ji->vm + OFF_GLOBALS, jj->vm + OFF_GLOBALS, (ng > 3040 ? 3040 : ng) * 8u);
     int all = match && mem_match && glob_match && (!o->require_native || native);
     printf("%s status=%u nres=%u res=", name, sj, nj);
     for (uint32_t k = 0; k < nj && k < 8; k++) printf("%s%llu", k ? "," : "", (unsigned long long)rj[k]);
@@ -219,21 +183,9 @@ int main(int argc, char **argv) {
             if (nt == 0 || tok[0][0] == '#') continue;
             uint64_t args[CW_JIT_MAX_PARAMS] = {0};
             uint32_t nargs = 0;
-            o.nranges = o.result_width = 0;
             for (int i = 1; i < nt; i++) {
-                if (tok[i][0] != '@') {
-                    if (nargs == CW_JIT_MAX_PARAMS) return 2;
-                    args[nargs++] = strtoull(tok[i], NULL, 0);
-                    continue;
-                }
-                unsigned w, start, count, k = o.nranges;
-                if (sscanf(tok[i], "@%u,%u,%u", &w, &start, &count) != 3 ||
-                    (w != 4 && w != 8) || k >= 4) return 2;
-                if (!count) { o.result_width = w; continue; }
-                o.ranges[k].width = w;
-                o.ranges[k].start = start;
-                o.ranges[k].count = count;
-                o.nranges++;
+                if (nargs == CW_JIT_MAX_PARAMS) return 2;
+                args[nargs++] = strtoull(tok[i], NULL, 0);
             }
             int r = run_call(&ji, &jj, wasm, len, tok[0], args, nargs, &o);
             calls++;

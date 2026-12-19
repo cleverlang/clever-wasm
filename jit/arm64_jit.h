@@ -30,14 +30,17 @@ uint32_t cw_jit_arm_features(void);
 #define CW_JIT_MAX_FUNCS 32768u
 #define CW_JIT_META_WORDS (8u + 2u * CW_JIT_MAX_FUNCS)
 #define CW_JIT_TYPE_BASE 2293760u /* JW_WORDS in src/arm64_enc.clvr */
-#define CW_JW_COLD (CW_JIT_TYPE_BASE + 2560u + CW_JIT_MAX_FUNCS * 10u)
+#define CW_JIT_MAX_TYPES 4096u    /* MAX_TYPES in src/validator.clvr */
+#define CW_JIT_TYPE_STRIDE 5u     /* jTypeWord in src/arm64_fp.clvr */
+#define CW_JIT_TYPE_WORDS (CW_JIT_TYPE_STRIDE * CW_JIT_MAX_TYPES)
+#define CW_JW_COLD (CW_JIT_TYPE_BASE + CW_JIT_TYPE_WORDS + CW_JIT_MAX_FUNCS * 10u)
 /* Module state between the calls of the lazy and the parallel driver (JW_SAVE in src/arm64_fn.clvr) */
 #define CW_JW_SAVE (CW_JW_COLD + 4096u)
 #define CW_JW_POS CW_JW_SAVE
 #define CW_JW_ENTRY (CW_JW_SAVE + 8192u)
 #define CW_JW_WAITING (CW_JW_ENTRY + 2u * CW_JIT_MAX_FUNCS)
 #define CW_JIT_WORK_WORDS (CW_JW_WAITING + CW_JIT_MAX_FUNCS)
-#define CW_JIT_DEFAULT_VM_WORDS 1048576u
+#define CW_JIT_DEFAULT_VM_WORDS 2097152u
 #define CW_JIT_DEFAULT_MEM_BYTES (4u * 1024u * 1024u)
 #define CW_JIT_DEFAULT_CODE_WORDS (1u << 22) /* 16 MiB default (scales to 128 MiB for >=1 MiB modules) */
 
@@ -105,7 +108,6 @@ typedef struct CwJitImage {
     uint32_t meta[CW_JIT_META_WORDS];
     uint8_t fp_results[CW_JIT_MAX_FUNCS];
     uint64_t fp_params[CW_JIT_MAX_FUNCS];
-    uint64_t narrow[512]; /* i32/f32 slots by canonical type */
     uint32_t status;      /* WASM_OK or the compile error */
     uint64_t hash;
     size_t wasm_len;
@@ -113,6 +115,7 @@ typedef struct CwJitImage {
     uint8_t *wasm_copy;   /* cache key */
     unsigned refs;
     uint32_t *work;       /* compiler state of a lazy image, NULL once every function is compiled */
+    uint64_t narrow[CW_JIT_MAX_TYPES]; /* i32/f32 slots by canonical type; last, because it is mostly unused */
 } CwJitImage;
 
 /* How an image is compiled. One compiler and one kind of code; only the moment and the thread differ.
@@ -149,6 +152,9 @@ int cw_jit_init(CwJit *j, uint64_t vm_words, uint64_t mem_len);
 uint32_t cw_jit_load(CwJit *j, const uint8_t *wasm, size_t len);
 uint32_t cw_jit_compile(CwJit *j, const uint8_t *wasm, size_t len);
 void cw_jit_free(CwJit *j);
+/* The stack this thread runs on from now, for embedders with stacks of their own (fibers): call it
+ * after every switch. Without it native code uses only a little of a stack that is not the thread's. */
+void cw_jit_stack_bounds(void *lo, size_t size);
 void cw_jit_set_host_fn(CwJit *j, CwHostFn fn, void *ud);
 /* Expand linear memory (e.g., imported memory) to `target_pages` via demand-paged zero pages. */
 int cw_jit_set_mem_pages(CwJit *j, uint32_t target_pages);

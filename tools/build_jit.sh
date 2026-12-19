@@ -18,7 +18,8 @@
 #   4. 0 disagreements between the JIT and the verified interpreter: the 64 conformance cases,
 #      the adversarial trap cases, the operator matrix and the fuzz suite; then the high-pressure
 #      stress suite (tests/conformance/run_jit_stress.py) in serial, parallel, lazy and adapter-path
-#      modes
+#      modes; then the recorded regressions (tests/conformance/run_regressions.py) through the
+#      wasm.fyi adapter
 #   5. the 7 benchmark workloads return identical results in the JIT, the interpreter, AOT-C,
 #      wasmtime and wasmi (timings are reported, never asserted: the machine may be loaded)
 set -euo pipefail
@@ -69,7 +70,8 @@ PROVE_CACHE="$G/prove-cache" tools/prove_jit_laws.sh | tee "$G/proofs.log"
 if grep -l 'sorryAx' out/proofs/*.prove.log >/dev/null 2>&1; then fail "a Lean proof depends on sorryAx" "out/proofs"; fi
 
 echo "== 4/6 differential conformance (fuzz $fuzz, seed $seed)"
-python3 tests/conformance/run_jit_diff.py --fuzz "$fuzz" --seed "$seed" --json "$G/jit-diff.json" | tee "$G/jit-diff.log"
+# One compiler thread, as in the wasm.fyi adapter; the stress suite below also runs the parallel compiler.
+CW_JIT_THREADS=1 python3 tests/conformance/run_jit_diff.py --fuzz "$fuzz" --seed "$seed" --json "$G/jit-diff.json" | tee "$G/jit-diff.log"
 [[ ${PIPESTATUS[0]} -eq 0 ]] || fail "differential" "$G/jit-diff.log"
 python3 - "$G/jit-diff.json" <<'PY' || fail "differential coverage" "$G/jit-diff.json"
 import json, sys
@@ -86,6 +88,10 @@ if [[ $stress -gt 0 ]]; then
     --keep "$G/stress-findings" >"$G/jit-stress.log" 2>&1 || fail "stress suite" "$G/jit-stress.log"
   tail -1 "$G/jit-stress.log" | sed 's/^/   /'
 fi
+
+adapters/wasm-fyi/build.sh >"$G/adapter.log" 2>&1 || fail "wasm.fyi adapter build" "$G/adapter.log"
+python3 tests/conformance/run_regressions.py >"$G/regressions.log" 2>&1 || fail "regressions" "$G/regressions.log"
+tail -1 "$G/regressions.log" | sed 's/^/   /'
 
 echo "== 5/6 benchmarks"
 if [[ $bench -eq 1 ]]; then

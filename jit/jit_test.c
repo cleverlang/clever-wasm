@@ -20,7 +20,7 @@
 
 #define HDR_NUM_GLOBALS 3u
 #define HDR_MEM_PAGES 5u
-#define OFF_GLOBALS 32u
+#define OFF_GLOBALS 64u
 
 static uint8_t *read_file(const char *path, size_t *len) {
     FILE *f = fopen(path, "rb");
@@ -111,7 +111,7 @@ static int run_call(CwJit *ji, CwJit *jj, const uint8_t *wasm, size_t len, const
     }
     uint64_t ng = ji->vm[HDR_NUM_GLOBALS];
     int glob_match = ng == jj->vm[HDR_NUM_GLOBALS] &&
-                     !memcmp(ji->vm + OFF_GLOBALS, jj->vm + OFF_GLOBALS, (ng > 512 ? 512 : ng) * 8u);
+                     !memcmp(ji->vm + OFF_GLOBALS, jj->vm + OFF_GLOBALS, (ng > 3040 ? 3040 : ng) * 8u);
     int all = match && mem_match && glob_match && (!o->require_native || native);
     printf("%s status=%u nres=%u res=", name, sj, nj);
     for (uint32_t k = 0; k < nj && k < 8; k++) printf("%s%llu", k ? "," : "", (unsigned long long)rj[k]);

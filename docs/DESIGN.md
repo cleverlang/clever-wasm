@@ -43,19 +43,21 @@ Every exported function and every reachable internal helper is annotated `@noabo
 
 ## 3. Compiled-Bytecode VM Layout (`vmBuf`)
 
-The interpreter operates entirely inside a caller-owned `U64` workspace (`vmBuf`, minimum `VM_MIN_WORDS` = `167,968` words; `1,048,576` words / 8 MiB is what the JIT hosts use). The code, table, SIMD and GC areas follow the fixed part and grow with the module: `clever_wasm_load` returns `22` (`ERR_WORKSPACE_TOO_SMALL`) when they do not fit, and the caller retries with a larger buffer. The constants are in `src/vm_layout.clvr`:
+The interpreter operates entirely inside a caller-owned `U64` workspace (`vmBuf`, minimum `VM_MIN_WORDS` = `712,224` words; `2,097,152` words / 16 MiB is what the JIT hosts use). It is address space: in a buffer mapped lazily, a small module touches a handful of pages. The code, table, SIMD and GC areas follow the fixed part and grow with the module: `clever_wasm_load` returns `22` (`ERR_WORKSPACE_TOO_SMALL`) when they do not fit, and the caller retries with a larger buffer. The constants are in `src/vm_layout.clvr`:
 
 ```text
 [     0 ..     32)  Header (magic, counts, mem pages/max, start func, fuel remaining)
-[    32 ..    544)  Globals (up to 512 x 64-bit)
-[   544 ..  16928)  Function table 0 (up to 16384 funcref entries; VM_NULL_REF sentinel)
-[ 16928 ..  82464)  Function descriptors (up to 32768: codeStart|codeEnd, canonType|nParams|nLocals|nRes)
-[ 82464 ..  82976)  Canonical type IDs (structural equivalence for call_indirect)
-[ 82976 ..  84000)  Export table (up to 512: nameOff|nameLen, kind|idx)
-[ 84000 .. 100384)  Unified local + operand value stack (16384 words; zero-copy call frames)
-[100384 .. 102432)  Call frame stack (up to 1024 nested calls)
-[102432 .. 167968)  Pre-resolved br_table entries (targetPc | arity<<32 | targetHeight<<48)
-[167968 ..    len)  Compiled flat bytecode (2 U64 words / instruction: packed meta + 64-bit imm)
+[    32 ..     64)  Wasm 3.0 extension header (W3X_*)
+[    64 ..   3104)  Globals (up to 3040 x 64-bit)
+[  3104 ..  68640)  Function table 0 (up to 65536 funcref entries; VM_NULL_REF sentinel)
+[ 68640 .. 134176)  Function descriptors (up to 32768: codeStart|codeEnd, canonType|nParams|nLocals|nRes)
+[134176 .. 138272)  Canonical type IDs (up to 4096; structural equivalence for call_indirect)
+[138272 .. 142880)  Native-callee bitmap (one bit per function), then runtime type descriptors (one word per type), ending at 142880
+[142880 .. 159264)  Export table (up to 8192: nameOff|nameLen, kind|idx)
+[159264 .. 417312)  Unified local + operand value stack (258048 words; zero-copy call frames)
+[417312 .. 450080)  Call frame stack (up to 16382 nested calls)
+[450080 .. 712224)  Pre-resolved br_table entries (targetPc | arity<<32 | targetHeight<<48)
+[712224 ..    len)  Compiled flat bytecode (2 U64 words / instruction: packed meta + 64-bit imm)
 ```
 
 On `call` / `call_indirect`, the callee's frame pointer is set directly to `sp - nParams`, so caller arguments on the operand stack become the callee's parameter locals in place with zero copying.

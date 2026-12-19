@@ -65,12 +65,12 @@ fun compileFunctionBody(
   if (fi >= 32768u64) { return ERR_FUNC_INDEX_OOB }
   val tIdx = cs.funcTypeIdx[fi & 32767u64].toU32()
   val ti = tIdx.toU64()
-  if (ti >= 512u64) { return ERR_TYPE_INDEX_OOB }
+  if (ti >= 4096u64) { return ERR_TYPE_INDEX_OOB }
   // Arity in operand-stack slots (a v128 takes two; equal to the value count without simd128).
-  val nParams = cs.typeParamSlots[ti & 511u64].toU32()
-  val nResults = cs.typeResSlots[ti & 511u64].toU32()
-  val nParamVals = cs.typeParamLen[ti & 511u64].toU32()
-  val canonType = cs.typeCanon[ti & 511u64].toU32()
+  val nParams = cs.typeParamSlots[ti & 4095u64].toU32()
+  val nResults = cs.typeResSlots[ti & 4095u64].toU32()
+  val nParamVals = cs.typeParamLen[ti & 4095u64].toU32()
+  val canonType = cs.typeCanon[ti & 4095u64].toU32()
 
   // Preserve declared types for the native allocator in local instructions' unused a1.
   // Locals beyond the native limit still use the interpreter's original representation.
@@ -78,7 +78,7 @@ fun compileFunctionBody(
   for (x in 0u64 until 1024u64) {
     if (x >= nParamVals.toU64()) { break }
     val at = cs.typeParamOff[ti].toU64() +% x
-    if (at < 8192u64) { localTypes[x] = cs.sigPool[at] }
+    if (at < 32768u64) { localTypes[x] = cs.sigPool[at] }
   }
   val codeStart = cs.codeLen
   bhBeginFunction(cs, buf, fi, bodyStart)
@@ -160,8 +160,9 @@ fun compileCode(
   var p = pos
   // Extended (multi-memory / memory64) modules lower every memory instruction to OP_MEMX.
   val ext = vmMemxLayout(vmBuf)
+  if (totalLocals > 0xFFFFu32) { return (pos, ERR_CAPACITY_EXCEEDED) }
   cs.cSp = 1u32
-  cs.numFixups = 0u32
+  cs.cFix[0] = 0u32
   cs.cKind[0] = CTRL_FUNC
   cs.cHeight[0] = (totalLocals & 0xFFFFu32).truncU16()
   cs.cLabelArity[0] = (nResults & 0xFFFFu32).truncU16()
@@ -175,6 +176,8 @@ fun compileCode(
   while (p < bodyEnd) decreases (bodyEnd - p) {
     val prevP = p
     if (p >= buf.len) { return (pos, ERR_TRUNCATED) }
+    // Stack heights are 16-bit fields of the bytecode.
+    if (cs.curStackH > 0xFFFFu32) { return (pos, ERR_CAPACITY_EXCEEDED) }
     val op = buf[p]
     p = p +% 1u64
 
@@ -279,7 +282,7 @@ fun compileCode(
       val (pc, e) = emitInsn(cs, vmBuf, packInsn0(op, arity, tgtH, hint), initPc.toU64())
       if (e != WASM_OK) { return (pos, e) }
       if (!isLoop) {
-        val ef = addFixup(cs, pc, targetFrame, 0u8)
+        val ef = addFixup(cs, vmBuf, pc, targetFrame, 0u8)
         if (ef != WASM_OK) { return (pos, ef) }
       }
       if (op == 0x0Cu8) {
@@ -293,7 +296,8 @@ fun compileCode(
       p = p1
       adjStack(cs, 1u32, 0u32) // pop selector
       val totalEntries = nTargets +% 1u32
-      if (totalEntries > VM_BRTAB_CAP || cs.brTabLen > VM_BRTAB_CAP -% totalEntries) {
+      // The target count is a 16-bit field of the instruction.
+      if (nTargets > 0xFFFFu32 || totalEntries > VM_BRTAB_CAP || cs.brTabLen > VM_BRTAB_CAP -% totalEntries) {
         return (pos, ERR_CAPACITY_EXCEEDED)
       }
       val tabOff = cs.brTabLen
@@ -312,7 +316,7 @@ fun compileCode(
         vmSet(vmBuf, OFF_BRTAB +% slot.toU64(), packBrEntry(initPc, arity, tgtH))
         cs.brTabLen = slot +% 1u32
         if (!isLoop) {
-          val ef = addFixup(cs, slot, targetFrame, 1u8)
+          val ef = addFixup(cs, vmBuf, slot, targetFrame, 1u8)
           if (ef != WASM_OK) { return (pos, ef) }
         }
         k = k +% 1u32
@@ -368,7 +372,7 @@ fun compileCode(
         vmSet(vmBuf, OFF_BRTAB +% slot.toU64() +% 1u64, ehClausePack(kind, tagIdx))
         cs.brTabLen = slot +% 2u32
         if (!isLoop) {
-          val ef = addFixup(cs, slot, targetFrame, 1u8)
+          val ef = addFixup(cs, vmBuf, slot, targetFrame, 1u8)
           if (ef != WASM_OK) { return (pos, ef) }
         }
         c = c +% 1u32
@@ -434,10 +438,10 @@ fun compileCode(
       p = p1
       val cfi = callee.toU64()
       val cti = if (cfi < 32768u64) { cs.funcTypeIdx[cfi & 32767u64].toU64() } else { 0u64 }
-      val cp = if (cti < 512u64) { cs.typeParamSlots[cti & 511u64].toU32() } else { 0u32 }
-      val cr = if (cti < 512u64) { cs.typeResSlots[cti & 511u64].toU32() } else { 0u32 }
+      val cp = if (cti < 4096u64) { cs.typeParamSlots[cti & 4095u64].toU32() } else { 0u32 }
+      val cr = if (cti < 4096u64) { cs.typeResSlots[cti & 4095u64].toU32() } else { 0u32 }
       adjStack(cs, cp, cr)
-      if (cti < 512u64 && cr != cs.typeResLen[cti & 511u64].toU32() && csLive(cs)) {
+      if (cti < 4096u64 && cr != cs.typeResLen[cti & 4095u64].toU32() && csLive(cs)) {
         csMarkBlock(cs, 0x1_0000u32 +% cti.truncU32(), cs.curStackH -% cr, true)
       }
       val (_, e) = emitInsn(cs, vmBuf, packInsn0(op, cp, cr, 0u32), callee.toU64())
@@ -451,13 +455,13 @@ fun compileCode(
       if (!okTbl) { return (pos, ERR_BAD_LEB128) }
       p = p2
       val cti = ctIdx.toU64()
-      val cp = if (cti < 512u64) { cs.typeParamSlots[cti & 511u64].toU32() } else { 0u32 }
-      val cr = if (cti < 512u64) { cs.typeResSlots[cti & 511u64].toU32() } else { 0u32 }
-      val canon = if (cti < 512u64) { cs.typeCanon[cti & 511u64].toU32() } else { 0u32 }
+      val cp = if (cti < 4096u64) { cs.typeParamSlots[cti & 4095u64].toU32() } else { 0u32 }
+      val cr = if (cti < 4096u64) { cs.typeResSlots[cti & 4095u64].toU32() } else { 0u32 }
+      val canon = if (cti < 4096u64) { cs.typeCanon[cti & 4095u64].toU32() } else { 0u32 }
       // Native call_indirect assumes table zero.
       val callOp = if (tblIdx != 0u32 && op == 0x11u8) { OP_CALL_TABLE } else { op }
       adjStack(cs, cp +% 1u32, cr)
-      if (cti < 512u64 && cr != cs.typeResLen[cti & 511u64].toU32() && csLive(cs)) {
+      if (cti < 4096u64 && cr != cs.typeResLen[cti & 4095u64].toU32() && csLive(cs)) {
         csMarkBlock(cs, 0x1_0000u32 +% cti.truncU32(), cs.curStackH -% cr, true)
       }
       val (_, e) = emitInsn(cs, vmBuf, packInsn0(callOp, cp, cr, tblIdx | (if (csTab64(cs, tblIdx)) { TAB_IDX64 } else { 0u32 })), canon.toU64())
@@ -530,7 +534,7 @@ fun compileCode(
       if (!okG2) { return (pos, ERR_BAD_LEB128) }
       p = p1
       // A v128 global is two words: get pushes lo then hi, set pops hi then lo.
-      val wide = gIdx < 512u32 && cs.globTy[gIdx.toU64() & 511u64] == VAL_V128
+      val wide = gIdx < 4096u32 && cs.globTy[gIdx.toU64() & 4095u64] == VAL_V128
       val hiIdx = cs.globHi +% gIdx.toU64()
       val slots = if (wide) { 2u32 } else { 1u32 }
       if (op == 0x23u8) { adjStack(cs, 0u32, slots) } else { adjStack(cs, slots, 0u32) }
@@ -745,8 +749,8 @@ fun compileBlockType(cs: &mut CompileState, vmBuf: &mut Slice<U64>, buf: &Slice<
   val (sVal, p1, okS) = decodeS33(buf, pos, end)
   if (!okS || sVal < 0i64) { return (0u32, 0u32, 0u32, pos, ERR_BAD_BLOCKTYPE) }
   val bti = sVal.truncU64() & 0xFFFFu64
-  if (bti >= 512u64) { return (0u32, 0u32, 0u32, pos, ERR_TYPE_INDEX_OOB) }
-  (cs.typeParamSlots[bti & 511u64].toU32(), cs.typeResSlots[bti & 511u64].toU32(), 0x1_0000u32 +% bti.truncU32(), p1, WASM_OK)
+  if (bti >= 4096u64) { return (0u32, 0u32, 0u32, pos, ERR_TYPE_INDEX_OOB) }
+  (cs.typeParamSlots[bti & 4095u64].toU32(), cs.typeResSlots[bti & 4095u64].toU32(), 0x1_0000u32 +% bti.truncU32(), p1, WASM_OK)
 }
 
 // call_indirect aux3 bit: the table has 64-bit indices.
@@ -772,22 +776,24 @@ private fun csBulk64(cs: &CompileState, sub: U32, first: U32, second: U32): U32 
   if (a) { BULK_DST64 | BULK_LEN64 } else { 0u32 }
 }
 
+@noabort(strict)
+private inline fun loadedTypes(cs: &CompileState): U64 = if (cs.tt.num > 4096u32) { 4096u64 } else { cs.tt.num.toU64() }
+
 // Take the function types, their slot counts and the runtime type descriptors from cs.tt.
 @noabort(strict)
 private fun loadTypes(cs: &mut CompileState, vmBuf: &mut Slice<U64>): U32 {
-  val n = if (cs.tt.num > 512u32) { 512u32 } else { cs.tt.num }
+  val n = loadedTypes(cs)
   for (k in 0u64 until cs.tt.used.toU64()) {
-    if (k >= 8192u64) { break }
-    cs.sigPool[k & 8191u64] = tyByte(cs.tt.pool[k & 8191u64])
+    if (k >= 32768u64) { break }
+    cs.sigPool[k & 32767u64] = tyByte(cs.tt.pool[k & 32767u64])
   }
-  val rtt = reserveWords(cs, n.toU64())
-  if (rtt == 0u64) { return ERR_WORKSPACE_TOO_SMALL }
-  for (i in 0u64 until n.toU64()) {
-    val x = i & 511u64
+  val rtt = OFF_RTT_END -% n
+  for (i in 0u64 until n) {
+    val x = i & 4095u64
     val canon = cs.tt.canon[x]
     cs.typeCanon[x] = canon
     val sup = cs.tt.superOf[x].toU64()
-    vmSet(vmBuf, rtt +% i, rttPack(canon.toU32(), cs.tt.kind[x], if (sup < 512u64) { cs.tt.canon[sup & 511u64].toU32() } else { 0xFFFFu32 }))
+    vmSet(vmBuf, rtt +% i, rttPack(canon.toU32(), cs.tt.kind[x], if (sup < 4096u64) { cs.tt.canon[sup & 4095u64].toU32() } else { 0xFFFFu32 }))
     if (cs.tt.kind[x] == TK_FUNC) {
       val pOff = cs.tt.off[x]
       val rOff = cs.tt.rOff[x]
@@ -803,7 +809,7 @@ private fun loadTypes(cs: &mut CompileState, vmBuf: &mut Slice<U64>): U32 {
       var i32Mask = 0u64
       for (k in 0u32 until 8u32) {
         if (k >= nP || slot >= 8u64) { break }
-        val ty = cs.sigPool[(pOff.toU64() +% k.toU64()) & 8191u64]
+        val ty = cs.sigPool[(pOff.toU64() +% k.toU64()) & 32767u64]
         if (ty == VAL_I32) { i32Mask = i32Mask | (1u64 << (slot & 7u64)) }
         slot = slot +% (if (ty == VAL_V128) { 2u64 } else { 1u64 })
       }
@@ -920,7 +926,7 @@ private fun legacyCatch(cs: &mut CompileState, vmBuf: &mut Slice<U64>, ci: U64, 
   adjStack(cs, 0u32, 1u32)
   if (kind == CATCH_LEGACY_TAG) {
     val n = cs.tagParams[tag.toU64() & 1023u64].toU32()
-    val ti = cs.tagType[tag.toU64() & 1023u64].toU64() & 511u64
+    val ti = cs.tagType[tag.toU64() & 1023u64].toU64() & 4095u64
     adjStack(cs, 0u32, n)
     csMarkTypes(cs, base +% 1u32, cs.typeParamOff[ti].toU32(), cs.typeParamLen[ti].toU32())
   }
@@ -935,10 +941,10 @@ fun csTag(cs: &CompileState, x: U32): U32 = cs.tagCanon[x.toU64() & 1023u64].toU
 @noabort(strict)
 fun compileAddTag(cs: &mut CompileState, buf: &Slice<U8>, tIdx: U32, nameAt: U64, nameEnd: U64) {
   val ti = tIdx.toU64()
-  val n = if (ti < 512u64) { cs.typeParamSlots[ti & 511u64].toU32() } else { 0u32 }
+  val n = if (ti < 4096u64) { cs.typeParamSlots[ti & 4095u64].toU32() } else { 0u32 }
   if (cs.numTags < 1024u32) {
     cs.tagParams[cs.numTags.toU64() & 1023u64] = (n & 0xFFFFu32).truncU16()
-    cs.tagType[cs.numTags.toU64() & 1023u64] = (tIdx & 0x1FFu32).truncU16()
+    cs.tagType[cs.numTags.toU64() & 1023u64] = (tIdx & 0xFFFu32).truncU16()
     // Two imports of one external tag are the same tag.
     val me = cs.numTags.toU64() & 1023u64
     val len = nameEnd -% nameAt
@@ -972,14 +978,25 @@ private fun reserveWords(cs: &mut CompileState, words: U64): U64 {
 
 // ---- Stage 1: Validate + Load + Instantiate Wasm Module into `vmBuf` + `mem` ----
 
+// Mandatory gate: ALWAYS run full strict validation first! The validator and the loader each
+// keep about half a megabyte of tables in their frame, so one must return before the other starts:
+// hosts load modules on 1 MB stacks. Inline, so that vmLoadValidated has a call site in each
+// exported entry point and the C compiler does not merge the two frames back together.
 @noabort(strict)
-fun vmLoad(buf: &Slice<U8>, vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>): U32 {
-  if (vmBuf.len < VM_MIN_WORDS) { return ERR_WORKSPACE_TOO_SMALL }
-  // Mandatory gate: ALWAYS run full strict validation first!
-  val (vErr, feats) = validateModuleFeats(buf)
-  if (vErr != WASM_OK) { return vErr }
+inline fun vmLoad(buf: &Slice<U8>, vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>): U32 {
+  if (vmBuf.len < VM_MIN_WORDS) { ERR_WORKSPACE_TOO_SMALL }
+  else {
+    val (vErr, feats) = validateModuleFeats(buf)
+    if (vErr != WASM_OK) { vErr } else { vmLoadValidated(buf, vmBuf, mem, feats) }
+  }
+}
 
+// Only for a module that validateModuleFeats has just accepted with these features.
+@noabort(strict)
+fun vmLoadValidated(buf: &Slice<U8>, vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>, feats: U32): U32 {
+  if (vmBuf.len < VM_MIN_WORDS) { return ERR_WORKSPACE_TOO_SMALL }
   // Initialize header
+  val x86 = vmGet(vmBuf, HDR_W3X) == VM_HOST_X86
   for (i in 0u64 until 32u64) { vmSet(vmBuf, i, 0u64) }
   vmSet(vmBuf, HDR_START_FUNC, VM_NO_START)
   vmSet(vmBuf, HDR_MEM_MAX_PAGES, WASM_MAX_MEM_PAGES.toU64())
@@ -990,11 +1007,10 @@ fun vmLoad(buf: &Slice<U8>, vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>): U32 {
   var nImp = 0u32
 
   // Wasm 3.0 extension header (w3Get / w3Set).
-  val w3x = reserveWords(cs, W3X_WORDS)
-  if (w3x == 0u64) { return ERR_WORKSPACE_TOO_SMALL }
-  for (w in 0u64 until W3X_WORDS) { vmSet(vmBuf, w3x +% w, 0u64) }
-  vmSet(vmBuf, HDR_W3X, w3x)
+  for (w in 0u64 until W3X_WORDS) { vmSet(vmBuf, OFF_W3X +% w, 0u64) }
+  vmSet(vmBuf, HDR_W3X, OFF_W3X)
   w3Set(vmBuf, W3X_EXN_GC_OK, 1u64)
+  w3Set(vmBuf, W3X_X86_NAN, if (x86) { 1u64 } else { 0u64 })
 
   // Wasm 3.0 memories: a single i32 memory keeps the legacy layout; anything else is extended.
   val (nMems, any64) = vmMemScan(buf, vmBuf, 0u64)
@@ -1047,12 +1063,12 @@ fun vmLoad(buf: &Slice<U8>, vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>): U32 {
           if (fi < 32768u64) { cs.funcTypeIdx[fi & 32767u64] = tIdx.truncU16() }
           val base = OFF_FUNCS +% (fi *% 2u64)
           // Host calls exchange one U64 per value: v128 signatures are not importable.
-          if (cs.typeParamSlots[ti & 511u64] != cs.typeParamLen[ti & 511u64] ||
-              cs.typeResSlots[ti & 511u64] != cs.typeResLen[ti & 511u64]) { return ERR_UNSUPPORTED_RUNTIME }
-          val np = cs.typeParamLen[ti & 511u64].toU64()
+          if (cs.typeParamSlots[ti & 4095u64] != cs.typeParamLen[ti & 4095u64] ||
+              cs.typeResSlots[ti & 4095u64] != cs.typeResLen[ti & 4095u64]) { return ERR_UNSUPPORTED_RUNTIME }
+          val np = cs.typeParamLen[ti & 4095u64].toU64()
           vmSet(vmBuf, base, 0xFFFF_FFFFu64)
-          vmSet(vmBuf, base +% 1u64, cs.typeCanon[ti & 511u64].toU64() |
-            (np << 16u64) | (np << 32u64) | (cs.typeResLen[ti & 511u64].toU64() << 48u64))
+          vmSet(vmBuf, base +% 1u64, cs.typeCanon[ti & 4095u64].toU64() |
+            (np << 16u64) | (np << 32u64) | (cs.typeResLen[ti & 4095u64].toU64() << 48u64))
           p = p3
           nImp = nImp +% 1u32
         } else if (kind == 0x02u8) {
@@ -1117,7 +1133,9 @@ fun vmLoad(buf: &Slice<U8>, vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>): U32 {
         if (eR != WASM_OK) { return eR }
         val (is64, limited, minT, maxT, next, _) = readTableLimits(buf, pL, secEnd)
         if (minT > VM_TABLE_CAP.toU64()) { return ERR_CAPACITY_EXCEEDED }
-        val cap = if (limited && maxT < VM_TABLE_CAP.toU64()) { maxT } else { VM_TABLE_CAP.toU64() }
+        // Table 0 has a fixed area. A later one reserves room to grow only up to 16384 entries.
+        val most = if (i == 0u64 || minT > 16384u64) { VM_TABLE_CAP.toU64() } else { 16384u64 }
+        val cap = if (limited && maxT < most) { maxT } else { most }
         val base = if (i == 0u64) { OFF_TABLE } else { reserveWords(cs, cap) }
         if (base == 0u64) { return ERR_WORKSPACE_TOO_SMALL }
         val m = tableMeta(vmBuf, i)
@@ -1200,7 +1218,7 @@ fun vmLoad(buf: &Slice<U8>, vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>): U32 {
         val gByte = tyByte(gTy)
         val (gVal, gHi, p1, errE) = loadConst(cs, vmBuf, mem, buf, pG +% 1u64, secEnd, gByte)
         if (errE != WASM_OK) { return errE }
-        cs.globTy[i.toU64() & 511u64] = gByte
+        cs.globTy[i.toU64() & 4095u64] = gByte
         vmSet(vmBuf, OFF_GLOBALS +% i.toU64(), gVal)
         if (gByte == VAL_V128) {
           if (cs.globHi == 0u64) {
@@ -1312,14 +1330,14 @@ fun vmLoad(buf: &Slice<U8>, vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>): U32 {
       val tagTab = if (nTags == 0u64) { 0u64 } else { reserveWords(cs, nTags) }
       if (tagTab != 0u64) {
         for (t in 0u64 until nTags) {
-          val ti = cs.tagType[t & 1023u64].toU64() & 511u64
+          val ti = cs.tagType[t & 1023u64].toU64() & 4095u64
           vmSet(vmBuf, tagTab +% t, ehTagWord(ti, cs.typeParamSlots[ti].toU64(), cs.typeParamLen[ti].toU64()))
         }
         w3Set(vmBuf, W3X_TAGS, tagTab)
       }
-      // Interpreter -> JIT bridge bitmap; without room the bridge simply stays off.
+      // Interpreter -> JIT bridge bitmap, one bit per function (at most 512 words).
       val natWords = (nImp.toU64() +% cnt.toU64() +% 63u64) >> 6u64
-      val natMap = if (cnt == 0u32) { 0u64 } else { reserveWords(cs, natWords) }
+      val natMap = if (cnt == 0u32) { 0u64 } else { OFF_RTT_END -% loadedTypes(cs) -% (natWords & 1023u64) }
       if (natMap != 0u64) {
         for (wi in 0u64 until natWords) { vmSet(vmBuf, natMap +% wi, 0u64) }
         w3Set(vmBuf, W3X_NATIVE, natMap)
@@ -1433,7 +1451,7 @@ fun vmFindExport(buf: &Slice<U8>, vmBuf: &Slice<U64>, name: &Slice<U8>): U32 {
   if (vmGet(vmBuf, HDR_MAGIC) != VM_MAGIC) { return 0xFFFF_FFFFu32 }
   val nExp = vmGet(vmBuf, HDR_NUM_EXPORTS)
   var i = 0u64
-  while (i < nExp && i < 512u64) decreases (512u64 - i) {
+  while (i < nExp && i < MAX_EXPORTS.toU64()) decreases (MAX_EXPORTS.toU64() - i) {
     val eBase = OFF_EXPORTS +% (i *% 2u64)
     val w0 = vmGet(vmBuf, eBase)
     val w1 = vmGet(vmBuf, eBase +% 1u64)

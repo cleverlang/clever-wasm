@@ -52,7 +52,7 @@ enum {
 /* What the compiled code tells kwemu (jitcore.zig). */
 enum { RC_HAND_BACK = 0, RC_STOP = 66, RC_SYSCALL = 67, RC_REASON = 0xff, RC_TRAPPED = 0x100 };
 /* Function table, as in unkernel_kwemu_jit.c. */
-enum { SFI_TABLE_LEN = 8, SFI_TABLE = 544 };
+enum { SFI_TABLE_LEN = 8, SFI_TABLE = 3104 };
 
 /* ---- engine state -------------------------------------------------------------------------- */
 enum {

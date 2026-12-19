@@ -577,7 +577,7 @@ static int team_start(Team *t, const Build *b, unsigned threads) {
         w->work = work_map();
         w->done = malloc(MAX_SPANS * sizeof *w->done);
         if (!w->work || !w->done) break;
-        memcpy(w->work + CW_JIT_TYPE_BASE, b->work + CW_JIT_TYPE_BASE, 2560u * sizeof(uint32_t));
+        memcpy(w->work + CW_JIT_TYPE_BASE, b->work + CW_JIT_TYPE_BASE, CW_JIT_TYPE_WORDS * sizeof(uint32_t));
         memcpy(w->work + CW_JW_COLD, b->work + CW_JW_COLD, (CW_JW_ENTRY - CW_JW_COLD) * sizeof(uint32_t));
         if (t->n && pthread_create(&w->thread, &attr, team_thread, w)) break;
     }
@@ -780,11 +780,10 @@ int cw_jit_image_build_loaded(CwJitImage *img, const uint8_t *wasm, size_t len, 
     code_write_end();
     if (!rc) {
         for (uint32_t f = 0; f < img->meta[CW_META_NFUNCS] && f < CW_JIT_MAX_FUNCS; ++f) {
-            unsigned canon = vm[OFF_FUNCS + 2 * f + 1] & 511u;
-            uint64_t sig = work[CW_JIT_TYPE_BASE + canon] |
-                           ((uint64_t)work[CW_JIT_TYPE_BASE + 1536 + canon] << 32);
-            img->fp_results[f] = work[CW_JIT_TYPE_BASE + 1024 + canon] & 255u;
-            img->fp_params[f] = sig;
+            unsigned canon = vm[OFF_FUNCS + 2 * f + 1] & (CW_JIT_MAX_TYPES - 1u);
+            const uint32_t *t = work + CW_JIT_TYPE_BASE + CW_JIT_TYPE_STRIDE * canon;
+            img->fp_results[f] = t[2] & 255u;
+            img->fp_params[f] = t[0] | ((uint64_t)t[3] << 32);
         }
     }
     if (lazy && !rc) img->work = work;
@@ -1197,7 +1196,11 @@ static __attribute__((noinline)) uint32_t cw_jit_call_slow(
 }
 
 typedef uint32_t (*cw_trampoline_fn)(CwJitCtx *, void *);
+static __attribute__((noinline)) uint32_t run_tramp_charged(CwJitCtx *ctx, const CwJitImage *img, void *entry, uint64_t charge);
+
 static inline uint32_t run_tramp(CwJitCtx *ctx, const CwJitImage *img, void *entry) {
+    uint64_t charge = cw_stack_enter(ctx, ctx->reserved[CW_CTX_BRIDGE_CHARGE]);
+    if (__builtin_expect(charge != ctx->reserved[CW_CTX_BRIDGE_CHARGE], 0)) return run_tramp_charged(ctx, img, entry, charge);
     cw_trampoline_fn tramp = (cw_trampoline_fn)(img->code + img->meta[CW_META_FAST_TRAMPOLINE]);
     uint64_t live = ctx->reserved[CW_CTX_EH_LIVE];
     if (__builtin_expect(!live, 1)) return tramp(ctx, entry);
@@ -1205,6 +1208,18 @@ static inline uint32_t run_tramp(CwJitCtx *ctx, const CwJitImage *img, void *ent
     vm[live]++;
     uint32_t rc = tramp(ctx, entry);
     vm[live]--;
+    return rc;
+}
+
+/* An entry near the end of the stack: its fast window is smaller or empty. */
+static uint32_t run_tramp_charged(CwJitCtx *ctx, const CwJitImage *img, void *entry, uint64_t charge) {
+    cw_trampoline_fn tramp = (cw_trampoline_fn)(img->code + img->meta[CW_META_FAST_TRAMPOLINE]);
+    uint64_t live = ctx->reserved[CW_CTX_EH_LIVE], before = ctx->reserved[CW_CTX_BRIDGE_CHARGE], *vm = ctx_vm(ctx);
+    if (live) vm[live]++;
+    ctx->reserved[CW_CTX_BRIDGE_CHARGE] = charge;
+    uint32_t rc = tramp(ctx, entry);
+    ctx->reserved[CW_CTX_BRIDGE_CHARGE] = before;
+    if (live) vm[live]--;
     return rc;
 }
 
@@ -1296,7 +1311,7 @@ int cw_jit_prepare(const CwJit *j, uint32_t func, CwJitFn *out) {
         out->lazy = (flags & CW_FLAG_LAZY) != 0;
         /* The interpreter preserves all 64 bits of raw local.get arguments.
          * Send noncanonical narrow values through that path. */
-        out->i32_mask = (flags >> 24) | img->narrow[sig & 511u];
+        out->i32_mask = (flags >> 24) | img->narrow[sig & (CW_JIT_MAX_TYPES - 1u)];
         out->fp_params = img->fp_params[func];
         out->fp_results = img->fp_results[func];
         if (np <= CW_JIT_MAX_PARAMS && nr <= 8 && np == ((flags >> 8) & 255) && nr == ((flags >> 16) & 255))
@@ -1351,20 +1366,21 @@ uint32_t cw_jit_call(CwJit *j, uint32_t func, const uint64_t *args, uint32_t nar
 
 /* Run function `f` for the bridge: natively at the interpreter's depth and value-stack base when it
  * has an entry and canonical arguments, else in the interpreter with the bridge off (also once
- * CW_BRIDGE_MAX_NEST alternations deep, bounding this stack). */
+ * CW_BRIDGE_MAX_NEST alternations deep or near the end of this stack). */
 static __attribute__((noinline)) uint32_t bridge_run(CwJitCtx *ctx, uint64_t *vm, uint8_t *mem, uint32_t f, const uint64_t *args,
                            uint32_t np, uint32_t nr, uint64_t info, uint64_t *res) {
     const CwJitImage *img = (const CwJitImage *)(uintptr_t)ctx->reserved[CW_CTX_IMAGE];
     uint32_t budget = (uint32_t)info, charge = (uint32_t)(info >> 32) & 0x7fffffffu;
     uint64_t sig = vm[OFF_FUNCS + 2u * f + 1u];
     void *entry = NULL;
-    if (img && f < img->meta[CW_META_NFUNCS] && ctx->reserved[CW_CTX_BRIDGE_NEST] < CW_BRIDGE_MAX_NEST) {
+    if (img && f < img->meta[CW_META_NFUNCS] && ctx->reserved[CW_CTX_BRIDGE_NEST] < CW_BRIDGE_MAX_NEST &&
+        cw_stack_room(ctx)) {
         uint32_t flags = img->meta[CW_META_FLAGS(f)];
         if (flags & CW_FLAG_LAZY) {
             lazy_compile(img, vm, ctx->vm_words, f, LAZY_DEMAND);
             flags = img->meta[CW_META_FLAGS(f)];
         }
-        uint64_t mask = (flags >> 24) | img->narrow[sig & 511u];
+        uint64_t mask = (flags >> 24) | img->narrow[sig & (CW_JIT_MAX_TYPES - 1u)];
         if ((flags & CW_FLAG_NATIVE) && np == ((flags >> 8) & 255u) && nr == ((flags >> 16) & 255u) &&
             canonical(args, np, mask))
             entry = img->code + img->meta[CW_META_ENTRY(f)];
@@ -1393,7 +1409,7 @@ static __attribute__((noinline)) uint32_t bridge_run(CwJitCtx *ctx, uint64_t *vm
     memcpy(a, args, np * sizeof *a);
     uint32_t prev = clever_wasm_bridge_on(vm, ctx->vm_words, 0);
     uint32_t rc = clever_wasm_jit_interp_call(vm, ctx->vm_words, mem, ctx->mem_len, f, a, CW_JIT_MAX_PARAMS, np,
-                                              budget >> 12, budget & 4095u, res, 8);
+                                              budget >> CW_BUDGET_SHIFT, budget & CW_BUDGET_DEPTH, res, 8);
     if (rc == 24u) rc = resume_imports(ctx, mem, res, 8);
     clever_wasm_bridge_on(vm, ctx->vm_words, prev);
     return rc;
@@ -1408,7 +1424,7 @@ static __attribute__((noinline)) uint32_t bridge_call(CwJitCtx *ctx, uint64_t *v
         return 22u;
     }
     uint64_t sig = vm[OFF_FUNCS + 2u * f + 1u];
-    uint32_t np = (sig >> 16) & 0xffffu, nr = (uint32_t)(sig >> 48), base = (uint32_t)info >> 12;
+    uint32_t np = (sig >> 16) & 0xffffu, nr = (uint32_t)(sig >> 48), base = (uint32_t)info >> CW_BUDGET_SHIFT;
     uint32_t rc = 22u;
     if (np <= CW_JIT_MAX_PARAMS && nr <= 8u && base + np <= VM_VSTACK_CAP && base + nr <= VM_VSTACK_CAP) {
         rc = publish_growth(ctx, 0);
@@ -1457,12 +1473,12 @@ static uint64_t h_eh(CwJitCtx *ctx, uint64_t kind, uint64_t arg) {
 static uint32_t h_eh_call(void *entry, CwJitCtx *ctx, uint64_t budget) {
     const CwJitImage *img = (const CwJitImage *)(uintptr_t)ctx->reserved[CW_CTX_IMAGE];
     if (!img) return 22u;
-    uint64_t frames = budget & 4095u, values = budget >> 12;
+    uint64_t frames = budget & CW_BUDGET_DEPTH, values = budget >> CW_BUDGET_SHIFT;
     uint64_t entry_sp = ctx->entry_sp, b = ctx->reserved[CW_CTX_BRIDGE_BUDGET], c = ctx->reserved[CW_CTX_BRIDGE_CHARGE];
     uint64_t top = ctx->reserved[CW_CTX_STACK_TOP];
     if (!top) ctx->reserved[CW_CTX_STACK_TOP] = entry_sp;
     ctx->reserved[CW_CTX_BRIDGE_BUDGET] = budget;
-    ctx->reserved[CW_CTX_BRIDGE_CHARGE] = values > 16u * frames ? values : 16u * frames;
+    ctx->reserved[CW_CTX_BRIDGE_CHARGE] = cw_stack_enter(ctx, values > 16u * frames ? values : 16u * frames);
     cw_trampoline_fn tramp = (cw_trampoline_fn)(img->code + img->meta[CW_META_FAST_TRAMPOLINE]);
     uint32_t rc = tramp(ctx, entry);
     ctx->entry_sp = entry_sp;

@@ -88,7 +88,7 @@ fun irResType(w: &Slice<U32>, canon: U64, k: U64): U64 {
 }
 
 private inline fun irCanon(vm: &Slice<U64>, f: U64): U64 =
-  vmGet(vm, OFF_FUNCS +% f *% 2u64 +% 1u64) & 511u64
+  vmGet(vm, OFF_FUNCS +% f *% 2u64 +% 1u64) & 4095u64
 
 // In structured bytecode a backward branch spans the loop body. Keep
 // the earliest destination of all branches in the suffix, including tables.
@@ -155,7 +155,8 @@ private fun irAccFold(w: &mut Slice<U32>, ir: &mut IrState, b: U64, value: U64):
 
 // The standard rename pass turns these slots into loop-carried phis.
 // Reserve value-stack headroom once at entry, before any side effects.
-// The call depth itself must be checked at the recursive call site.
+// The call depth itself must be checked at the recursive call site: a slot
+// counts down the calls that still fit, so the test needs no large constant.
 private fun irTailInit(w: &mut Slice<U32>, ir: &mut IrState, st: &JitState) {
   val mode = ir.tailKind
   val extra = if (mode == 1u64) { 0u64 } else { 1u64 }
@@ -163,7 +164,9 @@ private fun irTailInit(w: &mut Slice<U32>, ir: &mut IrState, st: &JitState) {
   val slot = ir.nVars
   ir.nVars = slot +% 1u64 +% extra
   val depth = irEmit(w, ir, 0u64, IR_DEPTH, IR_TY_I32, IR_PURE, IR_NONE, IR_NONE, IR_NONE, 0u64)
-  irEmit(w, ir, 0u64, IR_VSET, IR_TY_VOID, 0u64, depth, IR_NONE, slot, 0u64)
+  val cap = irEmit(w, ir, 0u64, IR_CONST, IR_TY_I32, IR_PURE, IR_NONE, IR_NONE, IR_NONE, JIT_CSTACK_CAP)
+  val left = irEmit(w, ir, 0u64, IR_BINOP, IR_TY_I32, IR_PURE, cap, depth, 0x6Bu64, 0u64)
+  irEmit(w, ir, 0u64, IR_VSET, IR_TY_VOID, 0u64, left, IR_NONE, slot, 0u64)
   if (extra != 0u64) {
     val k = mode -% (if (mode >= 0x7Cu64) { 0x7Cu64 } else { 0x6Au64 })
     val ident = if (k == 2u64) { 1u64 } else if (k == 7u64) { irIntMask(mode >= 0x7Cu64) } else { 0u64 }
@@ -191,12 +194,12 @@ private fun irTailEdge(w: &mut Slice<U32>, ir: &mut IrState, st: &JitState, b: U
     irEmit(w, ir, b, IR_VSET, IR_TY_VOID, 0u64, acc, IR_NONE, ir.nVars -% 1u64, 0u64)
   }
   val slot = ir.nVars -% 1u64 -% extra
-  val depth = irEmit(w, ir, b, IR_VGET, IR_TY_VOID, 0u64, IR_NONE, IR_NONE, slot, 0u64)
+  val left = irEmit(w, ir, b, IR_VGET, IR_TY_VOID, 0u64, IR_NONE, IR_NONE, slot, 0u64)
   val one = irEmit(w, ir, b, IR_CONST, IR_TY_I32, IR_PURE, IR_NONE, IR_NONE, IR_NONE, 1u64)
-  val cap = irEmit(w, ir, b, IR_CONST, IR_TY_I32, IR_PURE, IR_NONE, IR_NONE, IR_NONE, JIT_CSTACK_CAP)
-  val next = irEmit(w, ir, b, IR_BINOP, IR_TY_I32, IR_PURE, depth, one, 0x6Au64, 0u64)
+  val none = irEmit(w, ir, b, IR_CONST, IR_TY_I32, IR_PURE, IR_NONE, IR_NONE, IR_NONE, 0u64)
+  val next = irEmit(w, ir, b, IR_BINOP, IR_TY_I32, IR_PURE, left, one, 0x6Bu64, 0u64)
   irEmit(w, ir, b, IR_VSET, IR_TY_VOID, 0u64, next, IR_NONE, slot, 0u64)
-  val full = irEmit(w, ir, b, IR_CMP, IR_TY_I32, IR_PURE, depth, cap, 0x4Fu64, 0u64)
+  val full = irEmit(w, ir, b, IR_CMP, IR_TY_I32, IR_PURE, left, none, 0x46u64, 0u64)
   val trap = irNewBlock(w, ir)
   if (ir.failed != 0u64) { return false }
   val head = irBcBlk(w, 0u64)
@@ -530,7 +533,7 @@ private fun irTaken(w: &mut Slice<U32>, ir: &mut IrState,
 
 // Type of payload word k of the tag whose W3X_TAGS word is `tw`.
 private fun irEhPayloadType(vm: &Slice<U64>, w: &Slice<U32>, tw: U64, k: U64): U64 {
-  val canon = vmGet(vm, OFF_TYPES +% (tw & 511u64)) & 511u64
+  val canon = vmGet(vm, OFF_TYPES +% (tw & 4095u64)) & 4095u64
   val mask = vmGet(vm, OFF_TYPES +% canon) >> (24u64 & 63u64)
   val ty = irParamType(w, canon, mask, k)
   if (ty == IR_TY_VOID) { IR_TY_I64 } else { ty }
@@ -937,7 +940,7 @@ private fun irLower(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut
             if (k >= cp) { break }
             irSetArg(w, at +% k, stack[(d +% k) & 511u64])
           }
-          val canon = if (indirect) { x & 511u64 } else { irCanon(vm, x) }
+          val canon = if (indirect) { x & 4095u64 } else { irCanon(vm, x) }
           val info = x | (cr << (16u64 & 63u64)) | ((curH -% st.nLocals) << (20u64 & 63u64)) | (level << (30u64 & 63u64))
           val ty = if (cr == 0u64) { IR_TY_VOID } else { irResType(w, canon, 0u64) }
           val call = irEmit(w, ir, b, if (indirect) { IR_CALL_IND } else { IR_CALL }, ty, IR_CALL_FLAG | IR_TRAP,
@@ -1526,15 +1529,20 @@ private fun irEquate(w: &mut Slice<U32>, x: U64, y: U64) {
 }
 
 // All exits and calls sharing a canonical signature agree on each result.
-// After the instruction equivalence classes, reserve 512 globals and 4096 results.
-private fun irTypeConstraint(w: &mut Slice<U32>, seen: &mut Array<U64, 128>, key: U64, value: U64) {
+// After the instruction equivalence classes, reserve MAX_TYPES globals and 8 results of each type.
+const IRT_RESULTS: U64 = 4096u64
+const IRT_WORDS: U64 = 576u64
+private fun irTypeConstraint(w: &mut Slice<U32>, seen: &mut Array<U64, 576>, key: U64, value: U64) {
   val at = IR_MAX_INSTS +% key
-  if (irMarked(seen, key)) { irEquate(w, irScratch(w, at), value) }
-  else { irMarkIndex(seen, key); irSetScratch(w, at, value) }
+  val slot = key >> 6u64
+  if (slot >= IRT_WORDS) { return }
+  val bit = 1u64 << (key & 63u64)
+  if ((seen[slot] & bit) != 0u64) { irEquate(w, irScratch(w, at), value) }
+  else { seen[slot] = seen[slot] | bit; irSetScratch(w, at, value) }
 }
 
 private fun irInfer(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut IrState) {
-  var seen: Array<U64, 128> = [0u64; 128]
+  var seen: Array<U64, 576> = [0u64; 576]
   for (i in 0u64 until IR_MAX_INSTS) {
     if (i >= ir.nInsts) { break }
     irSetScratch(w, i, i)
@@ -1548,7 +1556,7 @@ private fun irInfer(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut
         if (k >= st.nResults) { break }
         val value = irArg(w, irSucc0(w, b) +% k)
         irConstrain(w, value, irResType(w, fnCanon, k))
-        irTypeConstraint(w, seen, 512u64 +% fnCanon *% 8u64 +% k, value)
+        irTypeConstraint(w, seen, IRT_RESULTS +% fnCanon *% 8u64 +% k, value)
       }
     }
   }
@@ -1581,7 +1589,7 @@ private fun irInfer(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut
     } else if (op == IR_GGET || op == IR_GSET) {
       val x = if (op == IR_GGET) { i } else { a }
       if (irImmLo(w, i) >= st.nGlobals) { irConstrain(w, x, IR_TY_I64) }
-      else { irTypeConstraint(w, seen, irImmLo(w, i) & 511u64, x) }
+      else { irTypeConstraint(w, seen, irImmLo(w, i) & 4095u64, x) }
     } else if (op == IR_EH_THROW_REF) {
       irConstrain(w, a, IR_TY_I64)
     } else if (op == IR_EH_SET) {
@@ -1602,12 +1610,12 @@ private fun irInfer(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut
     } else if (op == IR_CALL || op == IR_CALL_IND) {
       if (op == IR_CALL_IND) { irConstrain(w, a, IR_TY_I32) }
       val x = irImmHi(w, i) & IR_NONE
-      val canon = if (op == IR_CALL) { irCanon(vm, x) } else { x & 511u64 }
+      val canon = if (op == IR_CALL) { irCanon(vm, x) } else { x & 4095u64 }
       val results = (irImmHi(w, i) >> (16u64 & 63u64)) & 15u64
       // Lowering allocates the call and its additional results consecutively.
       for (k in 0u64 until JIT_MAX_ARGS) {
         if (k >= results) { break }
-        irTypeConstraint(w, seen, 512u64 +% canon *% 8u64 +% k, i +% k)
+        irTypeConstraint(w, seen, IRT_RESULTS +% canon *% 8u64 +% k, i +% k)
       }
       val mask = vmGet(vm, OFF_TYPES +% canon) >> (24u64 & 63u64)
       for (k in 0u64 until JIT_MAX_PARAMS) {

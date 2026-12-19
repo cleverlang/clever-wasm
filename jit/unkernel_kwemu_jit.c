@@ -16,8 +16,8 @@
  * 32-bit instruction indices, including the allocator's half-open ranges. */
 enum {
     TABLE_LEN = 8,
-    TABLE = 544,
-    FUNCS = 16928,
+    TABLE = 3104,
+    FUNCS = 68640,
     MAX_TABLE = 16384,
     MAX_BODY = 65536,
     MAX_WORDS = 262144,

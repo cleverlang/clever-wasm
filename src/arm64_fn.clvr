@@ -36,6 +36,10 @@ private fun jFrameAdjust(code: &mut Slice<U32>, st: &mut JitState, sub: Bool, by
   if ((bytes & 4095u64) != 0u64) { jAddImm(code, st, sub, true, JR_SP, JR_SP, bytes & 4095u64) }
 }
 
+// Native bytes of one activation that has no stack charge.
+fun jFrameTotal(st: &JitState): U64 =
+  (((jSavedCount(st) +% 1u64) >> 1u64) +% st.fpPairs +% (1u64 -% st.leaf)) *% 16u64 +% jFrameBytes(st)
+
 fun jFrame(code: &mut Slice<U32>, st: &mut JitState, pop: Bool) {
   val ns = jSavedCount(st)
   val saves = ((ns +% 1u64) >> 1u64) +% st.fpPairs +% (1u64 -% st.leaf)
@@ -257,10 +261,12 @@ private fun jCtxRegs(code: &mut Slice<U32>, st: &mut JitState, load: Bool, off: 
 
 private fun jEmitImportStub(code: &mut Slice<U32>, st: &mut JitState, f: U64, np: U64, nr: U64, sig: U64, widths: U64, res: U64) {
   val need = if (np > nr) { np } else { nr }
-  jLdrDepth(code, st)
-  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_S0, JIT_CSTACK_CAP, false))
+  // The depth is at most one above the cap, where all bits of its field are set.
+  jEmit(code, st, jitEncRRR(JO_ORN_R, false, JR_S0, JR_ZR, JR_BUDGET, 0u64, 0u64))
+  jEmit(code, st, jitEncBitfield(JO_UBFM, false, JR_S1, JR_BUDGET, J_STACK_SHIFT, 31u64))
+  jEmit(code, st, 0x7200_0000u64 | jLogicalMask(J_STACK_DEPTH_MASK, 32u64) | (JR_S0 << 5u64) | JR_ZR)
   val depthAt = st.pos
-  jEmit(code, st, jitEncBcond(JC_HI))
+  jEmit(code, st, jitEncBcond(JC_EQ))
   if (need != 0u64) { jAddImm(code, st, false, true, JR_S1, JR_S1, need) }
   jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_S1, JIT_VSTACK_CAP >> 12u64, true))
   val stackAt = st.pos
@@ -287,17 +293,7 @@ private fun jEmitImportStub(code: &mut Slice<U32>, st: &mut JitState, f: U64, np
   jEmit(code, st, jitEncMovWide(JO_MOVZ, false, 5u64, nr, 0u64))
   jEmit(code, st, jitEncPair(0xA980_0000u64, 29u64, 30u64, JR_SP, 126u64))
   if (st.pinGlobal0 != 0u64) { jStrCtx(code, st, JR_GLOB0, jVmOff(OFF_GLOBALS)) }
-  if (st.needsDN != 0u64) {
-    jLdrCtx(code, st, JR_S1, JCTX_ENTRY_SP)
-    jEmit(code, st, jitEncLdStImm(JO_LDR_X, JR_S1, JR_S1, 0u64))
-    jEmit(code, st, JS_RESTORE_FPCR)
-  }
   jEmit(code, st, jitEncBlr(JR_S0))
-  if (st.needsDN != 0u64) {
-    jEmit(code, st, JS_READ_FPCR)
-    jEmit(code, st, JS_SET_DN)
-    jEmit(code, st, JS_WRITE_DN)
-  }
   // Bypass store forwarding across the C callback, including trapping returns.
   if (st.pinGlobal0 != 0u64) { jEmit(code, st, jitEncLdStImm(JO_LDR_X, JR_GLOB0, JR_CTX, JCTX_VMWORDS +% OFF_GLOBALS)) }
   jEmit(code, st, jitEncPair(0xA8C0_0000u64, 29u64, 30u64, JR_SP, 2u64))
@@ -355,17 +351,7 @@ private fun jEmitPreamble(code: &mut Slice<U32>, st: &mut JitState): U64 {
   jMov(code, st, 3u64, JR_CTX)
   jLdrCtx(code, st, JR_S0, JCTX_H_CALL)
   if (st.pinGlobal0 != 0u64) { jStrCtx(code, st, JR_GLOB0, jVmOff(OFF_GLOBALS)) }
-  if (st.needsDN != 0u64) {
-    jLdrCtx(code, st, JR_S1, JCTX_ENTRY_SP)
-    jEmit(code, st, jitEncLdStImm(JO_LDR_X, JR_S1, JR_S1, 0u64))
-    jEmit(code, st, JS_RESTORE_FPCR)
-  }
   jEmit(code, st, jitEncBlr(JR_S0))
-  if (st.needsDN != 0u64) {
-    jEmit(code, st, JS_READ_FPCR)
-    jEmit(code, st, JS_SET_DN)
-    jEmit(code, st, JS_WRITE_DN)
-  }
   // Bypass store forwarding across the C callback, including trapping returns.
   if (st.pinGlobal0 != 0u64) { jEmit(code, st, jitEncLdStImm(JO_LDR_X, JR_GLOB0, JR_CTX, JCTX_VMWORDS +% OFF_GLOBALS)) }
   jEmit(code, st, jitEncCbz(true, false, 0u64))
@@ -406,14 +392,6 @@ private fun jEmitTrampoline(code: &mut Slice<U32>, st: &mut JitState, saved: U64
   }
   // A trap unwinds all native frames directly to this saved SP.
   jFpPairs(code, st, pairs, false)
-  // Scalar tails and guard failures need the same canonical NaNs as
-  // vector arithmetic. The entry SP also covers nonlocal trap returns.
-  if (st.needsDN != 0u64) {
-    jEmit(code, st, JS_READ_FPCR)
-    jEmit(code, st, jitEncPair(pre, JR_S1, JR_ZR, JR_SP, 126u64))
-    jEmit(code, st, JS_SET_DN)
-    jEmit(code, st, JS_WRITE_DN)
-  }
   jMov(code, st, JR_CTX, 0u64)
   jAddImm(code, st, false, true, JR_S0, JR_SP, 0u64)
   jEmit(code, st, jitEncLdStImm(JO_STR_X, JR_S0, JR_CTX, JCTX_ENTRY_SP >> 3u64))
@@ -436,10 +414,6 @@ private fun jEmitTrampoline(code: &mut Slice<U32>, st: &mut JitState, saved: U64
   // Commit once on both normal return and nonlocal trap unwind.
   jHardPatch(code, st, st.trapExit +% 2u64, st.pos)
   if (st.pinGlobal0 != 0u64) { jStrCtx(code, st, JR_GLOB0, jVmOff(OFF_GLOBALS)) }
-  if (st.needsDN != 0u64) {
-    jEmit(code, st, jitEncPair(post, JR_S1, JR_ZR, JR_SP, 2u64))
-    jEmit(code, st, JS_RESTORE_FPCR)
-  }
   jFpPairs(code, st, pairs, true)
   for (k in 0u64 until 4u64) {
     val r = 19u64 +% (2u64 *% k)
@@ -468,7 +442,6 @@ private fun jScanModule(vmBuf: &Slice<U64>, st: &mut JitState) {
     for (pc in (range & 0xFFFF_FFFFu64) until (range >> 32u64)) {
       val w = jInsnW0(vmBuf, pc)
       val op = w & 255u64
-      if ((op >= 0x8Bu64 && op <= 0xA6u64) || op == 0xB6u64 || op == 0xBBu64 || op == OP_SIMD.toU64()) { st.needsDN = 1u64 }
       if (op == 0x24u64 && st.nGlobals != 0u64 && jInsnW1(vmBuf, pc) == 0u64) { writes = writes +% 1u64 }
       val sub = (w >> 8u64) & 65535u64
       if (op == 0x26u64 || (op == OP_BULK.toU64() &&
@@ -516,7 +489,6 @@ const JW_SV_TABLE: U64 = JW_SAVE +% 6u64
 const JW_SV_FUNCTAB: U64 = JW_SAVE +% 7u64
 const JW_SV_FALLBACK: U64 = JW_SAVE +% 8u64
 const JW_SV_TRAP: U64 = JW_SAVE +% 9u64
-const JW_SV_DN: U64 = JW_SAVE +% 10u64
 const JW_SV_PIN: U64 = JW_SAVE +% 11u64
 const JW_SV_MUTABLE: U64 = JW_SAVE +% 12u64
 const JW_SV_ENTER: U64 = JW_SAVE +% 13u64      // preamble branch to the trampoline
@@ -582,7 +554,6 @@ private fun jSaveState(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &JitState)
   jwWrite(work, JW_SV_FALLBACK, st.commonFb)
   jwWrite(work, JW_SV_EH, st.ehStub)
   jwWrite(work, JW_SV_TRAP, st.trapExit)
-  jwWrite(work, JW_SV_DN, st.needsDN)
   jwWrite(work, JW_SV_PIN, st.pinGlobal0)
   jwWrite(work, JW_SV_MUTABLE, st.mutableTable)
   jwWrite(work, JW_SV_CODE, vmGet(vmBuf, HDR_CODE_LEN))
@@ -611,7 +582,6 @@ private fun jLoadState(work: &Slice<U32>, st: &mut JitState) {
   st.commonFb = jwRead(work, JW_SV_FALLBACK)
   st.ehStub = jwRead(work, JW_SV_EH)
   st.trapExit = jwRead(work, JW_SV_TRAP)
-  st.needsDN = jwRead(work, JW_SV_DN)
   st.pinGlobal0 = jwRead(work, JW_SV_PIN)
   st.mutableTable = jwRead(work, JW_SV_MUTABLE)
   for (k in 0u64 until 512u64) {
@@ -821,18 +791,8 @@ private fun jEmitLazyTrampoline(code: &mut Slice<U32>, st: &mut JitState) {
   jEmit(code, st, jitEncPair(JO_STP_X, 29u64, 30u64, JR_SP, 16u64))
   jEmit(code, st, jitEncRRR(JO_ORR_R, false, 1u64, JR_ZR, JR_S1, 0u64, 0u64))
   jMov(code, st, 0u64, JR_CTX)
-  if (st.needsDN != 0u64) {
-    jLdrCtx(code, st, JR_S1, JCTX_ENTRY_SP)
-    jEmit(code, st, jitEncLdStImm(JO_LDR_X, JR_S1, JR_S1, 0u64))
-    jEmit(code, st, JS_RESTORE_FPCR)
-  }
   jLdrCtx(code, st, JR_S0, JCTX_H_LAZY)
   jEmit(code, st, jitEncBlr(JR_S0))
-  if (st.needsDN != 0u64) {
-    jEmit(code, st, JS_READ_FPCR)
-    jEmit(code, st, JS_SET_DN)
-    jEmit(code, st, JS_WRITE_DN)
-  }
   jMov(code, st, JR_S0, 0u64)
   for (k in 0u64 until 4u64) {
     val r = 2u64 *% k
