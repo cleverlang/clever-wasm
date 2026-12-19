@@ -9,6 +9,9 @@ Generators (module i is a pure function of --seed and i):
   cloop   tests/conformance/cloop_gen.py: random C loop kernels (maps, reductions, memcpy / memset
           idioms with overlap, recurrences, stencils, nests, searches, switch, ARX rounds with 8..24
           live words, noinline calls) compiled to Wasm 1.0 by zig cc or clang at -O1..-O3 / -Os
+  expr    tests/conformance/expr_gen.py: expression trees dense in foldable shapes (sign-extension
+          shift pairs feeding compares, bit fields, conditions as integers, selects), and
+          floating-point trees with NaN operands of every sign and kind
   stress  tests/conformance/stress_gen.py: 20..40 live i32/i64/f32/f64 locals across 1..4 nested
           counted loops, swap / rotate cycles, diamonds, br_table, multi-value blocks and calls,
           direct / indirect / tail calls, every load / store width, memory.fill / copy / grow, globals;
@@ -45,6 +48,7 @@ ROOT = HERE.parent.parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(ROOT / "tools"))
 import cloop_gen  # noqa: E402
+import expr_gen  # noqa: E402
 import stress_gen  # noqa: E402
 import wasm_smith_fuzz as wsf  # noqa: E402
 
@@ -83,6 +87,12 @@ def gen_module(opts, i, path, tmp):
         p = subprocess.run(["wat2wasm", "--enable-all", str(src), "-o", str(path)], capture_output=True, text=True)
         if p.returncode:
             raise RuntimeError(f"stress_gen produced invalid WAT (seed {opts.seed}, index {i}):\n{p.stderr[:3000]}")
+    elif gen == "expr":
+        src = path.with_suffix(".wat")
+        src.write_text(expr_gen.module(rng))
+        p = subprocess.run(["wat2wasm", str(src), "-o", str(path)], capture_output=True, text=True)
+        if p.returncode:
+            raise RuntimeError(f"expr_gen produced invalid WAT (seed {opts.seed}, index {i}):\n{p.stderr[:3000]}")
     elif gen == "cloop":
         src = path.with_suffix(".c")
         src.write_text(cloop_gen.program(rng))
@@ -193,7 +203,7 @@ def run_batch(opts, indices):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--gens", default="stress,cloop,ttf,smith")
+    ap.add_argument("--gens", default="expr,stress,cloop,ttf,smith")
     ap.add_argument("--count", type=int, default=2000)
     ap.add_argument("--start", type=int, default=0)
     ap.add_argument("--seed", default="v11a")
