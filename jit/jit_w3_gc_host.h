@@ -18,6 +18,8 @@
  *           memory or collect: it gets the roots up front and the interpreter's memory view.
  *   throw   An exception the continuation lets escape is trap 12. Inside a try_table region the
  *           code asks (CW_GC_GUARD_FLAG) for it in JCTX_EH_STATUS instead, like a guarded call.
+ *   homes   An instruction with more operands or results than xargs holds leaves them in its native
+ *           frame (CW_GC_HOMES_FLAG): xargs[0] is their address and xargs[1] how many words there are.
  *
  * The including host defines CW_GC_FN(name) (its exports' prefix), cw_gc_enter (the memory view
  * the interpreter runs on, NULL on failure) and cw_gc_leave (finish pending imports, publish
@@ -32,6 +34,7 @@
 #define CW_CTX_GC 18u                      /* CwJitCtx.reserved[18]: h_gc (W3GC_CTX_H_GC = 344) */
 #define CW_GC_ROOTS_FLAG (1ull << 32)      /* W3GC_ROOTS: a resume, scan roots first */
 #define CW_GC_GUARD_FLAG (1ull << 33)      /* W3GC_GUARDED: report an exception in JCTX_EH_STATUS */
+#define CW_GC_HOMES_FLAG (1ull << 34)      /* W3GC_HOMES: the words are in the native frame */
 #define CW_GC_EH_STATUS 4u                 /* JCTX_EH_STATUS */
 #define CW_GC_UNCAUGHT 12u                 /* TRAP_UNCAUGHT_EXN */
 #define CW_GC_HEAP_FULL 28u                /* TRAP_GC_HEAP_FULL */
@@ -109,7 +112,7 @@ static size_t cw_gc_roots(const CwJitCtx *ctx, uint64_t *buf, uint64_t **out) {
 
 /* The arena is full, or a resume: the paths that need the roots. */
 __attribute__((noinline))
-static uint32_t cw_gc_slow(CwJitCtx *ctx, uint64_t pcw, uint64_t budget, uint32_t rc) {
+static uint32_t cw_gc_slow(CwJitCtx *ctx, uint64_t pcw, uint64_t budget, uint32_t rc, uint64_t *args, uint64_t nargs) {
     uint64_t *vm = ctx_vm(ctx);
     uint64_t *buf = cw_gc_buf;
     uint64_t *roots = NULL;
@@ -118,15 +121,15 @@ static uint32_t cw_gc_slow(CwJitCtx *ctx, uint64_t pcw, uint64_t budget, uint32_
     if ((pcw & CW_GC_ROOTS_FLAG) == 0) {
         CW_GC_FN(gc_collect)(vm, ctx->vm_words, pcw, budget, roots, n);
         uint64_t none = 0;
-        rc = CW_GC_FN(gc_call)(vm, ctx->vm_words, ctx->mem, ctx->mem_len, pcw, budget, ctx->xargs,
-                               CW_JIT_MAX_PARAMS, &none, 0);
+        rc = CW_GC_FN(gc_call)(vm, ctx->vm_words, ctx->mem, ctx->mem_len, pcw, budget, args,
+                               nargs, &none, 0);
     } else {
         uint8_t *mem = cw_gc_enter(ctx);
-        rc = mem ? CW_GC_FN(gc_call)(vm, ctx->vm_words, mem, ctx->mem_len, pcw, budget, ctx->xargs,
-                                     CW_JIT_MAX_PARAMS, roots, n)
+        rc = mem ? CW_GC_FN(gc_call)(vm, ctx->vm_words, mem, ctx->mem_len, pcw, budget, args,
+                                     nargs, roots, n)
                  : 22u;
-        if (mem) rc = cw_gc_leave(ctx, mem, rc, ctx->xargs, CW_JIT_MAX_PARAMS);
-        rc = CW_GC_FN(gc_finish)(vm, ctx->vm_words, pcw, budget, ctx->xargs, CW_JIT_MAX_PARAMS, rc);
+        if (mem) rc = cw_gc_leave(ctx, mem, rc, args, nargs);
+        rc = CW_GC_FN(gc_finish)(vm, ctx->vm_words, pcw, budget, args, nargs, rc);
     }
     if (roots != buf) free(roots);
     return rc;
@@ -134,17 +137,20 @@ static uint32_t cw_gc_slow(CwJitCtx *ctx, uint64_t pcw, uint64_t budget, uint32_
 
 static CwGcRet h_gc(uint64_t pcw, uint64_t budget, CwJitCtx *ctx) {
     uint32_t rc = CW_GC_HEAP_FULL;
+    int homes = (pcw & CW_GC_HOMES_FLAG) != 0;
+    uint64_t *args = homes ? (uint64_t *)(uintptr_t)ctx->xargs[0] : ctx->xargs;
+    uint64_t nargs = homes ? ctx->xargs[1] : CW_JIT_MAX_PARAMS;
     if ((pcw & CW_GC_ROOTS_FLAG) == 0) {
         uint64_t none = 0;
-        rc = CW_GC_FN(gc_call)(ctx_vm(ctx), ctx->vm_words, ctx->mem, ctx->mem_len, pcw, budget, ctx->xargs,
-                               CW_JIT_MAX_PARAMS, &none, 0);
+        rc = CW_GC_FN(gc_call)(ctx_vm(ctx), ctx->vm_words, ctx->mem, ctx->mem_len, pcw, budget, args,
+                               nargs, &none, 0);
     }
-    if (rc == CW_GC_HEAP_FULL) rc = cw_gc_slow(ctx, pcw, budget, rc);
+    if (rc == CW_GC_HEAP_FULL) rc = cw_gc_slow(ctx, pcw, budget, rc, args, nargs);
     if (rc == CW_GC_UNCAUGHT && (pcw & CW_GC_GUARD_FLAG)) {
         ctx->reserved[CW_GC_EH_STATUS] = rc; /* the code dispatches to its handlers next */
-        ctx->xargs[0] = rc = 0;
+        args[0] = rc = 0;
     }
-    CwGcRet r = {rc, ctx->xargs[0]};
+    CwGcRet r = {rc, args[0]};
     return r;
 }
 

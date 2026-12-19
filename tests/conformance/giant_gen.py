@@ -19,6 +19,11 @@ value the function computes, and puts one giant function behind it:
              try_table regions, and branches that carry 300 operands
   export     the host calls a function with 30 results, which calls one with 90 parameters
   eh         try_table regions with typed, _ref and catch_all clauses around calls and throws
+  tail       ten large functions with 3 to 131 parameters and 1 or 12 results that tail call each other in every way
+  refs       call_ref, call_indirect through typed, second and 64-bit tables, table operations
+  memories   three memories, one 64-bit: loads, stores, atomics, bulk operations across them
+  gc         structures, arrays and casts, with constructors of up to 150 operands
+  cont       continuations resumed at hundreds of places, with clauses that carry 70 values
   trap       as dispatch, but cases congruent to the seed modulo 97 divide by zero, read out of bounds or are unreachable
 """
 import argparse
@@ -488,9 +493,367 @@ def export(rng, scale):
     return wrap(inner, f'(func (export "run") (param i32) (result {" ".join(tys)}) (local $x i64)\n' + "\n".join(body) + ")")
 
 
+FOLD = ["i64.const 1099511628211", "i64.mul", "i64.xor"]
+
+
+def tails(rng, scale):
+    """Interpreters in tail-call style: every handler is a large function that tail calls the next one."""
+    parts = ["(tag $x (param i64))"]
+    groups = []
+    for g, nr in enumerate((1, 12)):
+        rs = ["i64"] + [rng.choice(T) for _ in range(nr - 1)]
+        shapes = [["i32"] + [rng.choice(T) for _ in range(np)] for np in (2, 9, 40, 64, 130)]
+        groups.append((rs, shapes))
+        for k, ps in enumerate(shapes):
+            parts.append(f"(type $t{g}_{k} (func " + " ".join(f"(param {t})" for t in ps) + " " + " ".join(f"(result {t})" for t in rs) + "))")
+    names = [f"$t{g}_{k}" for g in range(2) for k in range(5)]
+    parts += ["(table $t 10 funcref)\n(elem (table $t) (i32.const 0) func " + " ".join(n.replace("$t", "$f") for n in names) + ")",
+              "(table $o 10 funcref)\n(elem (table $o) (i32.const 0) func " + " ".join(n.replace("$t", "$f") for n in names) + ")"]
+    for g, (rs, shapes) in enumerate(groups):
+        for k, ps in enumerate(shapes):
+            w = W(rng, ps[1:] + T * 2)
+            cnt, acc = 1 + len(w.types), 2 + len(w.types)
+            for i, t in enumerate(T * 2):
+                w.e("local.get 0", f"i32.const {i * 77773}", "i32.xor", *({"i32": [], "i64": ["i64.extend_i32_u"]}.get(t, [f"{t}.convert_i32_s"])),
+                    f"local.set {len(ps) + i}")
+            while len(w.out) < (30000 if k == 1 else 2500) * scale:
+                w.stmts(4, 3, cnt)
+            w.e("local.get 0", "i32.eqz", "if")
+            w.checksum(acc)
+            if g:
+                w.e(f"local.get {w.pick('i32')}", "i32.const 3", "i32.and", "i32.eqz", "if", f"local.get {acc}", "throw $x", "end")
+            for i, t in enumerate(rs):
+                w.e(f"local.get {acc}", f"i64.const {2 * i + 1}", "i64.mul", *({"i64": [], "i32": ["i32.wrap_i64"]}.get(t, [f"{t}.convert_i64_s"])))
+            w.e("return", "end")
+            for j in rng.sample(range(5), 5) + [k]:
+                last = j == k and w.out[-1] == "end" and w.out.count("return") > 5
+                if not last:
+                    w.e("local.get 0", f"local.get {w.pick('i32')}", "i32.add", "i32.const 5", "i32.rem_u", f"i32.const {j}", "i32.eq", "if")
+                guarded = rng.random() < 0.3
+                if guarded:
+                    w.e("block $no", "try_table (catch_all $no)")
+                w.e("i64.const 3", "local.get 0", "i32.const 1", "i32.sub")
+                for t in shapes[j][1:]:
+                    w.value(t, rng.choice([0, 0, 1]))
+                n = 5 * g + j
+                w.e(*rng.choice([[f"return_call $f{g}_{j}"], [f"i32.const {n}", f"return_call_indirect $t (type $t{g}_{j})"],
+                                 [f"i32.const {n}", f"return_call_indirect $o (type $t{g}_{j})"], [f"ref.func $f{g}_{j}", f"return_call_ref $t{g}_{j}"]]))
+                if guarded:
+                    w.e("end", "end", "unreachable")
+                if not last:
+                    w.e("end")
+            w.e("unreachable")
+            parts.append(f"(func $f{g}_{k} (type $t{g}_{k}) (local " + " ".join(T * 2 + ["i32", "i64"]) + ")\n  " + "\n  ".join(w.out) + ")")
+    body = []
+    for g, (rs, shapes) in enumerate(groups):
+        for k, ps in enumerate(shapes):
+            out = " ".join(f"(result {t})" for t in rs)
+            body += ["block $next", "block $caught (result i64)", f"block $ok {out}", "try_table (catch $x $caught)", f"i32.const {40 + k}"]
+            for i, t in enumerate(ps[1:]):
+                body += ["local.get 0", f"i32.const {i * 31 + k}", "i32.add", *({"i32": [], "i64": ["i64.extend_i32_s"]}.get(t, [f"{t}.convert_i32_s"]))]
+            body += [f"call $f{g}_{k}", "br $ok", "end", "unreachable", "end"]
+            for t in reversed(rs):
+                body += [*({"i64": [], "i32": ["i64.extend_i32_u"]}.get(t, [f"i64.trunc_sat_{t}_s"])), "local.get 1", *FOLD, "local.set 1"]
+            body += ["br $next", "end", "local.get 1", *FOLD, "local.set 1", "end"]
+    parts.append('(func (export "run") (param i32) (result i64) (local i64)\n  ' + "\n  ".join(body) + "\n  local.get 1)")
+    return wrap(*parts)
+
+
+def refs(rng, scale):
+    """Calls through references and through typed, second and 64-bit tables, inside and outside try_table, and table operations."""
+    parts, sigs = ["(tag $x (param i32))"], []
+    for k in range(10):
+        ps = ["i32"] + [rng.choice(T) for _ in range([0, 1, 3, 7, 9, 20, 63, 80, 2, 100][k])]
+        rs = [rng.choice(T) for _ in range([1, 2, 1, 8, 1, 3, 1, 1, 12, 30][k])]
+        sigs.append((ps, rs))
+        parts.append(f"(type $s{k} (func {' '.join(f'(param {t})' for t in ps)} {' '.join(f'(result {t})' for t in rs)}))")
+        for v in range(3):
+            body = ["(if (i32.eq (i32.and (local.get 0) (i32.const 31)) (i32.const %d)) (then (throw $x (local.get 0))))" % (v + 3)]
+            for q, t in enumerate(rs):
+                body.append(f"{t}.const {q + v + 1}")
+                for i in (i for i, x in enumerate(ps) if x == t):
+                    body += [f"local.get {i}", f"{t}.add"]
+            parts.append(f"(func $f{k}_{v} (type $s{k}) " + " ".join(body) + ")")
+        parts.append(f"(table $u{k} 3 8 (ref null $s{k}))\n(elem (table $u{k}) (i32.const 0) (ref null $s{k}) " +
+                     " ".join(f"(ref.func $f{k}_{v})" for v in range(3)) + ")")
+    every = " ".join(f"$f{k}_{v}" for k in range(10) for v in range(3))
+    parts += [f"(table $p 40 64 funcref)\n(table $q i64 40 64 funcref)\n(elem $all func {every})\n(elem (table $p) (i32.const 0) func {every})",
+              f"(elem (table $q) (offset (i64.const 0)) func {every})"]
+    w = W(rng, mixed(rng, 60))
+    cnt, acc = 1 + len(w.types), 2 + len(w.types)
+    w.seed()
+    w.e("i32.const 3", f"local.set {cnt}", "loop $l")
+    while len(w.out) < 50000 * scale + 600:
+        k = rng.randrange(10)
+        ps, rs = sigs[k]
+        if rng.random() < 0.5:
+            w.stmts(2, 2)
+        guarded = rng.random() < 0.6
+        out = " ".join(f"(result {t})" for t in rs)
+        if guarded:
+            w.e("block $no (result i32)", f"block $ok {out}", "try_table (catch $x $no)")
+        for i, t in enumerate(ps):
+            w.value(t, rng.choice([0, 0, 1]))
+            if i == 0 and not guarded:
+                w.e("i32.const -32", "i32.and")
+        v = rng.randrange(3)
+        w.e(*rng.choice([[f"ref.func $f{k}_{v}", f"call_ref $s{k}"], [f"i32.const {v}", f"table.get $u{k}", f"call_ref $s{k}"],
+                         [f"i32.const {v}", f"table.get $u{k}", "ref.as_non_null", f"call_ref $s{k}"],
+                         [f"i32.const {v}", f"call_indirect $u{k} (type $s{k})"], [f"i32.const {3 * k + v}", f"call_indirect $p (type $s{k})"],
+                         [f"i64.const {3 * k + v}", f"call_indirect $q (type $s{k})"]]))
+        if guarded:
+            w.e("br $ok", "end", "unreachable", "end")
+        for t in reversed(rs):
+            w.e(f"local.set {w.pick(t)}")
+        if guarded:
+            w.e("i32.const 1", "end", f"local.set {w.pick('i32')}")
+        if rng.random() < 0.3:
+            x, y, n = rng.randrange(30), rng.randrange(30), rng.randrange(1, 10)
+            w.e(*rng.choice([[f"i32.const {x}", f"i32.const {x}", f"i32.const {n % (31 - x)}", "table.init $p $all"],
+                             [f"i64.const {x}", f"i32.const {x}", f"i32.const {n % (31 - x)}", "table.copy $q $p"],
+                             [f"i32.const {30 + y % 10}", f"ref.func $f{k}_{v}", "table.set $p"],
+                             [f"i64.const {30 + y % 10}", f"ref.func $f{k}_{v}", "i64.const 1", "table.fill $q"],
+                             ["table.size $p", f"local.set {w.pick('i32')}"], ["table.size $q", f"local.set {w.pick('i64')}"],
+                             ["ref.null func", "i32.const 1", "table.grow $p", f"local.set {w.pick('i32')}"],
+                             [f"i32.const {30 + y % 10}", "table.get $p", "ref.is_null", f"local.set {w.pick('i32')}"],
+                             ["block $null", f"i32.const {v}", f"table.get $u{k}", "br_on_null $null", "drop", f"i32.const {x}", f"local.set {w.pick('i32')}", "end"]]))
+    w.e(f"local.get {cnt}", "i32.const 1", "i32.sub", f"local.tee {cnt}", "br_if $l", "end")
+    w.checksum(acc)
+    w.e(f"local.get {acc}")
+    return wrap(*parts, func(w, ["i32", "i64"]))
+
+
+def memories(rng, scale):
+    """Three memories, one of them 64-bit: every access width, atomics, bulk operations across memories, size and grow."""
+    parts = ["(memory $n i64 2 20)\n(memory $o 1 9)\n(data $d \"" + "".join(f"\\{rng.randrange(256):02x}" for _ in range(200)) + "\")"]
+    w = W(rng, mixed(rng, 50))
+    cnt, acc = 1 + len(w.types), 2 + len(w.types)
+    w.seed()
+    mems = [("", "i32"), (" $n", "i64"), (" $o", "i32")]
+
+    def addr(a, mask=0x7FF8):
+        w.value(a, 1)
+        w.e(f"{a}.const {mask}", f"{a}.and")
+    loads = {"i32": ["load", "load8_s", "load8_u", "load16_s", "load16_u"], "f32": ["load"], "f64": ["load"],
+             "i64": ["load", "load8_s", "load8_u", "load16_s", "load16_u", "load32_s", "load32_u"]}
+    stores = {"i32": ["store", "store8", "store16"], "i64": ["store", "store8", "store16", "store32"], "f32": ["store"], "f64": ["store"]}
+    w.e("i32.const 3", f"local.set {cnt}", "loop $l")
+    while len(w.out) < 120000 * scale + 600:
+        (m, a), k = rng.choice(mems), rng.random()
+        off = f" offset={rng.choice([0, 3, 16, 4096])}"
+        if k < 0.3:
+            t = rng.choice(T)
+            addr(a)
+            w.e(f"{t}.{rng.choice(loads[t])}{m}{off}", f"local.set {w.pick(t)}")
+        elif k < 0.55:
+            t = rng.choice(T)
+            addr(a)
+            w.value(t, 1)
+            w.e(f"{t}.{rng.choice(stores[t])}{m}{off}")
+        elif k < 0.75:
+            t = rng.choice(["i32", "i64"])
+            width = rng.choice(["", "8", "16"] + (["32"] if t == "i64" else []))
+            op = rng.choice(["add", "sub", "and", "or", "xor", "xchg", "cmpxchg", "load", "store"])
+            addr(a)
+            if op != "load":
+                w.value(t, 1)
+            if op == "cmpxchg":
+                w.value(t, 1)
+            u = "_u" if width else ""
+            w.e(f"{t}.atomic.{op}{width}{u if op == 'load' else ''}{m}" if op in ("load", "store") else f"{t}.atomic.rmw{width}.{op}{u}{m}")
+            if op != "store":
+                w.e(f"local.set {w.pick(t)}")
+        elif k < 0.83:
+            n, b = rng.choice(mems)
+            addr(a)
+            addr(b)
+            small = "i32" if "i32" in (a, b) else "i64"
+            w.e(f"{small}.const {rng.randrange(300)}", f"memory.copy{m or ' 0'}{n or ' 0'}")
+        elif k < 0.88:
+            addr(a)
+            w.value("i32", 0)
+            w.e(f"{a}.const {rng.randrange(200)}", f"memory.fill{m}")
+        elif k < 0.92:
+            addr(a)
+            w.e("i32.const 7", f"i32.const {rng.randrange(190)}", f"memory.init{m or ' 0'} $d")
+        elif k < 0.95:
+            w.e(f"memory.size{m}", f"local.set {w.pick(a)}")
+        elif k < 0.96 and m:
+            w.e(f"{a}.const 1", f"memory.grow{m}", f"local.set {w.pick(a)}")
+        else:
+            w.stmts(1, 2)
+    w.e(f"local.get {cnt}", "i32.const 1", "i32.sub", f"local.tee {cnt}", "br_if $l", "end")
+    w.checksum(acc)
+    for m, a in mems:
+        w.e(f"{a}.const 32760", f"local.set {cnt if a == 'i32' else acc + 1}", "loop $s")
+        x = cnt if a == "i32" else acc + 1
+        w.e(f"local.get {acc}", "i64.const 31", "i64.mul", f"local.get {x}", f"i64.load{m}", "i64.add", f"local.set {acc}",
+            f"local.get {x}", f"{a}.const 8", f"{a}.sub", f"local.tee {x}", f"{a}.const 0", f"{a}.ne", "br_if $s", "end")
+    w.e(f"local.get {acc}")
+    return wrap(*parts, func(w, ["i32", "i64", "i64"]))
+
+
+def objects(rng, scale):
+    """Structures, arrays, i31 and casts, allocated until the collector runs many times, with constructors of up to 150 operands."""
+    big = [rng.choice(T + ["i8", "i16"]) for _ in range(100)]
+    parts = ["(rec (type $p (sub (struct (field (mut i32)) (field (mut i64)) (field (mut f64)) (field (mut (ref null $p))))))\n"
+             "(type $q (sub $p (struct (field (mut i32)) (field (mut i64)) (field (mut f64)) (field (mut (ref null $p))) (field (mut i8)) (field (mut f32))))))",
+             "(type $b (array (mut i8)))\n(type $l (array (mut i64)))\n(type $r (array (mut (ref null $p))))",
+             "(type $big (struct " + " ".join(f"(field (mut {t}))" for t in big) + "))",
+             "(func $len (param (ref null $p)) (result i32) (local i32)\n  (block $z (loop $n (br_if $z (ref.is_null (local.get 0)))"
+             " (local.set 1 (i32.add (i32.mul (local.get 1) (i32.const 31)) (struct.get $p 0 (local.get 0)))) (local.set 0 (struct.get $p 3 (local.get 0))) (br $n)))\n"
+             "  (local.get 1))"]
+    w = W(rng, mixed(rng, 40))
+    cnt, acc = 1 + len(w.types), 2 + len(w.types)
+    P, Bs, L, R, G = (acc + 1 + 4 * i for i in range(5))
+    w.seed()
+
+    def make(kind, depth=1):
+        for t in ("i32", "i64", "f64"):
+            w.value(t, depth)
+        w.e("ref.null $p")
+        if kind == "q":
+            w.value("i32", 0)
+            w.value("f32", 0)
+        w.e(f"struct.new ${kind}")
+    for i in range(4):
+        make(rng.choice("pq"))
+        w.e(f"local.set {P + i}", "i32.const 9", "i32.const 64", "array.new $b", f"local.set {Bs + i}", "i64.const 5", "i32.const 64", "array.new $l", f"local.set {L + i}")
+        w.e("ref.null $p", "i32.const 64", "array.new $r", f"local.set {R + i}")
+        for t in big:
+            w.value("i32" if t[1:] in ("8", "16") else t, 0)
+        w.e("struct.new $big", f"local.set {G + i}")
+    w.e("i32.const 12", f"local.set {cnt}", "loop $l")
+
+    def index():
+        w.value("i32", 1)
+        w.e("i32.const 63", "i32.and")
+    while len(w.out) < 60000 * scale + 1200:
+        i, j, k = rng.randrange(4), rng.randrange(4), rng.random()
+        if k < 0.16:
+            make(rng.choice("pq"))
+            w.e(f"local.set {P + i}")
+            if rng.random() < 0.5:
+                w.e(f"local.get {R + j}")
+                index()
+                w.e(f"local.get {P + i}", "array.set $r")
+        elif k < 0.24:  # a list through the third field, cut so that the live data stays small
+            w.e(f"local.get {P + i}", f"local.get {P + j}", "ref.eq", "i32.eqz", "if", f"local.get {P + j}", "ref.null $p", "struct.set $p 3",
+                f"local.get {P + i}", f"local.get {P + j}", "struct.set $p 3", "end")
+        elif k < 0.38:
+            q = rng.randrange(3)
+            t = ("i32", "i64", "f64")[q]
+            w.e(f"local.get {P + i}")
+            w.value(t, 1)
+            w.e(f"struct.set $p {q}", f"local.get {P + j}", f"struct.get $p {q}", f"local.set {w.pick(t)}")
+        elif k < 0.46:
+            w.e("block $not (result (ref null $p))", f"local.get {P + i}", "br_on_cast_fail $not (ref null $p) (ref $q)",
+                f"struct.get_{rng.choice('su')} $q 4", f"local.set {w.pick('i32')}", "ref.null $p", "end", "drop")
+        elif k < 0.52:
+            w.e(f"local.get {P + i}", "ref.test (ref $q)", f"local.set {w.pick('i32')}")
+        elif k < 0.60:
+            w.e(f"local.get {Bs + i}")
+            index()
+            w.value("i32", 1)
+            w.e("array.set $b", f"local.get {Bs + j}")
+            index()
+            w.e(f"array.get_{rng.choice('su')} $b", f"local.set {w.pick('i32')}")
+        elif k < 0.68:
+            w.e(f"local.get {L + i}")
+            index()
+            w.value("i64", 1)
+            w.e("array.set $l", f"local.get {L + j}")
+            index()
+            w.e("array.get $l", f"local.set {w.pick('i64')}")
+        elif k < 0.72:
+            n = rng.choice([64, 65, 100, 150])
+            for _ in range(n):
+                w.value("i64", 0)
+            w.e(f"array.new_fixed $l {n}", f"local.set {L + i}")
+        elif k < 0.76:
+            for t in big:
+                w.value("i32" if t[1:] in ("8", "16") else t, 0)
+            w.e("struct.new $big", f"local.set {G + i}")
+        elif k < 0.80:
+            q = rng.randrange(100)
+            t = big[q]
+            small = t in ("i8", "i16")
+            w.e(f"local.get {G + i}", f"struct.get{'_' + rng.choice('su') if small else ''} $big {q}", f"local.set {w.pick('i32' if small else t)}")
+        elif k < 0.84:
+            w.e(f"local.get {R + i}")
+            index()
+            w.e("array.get $r", "call $len", f"local.set {w.pick('i32')}")
+        elif k < 0.87:
+            w.e(f"local.get {Bs + i}", "i32.const 3", f"local.get {Bs + j}", "i32.const 9", "i32.const 40", "array.copy $b $b")
+        elif k < 0.90:
+            w.value("i32", 1)
+            w.e("ref.i31", "i31.get_s", f"local.set {w.pick('i32')}")
+        elif k < 0.92:
+            w.e("i64.const 3", "i32.const 2000", "array.new $l", "array.len", f"local.set {w.pick('i32')}")
+        else:
+            w.stmts(1, 2)
+    w.e(f"local.get {cnt}", "i32.const 1", "i32.sub", f"local.tee {cnt}", "br_if $l", "end")
+    w.checksum(acc)
+    for i in range(4):
+        w.e(f"local.get {P + i}", "ref.null $p", "struct.set $p 3")
+        w.e(f"local.get {P + i}", "call $len", "i64.extend_i32_u", f"local.get {acc}", *FOLD, f"local.set {acc}")
+        w.e(f"local.get {L + i}", "i32.const 17", "array.get $l", f"local.get {acc}", *FOLD, f"local.set {acc}")
+    w.e(f"local.get {acc}")
+    refs = [f"(ref null ${t})" for t in ("p", "b", "l", "r", "big") for _ in range(4)]
+    return wrap(*parts, func(w, ["i32", "i64", *refs]))
+
+
+def switches(rng, scale):
+    """Continuations: hundreds of generators resumed from one function, with exceptions out of them, and clauses that carry 70 values."""
+    many, back = 70, 66
+    parts = ["(type $f (func (param i32) (result i64)))\n(type $c (cont $f))", "(tag $y (param i64) (result i32))\n(tag $x (param i64))",
+             f"(type $fw (func {'(param i32) ' * back}(result i64)))\n(type $cw (cont $fw))",
+             f"(tag $w {'(param i64) ' * many}{'(result i32) ' * back})", "(elem declare func $gen $genw)",
+             "(func $gen (type $f) (local $n i32) (local $s i64)\n  (local.set $n (i32.const 3))\n  (loop $l\n"
+             "    (local.set $s (i64.add (i64.mul (local.get $s) (i64.const 31)) (i64.extend_i32_u (local.get 0))))\n"
+             "    (if (i32.eq (i32.and (local.get 0) (i32.const 15)) (i32.const 5)) (then (throw $x (local.get $s))))\n"
+             "    (local.set 0 (suspend $y (local.get $s)))\n"
+             "    (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))\n  (local.get $s))",
+             "(func $genw (type $fw) (local $n i32) (local $s i64)\n  (local.set $n (i32.const 2))\n  (loop $l\n    " +
+             "\n    ".join(f"(local.set $s (i64.add (i64.rotl (local.get $s) (i64.const 5)) (i64.extend_i32_u (local.get {i}))))" for i in range(back)) + "\n    " +
+             "(suspend $w " + " ".join(f"(i64.add (local.get $s) (i64.const {i}))" for i in range(many)) + ")\n    " +
+             " ".join(f"local.set {i}" for i in reversed(range(back))) +
+             "\n    (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))\n  (local.get $s))"]
+    w = W(rng, mixed(rng, 40))
+    cnt, acc, C, CW = (1 + len(w.types) + k for k in range(4))
+    w.seed()
+    fold = [f"local.get {acc}", *FOLD, f"local.set {acc}"]
+    w.e("i32.const 3", f"local.set {cnt}", "loop $l")
+    while len(w.out) < 45000 * scale + 600:
+        w.stmts(2, 2)
+        big, guarded = rng.random() < 0.2, rng.random() < 0.6
+        con, t, tag, n, r = (CW, "$cw", "$w", many, back) if big else (C, "$c", "$y", 1, 1)
+        w.e(f"ref.func {'$genw' if big else '$gen'}", f"cont.new {t}", f"local.set {con}")
+        w.e("block $all", "block $no (result i64)", "block $done (result i64)", "loop $again", f"block $on {'(result i64) ' * n}(result (ref null {t}))")
+        if guarded:
+            w.e("try_table (catch $x $no)")
+        for _ in range(r):
+            w.value("i32", rng.choice([0, 0, 1]))
+            if not guarded and not big:
+                w.e("i32.const -2", "i32.and")
+        w.e(f"local.get {con}", f"resume {t} (on {tag} $on)", "br $done")
+        if guarded:
+            w.e("end", "unreachable")
+        w.e("end", f"local.set {con}")
+        for _ in range(n):
+            w.e(*fold)
+        w.e(f"local.get {acc}", "i32.wrap_i64", f"local.set {w.pick('i32')}", "br $again", "end", "unreachable", "end", *fold, "br $all", "end",
+            "i64.const 77", "i64.add", *fold, "end")
+    w.e(f"local.get {cnt}", "i32.const 1", "i32.sub", f"local.tee {cnt}", "br_if $l", "end")
+    w.checksum(acc)
+    w.e(f"local.get {acc}")
+    return wrap(*parts, func(w, ["i32", "i64", "(ref null $c)", "(ref null $cw)"]))
+
+
 KINDS = {"dispatch": cases, "nested": lambda r, s: cases(r, s, nested=True), "trap": lambda r, s: cases(r, s, trap=True),
          "locals": many_locals, "vectors": vectors, "stack": deep_stack, "table": table, "straight": straight,
-         "calls": calls, "wide": wide, "export": export, "eh": exceptions}
+         "calls": calls, "wide": wide, "export": export, "eh": exceptions,
+         "tail": tails, "refs": refs, "memories": memories, "gc": objects, "cont": switches}
 
 
 def main():
