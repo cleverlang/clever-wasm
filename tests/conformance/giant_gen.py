@@ -17,6 +17,7 @@ value the function computes, and puts one giant function behind it:
   calls      calls of every arity, call_indirect and memory operations from a 40k-instruction body
   wide       functions of up to 700 parameters and 600 results, called directly, indirectly and inside
              try_table regions, and branches that carry 300 operands
+  export     the host calls a function with 30 results, which calls one with 90 parameters
   eh         try_table regions with typed, _ref and catch_all clauses around calls and throws
   trap       as dispatch, but cases congruent to the seed modulo 97 divide by zero, read out of bounds or are unreachable
 """
@@ -475,9 +476,21 @@ def wide(rng, scale):
     return wrap(*parts, func(w, ["i32", "i64"]))
 
 
+def export(rng, scale):
+    n, m = 90, 30
+    inner = "(func $sum " + "(param i64) " * n + "(result i64) " + "(i64.const 1) " + " ".join(
+        f"(i64.const {2 * i + 3}) i64.mul (local.get {i}) i64.add" for i in range(n)) + ")"
+    tys = [rng.choice(["i32", "i64"]) for _ in range(m)]
+    body = ["(local.set $x (call $sum " + " ".join(f"(i64.add (i64.extend_i32_u (local.get 0)) (i64.const {i}))" for i in range(n)) + "))"]
+    for i, t in enumerate(tys):
+        v = f"(i64.rotl (local.get $x) (i64.const {i}))"
+        body.append(v if t == "i64" else f"(i32.wrap_i64 {v})")
+    return wrap(inner, f'(func (export "run") (param i32) (result {" ".join(tys)}) (local $x i64)\n' + "\n".join(body) + ")")
+
+
 KINDS = {"dispatch": cases, "nested": lambda r, s: cases(r, s, nested=True), "trap": lambda r, s: cases(r, s, trap=True),
          "locals": many_locals, "vectors": vectors, "stack": deep_stack, "table": table, "straight": straight,
-         "calls": calls, "wide": wide, "eh": exceptions}
+         "calls": calls, "wide": wide, "export": export, "eh": exceptions}
 
 
 def main():

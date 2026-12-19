@@ -1395,8 +1395,10 @@ uint32_t cw_jit_call(CwJit *j, uint32_t func, const uint64_t *args, uint32_t nar
                      uint64_t fuel, uint64_t *results, uint32_t *nresults) {
     CwJitFn fn;
     if (!fuel && j->image && cw_jit_prepare(j, func, &fn) == 0 && fn.entry &&
-        nargs == fn.nparams && canonical(args, nargs, fn.i32_mask))
+        nargs == fn.nparams && canonical(args, nargs, fn.i32_mask)) {
+        if (wide_sig(nargs, fn.nresults)) return enter_wide(j, &fn, args, results, nresults);
         return enter(j, fn.entry, args, nargs, results, fn.nresults, nresults, fn.fp_results, fn.fp_params);
+    }
     return cw_jit_call_slow(j, func, args, nargs, fuel, results, nresults);
 }
 

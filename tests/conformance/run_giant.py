@@ -34,7 +34,7 @@ TRAPS = [("unreachable", "unreachable"), ("divide by zero", "div"), ("division b
 def outcome(p):
     out = p.stdout.strip().splitlines()
     if p.returncode == 0 and out:
-        return re.sub(r":i64$", "", out[-1])
+        return " ".join(re.sub(r":i(32|64)$", "", x) for x in out)
     err = p.stderr.lower()
     return next((f"trap {name}" for text, name in TRAPS if text in err), f"exit {p.returncode}: {p.stderr[-300:]}")
 
