@@ -108,7 +108,7 @@ def gen_module(opts, i, path, tmp):
         if p.returncode:
             return None
     else:
-        so = types.SimpleNamespace(seed=opts.seed, wasm_tools=opts.wasm_tools)
+        so = types.SimpleNamespace(seed=opts.seed, wasm_tools=opts.wasm_tools, raw_nans=False)
         wsf_profile = rng.choice(["mvp", "mvp", "imports"])
         if not wsf.smith(so, i, wsf_profile, path, tmp):
             return None
