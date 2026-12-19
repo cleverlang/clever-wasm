@@ -1907,8 +1907,11 @@ private fun armTableHalf(code: &mut Slice<U32>, st: &mut JitState, table: U64, i
   jwWrite(code, at, armInsertHalf(jwRead(code, at), index, delta))
 }
 
-private fun irTable(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, b: U64, fall: U64, relax: Bool) {
+private fun irTable(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, b: U64, fall: U64, relax0: Bool) {
   val n = irSucc1(w, b) -% 1u64
+  // A long table always has full entries.
+  val far = n > IR_TABLE_NEAR
+  val relax = relax0 || far
   val r = irReadG(code, w, st, irCondVal(w, b), JR_S2)
   if (n >= 4u64 && n <= 64u64 && irTableBits(code, w, st, ir, b, n, r, fall)) { return }
   if (n <= 4u64) {
@@ -1934,7 +1937,11 @@ private fun irTable(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState
     return
   }
   val guard = irIndexLimit(w, irCondVal(w, b)) >= n
-  if (guard) { jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, r, n, false)) }
+  if (guard && n < 4096u64) { jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, r, n, false)) }
+  else if (guard) {
+    jMovImm(code, st, JR_S1, n)
+    jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, r, JR_S1, 0u64, 0u64))
+  }
   val def = st.pos
   if (guard) { jEmit(code, st, jitEncBcond(JC_HS)) }
   // ADR is 16 bytes before the table. Narrow entries are signed
@@ -1944,25 +1951,31 @@ private fun irTable(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState
   jEmit(code, st, jitEncRRR(JO_ADD_R, true, JR_S0, JR_S0, JR_S1, 0u64, if (relax) { 0u64 } else { 2u64 }))
   jEmit(code, st, jitEncBr(JR_S0))
   val table = st.pos
-  val patch = if (relax) { JP_TAB32 } else { JP_TAB16 }
+  val patch = if (far) { JP_TAB_FAR } else if (relax) { JP_TAB32 } else { JP_TAB16 }
+  if (far) {
+    if (ir.nPatches >= IR_MAX_PATCHES) { st.fnFailed = 1u64; return }
+    irSetPatchWord(w, ir.nPatches *% 2u64, table)
+    irSetPatchWord(w, ir.nPatches *% 2u64 +% 1u64, jitPatchPack(JP_TABLE, 0u64))
+    ir.nPatches = ir.nPatches +% 1u64
+  }
   // The GVN row identifies a direct edge, a pending edge stub or its
   // final address. A repeated successor needs at most one copy stub.
   jwWrite(w, IRW_GVN +% irSucc(w, b, n), 0u64)
-  for (k in 0u64 until 2048u64) {
+  for (k in 0u64 until IR_TABLE_MAX) {
     if (k >= n) { break }
     val s = irSucc(w, b, k)
     if (irEdge(w, st, b, s) == 0u64) {
       if (ir.nPatches >= IR_MAX_PATCHES) { st.fnFailed = 1u64; return }
       val at = ir.nPatches *% 2u64
       irSetPatchWord(w, at, table +% (if (relax) { k } else { k >> 1u64 }))
-      irSetPatchWord(w, at +% 1u64, jitPatchPack(patch, s | (k << IR_BLOCK_BITS)))
+      irSetPatchWord(w, at +% 1u64, jitPatchPack(patch, if (far) { s } else { s | (k << IR_BLOCK_BITS) }))
       ir.nPatches = ir.nPatches +% 1u64
       jwWrite(w, IRW_GVN +% s, JNOLOCAL)
     } else { jwWrite(w, IRW_GVN +% s, 0u64) }
     if (relax || (k & 1u64) == 0u64) { jEmit(code, st, 0u64) }
   }
   var defAt = ITD_UNSET
-  for (k in 0u64 until 2049u64) {
+  for (k in 0u64 until IR_MAX_SUCC) {
     if (k > n || (!guard && k == n) || st.failed != 0u64 || st.fnFailed != 0u64) { break }
     val s = irSucc(w, b, k)
     var target = jwRead(w, IRW_GVN +% s)
@@ -1989,7 +2002,7 @@ private fun armSharedTable(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut J
                            b: U64, relax: Bool): Bool {
   val (table, defAt) = itdTableOf(w, ir, b)
   val n = irSucc1(w, b) -% 1u64
-  if (table == ITD_UNSET || table >= st.pos || n <= 4u64) { return false }
+  if (table == ITD_UNSET || table >= st.pos || n <= 4u64 || n > IR_TABLE_NEAR) { return false }
   val guard = irIndexLimit(w, irCondVal(w, b)) >= n
   if (guard && (defAt == ITD_UNSET || defAt >= st.pos)) { return false }
   // ADR and B.cond both reach 2^18 words back; keep a margin.
@@ -2439,6 +2452,7 @@ private fun irEmitPass(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Sli
       jEmit(code, st, JO_B)
       jPatchAt(code, st, st.pos -% 1u64, startPos +% 2u64)
     }
+    var farTable = 0u64
     for (k in 0u64 until IR_MAX_PATCHES) {
       if (k >= ir.nPatches || st.failed != 0u64 || st.fnFailed != 0u64) { break }
       val at = irPatchWord(work, k *% 2u64)
@@ -2462,6 +2476,8 @@ private fun irEmitPass(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Sli
         armTableHalf(code, st, at -% (index >> 1u64), index, irBlockPos(work, t & IR_BLOCK_MASK))
       } else if (kind == JP_REGION) {
         // irLinkRegion, once the pass has succeeded.
+      } else if (kind == JP_TABLE) { farTable = at }
+      else if (kind == JP_TAB_FAR) { jwWrite(code, at, (irBlockPos(work, t & IR_BLOCK_MASK) -% farTable) *% 4u64)
       } else if (kind == JP_TAB32) {
         val table = at -% (t >> IR_BLOCK_BITS)
         jwWrite(code, at, (irBlockPos(work, t & IR_BLOCK_MASK) -% table) *% 4u64)
@@ -2744,7 +2760,7 @@ private fun armIfConvert(w: &mut Slice<U32>, ir: &mut IrState) {
   }
   for (b in 0u64 until IR_MAX_BLOCKS) {
     if (b >= ir.nBlocks) { break }
-    for (k in 0u64 until 2049u64) {
+    for (k in 0u64 until IR_MAX_SUCC) {
       if (k >= irSuccCount(w, b)) { break }
       irAddPred(w, ir, irSucc(w, b, k), b)
     }
@@ -2815,6 +2831,7 @@ private fun irRegionsArm64(code: &mut Slice<U32>, w: &mut Slice<U32>, vm: &Slice
                           ir: &mut IrState): Bool {
   if (st.noRoom != 0u64) { return jWhy(w, st, WHY_CODE_SPACE) }
   if (!irBeginRegions(vm, w, st)) { return false }
+  irRegionLiveness(vm, w, st, ir)
   if (!irBuildSetup(vm, w, st, ir) || !armRegion(code, w, vm, st, ir)) {
     return jWhy(w, st, if (st.noRoom != 0u64) { WHY_CODE_SPACE } else { WHY_REGION })
   }

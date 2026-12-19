@@ -36,7 +36,11 @@ const IR_REGION_BLOCKS: U64 = 2048u64
 const IR_REGION_VARS: U64 = 400u64
 const IR_REGION_ENTRIES: U64 = 4096u64
 // Entries of one jump table. A longer br_table is a chain of tables.
-const IR_TABLE_MAX: U64 = 1024u64
+const IR_TABLE_MAX: U64 = 8192u64
+const IR_MAX_SUCC: U64 = IR_TABLE_MAX +% 1u64
+// A patch of a table names its entry in 11 bits beside the block. The entries of a longer table
+// are relative to the latest JP_TABLE patch instead.
+const IR_TABLE_NEAR: U64 = 2047u64
 // A run of reference locals longer than this is nulled in its homes, by a region of its own.
 const IR_REF_RUN: U64 = 32u64
 // Number of the region numbering the slots (JW_VSTAMP).
@@ -44,6 +48,10 @@ const JW_VSERIAL: U64 = JW_VHOME +% 511u64
 // For tests: when nonzero, every function is compiled in regions of at most this many
 // instructions (CW_JIT_REGIONS in the hosts).
 const JW_REGION_TEST: U64 = JW_VHOME +% 510u64
+
+// Words of one set of locals in the region liveness, zero when every local counts as live.
+const JW_LIVE_WORDS: U64 = JW_VHOME +% 509u64
+const JT_POOL_WORDS: U64 = 3u64
 
 // Operand B of a call in a region: the value-stack height below its arguments, and whether a
 // try_table region guards it. A whole-function graph packs the height into the call word, which
@@ -101,7 +109,9 @@ fun irBeginRegions(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState): Bool {
     jwWrite(w, jwLabelAt(i), 0u64)
     jwWrite(w, jwTail(i, JT_MIN), 0u64)
     jwWrite(w, jwTail(i, JT_MAX), 0u64)
+    jwWrite(w, jwTail(i, JT_ORD), 0u64)
   }
+  jwWrite(w, JW_LIVE_WORDS, 0u64)
   for (i in 0u64 until JIT_MAX_FN_INSNS) {
     if (i >= st.codeLen) { break }
     if ((jwRead(w, jwInfoAt(i)) & JI_REACHED) != 0u64) {
@@ -283,6 +293,210 @@ fun irCutRegion(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut IrS
   irScanRegion(vm, w, st, ir, lo, hi, true)
 }
 
+// ---- Which homes a region needs ----
+//
+// A register allocator gives unrelated values the same Wasm local, so most locals a region sets
+// are dead where it ends. Liveness over the regions finds them: `use` holds the locals a region
+// may read before setting them, `kill` those it has set on every way out, and
+//
+//   live(r) = use(r) | (union of live(s) over the regions s it can leave to, minus kill(r)).
+//
+// The iteration starts empty and only adds, so its result counts once nothing changes; a function
+// too large for the pool, or that does not settle, has every local live. Operand slots are live up
+// to the height of the label.
+
+// Word k of set `part` (0 live, 1 use, 2 kill) of region `ord`, in the tail's pool words.
+inline fun irLiveAt(words: U64, ord: U64, part: U64, k: U64): U64 {
+  val j = ((ord -% 1u64) *% 3u64 +% part) *% words +% k
+  jwTail(j / JT_POOL_WORDS, JT_POOL +% j % JT_POOL_WORDS)
+}
+
+// Whether the region that starts at instruction `to` may read the home of local x. One that
+// starts inside a region cut again has no ordinal.
+fun irHomeLive(w: &Slice<U32>, to: U64, x: U64): Bool {
+  val words = jwRead(w, JW_LIVE_WORDS)
+  val ord = jwRead(w, jwTail(to, JT_ORD))
+  words == 0u64 || ord == 0u64 || (jwRead(w, irLiveAt(words, ord, 0u64, x >> 5u64)) & (1u64 << (x & 31u64))) != 0u64
+}
+
+private inline fun irHasBit(set: &Array<U32, 512>, x: U64): Bool =
+  (set[(x >> 5u64) & 511u64].toU64() & (1u64 << (x & 31u64))) != 0u64
+private inline fun irSetBit(set: &mut Array<U32, 512>, x: U64) {
+  set[(x >> 5u64) & 511u64] = (set[(x >> 5u64) & 511u64].toU64() | (1u64 << (x & 31u64))).truncU32()
+}
+
+// The locals set on every path to a label inside the region, in the graph arena, which is idle.
+private inline fun irMeetAt(words: U64, i: U64, k: U64): U64 = IRW_META +% i *% words +% k
+
+// An edge from the region [lo, hi) to instruction t with the locals of `set` set: meet them at an
+// inner label, or in the region's kill set.
+private fun irLiveEdge(w: &mut Slice<U32>, set: &Array<U32, 512>, words: U64, ord: U64, lo: U64, hi: U64, t: U64) {
+  val inside = t > lo && t < hi
+  for (k in 0u64 until 512u64) {
+    if (k >= words) { break }
+    val at = if (inside) { irMeetAt(words, t -% lo, k) } else { irLiveAt(words, ord, 2u64, k) }
+    jwWrite(w, at, jwRead(w, at) & set[k].toU64())
+  }
+}
+
+// Visit the edges of the instruction at i: into `set`'s meets when `into` is zero, else add the
+// live sets of the regions they reach to the live set of region `into`. True when that grew.
+private fun irLiveEdges(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, set: &Array<U32, 512>, words: U64,
+                        ord: U64, lo: U64, hi: U64, i: U64, into: U64): Bool {
+  val pc = st.codeStart +% i
+  val word = jInsnW0(vm, pc)
+  val op = word & 255u64
+  var n = 0u64
+  var kind = 0u64         // 1 w1, 2 a table, 3 the next instruction, 4 w1 and the next
+  if (op == 0x0Cu64 || op == 0xF0u64) { kind = 1u64; n = 1u64 }
+  else if (op == 0x0Du64 || op == 0xF1u64) { kind = 4u64; n = 2u64 }
+  else if (op == 0x0Eu64) { kind = 2u64; n = insnAux2(word).toU64() +% 1u64 }
+  else if (!irIsTerm(op)) { kind = 3u64; n = 1u64 }
+  var prev = JNOLOCAL
+  var grew = false
+  for (k in 0u64 until VM_BRTAB_CAP.toU64()) {
+    if (k >= n) { break }
+    val t = if (kind == 2u64) { (vmGet(vm, OFF_BRTAB +% insnAux3(word).toU64() +% k) & 0xFFFF_FFFFu64) -% st.codeStart }
+            else if (kind == 3u64 || (kind == 4u64 && k != 0u64)) { i +% 1u64 }
+            else { jInsnW1(vm, pc) -% st.codeStart }
+    if (t != prev && irLiveTo(w, st, set, words, ord, lo, hi, t, into)) { grew = true }
+    prev = t
+  }
+  if (st.ehOps != 0u64 && (op == 0x10u64 || op == 0x11u64 || op == OP_THROW.toU64() || op == OP_THROW_REF.toU64())) {
+    for (k in 0u64 until EH_MAX_SITE_CLAUSES) {
+      val cl = jitEhSiteClause(vm, st.ehRegLo, st.ehRegHi, pc, k)
+      if (cl == IR_NONE) { break }
+      val (_, _, _, to, _, _) = jitEhClause(vm, cl)
+      if (irLiveTo(w, st, set, words, ord, lo, hi, to -% st.codeStart, into)) { grew = true }
+    }
+  }
+  grew
+}
+
+private fun irLiveTo(w: &mut Slice<U32>, st: &JitState, set: &Array<U32, 512>, words: U64, ord: U64,
+                     lo: U64, hi: U64, t: U64, into: U64): Bool {
+  if (t >= st.codeLen) { return false }
+  if (into == 0u64) { irLiveEdge(w, set, words, ord, lo, hi, t); return false }
+  val to = jwRead(w, jwTail(t, JT_ORD))
+  if (to == 0u64 || to == into) { return false }
+  var grew = false
+  for (k in 0u64 until 512u64) {
+    if (k >= words) { break }
+    val more = jwRead(w, irLiveAt(words, to, 0u64, k)) & (jwRead(w, irLiveAt(words, into, 2u64, k)) ^ 0xFFFF_FFFFu64)
+    val at = irLiveAt(words, into, 0u64, k)
+    val old = jwRead(w, at)
+    if ((old | more) != old) { jwWrite(w, at, old | more); grew = true }
+  }
+  grew
+}
+
+// The use and kill sets of region `ord`, [lo, hi). Bytecode order visits every edge into a label
+// but a loop's back edges first, and a loop's header dominates those.
+private fun irLiveLocal(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, words: U64, ord: U64, lo: U64, hi: U64) {
+  var set: Array<U32, 512> = [0u32; 512]
+  for (k in 0u64 until 512u64) {
+    if (k >= words) { break }
+    jwWrite(w, irLiveAt(words, ord, 1u64, k), 0u64)
+    jwWrite(w, irLiveAt(words, ord, 2u64, k), 0xFFFF_FFFFu64)
+  }
+  for (i in lo until JIT_MAX_FN_INSNS) {
+    if (i >= hi) { break }
+    val info = jwRead(w, jwInfoAt(i))
+    if (i != lo && (info & JI_JOIN) != 0u64) {
+      for (k in 0u64 until 512u64) {
+        if (k >= words) { break }
+        jwWrite(w, irMeetAt(words, i -% lo, k), 0xFFFF_FFFFu64)
+      }
+    }
+  }
+  for (i in lo until JIT_MAX_FN_INSNS) {
+    if (i >= hi) { break }
+    val info = jwRead(w, jwInfoAt(i))
+    if ((info & JI_REACHED) != 0u64) {
+      if (i != lo && (info & JI_JOIN) != 0u64) {
+        for (k in 0u64 until 512u64) {
+          if (k >= words) { break }
+          val met = jwRead(w, irMeetAt(words, i -% lo, k))
+          set[k] = met.truncU32()
+        }
+      }
+      val pc = st.codeStart +% i
+      val word = jInsnW0(vm, pc)
+      val op = word & 255u64
+      val x = jInsnW1(vm, pc)
+      if (op == 0x20u64) {
+        if (!irHasBit(set, x)) {
+          val at = irLiveAt(words, ord, 1u64, x >> 5u64)
+          jwWrite(w, at, jwRead(w, at) | (1u64 << (x & 31u64)))
+        }
+      } else if (op == 0x21u64 || op == 0x22u64) { irSetBit(set, x) }
+      else if (op == OP_REF_LOCALS.toU64()) {
+        for (k in 0u64 until JIT_MAX_LOCALS) {
+          if (k >= insnAux1(word).toU64() || x +% k >= st.nLocals) { break }
+          irSetBit(set, x +% k)
+        }
+      }
+      val flows = !irIsTerm(op)
+      // A call leaves for its handlers, any other instruction at the end of a block or the region.
+      if (!flows || i +% 1u64 == hi || (st.ehOps != 0u64 && (op == 0x10u64 || op == 0x11u64))) {
+        val _ = irLiveEdges(vm, w, st, set, words, ord, lo, hi, i, 0u64)
+      }
+      // A label the next instruction starts is met here too.
+      if (flows && i +% 1u64 < hi && (jwRead(w, jwInfoAt(i +% 1u64)) & JI_JOIN) != 0u64) {
+        irLiveEdge(w, set, words, ord, lo, hi, i +% 1u64)
+      }
+    }
+  }
+  // The live set starts as the use set.
+  for (k in 0u64 until 512u64) {
+    if (k >= words) { break }
+    jwWrite(w, irLiveAt(words, ord, 0u64, k), jwRead(w, irLiveAt(words, ord, 1u64, k)))
+  }
+}
+
+// Cut the function as the compiler will, number the regions and solve for their live sets.
+fun irRegionLiveness(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut IrState) {
+  val words = (st.nLocals +% 31u64) >> 5u64
+  if (words == 0u64 || words *% IR_REGION_INSNS > JW_SLOW -% IRW_META) { return }
+  var lo = 0u64
+  var ord = 0u64
+  for (step in 0u64 until JIT_MAX_FN_INSNS) {
+    if (lo >= st.codeLen) { break }
+    if ((jwRead(w, jwInfoAt(lo)) & JI_REACHED) == 0u64) { lo = lo +% 1u64 }
+    else {
+      val hi = irCutRegion(vm, w, st, ir, lo, irRegionBudget(w))
+      ord = ord +% 1u64
+      if (hi <= lo || ord *% 3u64 *% words > st.codeLen *% JT_POOL_WORDS) { return }
+      jwWrite(w, jwTail(lo, JT_ORD), ord)
+      irLiveLocal(vm, w, st, words, ord, lo, hi)
+      lo = hi
+    }
+  }
+  if (lo < st.codeLen) { return }
+  val none: Array<U32, 512> = [0u32; 512]
+  for (round in 0u64 until 24u64) {
+    var changed = false
+    var at = ord
+    var last = true       // the next instruction starts a region or is past the end
+    for (j in 0u64 until JIT_MAX_FN_INSNS) {
+      if (j >= st.codeLen || at == 0u64) { break }
+      val i = st.codeLen -% 1u64 -% j
+      if ((jwRead(w, jwInfoAt(i)) & JI_REACHED) != 0u64) {
+        val op = jInsnW0(vm, st.codeStart +% i) & 255u64
+        if (irIsTerm(op) || last || (st.ehOps != 0u64 && (op == 0x10u64 || op == 0x11u64))) {
+          if (irLiveEdges(vm, w, st, none, words, at, 0u64, 0u64, i, at)) { changed = true }
+        }
+        last = false
+        if (jwRead(w, jwTail(i, JT_ORD)) == at) {
+          at = at -% 1u64
+          last = true
+        }
+      }
+    }
+    if (!changed) { jwWrite(w, JW_LIVE_WORDS, words); return }
+  }
+}
+
 private fun irRegionBlocks(w: &mut Slice<U32>, st: &JitState, ir: &mut IrState, vm: &Slice<U64>, lo: U64, hi: U64): Bool {
   val bias = irHeightBias(ir, 0u64)
   var start = true
@@ -323,16 +537,31 @@ fun irRegionExit(w: &mut Slice<U32>, ir: &mut IrState, i: U64, pre: Bool): U64 {
   b
 }
 
-// Write the homes of the variables below `height` that the region changes and an edge to
-// instruction `to` needs.
+private fun irExitNeeds(w: &Slice<U32>, b: U64, x: U64): Bool {
+  if (irTermKind(w, b) != TERM_BR_TAB) { return irHomeLive(w, irPair(irSucc0(w, b), irSucc1(w, b)), x) }
+  var prev = IR_NO_BLK
+  for (k in 0u64 until IR_MAX_SUCC) {
+    if (k >= irSuccCount(w, b)) { break }
+    val s = irSucc(w, b, k)
+    if (s != prev && irTermKind(w, s) == TERM_REGION && irExtra(w, s) != 0u64 &&
+        irHomeLive(w, irPair(irSucc0(w, s), irSucc1(w, s)), x)) { return true }
+    prev = s
+  }
+  false
+}
+
+// Write the homes of the variables below `height` that the region changes and that the block's
+// exits need: its own target, or those of its jump table.
 private fun irWriteHomes(w: &mut Slice<U32>, st: &JitState, ir: &mut IrState, dirty: &Array<U64, 8>, b: U64, height: U64) {
   for (v in 0u64 until IR_MAX_VARS) {
     if (v >= ir.nVars || v >= height || ir.failed != 0u64) { break }
     if ((dirty[(v >> 6u64) & 7u64] & (1u64 << (v & 63u64))) != 0u64) {
       val home = irVarHome(w, ir, v)
-      val ty = if (home < st.nLocals) { jwRead(w, JW_LTY +% home) } else { IR_TY_VOID }
-      val x = irEmit(w, ir, b, IR_VGET, ty, 0u64, IR_NONE, IR_NONE, v, 0u64)
-      irEmit(w, ir, b, IR_FRAME_WRITE, IR_TY_VOID, IR_MEM_WRITE, x, IR_NONE, home, 0u64)
+      if (home >= st.nLocals || irExitNeeds(w, b, home)) {
+        val ty = if (home < st.nLocals) { jwRead(w, JW_LTY +% home) } else { IR_TY_VOID }
+        val x = irEmit(w, ir, b, IR_VGET, ty, 0u64, IR_NONE, IR_NONE, v, 0u64)
+        irEmit(w, ir, b, IR_FRAME_WRITE, IR_TY_VOID, IR_MEM_WRITE, x, IR_NONE, home, 0u64)
+      }
     }
   }
 }
@@ -352,7 +581,7 @@ private fun irRegionHomes(w: &mut Slice<U32>, st: &JitState, ir: &mut IrState) {
     if (t == TERM_REGION && irExtra(w, b) == 0u64) { irWriteHomes(w, st, ir, dirty, b, irBlockStart(w, b)) }
     else if (t == TERM_BR_TAB) {
       var height = 0u64
-      for (k in 0u64 until IR_TABLE_MAX +% 1u64) {
+      for (k in 0u64 until IR_MAX_SUCC) {
         if (k >= irSuccCount(w, b)) { break }
         val s = irSucc(w, b, k)
         if (irTermKind(w, s) == TERM_REGION && irExtra(w, s) != 0u64 && irBlockStart(w, s) > height) { height = irBlockStart(w, s) }
@@ -416,7 +645,7 @@ fun irBuildSetup(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut Ir
   var zero = IR_NONE
   for (k in 0u64 until JIT_MAX_PARAMS) {
     if (k >= st.nParams) { break }
-    if (jwRead(w, JW_LSET +% k) != 0u64) {
+    if (jwRead(w, JW_LSET +% k) != 0u64 && irHomeLive(w, 0u64, k)) {
       irEmit(w, ir, 0u64, IR_PARAM, jwRead(w, JW_LTY +% k), IR_PURE, IR_NONE, IR_NONE, IR_NONE, k)
     }
   }
@@ -427,7 +656,7 @@ fun irBuildSetup(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut Ir
   }
   for (k in st.nParams until JIT_MAX_LOCALS) {
     if (k >= st.nLocals) { break }
-    if (jwRead(w, JW_LSET +% k) != 0u64) {
+    if (jwRead(w, JW_LSET +% k) != 0u64 && irHomeLive(w, 0u64, k)) {
       if (zero == IR_NONE) { zero = irEmit(w, ir, 0u64, IR_CONST, IR_TY_I64, IR_PURE, IR_NONE, IR_NONE, IR_NONE, 0u64) }
       irEmit(w, ir, 0u64, IR_FRAME_WRITE, IR_TY_VOID, IR_MEM_WRITE, zero, IR_NONE, k, 0u64)
     }
