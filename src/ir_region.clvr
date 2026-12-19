@@ -43,6 +43,9 @@ const IR_MAX_SUCC: U64 = IR_TABLE_MAX +% 1u64
 const IR_TABLE_NEAR: U64 = 2047u64
 // A run of reference locals longer than this is nulled in its homes, by a region of its own.
 const IR_REF_RUN: U64 = 32u64
+// An instruction that moves more operands than this gets a region of its own, which moves them
+// home to home.
+const IR_BULK_MOVE: U64 = 64u64
 // Number of the region numbering the slots (JW_VSTAMP).
 const JW_VSERIAL: U64 = JW_VHOME +% 511u64
 // For tests: when nonzero, every function is compiled in regions of at most this many
@@ -182,6 +185,23 @@ private fun irRegionFloor(vm: &Slice<U64>, pc: U64, h: U64): U64 {
   if (low < used) { low } else { used }
 }
 
+// Whether the instruction at pc moves more than IR_BULK_MOVE operands.
+private fun irBulkMove(vm: &Slice<U64>, pc: U64): Bool {
+  val word = jInsnW0(vm, pc)
+  val op = word & 255u64
+  val a = insnAux1(word).toU64()
+  val b = insnAux2(word).toU64()
+  if (op == 0x0Cu64 || op == 0x0Du64 || op == 0x0Fu64 || op == 0xF4u64) { return a > IR_BULK_MOVE }
+  if (op == 0x10u64 || op == 0x11u64) { return a +% b > IR_BULK_MOVE }
+  if (op == 0x0Eu64) {
+    for (k in 0u64 until VM_BRTAB_CAP.toU64()) {
+      if (k > b || insnAux3(word).toU64() +% k >= VM_BRTAB_CAP.toU64()) { break }
+      if (((vmGet(vm, OFF_BRTAB +% insnAux3(word).toU64() +% k) >> 32u64) & 0xFFFFu64) > IR_BULK_MOVE) { return true }
+    }
+  }
+  false
+}
+
 // The lowest label height of the handlers the instruction at pc can raise to.
 private fun irRegionHandlers(vm: &Slice<U64>, st: &JitState, pc: U64, op: U64, low0: U64): U64 {
   var low = low0
@@ -229,6 +249,7 @@ private fun irScanRegion(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir:
         val last = jwRead(w, jwTail(i, JT_MAX))
         if (last > sources) { sources = last }
       }
+      if (cut && irBulkMove(vm, pc)) { break }
       val h = info & JI_HMASK
       val low = irRegionHandlers(vm, st, pc, op, irRegionFloor(vm, pc, h))
       var peak = h
@@ -285,6 +306,13 @@ private fun irScanRegion(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir:
 inline fun irRegionBudget(w: &Slice<U32>): U64 {
   val test = jwRead(w, JW_REGION_TEST)
   if (test != 0u64 && test < IR_REGION_INSNS) { test } else { IR_REGION_INSNS }
+}
+
+// The budget after a region that compiled: what overflowed a table tends to go on, so a budget
+// that was cut recovers step by step.
+inline fun irRegionGrow(w: &Slice<U32>, budget: U64): U64 {
+  val most = irRegionBudget(w)
+  if (budget >= most >> 1u64) { most } else { budget *% 2u64 }
 }
 
 // Where the region that starts at lo ends, with at most `budget` instructions.
@@ -598,7 +626,9 @@ fun irBuildRegion(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut I
   ir.regionStart = lo +% 1u64
   ir.regionEnd = hi +% 1u64
   for (k in 0u64 until 16u64) { ir.selects[k] = IR_NO_BLK }
+  ir.regBulk = false
   if (hi <= lo || hi > st.codeLen || hi -% lo > IR_MAX_BC) { return false }
+  if (hi == lo +% 1u64 && irBulkMove(vm, st.codeStart +% lo)) { return irBuildBulk(vm, w, st, ir, lo) }
   irScanRegion(vm, w, st, ir, lo, hi, false)
   if (ir.nVars > IR_MAX_VARS) { return false }
   irNewBlock(w, ir)
@@ -633,6 +663,83 @@ fun irBuildRegion(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut I
   ir.failed == 0u64
 }
 
+// The region of one instruction that moves many operands (irBulkMove). Every operand is in its
+// home, where the labels, callees and callers below expect them too, so no value gets a name.
+private fun irBuildBulk(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut IrState, lo: U64): Bool {
+  val pc = st.codeStart +% lo
+  val word = jInsnW0(vm, pc)
+  val op = word & 255u64
+  val x = jInsnW1(vm, pc)
+  val a = insnAux1(word).toU64()
+  val n = insnAux2(word).toU64()
+  val h = jwRead(w, jwInfoAt(lo)) & JI_HMASK
+  val cs = st.codeStart
+  ir.regBulk = true
+  ir.regLocals = 0u64
+  ir.regFloor = 0u64
+  ir.nVars = 0u64
+  var b = irNewBlock(w, ir)
+  jwWrite(w, IRW_BCBLK, irPair(b, 0u64))
+  var top = IR_NONE
+  var d = h
+  if (op == 0x0Du64 || op == 0x0Eu64 || op == 0x11u64) {
+    d = h -% 1u64
+    top = irEmit(w, ir, b, IR_FRAME_READ, IR_TY_I32, IR_MEM_READ, IR_NONE, IR_NONE, d, 0u64)
+  }
+  if (op == 0x0Fu64 || op == 0xF4u64) {
+    for (k in 0u64 until JIT_VSTACK_CAP) {
+      if (k >= a) { break }
+      val v = irEmit(w, ir, b, IR_FRAME_READ, IR_TY_I64, IR_MEM_READ, IR_NONE, IR_NONE, d -% a +% k, 0u64)
+      irEmitVsSet(w, ir, b, k, v)
+    }
+    val none = irReserveArgs(ir, 0u64)
+    irSetTerm(w, b, TERM_RET, IR_NONE, none, 0u64, 0u64)
+  } else if (op == 0x0Eu64) {
+    irLowerTable(vm, w, ir, b, top, insnAux3(word).toU64(), n, cs, lo +% 1u64, 0u64 -% lo, 0u64, 0u64, d)
+  } else if (op == 0x0Cu64 || op == 0x0Du64) {
+    val label = irTarget(w, ir, cs, lo +% 1u64, 0u64 -% lo, x, true)
+    val target = irTaken(w, ir, label, n, 0u64, a, d)
+    if (op == 0x0Cu64) { irJump(w, ir, b, target) }
+    else {
+      val next = irTarget(w, ir, cs, lo +% 1u64, 0u64 -% lo, pc +% 1u64, true)
+      irSetTerm(w, b, TERM_BR_IF, top, next, target, 0u64)
+      irAddPred(w, ir, next, b)
+      irAddPred(w, ir, target, b)
+    }
+  } else if (op == 0x10u64 || op == 0x11u64) {
+    val at = d -% a
+    if (d < a || x > IR_NONE) { return false }
+    for (k in 0u64 until JIT_VSTACK_CAP) {
+      if (k >= a) { break }
+      val v = irEmit(w, ir, b, IR_FRAME_READ, IR_TY_I64, IR_MEM_READ, IR_NONE, IR_NONE, at +% k, 0u64)
+      irEmitVsSet(w, ir, b, at +% k, v)
+    }
+    for (k in 0u64 until 4u64) { ir.globalWritten[k] = 0xFFFF_FFFF_FFFF_FFFFu64 }
+    val guarded = jitEhSiteClause(vm, st.ehRegLo, st.ehRegHi, pc, 0u64) != IR_NONE
+    val none = irReserveArgs(ir, 0u64)
+    irEmit(w, ir, b, if (op == 0x11u64) { IR_CALL_IND } else { IR_CALL }, IR_TY_VOID, IR_CALL_FLAG | IR_TRAP, top,
+           at | (if (guarded) { IR_CALL_GUARDED } else { 0u64 }), 0u64, none | (x << 32u64))
+    if (guarded) {
+      val status = irEmit(w, ir, b, IR_EH_STATUS, IR_TY_I32, IR_MEM_READ | IR_MEM_WRITE, IR_NONE, IR_NONE, IR_NONE, 0u64)
+      val cont = irNewBlock(w, ir)
+      val disp = irEhDispatch(vm, w, st, ir, pc, cs, lo +% 1u64, 0u64 -% lo, 0u64, 0u64, d)
+      if (ir.failed != 0u64) { return false }
+      irSetTerm(w, b, TERM_BR_IF, status, cont, disp, 1u64)
+      irAddPred(w, ir, cont, b)
+      irAddPred(w, ir, disp, b)
+      b = cont
+    }
+    for (k in 0u64 until JIT_VSTACK_CAP) {
+      if (k >= n) { break }
+      val v = irEmitVsGet(w, ir, b, at +% k, IR_TY_I64)
+      irEmit(w, ir, b, IR_FRAME_WRITE, IR_TY_VOID, IR_MEM_WRITE, v, IR_NONE, at +% k, 0u64)
+    }
+    val next = irTarget(w, ir, cs, lo +% 1u64, 0u64 -% lo, pc +% 1u64, true)
+    irJump(w, ir, b, next)
+  } else { return false }
+  ir.failed == 0u64 && irDominators(w, ir)
+}
+
 // The frame setup: the parameters and the zeros of the other locals go to their homes.
 fun irBuildSetup(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut IrState): Bool {
   irReset(vm, st, ir)
@@ -642,15 +749,25 @@ fun irBuildSetup(vm: &Slice<U64>, w: &mut Slice<U32>, st: &JitState, ir: &mut Ir
   ir.regFloor = 0u64
   for (k in 0u64 until 16u64) { ir.selects[k] = IR_NO_BLK }
   irNewBlock(w, ir)
+  ir.regBulk = true
   var zero = IR_NONE
+  val wide = jWideSig(st.nParams, st.nResults)
+  for (k in 0u64 until JIT_MAX_LOCALS) {
+    if (k >= st.nParams || !wide) { break }
+    if (jwRead(w, JW_LSET +% k) != 0u64 && irHomeLive(w, 0u64, k)) {
+      val v = irEmitVsGet(w, ir, 0u64, k, IR_TY_I64)
+      irEmit(w, ir, 0u64, IR_FRAME_WRITE, IR_TY_VOID, IR_MEM_WRITE, v, IR_NONE, k, 0u64)
+    }
+  }
+  val first = ir.nInsts
   for (k in 0u64 until JIT_MAX_PARAMS) {
-    if (k >= st.nParams) { break }
+    if (k >= st.nParams || wide) { break }
     if (jwRead(w, JW_LSET +% k) != 0u64 && irHomeLive(w, 0u64, k)) {
       irEmit(w, ir, 0u64, IR_PARAM, jwRead(w, JW_LTY +% k), IR_PURE, IR_NONE, IR_NONE, IR_NONE, k)
     }
   }
   val params = ir.nInsts
-  for (p in 0u64 until JIT_MAX_PARAMS) {
+  for (p in first until IR_MAX_INSTS) {
     if (p >= params) { break }
     irEmit(w, ir, 0u64, IR_FRAME_WRITE, IR_TY_VOID, IR_MEM_WRITE, p, IR_NONE, irImmLo(w, p), 0u64)
   }

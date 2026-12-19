@@ -21,12 +21,27 @@ void cw_jit_set_host_fn(CwJit *j, CwHostFn fn, void *ud) {
     j->ctx->host_ud = ud;
 }
 
+/* A function with more parameters or results than the register ABI carries takes and returns them in
+ * its slots of the interpreter's value stack (jWideSig in src/jit_cfg.clvr). */
+static inline int wide_sig(uint32_t np, uint32_t nr) { return np > CW_JIT_MAX_PARAMS || nr > 8u; }
+
+/* Call an import whose arguments and results live in the value stack at `at`. */
+static uint32_t call_import_at(CwJitCtx *ctx, uint32_t f, uint64_t *at, uint32_t np, uint32_t nr) {
+    uint64_t *res = calloc(nr + 1u, sizeof *res);
+    if (!res) return 22u;
+    uint32_t rc = ctx->h_host_call(ctx->host_ud, f, at, np, res, nr);
+    if (!rc) memcpy(at, res, nr * sizeof *res);
+    free(res);
+    return rc;
+}
+
 /* Imported functions use the same stub as interpreter fallback. */
 static uint32_t call_import(CwJitCtx *ctx, uint32_t f, uint64_t fp, uint64_t depth,
                             uint32_t np, uint32_t nr) {
     if (depth > 1024u) return 6u;
     if (fp > VM_VSTACK_CAP || np > VM_VSTACK_CAP - fp || nr > VM_VSTACK_CAP - fp) return 7u;
-    if (!ctx->h_host_call || nr > 8u) return 24u;
+    if (!ctx->h_host_call) return 24u;
+    if (wide_sig(np, nr)) return call_import_at(ctx, f, (uint64_t *)(void *)ctx + CW_JIT_CTX_WORDS + OFF_VSTACK + fp, np, nr);
     if (np > 8u) {
 #ifdef CW_JIT_XARGS
         if (np > CW_JIT_MAX_PARAMS) return 24u;
@@ -71,8 +86,12 @@ static uint32_t finish_imports(CwJitCtx *ctx, CwJitCtx *real, uint64_t *vm, uint
         uint64_t sig = vm[OFF_FUNCS + 2u * f + 1u];
         uint32_t np = (sig >> 16) & 0xffffu, nr = sig >> 48;
         if (base > VM_VSTACK_CAP || np > VM_VSTACK_CAP - base || nr > VM_VSTACK_CAP - base) return 7u;
-        if (nr > 8u) return 24u;
         uint64_t *args = vm + OFF_VSTACK + base;
+        if (nr > 8u) {
+            if ((rc = call_import_at(ctx, (uint32_t)f, args, np, nr))) return rc;
+            rc = clever_wasm_resume_host(vm, ctx->vm_words, ctx->mem, ctx->mem_len, out, out_len);
+            continue;
+        }
         rc = ctx->h_host_call(ctx->host_ud, (uint32_t)f, args, np, ctx->results, nr);
         if (rc) return rc;
         memcpy(args, ctx->results, nr * sizeof(uint64_t));

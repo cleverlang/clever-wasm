@@ -15,6 +15,8 @@ value the function computes, and puts one giant function behind it:
   table      one br_table of 9000 entries over 3500 labels, with operands on its edges
   straight   600k instructions without a branch
   calls      calls of every arity, call_indirect and memory operations from a 40k-instruction body
+  wide       functions of up to 700 parameters and 600 results, called directly, indirectly and inside
+             try_table regions, and branches that carry 300 operands
   eh         try_table regions with typed, _ref and catch_all clauses around calls and throws
   trap       as dispatch, but cases congruent to the seed modulo 97 divide by zero, read out of bounds or are unreachable
 """
@@ -398,9 +400,84 @@ def exceptions(rng, scale):
     return wrap(*parts, func(w, ["i32", "exnref", "i64"]))
 
 
+def wide(rng, scale):
+    """Signatures past the register ABI (64 parameter slots, 8 results), and wide branches."""
+    parts, sigs = ["(tag $t (param i32))"], []
+    shapes = [(0, 9), (65, 1), (3, 20), (90, 40), (64, 8), (200, 0), (700, 600), (5, 300)]
+    for k, (np, nr) in enumerate(shapes):
+        ps, rs = [rng.choice(T + ["v128"] * (k % 2)) for _ in range(np)], [rng.choice(T) for _ in range(nr)]
+        sigs.append((ps, rs))
+        body = []
+        for i, t in enumerate(ps):
+            x = f"(local.get {i})"
+            v = {"i32": f"(i64.extend_i32_u {x})", "i64": x, "f32": f"(i64.trunc_sat_f32_s {x})", "f64": f"(i64.trunc_sat_f64_s {x})",
+                 "v128": f"(i64x2.extract_lane 0 {x})"}[t]
+            body.append(f"(local.set $s (i64.add (i64.rotl (local.get $s) (i64.const 5)) {v}))")
+        if k in (3, 6):
+            body.append(f"(if (i32.eqz (i32.and (local.get {ps.index('i32')}) (i32.const 3))) (then (throw $t (i32.const {k}))))")
+        out = []
+        for i, t in enumerate(rs):
+            v = f"(i64.mul (local.get $s) (i64.const {2 * i + 1}))"
+            out.append({"i32": f"(i32.wrap_i64 {v})", "i64": v, "f32": f"(f32.convert_i64_s {v})", "f64": f"(f64.convert_i64_s {v})"}[t])
+        sig = " ".join(f"(param {t})" for t in ps) + " " + " ".join(f"(result {t})" for t in rs)
+        parts += [f"(type $w{k} (func {sig}))", f"(func $g{k} (type $w{k}) (local $s i64)\n" + "\n".join(body + out) + ")"]
+    parts.append(f"(table {len(shapes)} funcref)\n(elem (i32.const 0) " + " ".join(f"$g{k}" for k in range(len(shapes))) + ")")
+    w = W(rng, mixed(rng, 40) + ["v128"] * 3)
+    cnt, acc = 1 + len(w.types), 2 + len(w.types)
+    w.types = w.types[:-3]
+    w.seed()
+    vec = 1 + len(w.types)
+
+    def push(ts):
+        for t in ts:
+            w.e(f"local.get {vec + rng.randrange(3)}" if t == "v128" else f"local.get {w.pick(t)}")
+
+    def drop(ts):
+        for t in reversed(ts):
+            w.e(f"local.set {w.pick(t)}")
+    for v in range(3):
+        w.e("local.get 0", "i32x4.splat", f"local.set {vec + v}")
+    many = [[rng.choice(T) for _ in range(300)] for _ in range(2)]
+    w.e("i32.const 4", f"local.set {cnt}", "loop $l")
+    for _ in range(int(40 * scale) + 6):
+        w.stmts(2, 2)
+        k = rng.randrange(len(shapes))
+        ps, rs = sigs[k]
+        call = [f"i32.const {k}", f"call_indirect (type $w{k})"] if rng.random() < 0.4 else [f"call $g{k}"]
+        w.e("i32.const 7", "i64.const 9")  # operands below the call
+        if k in (3, 6) or rng.random() < 0.2:
+            out = " ".join(f"(result {t})" for t in rs)
+            w.e("block $caught (result i32)", f"block $ok {out}", "try_table (catch $t $caught)")
+            push(ps)
+            w.e(*call, "br $ok", "end", "unreachable", "end")
+            drop(rs)
+            w.e("i32.const 0", "end", f"local.set {w.pick('i32')}")
+        else:
+            push(ps)
+            w.e(*call)
+            drop(rs)
+        w.e(f"local.set {w.pick('i64')}", f"local.set {w.pick('i32')}")
+        if rng.random() < 0.5:  # a branch with many operands over junk
+            ts = rng.choice(many)
+            out = " ".join(f"(result {t})" for t in ts)
+            w.e(f"block $b {out}", "i64.const 1", "f32.const 2")
+            push(ts)
+            w.value("i32", 1)
+            w.e(*rng.choice([["br_if $b"], ["i32.const 1", "i32.and", "br_table $b $b"]]))
+            if w.out[-1] == "br_if $b":
+                w.e("br $b")
+            w.e("end")
+            drop(ts)
+    w.e(f"local.get {cnt}", "i32.const 1", "i32.sub", f"local.tee {cnt}", "br_if $l", "end")
+    w.checksum(acc)
+    w.e(f"local.get {acc}")
+    w.types = w.types + ["v128"] * 3
+    return wrap(*parts, func(w, ["i32", "i64"]))
+
+
 KINDS = {"dispatch": cases, "nested": lambda r, s: cases(r, s, nested=True), "trap": lambda r, s: cases(r, s, trap=True),
          "locals": many_locals, "vectors": vectors, "stack": deep_stack, "table": table, "straight": straight,
-         "calls": calls, "eh": exceptions}
+         "calls": calls, "wide": wide, "eh": exceptions}
 
 
 def main():

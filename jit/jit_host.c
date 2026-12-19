@@ -204,18 +204,34 @@ static void eh_attached(CwJitCtx *ctx, uint64_t *vm, uint64_t vm_words, uint64_t
 }
 
 
+/* Interpret function f with a wide signature: arguments and results at the value-stack base fp. */
+static uint32_t interp_wide(CwJitCtx *ctx, uint64_t *vm, uint8_t *mem, uint32_t f, uint64_t fp, uint64_t depth,
+                            uint32_t np, uint32_t nr) {
+    if (fp > VM_VSTACK_CAP || np > VM_VSTACK_CAP - fp || nr > VM_VSTACK_CAP - fp) return 7u;
+    uint64_t *at = vm + OFF_VSTACK + fp, *args = calloc((size_t)np + nr + 2u, sizeof *args);
+    if (!args) return 22u;
+    uint64_t *res = args + np + 1u;
+    memcpy(args, at, np * sizeof *args);
+    uint32_t rc = clever_wasm_jit_interp_call(vm, ctx->vm_words, mem, ctx->mem_len, f, args, np + 1u, np, (uint32_t)fp, (uint32_t)depth, res, nr + 1u);
+    if (rc == 24u) rc = resume_imports(ctx, mem, res, nr);
+    if (!rc) memcpy(at, res, nr * sizeof *res);
+    free(args);
+    return rc;
+}
+
 static uint32_t h_call(uint32_t f, uint64_t fp, uint64_t depth, CwJitCtx *ctx) {
     uint64_t *vm = ctx_vm(ctx);
     uint64_t sig = vm[OFF_FUNCS + 2u * f + 1u];
     uint32_t np = (uint32_t)((sig >> 16) & 0xFFFFu);
     if (f < vm[HDR_NUM_IMPORTED_FUNCS])
         return call_import(ctx, f, fp, depth, np, (uint32_t)(sig >> 48));
-    if (np > CW_JIT_MAX_PARAMS) return 22u;
+    uint8_t *mem = interp_memory(ctx);
+    if (!mem) return 22u;
+    if (wide_sig(np, (uint32_t)(sig >> 48)))
+        return publish_growth(ctx, interp_wide(ctx, vm, mem, f, fp, depth, np, (uint32_t)(sig >> 48)));
     uint64_t args[CW_JIT_MAX_PARAMS] = {0}, res[8] = {0};
     memcpy(args, ctx->args, 8u * sizeof(uint64_t));
     if (np > 8u) memcpy(args + 8, ctx->xargs, (np - 8u) * sizeof *args);
-    uint8_t *mem = interp_memory(ctx);
-    if (!mem) return 22u;
     uint32_t rc = clever_wasm_jit_interp_call(vm, ctx->vm_words, mem, ctx->mem_len, f, args, CW_JIT_MAX_PARAMS,
                                               np, (uint32_t)fp, (uint32_t)depth, res, 8);
     if (rc == 24u) rc = resume_imports(ctx, mem, res, 8);
@@ -1075,8 +1091,8 @@ static void bridge_mark(CwJit *j) {
         uint32_t flags = img->meta[CW_META_FLAGS(f)];
         uint64_t sig = vm[OFF_FUNCS + 2u * f + 1u];
         uint32_t np = (sig >> 16) & 0xffffu, nr = (uint32_t)(sig >> 48);
-        if ((flags & (CW_FLAG_NATIVE | CW_FLAG_LAZY)) && np <= CW_JIT_MAX_PARAMS && nr <= 8u &&
-            np == ((flags >> 8) & 255u) && nr == ((flags >> 16) & 255u))
+        if ((flags & (CW_FLAG_NATIVE | CW_FLAG_LAZY)) && (np & 255u) == ((flags >> 8) & 255u) &&
+            (nr & 255u) == ((flags >> 16) & 255u))
             marked += clever_wasm_bridge_mark(vm, j->vm_words, (uint32_t)f);
     }
     if (marked) clever_wasm_bridge_on(vm, j->vm_words, 1);
@@ -1315,10 +1331,29 @@ int cw_jit_prepare(const CwJit *j, uint32_t func, CwJitFn *out) {
         out->i32_mask = (flags >> 24) | img->narrow[sig & 511u];
         out->fp_params = img->fp_params[func];
         out->fp_results = img->fp_results[func];
-        if (np <= CW_JIT_MAX_PARAMS && nr <= 8 && np == ((flags >> 8) & 255) && nr == ((flags >> 16) & 255))
+        if ((np & 255) == ((flags >> 8) & 255) && (nr & 255) == ((flags >> 16) & 255))
             out->entry = img->code + img->meta[CW_META_ENTRY(func)];
         out->direct = cw_pure_entry(flags, np, nr, out->entry);
     }
+    return 0;
+}
+
+/* A wide signature (wide_sig): the native function finds its arguments at the base of the value stack
+ * and leaves its results there. An enclosing call may have frames in it, so a nested one interprets. */
+static __attribute__((noinline)) uint32_t enter_wide(CwJit *j, const CwJitFn *fn, const uint64_t *args,
+                                                     uint64_t *results, uint32_t *nresults) {
+    CwJitCtx *ctx = j->ctx;
+    uint32_t np = fn->nparams, nr = fn->nresults;
+    if (ctx->entry_sp || j->vm[HDR_HOST_FUNC] || np > VM_VSTACK_CAP || nr > VM_VSTACK_CAP || (nr && !results))
+        return cw_jit_call_slow(j, fn->func, args, np, 0, results, nresults);
+    if (np) memcpy(j->vm + OFF_VSTACK, args, np * sizeof *args);
+    ctx->reserved[CW_CTX_IMAGE] = (uintptr_t)j->image;
+    uint32_t rc = run_tramp(ctx, j->image, fn->entry);
+    ctx->entry_sp = 0;
+    if (rc) return rc;
+    if (nr) memcpy(results, j->vm + OFF_VSTACK, nr * sizeof *results);
+    if (nresults) *nresults = nr;
+    j->vm[HDR_LAST_NRES] = nr;
     return 0;
 }
 
@@ -1332,6 +1367,7 @@ static __attribute__((noinline)) uint32_t call_prepared(CwJit *j, CwJitFn *fn, c
             fn->lazy = 0;
             return cw_jit_call_fn(j, fn, args, nargs, results, nresults);
         }
+        if (wide_sig(nargs, fn->nresults)) return enter_wide(j, fn, args, results, nresults);
         return enter(j, fn->entry, args, nargs, results, fn->nresults, nresults, fn->fp_results, fn->fp_params);
     }
     return cw_jit_call_slow(j, fn->func, args, nargs, 0, results, nresults);
@@ -1374,6 +1410,7 @@ static __attribute__((noinline)) uint32_t bridge_run(CwJitCtx *ctx, uint64_t *vm
     uint32_t budget = (uint32_t)info, charge = (uint32_t)(info >> 32) & 0x7fffffffu;
     uint64_t sig = vm[OFF_FUNCS + 2u * f + 1u];
     void *entry = NULL;
+    int wide = wide_sig(np, nr); /* `args` is where the callee expects its arguments and leaves its results */
     if (img && f < img->meta[CW_META_NFUNCS] && ctx->reserved[CW_CTX_BRIDGE_NEST] < CW_BRIDGE_MAX_NEST) {
         uint32_t flags = img->meta[CW_META_FLAGS(f)];
         if (flags & CW_FLAG_LAZY) {
@@ -1381,8 +1418,8 @@ static __attribute__((noinline)) uint32_t bridge_run(CwJitCtx *ctx, uint64_t *vm
             flags = img->meta[CW_META_FLAGS(f)];
         }
         uint64_t mask = (flags >> 24) | img->narrow[sig & 511u];
-        if ((flags & CW_FLAG_NATIVE) && np == ((flags >> 8) & 255u) && nr == ((flags >> 16) & 255u) &&
-            canonical(args, np, mask))
+        if ((flags & CW_FLAG_NATIVE) && (np & 255u) == ((flags >> 8) & 255u) && (nr & 255u) == ((flags >> 16) & 255u) &&
+            (wide || canonical(args, np, mask)))
             entry = img->code + img->meta[CW_META_ENTRY(f)];
     }
     if (entry) {
@@ -1392,22 +1429,27 @@ static __attribute__((noinline)) uint32_t bridge_run(CwJitCtx *ctx, uint64_t *vm
         memcpy(sargs, ctx->args, sizeof sargs);
         memcpy(sres, ctx->results, sizeof sres);
         memcpy(sreserved, ctx->reserved + 1, sizeof sreserved);
-        pack_args(ctx, args, np, img->fp_params[f]);
+        if (!wide) pack_args(ctx, args, np, img->fp_params[f]);
         ctx->reserved[CW_CTX_BRIDGE_BUDGET] = budget;
         ctx->reserved[CW_CTX_BRIDGE_CHARGE] = charge;
         ctx->reserved[CW_CTX_BRIDGE_NEST] = sreserved[CW_CTX_BRIDGE_NEST - 1u] + 1u;
         if (!ctx->reserved[CW_CTX_STACK_TOP]) ctx->reserved[CW_CTX_STACK_TOP] = entry_sp;
         uint32_t rc = run_tramp(ctx, img, entry);
-        if (!rc) collect_results(res, ctx, nr, img->fp_results[f]);
+        if (!rc && !wide) collect_results(res, ctx, nr, img->fp_results[f]);
         ctx->entry_sp = entry_sp;
         memcpy(ctx->args, sargs, sizeof sargs);
         memcpy(ctx->results, sres, sizeof sres);
         memcpy(ctx->reserved + 1, sreserved, sizeof sreserved);
         return rc;
     }
+    uint32_t prev = clever_wasm_bridge_on(vm, ctx->vm_words, 0);
+    if (wide) {
+        uint32_t rc = interp_wide(ctx, vm, mem, f, budget >> 12, budget & 4095u, np, nr);
+        clever_wasm_bridge_on(vm, ctx->vm_words, prev);
+        return rc;
+    }
     uint64_t a[CW_JIT_MAX_PARAMS] = {0};
     memcpy(a, args, np * sizeof *a);
-    uint32_t prev = clever_wasm_bridge_on(vm, ctx->vm_words, 0);
     uint32_t rc = clever_wasm_jit_interp_call(vm, ctx->vm_words, mem, ctx->mem_len, f, a, CW_JIT_MAX_PARAMS, np,
                                               budget >> 12, budget & 4095u, res, 8);
     if (rc == 24u) rc = resume_imports(ctx, mem, res, 8);
@@ -1426,11 +1468,11 @@ static __attribute__((noinline)) uint32_t bridge_call(CwJitCtx *ctx, uint64_t *v
     uint64_t sig = vm[OFF_FUNCS + 2u * f + 1u];
     uint32_t np = (sig >> 16) & 0xffffu, nr = (uint32_t)(sig >> 48), base = (uint32_t)info >> 12;
     uint32_t rc = 22u;
-    if (np <= CW_JIT_MAX_PARAMS && nr <= 8u && base + np <= VM_VSTACK_CAP && base + nr <= VM_VSTACK_CAP) {
+    if (base + np <= VM_VSTACK_CAP && base + nr <= VM_VSTACK_CAP) {
         rc = publish_growth(ctx, 0);
         if (!rc) rc = publish_growth(ctx, bridge_run(ctx, vm, mem, f, vm + OFF_VSTACK + base, np, nr, info, res));
     }
-    if (!rc) memcpy(vm + OFF_VSTACK + base, res, nr * sizeof *res);
+    if (!rc && !wide_sig(np, nr)) memcpy(vm + OFF_VSTACK + base, res, nr * sizeof *res);
     rc = clever_wasm_bridge_leave(vm, ctx->vm_words, save, CW_BRIDGE_SAVE, rc);
     if (rc) {
         vm[HDR_HOST_FUNC] = 0;
