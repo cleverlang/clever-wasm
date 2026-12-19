@@ -1942,6 +1942,50 @@ private fun armTableHalf(code: &mut Slice<U32>, st: &mut JitState, table: U64, i
   jwWrite(code, at, armInsertHalf(jwRead(code, at), index, delta))
 }
 
+// A table of other regions' labels: full entries, the target instructions until irFillTables.
+private fun irRegionTable(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState,
+                          b: U64, r: U64, n: U64, def: U64, guard: Bool) {
+  jEmit(code, st, jitEncAdr(JR_S0, 24u64))
+  jEmit(code, st, jitEncLdStReg(0xB8A0_5800u64, JR_S1, JR_S0, r))
+  jEmit(code, st, jitEncRRR(JO_ADD_R, true, JR_S0, JR_S0, JR_S1, 0u64, 0u64))
+  jEmit(code, st, jitEncBr(JR_S0))
+  if (ir.nPatches >= IR_MAX_PATCHES) { st.fnFailed = 1u64; return }
+  irSetPatchWord(w, ir.nPatches *% 2u64, st.pos +% 2u64)
+  irSetPatchWord(w, ir.nPatches *% 2u64 +% 1u64, jitPatchPack(JP_REGION_TABLE, n))
+  ir.nPatches = ir.nPatches +% 1u64
+  jEmit(code, st, 0u64)
+  jEmit(code, st, n)
+  for (k in 0u64 until IR_TABLE_MAX) {
+    if (k >= n) { break }
+    val s = irSucc(w, b, k)
+    jEmit(code, st, irPair(irSucc0(w, s), irSucc1(w, s)))
+  }
+  if (guard) {
+    jPatchAt(code, st, def, st.pos)
+    st.immValid = 0u64
+    jClearSlots(st)
+    irJumpEdge(code, w, st, ir, b, irSucc(w, b, n), IR_NO_BLK)
+  }
+}
+
+// Every region has its label: turn the target instructions in the tables into displacements.
+private fun irFillTables(code: &mut Slice<U32>, w: &Slice<U32>, st: &JitState): Bool {
+  var table = jwRead(w, JW_REGION_TABLES)
+  for (t in 0u64 until JIT_MAX_FN_INSNS) {
+    if (table == 0u64) { return true }
+    if (table < 2u64 || table >= st.pos) { return false }
+    val n = jwRead(code, table -% 1u64)
+    for (k in 0u64 until IR_TABLE_MAX) {
+      if (k >= n) { break }
+      val label = jwRead(w, jwLabelAt(jwRead(code, table +% k)))
+      if (label < IR_BOUND_LABEL) { return false }
+      jwWrite(code, table +% k, (label -% IR_BOUND_LABEL -% table) *% 4u64)
+    }
+    table = jwRead(code, table -% 2u64)
+  }
+  false
+}
+
 private fun irTable(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, b: U64, fall: U64, relax0: Bool) {
   val n = irSucc1(w, b) -% 1u64
   // A long table always has full entries.
@@ -1981,6 +2025,10 @@ private fun irTable(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState
   if (guard) { jEmit(code, st, jitEncBcond(JC_HS)) }
   // ADR is 16 bytes before the table. Narrow entries are signed
   // instruction displacements. Relaxation restores full byte offsets.
+  if (irLeavesByTable(w, ir, b)) {
+    irRegionTable(code, w, st, ir, b, r, n, def, guard)
+    return
+  }
   jEmit(code, st, jitEncAdr(JR_S0, 16u64))
   jEmit(code, st, jitEncLdStReg(if (relax) { 0xB8A0_5800u64 } else { 0x78A0_5800u64 }, JR_S1, JR_S0, r))
   jEmit(code, st, jitEncRRR(JO_ADD_R, true, JR_S0, JR_S0, JR_S1, 0u64, if (relax) { 0u64 } else { 2u64 }))
@@ -2147,6 +2195,10 @@ private fun irLinkRegion(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut Jit
       val tag = jwRead(w, slot)
       if (tag >= IR_BOUND_LABEL) { jPatchAt(code, st, at, tag -% IR_BOUND_LABEL) }
       else { jwWrite(code, at, tag); jwWrite(w, slot, at) }
+    } else if (jitPatchKind(kt) == JP_REGION_TABLE) {
+      val table = irPatchWord(w, k *% 2u64)
+      jwWrite(code, table -% 2u64, jwRead(w, JW_REGION_TABLES))
+      jwWrite(w, JW_REGION_TABLES, table)
     }
   }
 }
@@ -2509,7 +2561,7 @@ private fun irEmitPass(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Sli
       } else if (kind == JP_TAB16) {
         val index = t >> IR_BLOCK_BITS
         armTableHalf(code, st, at -% (index >> 1u64), index, irBlockPos(work, t & IR_BLOCK_MASK))
-      } else if (kind == JP_REGION) {
+      } else if (kind == JP_REGION || kind == JP_REGION_TABLE) {
         // irLinkRegion, once the pass has succeeded.
       } else if (kind == JP_TABLE) { farTable = at }
       else if (kind == JP_TAB_FAR) { jwWrite(code, at, (irBlockPos(work, t & IR_BLOCK_MASK) -% farTable) *% 4u64)
@@ -2885,6 +2937,6 @@ private fun irRegionsArm64(code: &mut Slice<U32>, w: &mut Slice<U32>, vm: &Slice
       else { budget = (hi -% lo) >> 1u64; st.fnFailed = 0u64 }
     }
   }
-  if (lo < st.codeLen || !irRegionsBound(w, st)) { return jWhy(w, st, WHY_REGION) }
+  if (lo < st.codeLen || !irRegionsBound(w, st) || !irFillTables(code, w, st)) { return jWhy(w, st, WHY_REGION) }
   true
 }

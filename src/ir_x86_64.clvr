@@ -3325,6 +3325,33 @@ private fun irxJumpEdge(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitSt
   if (succ != fall) { irxBranch(code, w, st, ir, IR_NONE, JP_LABEL, succ) }
 }
 
+private fun irxWord(code: &Slice<U8>, at: U64): U64 {
+  var x = 0u64
+  for (j in 0u64 until 4u64) {
+    if (at +% j < code.len) { x = x | (code[at +% j].toU64() << ((j *% 8u64) & 63u64)) }
+  }
+  x
+}
+
+// As irFillTables on ARM64.
+private fun irxFillTables(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState): Bool {
+  var table = jwRead(w, JW_REGION_TABLES)
+  for (t in 0u64 until JIT_MAX_FN_INSNS) {
+    if (table == 0u64) { return true }
+    if (table < 8u64 || table >= st.pos) { return false }
+    val n = irxWord(code, table -% 4u64)
+    for (k in 0u64 until IR_TABLE_MAX) {
+      if (k >= n) { break }
+      val at = table +% k *% 4u64
+      val label = jwRead(w, jwLabelAt(irxWord(code, at)))
+      if (label < IR_BOUND_LABEL) { return false }
+      xPatchU32(code, st, at, label -% IR_BOUND_LABEL -% table)
+    }
+    table = irxWord(code, table -% 8u64)
+  }
+  false
+}
+
 private fun irxTable(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, b: U64) {
   val n = irSucc1(w, b) -% 1u64
   if (n > IR_TABLE_MAX) { st.fnFailed = 1u64; return }
@@ -3388,6 +3415,27 @@ private fun irxTable(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState
   xMovsxdSib(code, st, XR_S0, XR_S1, XR_S0, 2u64, 0u64)
   xAluRR(code, st, true, 1u64, XR_S1, XR_S0)
   xJmpReg(code, st, XR_S1)
+  val direct = irLeavesByTable(w, ir, b)
+  if (direct) {
+    // A table of other regions' labels: the target instructions until irxFillTables.
+    if (ir.nPatches >= IR_MAX_PATCHES) { st.fnFailed = 1u64; return }
+    irSetPatchWord(w, ir.nPatches *% 2u64, st.pos +% 8u64)
+    irSetPatchWord(w, ir.nPatches *% 2u64 +% 1u64, jitPatchPack(JP_REGION_TABLE, n))
+    ir.nPatches = ir.nPatches +% 1u64
+    xU32(code, st, 0u64)
+    xU32(code, st, n)
+    xPatchRel32(code, st, site, st.pos)
+    for (k in 0u64 until IR_TABLE_MAX) {
+      if (k >= n) { break }
+      val s = irSucc(w, b, k)
+      xU32(code, st, irPair(irSucc0(w, s), irSucc1(w, s)))
+    }
+    if (guard) {
+      xPatchRel32(code, st, def, st.pos)
+      irxJumpEdge(code, w, st, ir, b, irSucc(w, b, n), IR_NO_BLK)
+    }
+    return
+  }
   val table = st.pos
   xPatchRel32(code, st, site, table)
   var defAt = ITD_UNSET
@@ -3547,6 +3595,10 @@ private fun irxLinkRegion(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut Jit
       val tag = jwRead(w, slot)
       if (tag >= IR_BOUND_LABEL) { xPatchRel32(code, st, at, tag -% IR_BOUND_LABEL) }
       else { xPatchU32(code, st, at, tag); jwWrite(w, slot, at) }
+    } else if (jitPatchKind(kt) == JP_REGION_TABLE) {
+      val table = irPatchWord(w, k *% 2u64)
+      xPatchU32(code, st, table -% 8u64, jwRead(w, JW_REGION_TABLES))
+      jwWrite(w, JW_REGION_TABLES, table)
     }
   }
 }
@@ -3909,7 +3961,7 @@ fun irxEmit(code: &mut Slice<U8>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st:
         xPatchRel32(code, st, done, at +% 4u64)
       } else if (kind == JP_TABLE) { farTable = at }
       else if (kind == JP_TAB_FAR) { xPatchU32(code, st, at, irBlockPos(work, t & IR_BLOCK_MASK) -% farTable) }
-      else if (kind != JP_REGION) { xPatchRel32(code, st, at, target) }
+      else if (kind != JP_REGION && kind != JP_REGION_TABLE) { xPatchRel32(code, st, at, target) }
     }
     xFpPool(code, st)
     if (st.litN != 0u64) { vxPool(code, st) }
@@ -4081,7 +4133,7 @@ private fun irxRegions(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64>
       else { budget = (hi -% lo) >> 1u64 }
     }
   }
-  if (lo < st.codeLen || !irRegionsBound(w, st)) { return jWhy(w, st, WHY_REGION) }
+  if (lo < st.codeLen || !irRegionsBound(w, st) || !irxFillTables(code, w, st)) { return jWhy(w, st, WHY_REGION) }
   st.funcNative[st.curFn & 32767u64] = 1u8
   true
 }
