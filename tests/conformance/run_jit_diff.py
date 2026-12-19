@@ -7,8 +7,8 @@ and globals. Suites:
 
   conformance  the 64 execution cases of tests/conformance/run_conformance.py that the JIT compiles (expected traps
                must trap, expected values must not)
-  wasm3_fallback  the multi-memory / memory64 execution cases: the JIT must refuse the module
-               (compile=24, native=0) and the host fallback must match the interpreter bit-exactly
+  wasm3_native the multi-memory / memory64 execution cases: the JIT must compile the module
+               (compile=0, native=1) and match the interpreter bit-exactly
   adversarial  hand-written trap / edge modules: OOB memory at every width and boundary, large
                offsets, grow-then-access, memory larger than the host reservation, div0 and
                INT_MIN/-1 (variable and constant divisors), br_table OOB indices, call_indirect
@@ -126,7 +126,7 @@ class Tally:
 
 
 # --------------------------------------------------------------------------------------------
-# 1. The 64 natively compiled execution conformance cases (+30 Wasm 3.0 calls: JIT refusal + fallback)
+# 1. The 64 natively compiled execution conformance cases (+30 Wasm 3.0 multi-memory / memory64 calls)
 # --------------------------------------------------------------------------------------------
 
 def suite_conformance(td, jit_test, tally):
@@ -136,12 +136,13 @@ def suite_conformance(td, jit_test, tally):
             f.write(data)
         cs = [(e, [a & M64 for a in args], "trap" if trap else "ok") for e, args, trap in calls]
         if name in run_conformance.INTERP_ONLY_EXEC:
-            # Wasm 3.0 multi-memory / memory64: the JIT must refuse the module (compile=24, native=0)
-            # and the host's interpreter fallback must agree bit-exactly with the metered interpreter.
-            res = run_batch(jit_test, p, cs, require_native=False)
-            res = [(e, a, x, ok and kv.get("compile") == "24" and kv.get("native") == "0", kv, line)
+            # Wasm 3.0 multi-memory / memory64 (named for the AOT-C backend, which still refuses them):
+            # the JIT compiles the module (compile=0) and runs every call natively, bit-exactly
+            # matching the metered interpreter (src/jit_w3_mem.clvr).
+            res = run_batch(jit_test, p, cs, require_native=True)
+            res = [(e, a, x, ok and kv.get("compile") == "0" and kv.get("native") == "1", kv, line)
                    for e, a, x, ok, kv, line in res]
-            tally.add("wasm3_fallback", res)
+            tally.add("wasm3_native", res)
         else:
             tally.add("conformance", run_batch(jit_test, p, cs, require_native=True))
 

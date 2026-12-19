@@ -26,6 +26,8 @@
 #define WASM_PAGE 65536u
 #define HDR_NUM_FUNCS 2u
 #define HDR_MEM_PAGES 5u
+#define HDR_MEM_EXT 29u /* MEM_EXT_LAYOUT (bit 0): multi-memory / memory64 slots partition `mem` */
+#define CW_CTX_H_GROWX 17u /* JCTX_H_GROWX: h_growx */
 #define HDR_MEM_MAX_PAGES 6u
 #define HDR_START_FUNC 9u
 #define HDR_LAST_NRES 13u
@@ -107,6 +109,9 @@ static int resize_mapping(CwJitCtx *ctx, uint64_t bytes) {
 
 static uint32_t restore_guard(CwJitCtx *ctx, uint32_t rc) {
     uint64_t bytes = ctx_vm(ctx)[HDR_MEM_PAGES] * WASM_PAGE;
+    /* Multi-memory / memory64: native code bounds-checks every access against its own memory's
+     * slot, so all of `mem` stays read-write (the guard region still follows it). */
+    if (ctx_vm(ctx)[HDR_MEM_EXT] & 1u) bytes = ctx->mem_len;
     return resize_mapping(ctx, bytes < ctx->mem_len ? bytes : ctx->mem_len) ? 22u : rc;
 }
 
@@ -200,6 +205,13 @@ static uint64_t h_grow(uint32_t delta, CwJitCtx *ctx) {
     }
     uint64_t r = clever_wasm_jit_x86_64_mem_grow(vm, ctx->vm_words, ctx->mem, ctx->mem_len, delta);
     if (r != UINT32_MAX && new_bytes > ctx->padding[0]) ctx->padding[0] = new_bytes;
+    return r;
+}
+
+/* memory.grow of memory k of a multi-memory / memory64 module (all of `mem` is read-write). */
+static uint64_t h_growx(uint64_t delta, CwJitCtx *ctx, uint32_t k) {
+    uint64_t r = clever_wasm_jit_x86_64_memx_grow(ctx_vm(ctx), ctx->vm_words, ctx->mem, ctx->mem_len, k, delta);
+    ctx->padding[0] = ctx->mem_len;
     return r;
 }
 
@@ -316,6 +328,7 @@ int cw_jit_init(CwJit *j, uint64_t vm_words, uint64_t mem_len) {
     j->ctx->h_copy = (void *)h_copy;
     j->ctx->h_fill = (void *)h_fill;
     j->ctx->reserved[CW_CTX_H_EH] = (uintptr_t)h_eh;
+    j->ctx->reserved[CW_CTX_H_GROWX] = (uintptr_t)h_growx;
     j->ctx->h_host_call = no_host_fn;
     return 0;
 }
@@ -415,6 +428,11 @@ static int load_zero_backed(CwJit *j, const uint8_t *wasm, size_t len, uint64_t 
     if (rc) {
         *out_rc = rc;
         return 1;
+    }
+    if (j->vm[HDR_MEM_EXT] != 0) {
+        /* A second (imported) memory or memory64 partitions all of `mem`: load normally. */
+        memset(j->mem + lo, 0, (size_t)(hi - lo));
+        return 0;
     }
     j->vm[HDR_MEM_PAGES] = pages;
     if (has_start) {

@@ -64,7 +64,7 @@ echo "== 2/6 trap sites, unsafe, heap, noabort exports"
 python3 tools/jit_gate.py safety | tee "$G/safety.log" || fail "safety" "$G/safety.log"
 [[ ${PIPESTATUS[0]} -eq 0 ]] || fail "safety" "$G/safety.log"
 
-echo "== 3/6 proofs (src/jit_laws.clvr, src/laws.clvr, src/wasm3*_laws.clvr, src/jit_w3_calls_laws.clvr)"
+echo "== 3/6 proofs (src/jit_laws.clvr, src/laws.clvr, src/wasm3*_laws.clvr, src/jit_eh*_laws.clvr, src/jit_w3*_laws.clvr)"
 PROVE_CACHE="$G/prove-cache" tools/prove_jit_laws.sh | tee "$G/proofs.log"
 [[ ${PIPESTATUS[0]} -eq 0 ]] || fail "proofs" "$G/proofs.log"
 if grep -l 'sorryAx' out/proofs/*.prove.log >/dev/null 2>&1; then fail "a Lean proof depends on sorryAx" "out/proofs"; fi

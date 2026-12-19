@@ -50,6 +50,10 @@
 #define CW_JIT_GUARD_BYTES ((8ull << 30) + 65536ull) /* 8 GiB + 64 KiB virtual guard region */
 #define HDR_NUM_FUNCS 2u
 #define HDR_MEM_PAGES 5u
+#define HDR_NUM_MEMS 27u
+#define HDR_MEM_META 28u
+#define HDR_MEM_EXT 29u /* MEM_EXT_LAYOUT (bit 0): multi-memory / memory64 / 1-byte-page slots partition `mem` */
+#define CW_CTX_H_GROWX 17u /* JCTX_H_GROWX; [19], [23] and [24] save registers an LL/SC loop borrows (w3mSaveOff) */
 #define HDR_LAST_NRES 13u
 #define CW_JIT_XARGS 1
 #include "jit_host_imports.h"
@@ -243,6 +247,12 @@ static uint64_t h_grow(uint32_t delta, CwJitCtx *ctx) {
     return r;
 }
 
+/* memory.grow of memory k of a multi-memory / memory64 module. The whole of `mem` is already
+ * read-write for such a module (cw_jit_load), so only the verified page bookkeeping runs. */
+static uint64_t h_growx(uint64_t delta, CwJitCtx *ctx, uint32_t k) {
+    return clever_wasm_jit_memx_grow(ctx_vm(ctx), ctx->vm_words, ctx->mem, ctx->mem_len, k, delta);
+}
+
 static uint32_t h_copy(uint32_t d, uint32_t s, uint32_t n, CwJitCtx *ctx) {
     return clever_wasm_jit_mem_copy(ctx_vm(ctx), ctx->vm_words, ctx->mem, ctx->mem_len, d, s, n);
 }
@@ -296,17 +306,42 @@ static int code_publish(void *map, size_t bytes, size_t used) {
 #endif
 }
 
-uint32_t cw_jit_arm_features(void) {
+/* Bit 0: FEAT_SHA3 (EOR3/BCAX/RAX1). Bit 1: FEAT_LSE (LDADDAL/CASAL/SWPAL for Wasm atomics;
+ * CW_JIT_NO_LSE=1 forces the ARMv8.0 LDAXR/STLXR loops). */
 #if CW_HOST_DARWIN
+static uint32_t arm_sysctl(const char *name) {
     int enabled = 0;
     size_t n = sizeof enabled;
-    return sysctlbyname("hw.optional.arm.FEAT_SHA3", &enabled, &n, NULL, 0) == 0 &&
-           n == sizeof enabled && enabled == 1;
-#elif defined(HWCAP_SHA3)
-    return (getauxval(AT_HWCAP) & HWCAP_SHA3) != 0;
-#else
-    return 0;
+    return sysctlbyname(name, &enabled, &n, NULL, 0) == 0 && n == sizeof enabled && enabled == 1;
+}
 #endif
+
+static uint32_t arm_features_probe(void) {
+    uint32_t f = 0;
+#if CW_HOST_DARWIN
+    f = arm_sysctl("hw.optional.arm.FEAT_SHA3") | arm_sysctl("hw.optional.arm.FEAT_LSE") << 1;
+#else
+#if defined(HWCAP_SHA3)
+    if (getauxval(AT_HWCAP) & HWCAP_SHA3) f |= 1u;
+#endif
+#if defined(HWCAP_ATOMICS)
+    if (getauxval(AT_HWCAP) & HWCAP_ATOMICS) f |= 2u;
+#endif
+#endif
+    const char *no_lse = getenv("CW_JIT_NO_LSE");
+    if (no_lse && no_lse[0] == '1') f &= ~2u;
+    return f;
+}
+
+/* Probed once per process (bit 31 marks the cached value), so compiles pay no syscall. */
+uint32_t cw_jit_arm_features(void) {
+    static _Atomic uint32_t cached;
+    uint32_t f = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (!(f >> 31)) {
+        f = arm_features_probe() | 1u << 31;
+        atomic_store_explicit(&cached, f, memory_order_relaxed);
+    }
+    return f & ~(1u << 31);
 }
 
 static uint32_t *work_map(void) {
@@ -896,6 +931,7 @@ int cw_jit_init(CwJit *j, uint64_t vm_words, uint64_t mem_len) {
     j->ctx->reserved[CW_CTX_LAZY] = (uintptr_t)h_lazy;
     j->ctx->reserved[CW_CTX_H_EH] = (uintptr_t)h_eh;
     j->ctx->reserved[CW_CTX_H_EH_CALL] = (uintptr_t)h_eh_call;
+    j->ctx->reserved[CW_CTX_H_GROWX] = (uintptr_t)h_growx;
     j->ctx->reserved[0] = 0; /* active PROT_READ|PROT_WRITE bytes */
 #if CW_HOST_LINUX
     j->ctx->interp_mem = interp_mem;
@@ -995,6 +1031,11 @@ static int load_zero_backed(CwJit *j, const uint8_t *wasm, size_t len) {
     uint32_t rc = clever_wasm_load(copy, len, j->vm, j->vm_words, j->mem + lo, hi - lo);
     munmap(copy, len);
     if (rc) return 0;
+    if (j->vm[HDR_MEM_EXT] != 0) {
+        /* A second (imported) memory or memory64 partitions all of `mem`: load normally. */
+        memset(j->mem + lo, 0, (size_t)(hi - lo));
+        return 0;
+    }
     j->vm[HDR_MEM_PAGES] = pages;
     j->init_begin = lo;
     j->init_end = hi;
@@ -1013,6 +1054,9 @@ uint32_t cw_jit_load(CwJit *j, const uint8_t *wasm, size_t len) {
         j->loaded_len = len;
     }
     uint64_t active = (rc == 0) ? j->vm[HDR_MEM_PAGES] * WASM_PAGE : 0;
+    /* Multi-memory / memory64: native code bounds-checks every access against its own memory's
+     * slot, so all of `mem` stays read-write (the guard region still follows it). */
+    if (rc == 0 && (j->vm[HDR_MEM_EXT] & 1u)) active = j->mem_len;
     if (active > j->mem_len) active = j->mem_len;
     if (j->mem_len > active) mprotect(j->mem + active, (size_t)(j->mem_len - active), PROT_NONE);
     j->ctx->reserved[0] = active;
@@ -1104,6 +1148,26 @@ void cw_jit_free(CwJit *j) {
     memset(j, 0, sizeof *j);
 }
 
+/* Extended layout: memory k lives in [MX_BASE, MX_BASE + (min(pages, MX_CAP) << lg)) of `mem`
+ * (descriptor words 0 base, 1 pages, 3 cap, 4 flags; memory 0's pages in HDR_MEM_PAGES). Nothing
+ * past a memory's current size is ever written, so zeroing these ranges zeroes all of `mem`
+ * without touching the rest of a large reservation. */
+static void zero_ext_memories(CwJit *j) {
+    const uint64_t *vm = j->vm;
+    uint64_t meta = vm[HDR_MEM_META], n = vm[HDR_NUM_MEMS];
+    if (n > 16u || meta == 0 || meta > j->vm_words || 8u * n > j->vm_words - meta) {
+        memset(j->mem, 0, (size_t)j->mem_len);
+        return;
+    }
+    for (uint64_t k = 0; k < n; k++) {
+        const uint64_t *d = vm + meta + 8u * k;
+        uint64_t pages = k ? d[1] : vm[HDR_MEM_PAGES], p = pages < d[3] ? pages : d[3];
+        uint64_t base = d[0] < j->mem_len ? d[0] : j->mem_len, room = j->mem_len - base;
+        uint64_t bytes = (d[4] & 4u) ? p : (p > room >> 16 ? room : p << 16);
+        memset(j->mem + base, 0, (size_t)(bytes < room ? bytes : room));
+    }
+}
+
 void cw_jit_reset(CwJit *j) {
     CwJitCtx *ctx = j->ctx;
     ctx->reserved[CW_CTX_IMAGE] = 0;
@@ -1117,7 +1181,10 @@ void cw_jit_reset(CwJit *j) {
         /* Release the memfd pages (they read back as zero) instead of dirtying them. */
         if (madvise(j->mem, (size_t)active, MADV_REMOVE))
 #endif
-            memset(j->mem, 0, (size_t)active);
+        {
+            if (j->vm[HDR_MEM_EXT] & 1u) zero_ext_memories(j);
+            else memset(j->mem, 0, (size_t)active);
+        }
         mprotect(j->mem, (size_t)active, PROT_NONE);
     }
     ctx->reserved[0] = 0;

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Prove the ARM64 JIT laws (src/jit_laws.clvr), the interpreter laws (src/laws.clvr), every Wasm 3.0
-# law file (src/wasm3*_laws.clvr), the native exception laws (src/jit_eh*_laws.clvr) and the native
-# calls and tables laws (src/jit_w3_calls_laws.clvr), and check that no law is vacuous.
+# law file (src/wasm3*_laws.clvr), the native exception laws (src/jit_eh*_laws.clvr) and the native Wasm
+# 3.0 laws (src/jit_w3*_laws.clvr: calls and tables, memories and atomics), and check that none is vacuous.
 #
 #   tools/prove_jit_laws.sh            prove every file (certificates cached in $PROVE_CACHE,
 #                                      default out/prove-cache; tools/build_jit.sh starts empty)
