@@ -5,6 +5,7 @@
 #   tools/build_jit.sh --no-bench    skip the benchmarks (the receipts say so)
 #   tools/build_jit.sh --fuzz N      random programs in the differential suite (default 1000)
 #   tools/build_jit.sh --stress N    modules in the high-pressure stress suite (default 400)
+#   tools/build_jit.sh --jobs N      processes of the stress suite (default: half the cores)
 #
 # Hard checks (exit 1 on any failure):
 #   1. both CleverLang translation units compile with --require-noabort, and out/jit_test and
@@ -18,8 +19,9 @@
 #   4. 0 disagreements between the JIT and the verified interpreter: the 64 conformance cases,
 #      the adversarial trap cases, the operator matrix and the fuzz suite; then the high-pressure
 #      stress suite (tests/conformance/run_jit_stress.py) in serial, parallel, lazy and adapter-path
-#      modes; then the recorded regressions (tests/conformance/run_regressions.py) through the
-#      wasm.fyi adapter
+#      modes; then repeated compilations with 1, 4 and 8 threads, which must all give the same code
+#      (tests/conformance/run_jit_determinism.py); then the recorded regressions
+#      (tests/conformance/run_regressions.py) through the wasm.fyi adapter
 #   5. the 7 benchmark workloads return identical results in the JIT, the interpreter, AOT-C,
 #      wasmtime and wasmi (timings are reported, never asserted: the machine may be loaded)
 set -euo pipefail
@@ -35,13 +37,15 @@ bench=1
 fuzz=1000
 stress=400
 seed=21
+jobs=()
 while [[ $# -gt 0 ]]; do
   case $1 in
     --no-bench) bench=0 ;;
     --fuzz) fuzz=$2; shift ;;
     --stress) stress=$2; shift ;;
     --seed) seed=$2; shift ;;
-    *) echo "usage: $0 [--no-bench] [--fuzz N] [--stress N] [--seed S]" >&2; exit 2 ;;
+    --jobs) jobs=(--jobs "$2"); shift ;;
+    *) echo "usage: $0 [--no-bench] [--fuzz N] [--stress N] [--seed S] [--jobs N]" >&2; exit 2 ;;
   esac
   shift
 done
@@ -84,10 +88,13 @@ print(f"   conformance {s['conformance']['agree']}/{s['conformance']['calls']}, 
 sys.exit(0 if ok else 1)
 PY
 if [[ $stress -gt 0 ]]; then
-  python3 tests/conformance/run_jit_stress.py --count "$stress" --seed "gate-$seed" --json "$G/jit-stress.json" \
+  python3 tests/conformance/run_jit_stress.py --count "$stress" --seed "gate-$seed" ${jobs[@]+"${jobs[@]}"} --json "$G/jit-stress.json" \
     --keep "$G/stress-findings" >"$G/jit-stress.log" 2>&1 || fail "stress suite" "$G/jit-stress.log"
   tail -1 "$G/jit-stress.log" | sed 's/^/   /'
 fi
+
+python3 tests/conformance/run_jit_determinism.py --reps 3 >"$G/determinism.log" 2>&1 || fail "determinism" "$G/determinism.log"
+sed 's/^/   /' "$G/determinism.log"
 
 adapters/wasm-fyi/build.sh >"$G/adapter.log" 2>&1 || fail "wasm.fyi adapter build" "$G/adapter.log"
 python3 tests/conformance/run_regressions.py >"$G/regressions.log" 2>&1 || fail "regressions" "$G/regressions.log"

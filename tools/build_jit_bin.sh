@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Build the ARM64 JIT C translation units and the native drivers ($JIT_OUT/jit_test, $JIT_OUT/jit_bench).
+# Build the ARM64 JIT C translation units and the native drivers ($JIT_OUT/jit_test, $JIT_OUT/jit_bench,
+# $JIT_OUT/jit_determinism).
 #
 # Hosts: Darwin/arm64 (Apple Silicon macOS) and Linux/aarch64 (glibc, musl, Android/Termux).
 #   CLEVER_BIN   CleverLang compiler. Optional when $JIT_OUT/jit/cw_{interp,jit}.{c,h} already exist
@@ -54,4 +55,5 @@ if "$cc" -dM -E -x c /dev/null 2>/dev/null | grep -q '__ANDROID__'; then
 fi
 "$cc" "${flags[@]}" "${drv[@]}" jit/jit_test.c "${objects[@]}" ${link_libs[@]+"${link_libs[@]}"} -o "$o/jit_test"
 "$cc" "${flags[@]}" "${drv[@]}" jit/jit_bench.c "${objects[@]}" ${link_libs[@]+"${link_libs[@]}"} -o "$o/jit_bench"
+"$cc" "${flags[@]}" "${drv[@]}" tests/conformance/jit_determinism.c "${objects[@]}" ${link_libs[@]+"${link_libs[@]}"} -o "$o/jit_determinism"
 echo "build_jit_bin: ok ($host)"
