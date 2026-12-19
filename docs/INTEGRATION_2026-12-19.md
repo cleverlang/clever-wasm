@@ -98,3 +98,36 @@ Persistent processes, alternating batches, best sample of each, a second copy of
 - Refused, as before: 32,768 or more functions, a first table of more than 65,536 entries, a `br_table` with more than 65,535
   targets.
 
+## 5. Fifth merge: `fix/deterministic-jit` (`94da9e7`)
+
+It came in after main had moved to `280ce91`. The compiled code no longer depends on the number of threads or on timing
+([DETERMINISTIC_JIT](DETERMINISTIC_JIT.md)). Only certificates conflicted; they were regenerated.
+
+**A miscompile, fixed in `5488877`.** The x86_64 fuzz after this merge found it, but main `6f637ec` already had it:
+`i64.rem_u` by 2^32 to 2^63 returned the dividend when the result had no register. `spill_div.wasm` holds the regression:
+59 of its 2,816 calls were wrong before. ARM64 is not affected.
+
+| | ARM64 | x86_64 (Zen 5) |
+| --- | --- | --- |
+| gate (`tools/build_jit.sh`), at the merge | passes, all stages | ARM64 only |
+| determinism, 1, 4 and 8 threads, 30 compilations each | 175 modules, all equal | |
+| spec suites (12), both tiers | 0 failures | 0 failures |
+| JIT against interpreter | 124,931 agree, at the merge | 133,457 agree |
+| `test_w3_mem_jit.py` | 13,932 agree | 6,966 agree |
+| `run_regressions.py`: 13 modules, both tiers | 8,426 calls, 0 failed | 8,426 calls, 0 failed |
+| fuzz, one thread | 12,000 modules, 0 findings | 24,000 modules, 0 wrong results |
+| fuzz, raw NaNs | 10,000 modules, 0 findings | 10,000 modules, 0 findings |
+| 152 wasm.fyi workloads | 152 correct | 152 correct, at the merge |
+| law files, no certificate cache | | 35 files, 1,769 laws |
+
+- Rows without a note ran with the fix. It changes only `src/ir_x86_64.clvr`, which no ARM64 build contains.
+- The x86_64 fuzz reported one module more: Wasmtime's script format cannot express "a non-null exnref". The fuzzer now counts
+  such calls as not compared.
+- The laws ran on x86_64 because the Mac was too busy for the solver's 60 s limit. `source_sha256` in the certificates
+  depends on the machine and the path; the laws and their keys do not.
+
+**Speed, x86_64, against main `6f637ec`:** calls 0.982, compile 1.000. More than 3% slower: `md4c-markdown-html` 1.051,
+`meshoptimizer-vertex-cache` 1.048, `toml-manifest-parse` 1.048, `url-normalize-parse` 1.034, `zig-chacha20-poly1305` 1.031.
+
+**Not measured:** ARM64 speed after this merge. The Mac had a load of 300 from other work. DETERMINISTIC_JIT measured the calls at
+1.000 against merge 4. Compile time with 4 and 8 threads is still open there.
