@@ -79,7 +79,9 @@ const IRX_SLOT_BIAS: U64 = IRW_UNDO +% IR_MAX_BLOCKS *% 2u64 +% 6u64
 const IRX_RED_STATE: U64 = IRW_UNDO +% IR_MAX_BLOCKS *% 2u64 +% 7u64
 
 inline fun irxBiasedDisp(s: U64, bias: U64): U64 = s *% 8u64 -% bias
-inline fun irxSlotDisp(w: &Slice<U32>, s: U64): U64 = irxBiasedDisp(s, jwRead(w, IRX_SLOT_BIAS))
+// An unassigned slot yields a displacement no encoding accepts: xMemDisp fails the function.
+inline fun irxSlotDisp(w: &Slice<U32>, s: U64): U64 =
+  if (s < 512u64) { irxBiasedDisp(s, jwRead(w, IRX_SLOT_BIAS)) } else { XJIT_BAD_DISP }
 
 // Every push or call of a body goes through this check.
 private fun irxRedZoneFree(w: &Slice<U32>, st: &mut JitState) {
@@ -1062,12 +1064,7 @@ private fun irxFpConst(code: &mut Slice<U8>, st: &mut JitState, wide: Bool, d: U
   xVmovGpr(code, st, wide, true, d, XR_S0)
 }
 
-inline fun irxHome(w: &Slice<U32>, i: U64): U64 {
-  val r = irReg(w, i)
-  if (r == IR_REG_NONE) { IRX_SLOT +% irSpill(w, i) }
-  else if (r == IR_REG_REMAT) { IRX_CONST +% i }
-  else if (irFp(w, i)) { 32u64 +% r } else { r }
-}
+inline fun irxHome(w: &Slice<U32>, i: U64): U64 = irLocOf(jwRead(w, IRW_ALLOC +% i), i, irFp(w, i))
 
 // The copy scheduler may have a live cycle head in r11 or xmm9.
 // Loading a stable global from the context also preserves EFLAGS
@@ -1090,6 +1087,7 @@ fun irxMove(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, dst: U64, f
     val base = if (dst >= IRX_CTX) { XR_CTX } else { XR_RSP }
     val off = if (dst >= IRX_CTX) { (dst -% IRX_CTX) *% 8u64 } else { irxSlotDisp(w, dst -% IRX_SLOT) }
     var r = src
+    if (dst >= IRX_CONST || src == IR_LOC_BAD) { st.fnFailed = 1u64; return }
     if (src >= IRX_CONST) {
       val i = src -% IRX_CONST
       if (irOp(w, i) == IR_GGET) { irxReloadGlobal(code, w, st, i, XR_S0) }
@@ -1105,6 +1103,7 @@ fun irxMove(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, dst: U64, f
     if (r >= 32u64) { xVexMemDisp(code, st, false, 1u64, 3u64, 0x11u64, r -% 32u64, 0u64, base, off) }
     else { xSt64(code, st, base, off, r) }
   } else if (src >= IRX_CONST) {
+    if (src == IR_LOC_BAD) { st.fnFailed = 1u64; return }
     if (irOp(w, src -% IRX_CONST) == IR_GGET) { irxReloadGlobal(code, w, st, src -% IRX_CONST, dst); return }
     val bits = irImm(w, src -% IRX_CONST) & irIntMask(wide)
     if (dst >= 32u64) { irxFpConst(code, st, wide, dst -% 32u64, bits) }
@@ -1127,8 +1126,8 @@ fun irxMove(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, dst: U64, f
 // [1024,2048) counts remaining reads of each writable location.
 private fun irxCopy(w: &mut Slice<U32>, n: U64, dst: U64, src: U64, wide: Bool): U64 {
   if (dst == src) { return n }
-  irSetScratch(w, n, irCopyWord(dst, src, wide))
-  irSetScratch(w, 1024u64 +% dst, 0u64)
+  irSetScratch(w, n, irCopyPack(dst, src, wide))
+  irSetScratch(w, 1024u64 +% (dst & 1023u64), 0u64)
   n +% 1u64
 }
 
