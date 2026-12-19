@@ -52,13 +52,10 @@ def wat2wasm(wat, td, name):
     return out
 
 
-def run_batch(jit_test, wasm_path, calls, require_native, *, global_callback=False, arithmetic_outputs=None):
+def run_batch(jit_test, wasm_path, calls, require_native, *, global_callback=False):
     """calls: list of (export, [args], expect) with expect in {None, 'trap', 'ok', int status}."""
     def line(e, args):
-        fields = [e, *map(str, args)]
-        if arithmetic_outputs:
-            fields.extend(f"@{w},{start},{count}" for w, start, count in arithmetic_outputs(e, args))
-        return " ".join(fields) + "\n"
+        return " ".join([e, *map(str, args)]) + "\n"
     lines = "".join(line(e, args) for e, args, _ in calls)
     cmd = [jit_test, "--batch"] + (["--require-native"] if require_native else []) + [wasm_path]
     # Large batches can fill both stdin and stdout pipes on macOS.
@@ -6534,7 +6531,7 @@ def adv_memcopy_lz():
     return mod, calls
 
 
-def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None, groups=""):
+def suite_adversarial(td, jit_test, tally, *, groups=""):
     for name, fn, native in (("memory", adv_memory, True), ("arm_streams", adv_arm_streams, True),
                              ("numeric_params", adv_numeric_params, True), ("arm_control", adv_arm_control, True),
                              ("bigmem", adv_bigmem, True), ("div", adv_div, True),
@@ -6594,9 +6591,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None, groups=""
         wat, calls = fn()
         p = wat2wasm(wat, td, f"adv_{name}")
         tally.add("adversarial", run_batch(jit_test, p, calls, require_native=native,
-                                             global_callback=name in ("pinned", "wide_import"),
-                                             arithmetic_outputs=arithmetic_outputs if name in
-                                             ("vectors", "dsp_tail", "ir_regions") else None), group=name)
+                                             global_callback=name in ("pinned", "wide_import")), group=name)
     for name, wat, calls in specialize_host_cases.modules(Gen):
         p = wat2wasm(wat, td, f"adv_specialize_{name}")
         tally.add("adversarial", run_batch(jit_test, p, calls, require_native=True, global_callback=2), group="specialize_host")

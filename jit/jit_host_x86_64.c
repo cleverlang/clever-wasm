@@ -29,6 +29,8 @@
 #define HDR_MEM_MAX_PAGES 6u
 #define HDR_START_FUNC 9u
 #define HDR_LAST_NRES 13u
+#define HDR_W3X 31u
+#define VM_HOST_X86 0x36385F4E614E5657ull
 #define CW_JIT_XARGS 1
 #include "jit_host_imports.h"
 #include "jit_host_fast_call.h"
@@ -434,6 +436,7 @@ static int load_zero_backed(CwJit *j, const uint8_t *wasm, size_t len, uint64_t 
 static uint32_t load_impl(CwJit *j, const uint8_t *wasm, size_t len, uint64_t start_fuel, int custom_fuel) {
     if (resize_mapping(j->ctx, j->mem_len)) return 22u;
     uint32_t rc = 0;
+    j->vm[HDR_W3X] = VM_HOST_X86; /* the interpreter returns this host's NaNs: src/nan_ops.clvr */
     int sparse = load_zero_backed(j, wasm, len, start_fuel, &rc);
     j->fresh = 0;
     if (!sparse) {
