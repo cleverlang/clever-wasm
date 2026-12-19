@@ -92,11 +92,20 @@ fi
 
 # The verified C is large: rebuild a unit only when it or these flags changed. The JIT compiler unit is
 # built for size: an eighth of the binary and 0.4 MiB of resident code for 1% of compile time.
-gen_obj() { # $1 = unit, $2 = optimization level
-  [[ -s $O/$1.o && $O/$1.o -nt $GEN/$1.c && $O/$1.o -nt tools/build_cli.sh ]] ||
-    "$CC" "${FLAGS[@]}" "$2" "${GEN_WARN[@]}" -c "$GEN/$1.c" -o "$O/$1.o"
+gen_obj() { # $1 = unit, $2.. = its flags
+  local unit=$1; shift
+  [[ -s $O/$unit.o && $O/$unit.o -nt $GEN/$unit.c && $O/$unit.o -nt tools/build_cli.sh ]] ||
+    "$CC" "${FLAGS[@]}" "$@" "${GEN_WARN[@]}" -c "$GEN/$unit.c" -o "$O/$unit.o"
 }
-gen_obj cw_interp "$INTERP_OPT"
+# The interpreter's speed must not depend on what the linker puts in front of it (up to 20% on Zen 5,
+# 10% on Apple M5: docs/DETERMINISTIC_JIT.md). Start its functions on a cache line and, on x86_64, the
+# blocks that are only jumped to (the opcode handlers) on 32 bytes.
+INTERP_ALIGN=(-falign-functions=64)
+if [[ $(uname -m) == x86_64 ]]; then
+  if "$CC" -dM -E -x c /dev/null | grep -q __clang__; then INTERP_ALIGN+=(-mllvm -align-all-nofallthru-blocks=5)
+  else INTERP_ALIGN+=(-falign-jumps=32); fi
+fi
+gen_obj cw_interp "$INTERP_OPT" "${INTERP_ALIGN[@]}"
 gen_obj "$JIT_TU" -Os
 gen_obj cw_component -O2
 GEN_OBJS=("$O/cw_interp.o" "$O/$JIT_TU.o" "$O/cw_component.o")

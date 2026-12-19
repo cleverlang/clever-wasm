@@ -228,20 +228,94 @@ fun spOnceFn(vm: &Slice<U64>, st: &JitState, f: U64): Bool {
   f >= vmGet(vm, HDR_NUM_IMPORTED_FUNCS) && spOnce(st, f, (range >> 32u64) -% (range & 0xFFFF_FFFFu64))
 }
 
-// Compilation order. Waves 0 and 1 are the leaves and the other functions.
-// A single call site can still be copied with the caller around it, so a
-// moved function is compiled after all if any call to it was emitted;
-// such a body may in turn call another one.
-const SP_WAVES: U64 = 6u64
-
-inline fun spWaveRuns(candidate: Bool, moved: Bool, pending: Bool, wave: U64): Bool =
-  if (wave < 2u64) { !candidate } else if (wave == 2u64) { !moved } else { wave == 5u64 || pending }
-
-fun spWave(vm: &Slice<U64>, st: &JitState, f: U64, wave: U64): Bool =
-  spWaveRuns(wave < 2u64 && spOnceFn(vm, st, f), spBit(st.moved, f), spBit(st.pending, f), wave)
-
-// Whether a function reached by its wave keeps only its interpreter entry.
+// Whether a function keeps only its interpreter entry at the end.
 inline fun spStubOnly(moved: Bool, pending: Bool): Bool = moved && !pending
+
+// Compilation order. The code of a function may depend on two things other
+// functions left behind: the summary of a callee (jPublishLeaf) and whether a
+// body has moved. Waves make both a property of the module. What a wave
+// compiles is decided before it starts, from the results of earlier waves
+// only, and no function of a wave can see what another one of it did. So
+// neither the order within a wave nor the number of threads matters.
+//
+// A body can become a leaf, and publish its summary, only if each of its calls
+// reaches a body that can be inlined down to nothing: the flat bodies. They are
+// compiled first, by height, so that each finds the summaries of all its
+// callees. Two heights are enough: in the wasm.fyi workloads the second changes
+// the code of 54 functions out of 9283 (up to 4% of a workload), a third and a
+// fourth that of one, and each wave is a barrier. The next wave takes every
+// other function except the ones with a single call site. Those wait until
+// their caller is done and did not absorb them. Moved functions that an
+// emitted call needs after all come then too. The last wave takes whatever is
+// left; the other moved functions get an interpreter entry only.
+const SP_FLAT_WAVES: U64 = 2u64
+const SP_WAVES: U64 = 8u64
+
+// Whether f runs in `wave`. `listed` means, in a flat wave, that f is flat at
+// this height; later, that a function still to be compiled calls f.
+inline fun spRuns(wave: U64, candidate: Bool, listed: Bool, moved: Bool, pending: Bool): Bool =
+  if (wave < SP_FLAT_WAVES) { listed && !candidate }
+  else if (wave == SP_FLAT_WAVES) { !candidate }
+  else if (wave +% 1u64 < SP_WAVES) { pending || (!moved && !listed) }
+  else { !spStubOnly(moved, pending) }
+
+inline fun spPublishes(wave: U64): Bool = wave < SP_FLAT_WAVES
+
+// Whether every call of the body reaches a function of the set.
+fun spFlatBody(vm: &Slice<U64>, flat: &Array<U64, 512>, range: U64): Bool {
+  for (pc in (range & 0xFFFF_FFFFu64) until (range >> 32u64)) {
+    val op = jInsnW0(vm, pc) & 255u64
+    if (w3cNoInline(op) || (op == 0x10u64 && !spBit(flat, jInsnW1(vm, pc) & 32767u64))) { return false }
+  }
+  true
+}
+
+inline fun spAdd(set: &mut Array<U64, 512>, f: U64) {
+  val at = (f >> 6u64) & 511u64
+  set[at] = set[at] | (1u64 << (f & 63u64))
+}
+
+// Whether every function has an entry.
+fun spDone(st: &JitState): Bool {
+  for (f in 0u64 until JIT_MAX_FUNCS) {
+    if (f >= st.nFuncs) { break }
+    if (st.funcEntry[f & 32767u64] == 0u64) { return false }
+  }
+  true
+}
+
+// Choose the functions of `wave`. Returns how many there are.
+fun spPlan(vm: &Slice<U64>, st: &mut JitState, wave: U64): U64 {
+  var listed: Array<U64, 512> = [0u64; 512]
+  if (wave != SP_FLAT_WAVES && wave +% 1u64 < SP_WAVES) {
+    for (f in vmGet(vm, HDR_NUM_IMPORTED_FUNCS) until JIT_MAX_FUNCS) {
+      if (f >= st.nFuncs) { break }
+      val range = vmGet(vm, OFF_FUNCS +% 2u64 *% f)
+      if (wave < SP_FLAT_WAVES) {
+        if (!spBit(st.flat, f) && spFlatBody(vm, st.flat, range)) { spAdd(listed, f) }
+      } else if (st.funcEntry[f & 32767u64] == 0u64 && !spStubOnly(spBit(st.moved, f), spBit(st.pending, f))) {
+        for (pc in (range & 0xFFFF_FFFFu64) until (range >> 32u64)) {
+          if ((jInsnW0(vm, pc) & 255u64) == 0x10u64) { spAdd(listed, jInsnW1(vm, pc) & 32767u64) }
+        }
+      }
+    }
+  }
+  st.publish = if (spPublishes(wave)) { 1u64 } else { 0u64 }
+  for (k in 0u64 until 512u64) {
+    if (wave < SP_FLAT_WAVES) { st.flat[k] = st.flat[k] | listed[k] }
+    st.run[k] = 0u64
+  }
+  var n = 0u64
+  for (f in 0u64 until JIT_MAX_FUNCS) {
+    if (f >= st.nFuncs) { break }
+    if (st.funcEntry[f & 32767u64] == 0u64 &&
+        spRuns(wave, spOnceFn(vm, st, f), spBit(listed, f), spBit(st.moved, f), spBit(st.pending, f))) {
+      spAdd(st.run, f)
+      n = n +% 1u64
+    }
+  }
+  n
+}
 
 // A body has moved once the graph holding it became native code. The
 // function then keeps only its interpreter entry.

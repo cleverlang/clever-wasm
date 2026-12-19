@@ -28,14 +28,23 @@ emit_c() {
 build_cc() {
   mkdir -p "$ROOT/out"
   CFLAGS=(-std=c11 -O3 -march=native -Wall -Wextra -Werror "-I$ROOT/jit" "-I$OUT")
+  # The interpreter's speed must not depend on what the linker puts in front of it (up to 20% on Zen 5,
+  # 10% on Apple M5: docs/DETERMINISTIC_JIT.md). Start its functions on a cache line and, on x86_64, the
+  # blocks that are only jumped to (the opcode handlers) on 32 bytes.
+  local align=(-falign-functions=64)
+  if "$CC" -dM -E -x c /dev/null | grep -q __clang__; then align+=(-mllvm -align-all-nofallthru-blocks=5)
+  else align+=(-falign-jumps=32); fi
+  echo "[cc] Compiling the verified C..."
+  "$CC" "${CFLAGS[@]}" "${align[@]}" -c "$OUT/cw_interp.c" -o "$OUT/cw_interp.o"
+  "$CC" "${CFLAGS[@]}" -c "$OUT/cw_jit_x86_64.c" -o "$OUT/cw_jit_x86_64.o"
   echo "[cc] Building out/jit_test_x86_64..."
   "$CC" "${CFLAGS[@]}" \
     "$ROOT/jit/jit_host_x86_64.c" "$ROOT/jit/jit_cache_x86_64.c" "$ROOT/jit/jit_test_x86_64.c" \
-    "$OUT/cw_jit_x86_64.c" "$OUT/cw_interp.c" -lm -o "$ROOT/out/jit_test_x86_64"
+    "$OUT/cw_jit_x86_64.o" "$OUT/cw_interp.o" -lm -o "$ROOT/out/jit_test_x86_64"
   echo "[cc] Building out/jit_bench_x86_64..."
   "$CC" "${CFLAGS[@]}" \
     "$ROOT/jit/jit_host_x86_64.c" "$ROOT/jit/jit_cache_x86_64.c" "$ROOT/jit/jit_bench_x86_64.c" \
-    "$OUT/cw_jit_x86_64.c" "$OUT/cw_interp.c" -lm -o "$ROOT/out/jit_bench_x86_64"
+    "$OUT/cw_jit_x86_64.o" "$OUT/cw_interp.o" -lm -o "$ROOT/out/jit_bench_x86_64"
 }
 
 case "$MODE" in

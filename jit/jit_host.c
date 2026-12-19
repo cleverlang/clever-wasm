@@ -372,7 +372,10 @@ static void work_unmap(uint32_t *work) {
  * the memory, the threads and the cache maintenance. */
 #define CW_CTX_LAZY 2u /* CwJitCtx.reserved[]: the compiler behind lazy stubs (see CW_CTX_IMAGE) */
 #define HDR_CODE_LEN 10u
-#define CODE_LIMIT_WORDS (1u << 25) /* 128 MiB: every branch between two functions reaches */
+/* Address space for the code of every module, 128 MiB: every branch between two functions reaches.
+ * One size for all, so that how a module is compiled does not decide whether it fits. */
+#define CODE_LIMIT_WORDS (1u << 25)
+#define CODE_END 0x0000DEADu /* UDF: stands behind the code of a partly used segment */
 
 static long env_long(const char *name, long fallback) {
     const char *s = getenv(name);
@@ -398,7 +401,8 @@ static int lazy_mode(const uint64_t *vm) {
 #define MAX_THREADS 16u
 #define THREAD_FUNCS 64u   /* a smaller module compiles serially ... */
 #define THREAD_INSNS 4096u /* ... and each thread needs this much bytecode to be worth starting */
-#define PARALLEL_WAVES 5u  /* the last wave only emits interpreter entries */
+#define WAVE_INSNS 512u    /* a wave of less bytecode is quicker on one thread */
+#define LAST_WAVE 7u       /* SP_WAVES - 1 in src/ir_specialize.clvr */
 
 static unsigned compile_threads(const uint64_t *vm) {
     long cpus = sysconf(_SC_NPROCESSORS_ONLN);
@@ -420,12 +424,13 @@ typedef struct {
 
 /* ---- parallel ----
  *
- * The functions are compiled in the same waves as serially: leaves, whose summaries the
- * callers use, then the rest, then single-call functions that did not move into their
- * caller. Within a wave the threads take chunks of functions. Each writes to its own work
- * arena and to segments of the one code mapping that it claims as it goes, so code is
- * written once, at its final address. At each barrier the results are merged into the
- * module's work arena, from which every thread updates its own. */
+ * The serial build defines the result. This one gives every function the same code or gives up,
+ * and then the serial build runs. The functions are compiled in the same waves: what a wave
+ * compiles is planned at the barrier before it, and the code of a function depends on results of
+ * earlier waves only (src/ir_specialize.clvr). So it does not matter which thread takes which
+ * chunk, or when. Each thread writes to its own work arena and to segments of the one code mapping
+ * that it claims as it goes, so code is written once, at its final address. At each barrier the
+ * results are merged into the module's work arena, from which every thread updates its own. */
 
 typedef struct { uint32_t lo, hi; uint64_t insns; } Chunk;
 typedef struct { uint32_t at, end; } Span;
@@ -451,7 +456,8 @@ struct Team {
     void (*job)(Worker *);
     pthread_mutex_t lock; /* the fields below */
     pthread_cond_t start, done;
-    unsigned round, running;
+    unsigned round, running; /* threads now in `job`, without the first */
+    int over;
     uint32_t next_word; /* first word of the mapping in no segment */
     Span *pool;         /* space left over in earlier segments */
     uint32_t npool;
@@ -459,16 +465,18 @@ struct Team {
 
 #define MAX_SPANS 16384u
 #define SEGMENT_NEED(insns) ((insns) * 3u + 512u)   /* jRangeNeed */
-#define SEGMENT_AMPLE(insns) ((insns) * 3u + 8192u) /* jRangeAmple */
+#define SEGMENT_AMPLE(insns) ((insns) * 3u + 8192u) /* enough for every function of the wasm.fyi corpora */
 
 static uint64_t fn_insns(const uint64_t *vm, uint32_t f) {
     uint64_t range = vm[OFF_FUNCS + 2u * f];
     return (range >> 32) - (range & 0xffffffffu);
 }
 
-/* Give back what is left of the current segment. With t->lock held. */
+/* Give back what is left of the current segment. With t->lock held. What follows the code may hold
+ * the start of a function that did not fit: end it visibly. */
 static void release_segment(Worker *w) {
     Team *t = w->team;
+    if (w->seg.at < w->seg.end) t->b->code[w->seg.at] = CODE_END;
     if (w->seg.end == t->next_word) t->next_word = w->seg.at;
     else if (w->seg.end - w->seg.at >= SEGMENT_NEED(0) && t->npool < MAX_SPANS) t->pool[t->npool++] = w->seg;
     w->seg = (Span){0, 0};
@@ -503,6 +511,7 @@ static int take_segment(Worker *w, uint64_t need, uint64_t size) {
 static void compile_chunks(Worker *w) {
     Team *t = w->team;
     const Build *b = t->b;
+    if (atomic_load_explicit(&t->next_chunk, memory_order_relaxed) >= t->nchunks) return; /* too late to help */
     clever_wasm_jit_merge(w->work, CW_JIT_WORK_WORDS, b->work, CW_JIT_WORK_WORDS);
     for (uint32_t i; (i = atomic_fetch_add_explicit(&t->next_chunk, 1, memory_order_relaxed)) < t->nchunks;) {
         uint32_t lo = t->chunks[i].lo, hi = t->chunks[i].hi;
@@ -517,12 +526,14 @@ static void compile_chunks(Worker *w) {
                 w->seg.at = pos;
             }
             if (f >= hi) break;
-            /* `f` did not fit. A function that fails with ample space is left to the last, serial
-             * pass. One that fails with the space it usually takes gets an ample segment. */
-            uint64_t insns = fn_insns(b->vm, f), room = w->seg.end - w->seg.at, ample = SEGMENT_AMPLE(insns);
-            lo = room >= ample ? f + 1 : f;
-            if (room < ample && take_segment(w, room >= SEGMENT_NEED(insns) ? ample : SEGMENT_NEED(insns), ample))
-                atomic_store_explicit(&t->failed, 1, memory_order_relaxed);
+            /* `f` did not fit. Try again with the space it usually takes, then with ample space,
+             * then with twice as much each time. */
+            uint64_t insns = fn_insns(b->vm, f), room = w->seg.end - w->seg.at;
+            uint64_t need = SEGMENT_NEED(insns), ample = SEGMENT_AMPLE(insns);
+            if (room >= ample) need = ample = room * 2u;
+            else if (room >= need) need = ample;
+            lo = f;
+            if (take_segment(w, need, ample)) atomic_store_explicit(&t->failed, 1, memory_order_relaxed);
         }
     }
     pthread_mutex_lock(&t->lock);
@@ -530,16 +541,21 @@ static void compile_chunks(Worker *w) {
     pthread_mutex_unlock(&t->lock);
 }
 
-/* All entries are final. Bind this thread's calls, then publish its code. */
-static void link_code(Worker *w) {
-    const Build *b = w->team->b;
-    clever_wasm_jit_merge(w->work, CW_JIT_WORK_WORDS, b->work, CW_JIT_WORK_WORDS);
-    if (!clever_wasm_jit_link(b->code, b->words, w->work, CW_JIT_WORK_WORDS))
-        atomic_store_explicit(&w->team->failed, 1, memory_order_relaxed);
+/* All entries are final. Bind the calls that each thread emitted, then publish its code. Any thread
+ * does this for any other. */
+static void link_code(Worker *self) {
+    Team *t = self->team;
+    const Build *b = t->b;
+    for (uint32_t k; (k = atomic_fetch_add_explicit(&t->next_chunk, 1, memory_order_relaxed)) < t->n;) {
+        Worker *w = &t->w[k];
+        clever_wasm_jit_merge(w->work, CW_JIT_WORK_WORDS, b->work, CW_JIT_WORK_WORDS);
+        if (!clever_wasm_jit_link(b->code, b->words, w->work, CW_JIT_WORK_WORDS))
+            atomic_store_explicit(&t->failed, 1, memory_order_relaxed);
 #if CW_HOST_DARWIN
-    for (uint32_t i = 0; i < w->ndone; i++)
-        sys_icache_invalidate(b->code + w->done[i].at, (size_t)(w->done[i].end - w->done[i].at) * 4u);
+        for (uint32_t i = 0; i < w->ndone; i++)
+            sys_icache_invalidate(b->code + w->done[i].at, (size_t)(w->done[i].end - w->done[i].at) * 4u);
 #endif
+    }
 }
 
 static void *team_thread(void *arg) {
@@ -548,28 +564,36 @@ static void *team_thread(void *arg) {
     code_write_begin();
     for (unsigned seen = 0;;) {
         pthread_mutex_lock(&t->lock);
-        while (t->round == seen) pthread_cond_wait(&t->start, &t->lock);
+        while (t->round == seen || !t->job) {
+            if (t->over) {
+                pthread_mutex_unlock(&t->lock);
+                return NULL;
+            }
+            pthread_cond_wait(&t->start, &t->lock);
+        }
         seen = t->round;
         void (*job)(Worker *) = t->job;
+        t->running++;
         pthread_mutex_unlock(&t->lock);
-        if (job) job(w);
+        job(w);
         pthread_mutex_lock(&t->lock);
         if (--t->running == 0) pthread_cond_signal(&t->done);
         pthread_mutex_unlock(&t->lock);
-        if (!job) return NULL;
     }
 }
 
-/* Run `job` on every thread, this one included. NULL ends the other threads. */
+/* Run `job` on this thread and every other one that wakes up before this one is through. The job
+ * shares out its work, so then none is left, and a thread that the system has not scheduled yet
+ * holds nobody up. */
 static void team_run(Team *t, void (*job)(Worker *)) {
     pthread_mutex_lock(&t->lock);
     t->job = job;
-    t->running = t->n - 1;
     t->round++;
     pthread_cond_broadcast(&t->start);
     pthread_mutex_unlock(&t->lock);
-    if (job) job(&t->w[0]);
+    job(&t->w[0]);
     pthread_mutex_lock(&t->lock);
+    t->job = NULL;
     while (t->running) pthread_cond_wait(&t->done, &t->lock);
     pthread_mutex_unlock(&t->lock);
 }
@@ -579,17 +603,18 @@ static int chunk_order(const void *a, const void *b) {
     return x < y ? 1 : x > y ? -1 : 0;
 }
 
-/* Split the functions without an entry, the heaviest chunks first. Returns their bytecode size. */
+/* Split the functions of the wave, the heaviest chunks first. Returns their bytecode size. */
 static uint64_t make_chunks(Team *t) {
     const Build *b = t->b;
+    const uint32_t *run = b->work + CW_JW_RUN;
     uint32_t n = (uint32_t)b->vm[HDR_NUM_FUNCS];
     uint64_t total = 0, sum = 0;
     for (uint32_t f = 0; f < n; f++)
-        if (!b->work[CW_JW_ENTRY + f]) total += fn_insns(b->vm, f);
+        if (run[f >> 5] >> (f & 31u) & 1u) total += fn_insns(b->vm, f);
     uint64_t target = total / (t->n * 16u) + 1;
     t->nchunks = 0;
     for (uint32_t f = 0, lo = 0; f < n; f++) {
-        if (!b->work[CW_JW_ENTRY + f]) sum += fn_insns(b->vm, f);
+        if (run[f >> 5] >> (f & 31u) & 1u) sum += fn_insns(b->vm, f);
         if (sum < target && f + 1 < n) continue;
         if (sum) t->chunks[t->nchunks++] = (Chunk){lo, f + 1, sum};
         lo = f + 1;
@@ -598,13 +623,6 @@ static uint64_t make_chunks(Team *t) {
     qsort(t->chunks, t->nchunks, sizeof *t->chunks, chunk_order);
     atomic_store_explicit(&t->next_chunk, 0, memory_order_relaxed);
     return total;
-}
-
-static uint32_t merge_team(Team *t) {
-    uint32_t left = 0;
-    for (unsigned i = 0; i < t->n; i++)
-        left = clever_wasm_jit_merge(t->b->work, CW_JIT_WORK_WORDS, t->w[i].work, CW_JIT_WORK_WORDS);
-    return left;
 }
 
 static int team_start(Team *t, const Build *b, unsigned threads) {
@@ -633,7 +651,10 @@ static int team_start(Team *t, const Build *b, unsigned threads) {
 }
 
 static void team_stop(Team *t) {
-    if (t->n > 1) team_run(t, NULL);
+    pthread_mutex_lock(&t->lock);
+    t->over = 1;
+    pthread_cond_broadcast(&t->start);
+    pthread_mutex_unlock(&t->lock);
     for (unsigned i = 1; i < t->n; i++) pthread_join(t->w[i].thread, NULL);
     for (unsigned i = 0; i < MAX_THREADS; i++) { /* the last one may be half made */
         work_unmap(t->w[i].work);
@@ -650,27 +671,33 @@ static uint32_t build_parallel(Build *b, unsigned threads) {
     uint32_t rc = clever_wasm_jit_prepare_loaded(b->vm, b->vm_words, b->code, b->words, b->meta, CW_JIT_META_WORDS,
                                                  b->work, CW_JIT_WORK_WORDS, cw_jit_arm_features(), 0);
     if (rc) return rc;
-    uint32_t first = (b->work[CW_JW_POS] + 31u) & ~31u, last = 0, left = 1;
+    uint32_t first = (b->work[CW_JW_POS] + 31u) & ~31u, last = 0;
     Team *t = calloc(1, sizeof *t);
     if (!t) return 22u;
     t->next_word = first;
+    uint64_t words = b->vm[HDR_CODE_LEN] * 2u / (threads * 8u);
+    t->seg_words = words < 8192u ? 8192u : words > 65536u ? 65536u : (uint32_t)words;
     if (team_start(t, b, threads)) atomic_store(&t->failed, 1);
-    for (t->wave = 0; t->wave < PARALLEL_WAVES && left && !atomic_load(&t->failed); t->wave++) {
-        uint64_t insns = make_chunks(t);
-        if (!t->wave) {
-            uint64_t words = insns * 2 / (t->n * 8u);
-            t->seg_words = words < 8192 ? 8192 : words > 65536 ? 65536 : (uint32_t)words;
-        } else if (t->wave > 1 && insns < THREAD_INSNS && !env_long("CW_JIT_FORCE_THREADS", 0)) break; /* quicker serially */
-        team_run(t, compile_chunks);
-        left = merge_team(t);
+    int force = env_long("CW_JIT_FORCE_THREADS", 0) > 0;
+    for (t->wave = 0; t->wave < LAST_WAVE && !atomic_load(&t->failed); t->wave++) {
+        if (!clever_wasm_jit_plan(b->vm, b->vm_words, b->work, CW_JIT_WORK_WORDS, t->wave)) continue;
+        int small = make_chunks(t) < WAVE_INSNS && !force;
+        if (small) compile_chunks(&t->w[0]);
+        else team_run(t, compile_chunks);
+        for (unsigned i = 0; i < (small ? 1u : t->n); i++)
+            clever_wasm_jit_merge(b->work, CW_JIT_WORK_WORDS, t->w[i].work, CW_JIT_WORK_WORDS);
     }
+    uint64_t calls = b->work[CW_JW_CALLS];
+    for (unsigned i = 0; i < t->n; i++) calls += t->w[i].work[CW_JW_CALLS];
+    if (calls >= CW_JW_LINKS_CAP) atomic_store(&t->failed, 1); /* the serial build may run out too */
     if (atomic_load(&t->failed)) rc = 25u;
     else {
         last = t->next_word;
         rc = clever_wasm_jit_finish(b->vm, b->vm_words, b->code, b->words, b->meta, CW_JIT_META_WORDS,
-                                    b->work, CW_JIT_WORK_WORDS, last);
+                                    b->work, CW_JIT_WORK_WORDS, last, t->wave);
     }
     if (!rc) {
+        atomic_store(&t->next_chunk, 0);
         team_run(t, link_code);
         if (!clever_wasm_jit_link(b->code, b->words, b->work, CW_JIT_WORK_WORDS) || atomic_load(&t->failed)) rc = 25u;
     }
@@ -688,7 +715,7 @@ static uint32_t build_parallel(Build *b, unsigned threads) {
 
 static uint32_t build_eager(Build *b, unsigned threads) {
     /* A module that cannot run natively says so before any thread starts (24). Anything else
-     * that goes wrong in parallel is a lack of memory, which the serial build may survive. */
+     * that goes wrong in parallel is a lack of space, and what the serial build does then counts. */
     uint32_t rc = threads > 1 ? build_parallel(b, threads) : 25u;
     if (rc != 25u && rc != 22u) return rc;
     return clever_wasm_jit_compile_loaded(b->vm, b->vm_words, b->code, b->words, b->meta, CW_JIT_META_WORDS,
@@ -737,7 +764,8 @@ static void lazy_job(void *arg) {
                                     CW_JIT_WORK_WORDS, job->f);
         flush_words(img->code, stub, 1);
         flush_words(img->code, img->meta[CW_META_FUNCTAB] + job->f, 1);
-        for (uint32_t k = work[CW_JW_WAITING + job->f]; k; k = work[2u * k - 1u]) flush_words(img->code, work[2u * k - 2u], 1);
+        const uint32_t *links = work + CW_JW_LINKS;
+        for (uint32_t k = work[CW_JW_WAITING + job->f]; k; k = links[2u * k - 1u]) flush_words(img->code, links[2u * k - 2u], 1);
     }
     code_write_end();
 }
@@ -801,11 +829,9 @@ static uint64_t h_lazy(CwJitCtx *ctx, uint32_t f) {
 
 /* `vm` was filled by the verified loader from these validated bytes. */
 int cw_jit_image_build_loaded(CwJitImage *img, const uint8_t *wasm, size_t len, const uint64_t *vm, uint64_t vm_words) {
-    size_t words = (len >= (1u << 20)) ? (1u << 25) : CW_JIT_DEFAULT_CODE_WORDS;
+    size_t words = CODE_LIMIT_WORDS;
     int lazy = vm_words >= OFF_FUNCS && lazy_mode(vm);
     unsigned threads = lazy || vm_words < OFF_FUNCS ? 1u : compile_threads(vm);
-    /* Segments of a parallel build leave gaps. They cost address space only. */
-    if (threads > 1) words = 1u << 25;
     size_t bytes = words * 4u;
     void *map = code_map(bytes);
     if (map == MAP_FAILED) {
