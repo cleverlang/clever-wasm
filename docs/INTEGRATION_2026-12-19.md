@@ -1,9 +1,7 @@
 # Integration, 2026-12-19
 
-**Status: not finished.** The full ARM64 gate has not passed on the final sources yet, the certificates are older than the last
-two source commits, and main has not been fast-forwarded. Section 5 lists what is left.
-
-Four branches merged into main `6f637ec`, each with `--no-ff`, and checked after each merge.
+Four branches merged into main `6f637ec`, each with `--no-ff`. The spec suites ran before each merge was committed; the full checks
+of merges 2 and 3 finished while the next merge was under way.
 
 | # | Branch | Merge | What it brings |
 | --- | --- | --- | --- |
@@ -47,8 +45,8 @@ tiers run.
 | Check | ARM64 (M5 Max) | x86_64 (EPYC 9B45) |
 | --- | --- | --- |
 | spec suites (12), both tiers on every assertion | 0 failures, 0 differences | 0 failures, 0 differences |
-| law files, no certificate cache | 34 of 35 files at `5078f70`, see below | 35 files, 1,761 laws at `5078f70` |
-| JIT against interpreter (`run_jit_diff.py`, `run_jit_x86_64_diff.py`) | 121,731 agree (`b90176f`) | 133,457 agree |
+| law files, no certificate cache | 35 files, 1,767 laws | 35 files, 1,761 laws at `5078f70` |
+| JIT against interpreter (`run_jit_diff.py`, `run_jit_x86_64_diff.py`) | 124,931 agree | 133,457 agree |
 | memories and atomics (`test_w3_mem_jit.py`) | 13,932 agree, half of them without LSE | 6,966 agree |
 | `run_regressions.py`: 12 modules, both tiers | 5,610 calls, 0 failed | 5,610 calls, 0 failed |
 | `wasm_smith_fuzz.py`, `CW_JIT_THREADS=1`, 12,000 modules | 0 findings (V8: 138,776 calls agree) | 0 findings (V8: 137,043, Wasmtime: 156,976) |
@@ -57,17 +55,17 @@ tiers run.
 | 175 limit repros | 169 agree with Wasmtime, 6 as in SCORP_CORRECTNESS | the same |
 | `stack_limits.c` | 616 calls, 0 failed | 616 calls, 0 failed |
 | 152 public wasm.fyi workloads, results as published | 152 of 152 | 152 of 152 |
-| JIT gate (`tools/build_jit.sh`) | **open**, see section 5 | ARM64 only |
+| JIT gate (`tools/build_jit.sh`) | passes, all stages, 867 s | ARM64 only |
 
-- Each merge passed its own ARM64 gate before the next was accepted. The gate of merge 2 had two stress modules time out while the
-  Mac slept; both pass when run again.
+- Each merge commit passed an ARM64 check of its own (every law, spec suites, differential, stress, regressions), except that two
+  stress modules timed out at merge 2. Run again, both pass in under a second.
 - Calls that run native, by suite: `core` 17,137 of 17,147, `memory64` all 7,990, `multi-memory` all 654, `exceptions` all 86,
   `gc` 586 of 611, `stack-switching` all 40, `legacy-exceptions` 11 of 78.
 - The spec converter skips what it skipped on the branches: 1,005 assertions in `core`, 518 in `simd`, 358 in the others.
-- Laws: on ARM64 one law of 1,761, `w3m_slot_access_in_mem`, ran into the solver's 60 s limit on the loaded machine. It is now two
-  laws that take seconds (`5dcb983`). `1ed25e7` adds five. The changed files prove: `ir_laws` 111, `jit_w3_mem_laws` 33.
-- Run on the final sources (`1ed25e7`): all x86_64 rows except the laws, the raw-NaN fuzz and `stack_limits.c`, and the 152
-  workloads on ARM64. The other ARM64 rows are from `b90176f`, before the two last source commits.
+- Laws: `w3m_slot_access_in_mem` ran into the solver's 60 s limit whenever the machine was busy, which fails the gate. It is now two
+  laws that take seconds (`5dcb983`). `1ed25e7` adds five.
+- All of this ran on the final sources (`1ed25e7`), except the raw-NaN fuzz, the repros on ARM64, `stack_limits.c`, the real programs
+  and the x86_64 laws: those ran on merge 4 (`b90176f`), before the last two source commits.
 - Real programs (`diff.py`; JIT, interpreter, V8, Wasmtime), ARM64: 672 modules, no wrong result. 585 agree on every engine, 79
   export nothing to call, and the other 8 are the ones SCORP_CORRECTNESS lists. x86_64: 656 modules, the same classes, no wrong result.
 - The 150 PolyBench programs that import WASI, with those imports stubbed, JIT on x86_64: 145 return what Wasmtime returns, the
@@ -81,13 +79,15 @@ Persistent processes, alternating batches, best sample of each, a second copy of
 | --- | ---: | --- |
 | x86_64 calls (`b90176f`) | 0.980 | `md4c-markdown-html` 1.057, `md4c-gfm-tables` 1.056, `url-normalize-parse` 1.039 |
 | x86_64 compile (`b90176f`) | 1.012 | eight, at most 1.05 (`as-btree-index`) |
-| ARM64 calls (`1ed25e7`) | 0.999 | none confirmed; `moonbit-markdown-lexer` 1.128 in one run, not repeated |
-| ARM64 compile (`1ed25e7`) | 1.026 to 1.05 | **open**: small modules, up to 1.19 in one run |
+| ARM64 calls (`1ed25e7`) | 0.999 | `moonbit-bytecode-vm`, 1.04 (copies of one build differ by 1.03) |
+| ARM64 compile (`1ed25e7`) | 1.004 | none confirmed: two copies of the same build differ by 3% on average here |
 
 - The x86_64 call regressions arrive with merge 1. SCORP_CORRECTNESS traces `md4c` to code placement.
-- ARM64 compile: the Wasm 3.0 tracks lengthened the opcode predicates that every pass evaluates. Bit sets (`1ed25e7`) took back 3%
-  of the instructions. A wall-clock cost of 3 to 5% is left. Side by side it appears with merge 1 (1.035) and does not grow after
-  it, but the two copies of main differ by 2% in that run. Its cause is not known.
+- ARM64 compile: the Wasm 3.0 tracks lengthened the opcode predicates that every pass evaluates. Bit sets (`1ed25e7`) took back 3% of
+  the instructions.
+- A first comparison showed ARM64 compiles 5% slower, small modules 15%, and a few calls 5 to 15%. That was the harness: two copies of
+  main took turns with one merged build, so main's code was more often still cached. The ARM64 numbers above use two copies of each
+  build in balanced order; the call geomean is from the first harness, which can only have favoured main.
 
 ## 4. Still interpreted, still refused
 
@@ -98,12 +98,3 @@ Persistent processes, alternating batches, best sample of each, a second copy of
 - Refused, as before: 32,768 or more functions, a first table of more than 65,536 entries, a `br_table` with more than 65,535
   targets.
 
-## 5. Left to do
-
-1. `tools/build_jit.sh` on ARM64 at the final sources. Earlier runs stopped on a full disk and on the law above, not on a test.
-2. Regenerate all `*.proofs.json` (older than `5dcb983` and `1ed25e7`).
-3. Repeat the ARM64 spec suites and fuzz at the final sources.
-4. Find the ARM64 compile cost, or accept it.
-5. Fast-forward main from `6f637ec`.
-6. Then merge `fix/deterministic-jit` (`a4c6aca`, merges cleanly at `1ed25e7`); regressions, the 152 workloads, the determinism test
-   with 1, 4 and 8 threads, receipts; fast-forward main again.

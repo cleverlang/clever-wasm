@@ -47,8 +47,17 @@ gen_warn=(-Wno-unused-function -Wno-unused-label -Wno-unused-variable -Wno-unuse
 obj=$here/bin/obj
 mkdir -p "$obj"
 pids=()
+# The interpreter's speed must not depend on what the linker puts in front of it (up to 20% on Zen 5,
+# 10% on Apple M5: docs/DETERMINISTIC_JIT.md). Start its functions on a cache line and, on x86_64, the
+# blocks that are only jumped to (the opcode handlers) on 32 bytes.
+align=(-falign-functions=64)
+if [[ $(uname -m) == x86_64 ]]; then
+  if "$CC" -dM -E -x c /dev/null | grep -q __clang__; then align+=(-mllvm -align-all-nofallthru-blocks=5)
+  else align+=(-falign-jumps=32); fi
+fi
 for f in cw_interp "$jit"; do # about a minute of C compiler time each
-  "$CC" "${flags[@]}" "${gen_warn[@]}" -c "$root/$gen/$f.c" -o "$obj/$f.o" & pids+=($!)
+  extra=(); [[ $f == cw_interp ]] && extra=("${align[@]}")
+  "$CC" "${flags[@]}" ${extra[@]+"${extra[@]}"} "${gen_warn[@]}" -c "$root/$gen/$f.c" -o "$obj/$f.o" & pids+=($!)
 done
 for p in "${pids[@]}"; do wait "$p"; done
 objs=("$obj/cw_interp.o" "$obj/$jit.o")

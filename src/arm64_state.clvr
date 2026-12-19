@@ -79,11 +79,14 @@ data JitState(
   val calledOnce: Array<U64, 512>, val calledMore: Array<U64, 512>, val moved: Array<U64, 512>,
   // Targets of calls emitted before their function.
   val pending: Array<U64, 512>,
+  // The flat bodies found so far and the functions of the current wave
+  // (spPlan). Both stay fixed while the wave runs.
+  val flat: Array<U64, 512>, val run: Array<U64, 512>,
+  val publish: U64,        // whether a native leaf may publish its summary
+  val full: U64,           // an instruction of the current function did not fit in `code`
   // Exception handling (src/jit_eh.clvr): the module's guarded-call stub, and of the current
   // function whether it uses exceptions and its try_table regions [ehRegLo, ehRegHi).
   val ehStub: U64, val ehOps: U64, val ehRegLo: U64, val ehRegHi: U64,
-  // The current function ran out of code buffer (failed is reset when a graph is retried).
-  val noRoom: U64,
   // The current function or one it calls has a wide signature (jWideSig).
   val wide: U64
 )
@@ -101,7 +104,8 @@ fun jitInitState(): JitState = JitState(
   0u64, JNOLOCAL, 0u64, JNOLOCAL, 0u64, 0u64,
   0u64, 0u64, 0u64, 0u64, [0u64; 128], [0u64; 128],
   [0u32; 1024], [0u8; 1024], 0u64, [0u32; 2048], [0u64; 512], [0u64; 512], [0u64; 512], [0u64; 512],
-  0u64, 0u64, 0u64, 0u64, 0u64, 0u64
+  [0u64; 512], [0u64; 512], 1u64, 0u64,
+  0u64, 0u64, 0u64, 0u64, 0u64
 )
 
 // Emission primitives (every write is bounds-guarded; nothing can trap)
@@ -133,13 +137,13 @@ fun jEmit(code: &mut Slice<U32>, st: &mut JitState, w: U64) {
     }
   }
   val at = st.pos
-  if (at >= JIT_MAX_CODE_WORDS) { st.failed = 1u64; st.noRoom = 1u64; return }
+  if (at >= JIT_MAX_CODE_WORDS) { st.failed = 1u64; st.full = 1u64; return }
   if (at < code.len) {
     code[at] = (w & 0xFFFF_FFFFu64).truncU32()
     st.pos = at +% 1u64
   } else {
     st.failed = 1u64
-    st.noRoom = 1u64
+    st.full = 1u64
   }
 }
 
@@ -160,9 +164,9 @@ inline fun jMarkPending(st: &mut JitState, callee: U64) {
 
 fun jCallPatch(work: &mut Slice<U32>, st: &mut JitState, callee: U64) {
   val k = st.nCallPatches
-  if (k >= JW_CALLP_CAP) { st.fnFailed = 1u64; return }
-  jwWrite(work, JW_CALLP +% (k *% 2u64), st.pos -% 1u64)
-  jwWrite(work, JW_CALLP +% (k *% 2u64) +% 1u64, callee)
+  if (k >= JW_LINKS_CAP) { st.fnFailed = 1u64; return }
+  jwWrite(work, jLink(k), st.pos -% 1u64)
+  jwWrite(work, jLink(k) +% 1u64, callee)
   st.nCallPatches = k +% 1u64
   jMarkPending(st, callee)
 }
@@ -180,6 +184,13 @@ inline fun jInvertBranch(word: U64): U64 =
 
 fun jAddImm(code: &mut Slice<U32>, st: &mut JitState, sub: Bool, is64: Bool, d: U64, n: U64, v: U64) {
   jEmit(code, st, jitEncAddSubImm(if (sub) { JO_SUB_I } else { JO_ADD_I }, is64, d, n, jitImmField(v), v >= 4096u64))
+}
+
+// d = the address of a word of the shared code in front of all functions. The
+// image starts on a page, so the instructions do not depend on the distance.
+fun jSharedAddr(code: &mut Slice<U32>, st: &mut JitState, d: U64, word: U64) {
+  jEmit(code, st, jitEncAdrp(d, (word >> 10u64) -% (st.pos >> 10u64)))
+  if ((word & 1023u64) != 0u64) { jAddImm(code, st, false, true, d, d, (word & 1023u64) *% 4u64) }
 }
 
 fun jMov(code: &mut Slice<U32>, st: &mut JitState, d: U64, s: U64) {
