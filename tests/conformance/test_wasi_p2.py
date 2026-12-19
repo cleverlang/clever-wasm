@@ -515,6 +515,56 @@ def linking():
     return c.encode()
 
 
+def tags():
+    """Core section 13: a tag defined by one core instance, imported by another, thrown across a
+    call between them, caught by try_table (catch and catch_ref + throw_ref) and, uncaught, a trap."""
+    c = Component()
+    lib = c.core_instance(c.core_module(wat("tag_lib", """(module
+        (tag $e (export "e") (param i32)) (tag $f (param i64))
+        (func (export "raise") (param i32) (if (local.get 0) (then (throw $e (local.get 0)))))
+        (func (export "raise-local") (throw $f (i64.const 5))))""")))
+    top = c.core_instance(c.core_module(wat("tag_top", """(module
+        (import "l" "e" (tag $e (param i32))) (import "l" "raise" (func $raise (param i32))) (import "l" "raise-local" (func $other))
+        (tag $mine (param i32))
+        (func $catch (param i32) (result i32)
+          (block $h (result i32)
+            (try_table (catch $e $h) (call $raise (local.get 0)))
+            (i32.const -1)))
+        (func $rethrown (param i32) (result i32) (local $x exnref)
+          (block $outer (result i32)
+            (try_table (catch $e $outer)
+              (local.set $x (block $h (result i32 exnref)
+                (try_table (catch_ref $e $h) (call $raise (local.get 0)))
+                (return (i32.const -2))))
+              (drop)
+              (throw_ref (local.get $x)))
+            (i32.const -3)))
+        (func (export "go") (param $n i32) (result i32) (local $s i32)
+          (loop $l
+            (local.set $s (i32.add (local.get $s) (call $catch (local.get $n))))
+            (local.set $s (i32.add (local.get $s) (call $rethrown (local.get $n))))
+            (block $m (result i32) (try_table (catch $mine $m) (throw $mine (i32.const 100))) (i32.const 0))
+            (local.set $s (i32.add (local.get $s)))
+            (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+          (local.get $s))
+        (func (export "escape") (result i32) (call $other) (i32.const 0)))""")), [("l", lib)])
+    c.export("go", FUNC, c.lift(c.core_alias(top, "go"), c.func_type([("n", "u32")], "u32")))
+    c.export("escape", FUNC, c.lift(c.core_alias(top, "escape"), c.func_type([], "u32")))
+    return c.encode()
+
+
+def tags_native():
+    """Imported and exported tags in a module the JIT compiles: tags alone keep code native."""
+    c = Component()
+    lib = c.core_instance(c.core_module(wat("tagn_lib", '(module (tag (export "e") (param i32 i64)))')))
+    top = c.core_instance(c.core_module(wat("tagn_top", """(module (import "l" "e" (tag $e (param i32 i64))) (tag $own)
+        (func (export "sum") (param $n i32) (result i32) (local $s i32)
+          (loop $l (local.set $s (i32.add (local.get $s) (local.get $n))) (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+          (local.get $s)))""")), [("l", lib)])
+    c.export("sum", FUNC, c.lift(c.core_alias(top, "sum"), c.func_type([("n", "u32")], "u32")))
+    return c.encode()
+
+
 def started(trap):
     c = Component()
     m = c.core_instance(c.core_module(wat("st", f"""(module (global $g (mut i32) (i32.const 1))
@@ -590,7 +640,7 @@ class Suite(p1.Suite):
                     errors.append(f"{os.path.basename(binary)} {mode}: rc={r.rc} out={r.out[:100]!r} err={r.err[:1500]!r}, wanted {msg!r}")
         self.direct(name, errors, 1)
 
-    def invoke(self, name, path, fn, args, want, peer_args=None, peer=True, features=()):
+    def invoke(self, name, path, fn, args, want, peer_args=None, peer=True, features=(), **kw):
         """want: printed value, or ("trap", message)"""
         def check(r):
             if isinstance(want, tuple):
@@ -601,7 +651,7 @@ class Suite(p1.Suite):
                 eq(r.rc, 0, "exit")
                 eq(r.out.decode(), want + "\n", "result")
         call = f"{fn}({', '.join(peer_args if peer_args is not None else args)})"
-        self.component(name, path, check, peer=call if peer else None, features=features, invoke=fn, args=args)
+        self.component(name, path, check, peer=call if peer else None, features=features, invoke=fn, args=args, **kw)
 
 
 def mutation_cases(S, name, data, count, seed):
@@ -822,6 +872,11 @@ stat below file: not-directory|ro mkdir: read-only|ro unlink: read-only|ro creat
     S.invoke("realloc cannot call imports", path, "realloc", ['"x"'], ("trap", "cannot leave"))
     S.invoke("post-return cannot call imports", path, "post", [], ("trap", "cannot leave"), peer=False)  # wasmtime prints the result first
     S.invoke("core linking: memory, table, globals, starts", save("linking", linking()), "go", [], "50609492036")
+    path = save("tags", tags())
+    S.invoke("core tags: linked tag, catch, catch_ref + throw_ref", path, "go", ["10"], str(sum(2 * n + 100 for n in range(1, 11))),
+             expect_native=None)  # catch_ref keeps the merged module interpreted (exnref collector roots)
+    S.invoke("core tags: tag sections in a native module", save("tags_native", tags_native()), "sum", ["1000"], "500500")
+    S.invoke("core tags: uncaught exception traps", path, "escape", [], ("trap", "exception"), expect_native=None)
     S.invoke("component start function", save("started", started(False)), "get", [], "77", peer=False, features=["cm-values"])  # unsupported by wasmtime
     S.invoke("component start function traps", save("started", started(True)), "get", [], ("trap", "unreachable"), peer=False, features=["cm-values"])
 

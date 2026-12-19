@@ -15,7 +15,7 @@ package clever_wasm
 
 // ---- Workspace Layout Constants (in U64 words of `vmBuf`) ----
 const VM_MAGIC: U64         = 0x5741534D_434C5631u64
-const VM_MIN_WORDS: U64     = 167968u64
+const VM_MIN_WORDS: U64     = 712224u64
 
 // Header slots (0..31)
 const HDR_MAGIC: U64         = 0u64
@@ -48,24 +48,31 @@ const HDR_HOST_NRES: U64 = 23u64
 // HDR_MEM_PAGES may already reflect growth when an image is compiled.
 const HDR_MEM_MIN_PAGES: U64 = 30u64
 
-// Keep globals and the register-indexed table base within ARM64 LDR imm12.
-const OFF_GLOBALS: U64       = 32u64      // 512 globals
-const OFF_TABLE: U64         = 544u64     // 16384 funcrefs
-const OFF_FUNCS: U64         = 16928u64   // 32768 two-word descriptors
-const OFF_TYPES: U64         = 82464u64   // 512 canonical IDs with i32 parameter masks
-const OFF_EXPORTS: U64       = 82976u64   // 512 two-word exports
-const OFF_VSTACK: U64        = 84000u64
-const OFF_CSTACK: U64        = 100384u64  // 1024 two-word frames
-const OFF_BRTAB: U64         = 102432u64
-const OFF_CODE: U64          = 167968u64  // 2 words per instruction to vmBuf.len
+// Fixed areas, sized well beyond what toolchains emit. The workspace is address space: an embedder that
+// maps it lazily pays only for the pages a module uses. Every global and the register-indexed table
+// base stay within ARM64 LDR imm12 of the native context.
+const OFF_W3X: U64           = 32u64      // Wasm 3.0 extension header, on the page every module touches
+const OFF_GLOBALS: U64       = 64u64      // 3040 globals
+const OFF_TABLE: U64         = 3104u64    // 65536 funcrefs
+const OFF_FUNCS: U64         = 68640u64   // 32768 two-word descriptors
+const OFF_TYPES: U64         = 134176u64  // 4096 canonical IDs with i32 parameter masks
+const OFF_NATIVE: U64        = 138272u64  // native-callee bitmap (512 words) and runtime type descriptors (4096) end at
+const OFF_RTT_END: U64       = 142880u64  // the first export, so that a small module keeps all three on one page
+const OFF_EXPORTS: U64       = 142880u64  // 8192 two-word exports
+const OFF_VSTACK: U64        = 159264u64
+const OFF_CSTACK: U64        = 417312u64  // 16384 two-word frames
+const OFF_BRTAB: U64         = 450080u64
+const OFF_CODE: U64          = 712224u64  // 2 words per instruction to vmBuf.len
 
-const VM_TABLE_CAP: U32      = 16384u32
-const VM_VSTACK_CAP: U32     = 16384u32
-const VM_CSTACK_CAP: U32     = 1024u32
-const VM_BRTAB_CAP: U32      = 65536u32
+// Call depth and value slots of one activation. Wasmtime's default 512 KiB stack holds 16,350 of its
+// smallest frames; the slots allow 15 values in each frame at that depth. Both must fit the packed
+// native budget (src/jit_stack.clvr).
+const VM_VSTACK_CAP: U32     = 258048u32
+const VM_CSTACK_CAP: U32     = 16382u32   // one more must still fit 14 bits
+const VM_TABLE_CAP: U32      = 65536u32
+const VM_BRTAB_CAP: U32      = 262144u32
 const VM_NULL_REF: U64       = 0xFFFF_FFFF_FFFF_FFFFu64
 const VM_NO_START: U64       = 0xFFFF_FFFFu64
-const MAX_FIXUPS: U32        = 65536u32
 
 // Internal synthesized VM opcodes (distinct from Wasm 0x00..0xCF)
 const OP_JMP: U8             = 0xF0u8   // unconditional jump to w1 (else -> end)
@@ -151,12 +158,16 @@ const W3X_R_CSP: U64       = 19u64 // call depth | result count << 32
 const W3X_R_AUX: U64       = 20u64 // callee of a continuation that enters an imported function
 const W3X_ESCAPED: U64     = 21u64 // exception slot + 1 of the exception the last call let escape
 const W3X_HOST_THROW: U64  = 22u64 // exception slot + 1 a host function throws instead of returning
+const W3X_CONT_HIT: U64    = 24u64 // call depth + 1 of the prompt the last suspension branched to
+// Native frames reserve value-stack words but never write them. Between the interpreter frames below
+// and this index the stack holds no word left over from an earlier call (src/vm_gc.clvr vmStackTop).
+const W3X_CLEAN: U64       = 25u64
 // Interpreter -> JIT re-entry bridge (src/vm_bridge.clvr). The JIT host turns it on once an image
 // is attached: an interpreted call to a function whose bit is set suspends like an import call, and
 // the host runs the callee natively before resuming (or unwinding) the interpreter.
 // 1 while a JIT host has native code attached to this instance (src/jit_eh.clvr).
-const W3X_JIT_ATTACHED: U64 = 28u64 // live JIT trampolines in a module with ref catches (host count)
-// The callee (HDR_HOST_FUNC - 1) of a throw suspended until the JIT host collected the exception store.
+const W3X_JIT_ATTACHED: U64 = 28u64 // live JIT trampolines in a module with ref catches or a GC arena (host count)
+// The callee (HDR_HOST_FUNC - 1) of an instruction suspended until the JIT host collected for it.
 const HOST_EH_COLLECT: U64 = 0xFFFF_FFFEu64
 // Tags for compiled exception handling (src/jit_eh.clvr): one word per tag, its function type
 // index | payload slots << 16 | parameters << 32 (they differ only with v128 parameters) | TAG_PRESENT.
@@ -223,15 +234,15 @@ data CompileState(
   // lowering, with one byte per value type (tyByte).
   val tt: TypeTab,
   // Type signatures (same compact pool as validator)
-  val typeParamOff: Array<U16, 512>,
-  val typeParamLen: Array<U16, 512>,
-  val typeResOff: Array<U16, 512>,
-  val typeResLen: Array<U16, 512>,
-  val typeCanon: Array<U16, 512>,
-  val sigPool: Array<U8, 8192>,
+  val typeParamOff: Array<U16, 4096>,
+  val typeParamLen: Array<U16, 4096>,
+  val typeResOff: Array<U16, 4096>,
+  val typeResLen: Array<U16, 4096>,
+  val typeCanon: Array<U16, 4096>,
+  val sigPool: Array<U8, 32768>,
 
   // Globals (tyByte) and the header-relative index of the high words of v128 globals.
-  val globTy: Array<U8, 512>,
+  val globTy: Array<U8, 4096>,
   val globHi: U64,
   val tabIs64: Array<U8, 64>,
 
@@ -257,17 +268,15 @@ data CompileState(
   val cSp: U32,
   val curStackH: U32,                 // current operand stack height relative to fp
 
-  // Forward branch fixups
-  val fixSlot: Array<U32, 65536>,
-  val fixFrame: Array<U16, 65536>,
-  val fixKind: Array<U8, 65536>,       // 0 = insn w1, 1 = brTab low 32b
-  val numFixups: U32,
+  // Unresolved forward branches to each label, a list threaded through the words to patch (addFixup).
+  // Empty for every frame that is not open.
+  val cFix: Array<U32, 4096>,
 
   // simd128: parameter / result counts in operand-stack slots (a v128 takes two), the block type
   // of each control frame (0x40, a valtype, or 0x1_0000 + type index) and, per stack height, a
   // bit marking the upper slot of a v128 value.
-  val typeParamSlots: Array<U16, 512>,
-  val typeResSlots: Array<U16, 512>,
+  val typeParamSlots: Array<U16, 4096>,
+  val typeResSlots: Array<U16, 4096>,
   val cBlockType: Array<U32, 4096>,
   val vHi: Array<U64, 1024>,
 
@@ -296,26 +305,26 @@ data CompileState(
   val hintBase: U64,
 
   // Type and first slot of each local of the current function (addLocal in src/vm_compile.clvr)
-  val localTypes: Array<U8, 4096>,
-  val localSlot: Array<U16, 4096>
+  val localTypes: Array<U8, 32768>,
+  val localSlot: Array<U16, 32768>
 )
 
 @noabort(strict)
 fun initCompileState(codeCap: U32): CompileState = CompileState(
   initTypeTab(),
-  [0u16; 512], [0u16; 512], [0u16; 512], [0u16; 512], [0u16; 512],
-  [0u8; 8192],
-  [0u8; 512], 0u64, [0u8; 64],
+  [0u16; 4096], [0u16; 4096], [0u16; 4096], [0u16; 4096], [0u16; 4096],
+  [0u8; 32768],
+  [0u8; 4096], 0u64, [0u8; 64],
   [0u16; 32768], 0u32,
   0u32, codeCap, 0u32,
   [0u8; 4096], [0u16; 4096], [0u16; 4096], [0u16; 4096], [0u16; 4096],
   [0u32; 4096], [0u32; 4096], [0u8; 4096], [0u16; 4096], 0u32, 0u32,
-  [0u32; 65536], [0u16; 65536], [0u8; 65536], 0u32,
-  [0u16; 512], [0u16; 512], [0u32; 4096], [0u64; 1024],
+  [0u32; 4096],
+  [0u16; 4096], [0u16; 4096], [0u32; 4096], [0u64; 1024],
   [0u16; 1024], [0u16; 1024], [0u16; 1024], [0u32; 1024], [0u32; 1024], 0u32, 0u32, false,
   [0u32; 4096], [0u32; 4096], [0u32; 4096], [0u32; 4096], 0u32,
   0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
-  [0u8; 4096], [0u16; 4096]
+  [0u8; 32768], [0u16; 32768]
 )
 
 @noabort(strict)
@@ -336,39 +345,41 @@ fun patchInsnW1(vmBuf: &mut Slice<U64>, pc: U32, w1: U64) {
   if (idx < vmBuf.len) { vmBuf[idx] = w1 }
 }
 
+// Record that the target of instruction `slot` (kind 0, its word w1) or branch-table entry `slot`
+// (kind 1, its low half) is the end of frame `frameIdx`. The target field holds the link to the previous
+// such branch until then: slot + 1 and the kind, 0 at the end of the list.
 @noabort(strict)
-fun addFixup(cs: &mut CompileState, slot: U32, frameIdx: U32, kind: U8): U32 {
-  if (cs.numFixups >= MAX_FIXUPS) { return ERR_CAPACITY_EXCEEDED }
-  val fi = cs.numFixups.toU64()
-  cs.fixSlot[fi & 65535u64] = slot
-  cs.fixFrame[fi & 65535u64] = (frameIdx & 0xFFFFu32).truncU16()
-  cs.fixKind[fi & 65535u64] = kind
-  cs.numFixups = cs.numFixups +% 1u32
+inline fun fixLink(slot: U32, kind: U8): U32 = ((slot +% 1u32) << 1u32) | (kind.toU32() & 1u32)
+
+@noabort(strict)
+inline fun fixWord(link: U32): U64 {
+  val slot = ((link >> 1u32) -% 1u32).toU64()
+  if ((link & 1u32) == 0u32) { OFF_CODE +% slot *% 2u64 +% 1u64 } else { OFF_BRTAB +% slot }
+}
+
+@noabort(strict)
+fun addFixup(cs: &mut CompileState, vmBuf: &mut Slice<U64>, slot: U32, frameIdx: U32, kind: U8): U32 {
+  if (slot >= 0x3FFF_FFFFu32) { return ERR_CAPACITY_EXCEEDED }
+  val fi = frameIdx.toU64() & 4095u64
+  val link = fixLink(slot, kind)
+  val at = fixWord(link)
+  vmSet(vmBuf, at, (vmGet(vmBuf, at) & 0xFFFF_FFFF_0000_0000u64) | cs.cFix[fi].toU64())
+  cs.cFix[fi] = link
   WASM_OK
 }
 
 @noabort(strict)
 fun resolveFixups(cs: &mut CompileState, vmBuf: &mut Slice<U64>, frameIdx: U32, targetPc: U32) {
-  val f16 = (frameIdx & 0xFFFFu32).truncU16()
-  val nFix = cs.numFixups
-  var i = 0u32
-  while (i < nFix) decreases (nFix - i) {
-    val ii = i.toU64()
-    if (ii < 65536u64 && cs.fixFrame[ii & 65535u64] == f16) {
-      val slot = cs.fixSlot[ii & 65535u64]
-      if (cs.fixKind[ii & 65535u64] == 0u8) {
-        patchInsnW1(vmBuf, slot, targetPc.toU64())
-      } else {
-        val bIdx = OFF_BRTAB +% slot.toU64()
-        if (bIdx < vmBuf.len) {
-          val old = vmBuf[bIdx]
-          vmBuf[bIdx] = (old & 0xFFFF_FFFF_0000_0000u64) | targetPc.toU64()
-        }
-      }
-      // Mark resolved
-      cs.fixFrame[ii & 65535u64] = 0xFFFFu16
-    }
-    i = i +% 1u32
+  val fi = frameIdx.toU64() & 4095u64
+  var link = cs.cFix[fi]
+  cs.cFix[fi] = 0u32
+  // Every link was recorded after the one it names, so the list ends within one step per word.
+  for (step in 0u64 until vmBuf.len) {
+    if (link == 0u32) { break }
+    val at = fixWord(link)
+    val old = vmGet(vmBuf, at)
+    vmSet(vmBuf, at, (old & 0xFFFF_FFFF_0000_0000u64) | targetPc.toU64())
+    link = (old & 0xFFFF_FFFFu64).truncU32()
   }
 }
 

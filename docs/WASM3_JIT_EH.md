@@ -42,6 +42,7 @@ Spec suites, interpreter and JIT compared on every assertion (`tests/conformance
 
 ARM64 and x86_64 give identical tables. The 6 `exceptions` calls still interpreted are
 `ref.test`/`ref.cast` (GC, track W3-4) and `return_call` inside a `try_table` (tail calls, track W3-2).
+With those tracks merged (docs/INTEGRATION_2026-12-19.md) all 86 are native.
 All 12 suites pass the gate on both architectures, with 0 failures and 0 interpreter/JIT disagreements.
 
 ## 2. Design

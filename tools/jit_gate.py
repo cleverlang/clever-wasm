@@ -34,14 +34,22 @@ def sources(*patterns):
 ARM64_SOURCES = sources("arm64_*.clvr")
 # Back-end specific sources outside the ir_arm64* / ir_x86_64* names: NEON / AVX selection and the
 # per-target SIMD128 lowering. jit_simd128_core.clvr is shared by both JITs.
-IR_X86_64_SOURCES = sources("ir_x86_64*.clvr", "ir_avx.clvr", "jit_simd128_x86_64.clvr")
-IR_ARM64_SOURCES = sources("ir_arm64*.clvr", "ir_neon.clvr", "jit_simd128_arm64.clvr")
+IR_X86_64_SOURCES = sources("ir_x86_64*.clvr", "ir_avx.clvr", "jit_simd128_x86_64.clvr", "jit_w3_calls_x86_64.clvr",
+                            "jit_w3_mem_x86_64.clvr")
+IR_ARM64_SOURCES = sources("ir_arm64*.clvr", "ir_neon.clvr", "jit_simd128_arm64.clvr", "jit_w3_calls_arm64.clvr")
+# jit_w3_calls.clvr: Wasm 3.0 tail calls, function references and tables (Track W3-2); jit_w3_mem.clvr:
+# multi-memory, memory64 and atomics (Track W3-3, with its ARM64 emitter). Both JITs compile them.
 IR_SHARED_SOURCES = ([f for f in sources("ir_*.clvr") if f not in IR_X86_64_SOURCES + IR_ARM64_SOURCES] +
-                     sources("jit_simd128_core.clvr"))
+                     sources("jit_simd128_core.clvr", "jit_w3_calls.clvr", "jit_w3_mem.clvr"))
+# Wasm 3.0 gc / stack switching (Track W3-4): jit_w3_gc.clvr is shared, each selector is per target.
+W3GC_X86_64_SOURCES = sources("jit_w3_gc*x86_64*.clvr")
+W3GC_ARM64_SOURCES = sources("jit_w3_gc*arm64*.clvr")
+W3GC_SHARED_SOURCES = [f for f in sources("jit_w3_gc*.clvr") if f not in W3GC_X86_64_SOURCES + W3GC_ARM64_SOURCES]
 # Exception handling and the re-entry bridge (src/jit_eh.clvr) are shared by both JITs.
-JIT_SOURCES = ARM64_SOURCES + IR_ARM64_SOURCES + IR_SHARED_SOURCES + ["src/jit_cfg.clvr", "src/jit_eh.clvr", "src/jit_api.clvr"]
+JIT_SOURCES = (ARM64_SOURCES + IR_ARM64_SOURCES + IR_SHARED_SOURCES + W3GC_ARM64_SOURCES + W3GC_SHARED_SOURCES +
+               ["src/jit_cfg.clvr", "src/jit_eh.clvr", "src/jit_api.clvr"])
 X86_64_SOURCES = (sources("x86_64_*.clvr", "jit_x86_64_*.clvr") + IR_X86_64_SOURCES + IR_SHARED_SOURCES +
-                  ["src/jit_cfg.clvr", "src/jit_eh.clvr"])
+                  W3GC_X86_64_SOURCES + W3GC_SHARED_SOURCES + ["src/jit_cfg.clvr", "src/jit_eh.clvr"])
 OTHER_ENTRIES = ["src/component_model.clvr", "src/webgpu_state.clvr", "src/webgpu_wgsl_msl.clvr"]
 # program: (entry, sources the compiled program must contain, C linked by the build scripts). Each back
 # end is in one JIT program only, so a source is checked against the program that compiles it; a source

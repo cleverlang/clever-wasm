@@ -36,7 +36,7 @@ private fun jcEhMark(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitStat
 inline fun jitInfoPack(join: Bool, h: U64): U64 = (if (join) { JI_JOIN } else { 0u64 }) | JI_REACHED | h
 inline fun jitInfoHeight(inf: U64): U64 = inf & JI_HMASK
 
-private fun jcTarget(work: &mut Slice<U32>, st: &mut JitState, i: U64, t: U64, h: U64): Bool {
+fun jcTarget(work: &mut Slice<U32>, st: &mut JitState, i: U64, t: U64, h: U64): Bool {
   if (t < st.codeStart || h > JI_HMASK) { return false }
   val ti = t -% st.codeStart
   if (ti >= st.codeLen) { return false }
@@ -50,9 +50,13 @@ private fun jcTarget(work: &mut Slice<U32>, st: &mut JitState, i: U64, t: U64, h
   true
 }
 
-// More parameters or results than the register ABI and the context's overflow area carry. They
-// travel in the callee's slots of the interpreter's value stack (src/ir_region.clvr).
-inline fun jWideSig(params: U64, results: U64): Bool = params > JIT_MAX_PARAMS || results > JIT_MAX_ARGS
+// More parameters, or more results, than the register ABI and the context's overflow area carry.
+// They travel in the callee's slots of the interpreter's value stack (src/ir_region.clvr). Each
+// rule looks at one of the two only: a function and the one it tail calls have the same results,
+// so they agree on where the caller of both finds them.
+inline fun jWideArgs(params: U64): Bool = params > JIT_MAX_PARAMS
+inline fun jWideRes(results: U64): Bool = results > JIT_MAX_ARGS
+inline fun jWideSig(params: U64, results: U64): Bool = jWideArgs(params) || jWideRes(results)
 
 // Record why function st.curFn gets no native code, and fail.
 fun jWhy(work: &mut Slice<U32>, st: &JitState, why: U64): Bool {
@@ -163,7 +167,7 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
         if (h < base +% a1) { return false }
         st.hasCalls = 1u64
         h = h -% a1 +% a2
-      } else if (op == 0x11u64) {
+      } else if (op == 0x11u64 && a3 == 0u64) {
         if (jWideSig(a1, a2)) { st.wide = 1u64 }
         if (h < base +% a1 +% 1u64) { return false }
         st.hasCalls = 1u64
@@ -190,7 +194,7 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
         // The pinned VM area contains the live length and slots of
         // table zero. Nonzero tables retain their own descriptors.
         val pop = if (op == 0x26u64) { 2u64 } else { 1u64 }
-        if (w1 != 0u64) { return jWhy(work, st, WHY_OPCODE) }
+        if (!w3cTableOk(vmBuf, w1)) { return jWhy(work, st, WHY_OPCODE) }
         if (h < base +% pop) { return false }
         if (op == 0x26u64) { h = h -% 2u64 }
       } else if (op == 0xD0u64 || op == 0xD2u64) {
@@ -218,6 +222,12 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
         if (h < base +% 1u64) { return false }
         h = h -% 1u64
         if (!jcTarget(work, st, i, w1, h)) { return false }
+      } else if (w3cOwns(op, a1, a3)) {
+        // Tail calls, typed function references, other tables (src/jit_w3_calls.clvr).
+        val r = w3cAnalyze(vmBuf, st, op, w0, w1, h, base)
+        if (r == W3C_REJECT) { return jWhy(work, st, WHY_OPCODE) }
+        h = r & 0xFFFF_FFFFu64
+        term = (r & W3C_TERM) != 0u64
       } else if (op == OP_BULK.toU64()) {
         // Single-memory memory.init / data.drop. Both read the runtime
         // descriptor, whose length can be cleared by another function.
@@ -259,19 +269,42 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
         helper = true
         st.ehOps = 1u64
         term = true
+      } else if (op == OP_GC.toU64() || op == OP_CONT.toU64()) {
+        // Wasm 3.0 gc and stack switching (src/jit_w3_gc.clvr).
+        val (pops, pushes, kind) = w3gcArity(w0, w1)
+        if (kind == 0u64) { return jWhy(work, st, WHY_OPCODE) }
+        if (h < base +% pops) { return false }
+        if ((kind & W3GC_HELPER) != 0u64) { helper = true }
+        // The runtime works on the homes of an instruction with many operands (st.wide).
+        if (w3gcWide(vmBuf, w0, w1)) {
+          st.wide = 1u64
+          val need = h -% pops +% w3gcWords(vmBuf, w0, w1)
+          if (need > maxH) { maxH = need }
+        }
+        h = h -% pops +% pushes
+        val (ok, peak) = w3gcTargets(vmBuf, work, st, i, w0, w1, base, h)
+        if (!ok) { return false }
+        if (peak > maxH) { maxH = peak }
       } else if (op == OP_SIMD.toU64()) {
         val (pops, pushes) = vsArity(w0)
-        if (pops == 0u64 || h < base +% pops || w1 > 0xFFFF_FFFFu64) { return jWhy(work, st, WHY_OPCODE) }
+        if (pops == 0u64 || h < base +% pops || w1 > 0xFFFF_FFFFu64 || !w3mSimdOk(vmBuf, w0)) { return jWhy(work, st, WHY_OPCODE) }
         h = h -% pops +% pushes
+      } else if (w3mIsOp(op)) {
+        // Wasm 3.0 multi-memory / memory64 (OP_MEMX) and threads atomics (src/jit_w3_mem.clvr).
+        val (h2, ok, calls) = w3mAnalyze(vmBuf, w0, w1, h, base)
+        if (!ok) { return jWhy(work, st, WHY_OPCODE) }
+        h = h2
+        if (calls) { helper = true }
       } else {
         return jWhy(work, st, WHY_OPCODE)
       }
       if (h > maxH) { maxH = h }
-      if (h > JIT_VSTACK_CAP) { return jWhy(work, st, WHY_STACK) }
+      if (h > JI_HMASK) { return jWhy(work, st, WHY_STACK) }
       fall = !term
     }
   }
   if (st.maxH > maxH) { maxH = st.maxH }
+  if (maxH > JI_HMASK) { return jWhy(work, st, WHY_STACK) }
   st.maxH = maxH
   st.maxDepth = maxH -% nLocals
   st.leaf = if (st.hasCalls == 0u64 && !helper) { 1u64 } else { 0u64 }
@@ -280,6 +313,6 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
 
 // Use the loaded canonical signature for both imported and defined functions.
 fun jitFuncFlags(vmBuf: &Slice<U64>, fw1: U64, native: U64): U64 {
-  val mask = vmGet(vmBuf, OFF_TYPES +% (fw1 & 511u64)) & 0xFF00_0000u64
+  val mask = vmGet(vmBuf, OFF_TYPES +% (fw1 & 4095u64)) & 0xFF00_0000u64
   native | (((fw1 >> 16u64) & 0xFFu64) << 8u64) | (((fw1 >> 48u64) & 0xFFu64) << 16u64) | mask
 }

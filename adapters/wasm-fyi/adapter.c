@@ -20,6 +20,7 @@
 #include "cw_interp.h"
 #include "wasi_p1.h" /* wasi_p1_func_sig */
 
+#include <fcntl.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,6 +28,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <time.h>
+#include <unistd.h>
 
 /* Interpreter workspace (vmBuf) layout, src/vm_layout.clvr. */
 #define HDR_MEM_PAGES 5u
@@ -34,7 +36,9 @@
 #define HDR_MEM_EXT 29u /* not a single i32 memory */
 #define HDR_W3X 31u     /* extension block; word 0: 1-byte pages */
 #define NO_START 0xffffffffull
-#define OFF_CODE 167968ull
+#define OFF_VSTACK 159264ull
+#define OFF_BRTAB 450080ull
+#define OFF_CODE 712224ull
 
 #define RC_WORKSPACE 22u
 #define RC_MEMORY 23u
@@ -286,24 +290,50 @@ __attribute__((aligned(64))) static uint32_t host_call(void *ud, uint32_t f, con
 
 static int zero(const uint8_t *p, size_t n) { return !n || (!p[0] && !memcmp(p, p + 1, n - 1)); }
 
-/* Chunks nobody ever touched are skipped without faulting them in where the kernel can tell. */
-static int untouched(const uint8_t *p, size_t n) {
+/* Which of `n` pages from `page` (aligned) nobody ever touched, as far as the kernel can tell: those
+ * are zero, and reading them would fault them in. Pages paged out count as touched. One system call
+ * for the whole window, because the workspace is mostly empty reserved tables. */
+enum { WINDOW = 256 };
+
+static void touched_pages(const uint8_t *page, size_t n, size_t size, int private, uint8_t touched[WINDOW]) {
+    memset(touched, 1, WINDOW);
 #ifdef __APPLE__
-    char v = 1; /* bit 7 only says "anonymous"; a chunk lies in one 16 KiB page */
-    return mincore((void *)((uintptr_t)p & ~(uintptr_t)16383), n, &v) == 0 && !(v & 127);
+    (void)private;
+    char v[WINDOW];
+    if (mincore((void *)page, n * size, v) == 0)
+        for (size_t i = 0; i < n; i++) touched[i] = (v[i] & 127) != 0; /* bit 7 only says "anonymous" */
+#elif defined(__linux__)
+    /* mincore does not tell a page in swap from one that never existed; pagemap does (bits 62, 63).
+     * It knows only this mapping, and the linear memory may have been written through an alias. */
+    static int fd = -2;
+    uint64_t v[WINDOW];
+    if (private && fd == -2) fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+    if (private && fd >= 0 && pread(fd, v, n * 8, (off_t)((uintptr_t)page / size * 8)) == (ssize_t)(n * 8))
+        for (size_t i = 0; i < n; i++) touched[i] = (v[i] >> 62) != 0;
 #else
-    (void)p;
+    (void)page;
     (void)n;
-    return 0; /* a read maps the shared zero page and costs no memory */
+    (void)size;
+    (void)private;
 #endif
 }
 
-static int find_runs(Sparse *s, const uint8_t *base, uint64_t lo, uint64_t hi) {
+static int find_runs(Sparse *s, const uint8_t *base, uint64_t lo, uint64_t hi, int private) {
+    static size_t page;
+    if (!page) page = (size_t)sysconf(_SC_PAGESIZE);
+    uint8_t touched[WINDOW];
+    uintptr_t first = 0, last = ((uintptr_t)(base + hi) + page - 1) / page; /* page numbers; `touched` starts at first */
     size_t n;
     for (uint64_t at = lo; at < hi; at += n) {
-        n = CHUNK - ((uintptr_t)(base + at) & (CHUNK - 1u)); /* aligned: never reads into the next page */
+        uintptr_t no = (uintptr_t)(base + at) / page;
+        if (!first || no - first >= WINDOW) {
+            first = no;
+            touched_pages((const uint8_t *)(no * page), last - no < WINDOW ? last - no : WINDOW, page, private, touched);
+        }
+        n = (touched[no - first] ? CHUNK : page); /* aligned: never reads into the next page */
+        n -= (uintptr_t)(base + at) & (n - 1u);
         if (n > hi - at) n = (size_t)(hi - at);
-        if (untouched(base + at, n) || zero(base + at, n)) continue;
+        if (!touched[no - first] || zero(base + at, n)) continue;
         if (s->n && s->run[s->n - 1].off + s->run[s->n - 1].len == at) { s->run[s->n - 1].len += n; continue; }
         if (s->n == s->cap) {
             size_t cap = s->cap ? s->cap * 2 : 32;
@@ -369,8 +399,10 @@ static void op_compile(const char *line) {
     /* Without a start function the post-load state is a pure function of the module: copy it. Several
      * memories, 64-bit ones and 1-byte pages have their own layouts: load those modules again. */
     m->snapshot = j->vm[HDR_START_FUNC] == NO_START && !j->vm[HDR_MEM_EXT] && !j->vm[j->vm[HDR_W3X]] &&
-                  find_runs(&m->vm, (const uint8_t *)j->vm, 0, m->words * 8u) &&
-                  find_runs(&m->mem, j->mem, j->init_begin, j->init_end);
+                  /* the interpreter's stacks are dead between calls */
+                  find_runs(&m->vm, (const uint8_t *)j->vm, 0, OFF_VSTACK * 8u, 1) &&
+                  find_runs(&m->vm, (const uint8_t *)j->vm, OFF_BRTAB * 8u, m->words * 8u, 1) &&
+                  find_runs(&m->mem, j->mem, j->init_begin, j->init_end, 0);
     m->live = 1;
     m->id = next_module++;
     printf("{\"ok\":true,\"module_id\":\"m%u\",\"time_ns\":%" PRIu64 ",\"rss_bytes\":%" PRIu64 ",\"tier\":\"%s\"}\n",

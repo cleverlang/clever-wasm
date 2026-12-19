@@ -33,7 +33,7 @@
 #include <sys/mman.h>
 #include <zlib.h>
 
-enum { HDR_NUM_GLOBALS = 3, HDR_MEM_PAGES = 5, OFF_GLOBALS = 32, MAX_IO = 2048, MAX_IMPORTS = 64 };
+enum { HDR_NUM_GLOBALS = 3, HDR_MEM_PAGES = 5, OFF_GLOBALS = 64, MAX_IO = 2048, MAX_IMPORTS = 64 };
 
 static char import_params[MAX_IMPORTS][32], import_results[MAX_IMPORTS][32];
 

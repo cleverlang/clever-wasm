@@ -38,8 +38,8 @@ int main(int argc, char **argv) {
     /* Sized as adapters/wasm-fyi/adapter.c does: 4 GiB of address space, the VM grown on demand. */
     CwJit j;
     uint32_t s = 22u;
-    for (uint64_t words = 167968u + 2u * (uint64_t)n + 65536u; s == 22u && words <= (1ull << 27); words *= 2) {
-        if (s != 22u || words > 167968u + 2u * (uint64_t)n + 65536u) cw_jit_free(&j);
+    for (uint64_t words = 712224u + 2u * (uint64_t)n + 65536u; s == 22u && words <= (1ull << 27); words *= 2) {
+        if (s != 22u || words > 712224u + 2u * (uint64_t)n + 65536u) cw_jit_free(&j);
         if (cw_jit_init(&j, words, 4ull << 30)) return 3;
         cw_jit_set_host_fn(&j, host_id, NULL);
         s = cw_jit_load(&j, wasm, (size_t)n);

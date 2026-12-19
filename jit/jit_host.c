@@ -50,6 +50,10 @@
 #define CW_JIT_GUARD_BYTES ((8ull << 30) + 65536ull) /* 8 GiB + 64 KiB virtual guard region */
 #define HDR_NUM_FUNCS 2u
 #define HDR_MEM_PAGES 5u
+#define HDR_NUM_MEMS 27u
+#define HDR_MEM_META 28u
+#define HDR_MEM_EXT 29u /* MEM_EXT_LAYOUT (bit 0): multi-memory / memory64 / 1-byte-page slots partition `mem` */
+#define CW_CTX_H_GROWX 17u /* JCTX_H_GROWX; [19], [23] and [24] save registers an LL/SC loop borrows (w3mSaveOff) */
 #define HDR_LAST_NRES 13u
 #define CW_JIT_XARGS 1
 #include "jit_host_imports.h"
@@ -193,29 +197,30 @@ static __attribute__((noinline)) uint32_t resume_imports(CwJitCtx *ctx, uint8_t 
 #define CW_CTX_EH_PAYLOAD 5u /* JCTX_EH_PAYLOAD: nine words, the payload then a caught exnref */
 #define CW_CTX_H_EH_CALL 14u /* JCTX_H_EH_CALL: a guarded call through a fresh trampoline    */
 #define CW_CTX_STACK_TOP 15u /* entry_sp of the outermost trampoline while trampolines nest */
-#define CW_CTX_EH_LIVE 16u   /* vm word counting live trampolines (modules with ref catches), else 0 */
+#define CW_CTX_EH_LIVE 16u   /* vm word counting live trampolines (modules with ref catches or a GC arena), else 0 */
 static uint64_t h_eh(CwJitCtx *ctx, uint64_t kind, uint64_t arg);
 static uint32_t h_eh_call(void *entry, CwJitCtx *ctx, uint64_t budget);
-/* Native frames may hide exnrefs from the interpreter's collector: in a module with ref catches,
- * count live trampolines in the vm (W3X_JIT_ATTACHED), which the interpreter checks. */
+/* Native frames may hide references from the interpreter's collector: in a module with ref catches
+ * or a GC arena, count live trampolines in the vm (W3X_JIT_ATTACHED), which the interpreter checks. */
 static void eh_attached(CwJitCtx *ctx, uint64_t *vm, uint64_t vm_words, uint64_t on) {
     uint64_t none = 0;
     ctx->reserved[CW_CTX_EH_LIVE] = clever_wasm_eh_collect(vm, vm_words, &none, 0, on);
 }
 
 
-/* Interpret function f with a wide signature: arguments and results at the value-stack base fp. */
+/* Interpret function f with a wide signature at the value-stack base fp: the wide half is there, the
+ * other one in `args` or `out`. */
 static uint32_t interp_wide(CwJitCtx *ctx, uint64_t *vm, uint8_t *mem, uint32_t f, uint64_t fp, uint64_t depth,
-                            uint32_t np, uint32_t nr) {
+                            uint32_t np, uint32_t nr, const uint64_t *args, uint64_t *out) {
     if (fp > VM_VSTACK_CAP || np > VM_VSTACK_CAP - fp || nr > VM_VSTACK_CAP - fp) return 7u;
-    uint64_t *at = vm + OFF_VSTACK + fp, *args = calloc((size_t)np + nr + 2u, sizeof *args);
-    if (!args) return 22u;
-    uint64_t *res = args + np + 1u;
-    memcpy(args, at, np * sizeof *args);
-    uint32_t rc = clever_wasm_jit_interp_call(vm, ctx->vm_words, mem, ctx->mem_len, f, args, np + 1u, np, (uint32_t)fp, (uint32_t)depth, res, nr + 1u);
+    uint64_t *at = vm + OFF_VSTACK + fp, *a = calloc((size_t)np + nr + 2u, sizeof *a);
+    if (!a) return 22u;
+    uint64_t *res = a + np + 1u;
+    memcpy(a, wide_args(np) ? at : args, np * sizeof *a);
+    uint32_t rc = clever_wasm_jit_interp_call(vm, ctx->vm_words, mem, ctx->mem_len, f, a, np + 1u, np, (uint32_t)fp, (uint32_t)depth, res, nr + 1u);
     if (rc == 24u) rc = resume_imports(ctx, mem, res, nr);
-    if (!rc) memcpy(at, res, nr * sizeof *res);
-    free(args);
+    if (!rc) memcpy(wide_res(nr) ? at : out, res, nr * sizeof *res);
+    free(a);
     return rc;
 }
 
@@ -227,11 +232,15 @@ static uint32_t h_call(uint32_t f, uint64_t fp, uint64_t depth, CwJitCtx *ctx) {
         return call_import(ctx, f, fp, depth, np, (uint32_t)(sig >> 48));
     uint8_t *mem = interp_memory(ctx);
     if (!mem) return 22u;
-    if (wide_sig(np, (uint32_t)(sig >> 48)))
-        return publish_growth(ctx, interp_wide(ctx, vm, mem, f, fp, depth, np, (uint32_t)(sig >> 48)));
+    uint32_t nr = (uint32_t)(sig >> 48);
     uint64_t args[CW_JIT_MAX_PARAMS] = {0}, res[8] = {0};
     memcpy(args, ctx->args, 8u * sizeof(uint64_t));
-    if (np > 8u) memcpy(args + 8, ctx->xargs, (np - 8u) * sizeof *args);
+    if (np > 8u && !wide_args(np)) memcpy(args + 8, ctx->xargs, (np - 8u) * sizeof *args);
+    if (wide_sig(np, nr)) {
+        uint32_t rc = interp_wide(ctx, vm, mem, f, fp, depth, np, nr, args, res);
+        memcpy(ctx->results, res, sizeof res);
+        return publish_growth(ctx, rc);
+    }
     uint32_t rc = clever_wasm_jit_interp_call(vm, ctx->vm_words, mem, ctx->mem_len, f, args, CW_JIT_MAX_PARAMS,
                                               np, (uint32_t)fp, (uint32_t)depth, res, 8);
     if (rc == 24u) rc = resume_imports(ctx, mem, res, 8);
@@ -260,6 +269,12 @@ static uint64_t h_grow(uint32_t delta, CwJitCtx *ctx) {
     return r;
 }
 
+/* memory.grow of memory k of a multi-memory / memory64 module. The whole of `mem` is already
+ * read-write for such a module (cw_jit_load), so only the verified page bookkeeping runs. */
+static uint64_t h_growx(uint64_t delta, CwJitCtx *ctx, uint32_t k) {
+    return clever_wasm_jit_memx_grow(ctx_vm(ctx), ctx->vm_words, ctx->mem, ctx->mem_len, k, delta);
+}
+
 static uint32_t h_copy(uint32_t d, uint32_t s, uint32_t n, CwJitCtx *ctx) {
     return clever_wasm_jit_mem_copy(ctx_vm(ctx), ctx->vm_words, ctx->mem, ctx->mem_len, d, s, n);
 }
@@ -267,6 +282,18 @@ static uint32_t h_copy(uint32_t d, uint32_t s, uint32_t n, CwJitCtx *ctx) {
 static uint32_t h_fill(uint32_t d, uint32_t v, uint32_t n, CwJitCtx *ctx) {
     return clever_wasm_jit_mem_fill(ctx_vm(ctx), ctx->vm_words, ctx->mem, ctx->mem_len, d, v, n);
 }
+
+/* Wasm 3.0 gc / stack switching (jit/jit_w3_gc_host.h): a resume runs the interpreter on its
+ * memory view, then finishes its imports and publishes growth like h_call. */
+static uint8_t *cw_gc_enter(CwJitCtx *ctx) { return interp_memory(ctx); }
+
+static uint32_t cw_gc_leave(CwJitCtx *ctx, uint8_t *mem, uint32_t rc, uint64_t *out, uint64_t n) {
+    if (rc == 24u) rc = resume_imports(ctx, mem, out, n);
+    return publish_growth(ctx, rc);
+}
+
+#define CW_GC_FN(name) clever_wasm_jit_##name
+#include "jit_w3_gc_host.h"
 
 /* ---- image ---- */
 
@@ -313,17 +340,42 @@ static int code_publish(void *map, size_t bytes, size_t used) {
 #endif
 }
 
-uint32_t cw_jit_arm_features(void) {
+/* Bit 0: FEAT_SHA3 (EOR3/BCAX/RAX1). Bit 1: FEAT_LSE (LDADDAL/CASAL/SWPAL for Wasm atomics;
+ * CW_JIT_NO_LSE=1 forces the ARMv8.0 LDAXR/STLXR loops). */
 #if CW_HOST_DARWIN
+static uint32_t arm_sysctl(const char *name) {
     int enabled = 0;
     size_t n = sizeof enabled;
-    return sysctlbyname("hw.optional.arm.FEAT_SHA3", &enabled, &n, NULL, 0) == 0 &&
-           n == sizeof enabled && enabled == 1;
-#elif defined(HWCAP_SHA3)
-    return (getauxval(AT_HWCAP) & HWCAP_SHA3) != 0;
-#else
-    return 0;
+    return sysctlbyname(name, &enabled, &n, NULL, 0) == 0 && n == sizeof enabled && enabled == 1;
+}
 #endif
+
+static uint32_t arm_features_probe(void) {
+    uint32_t f = 0;
+#if CW_HOST_DARWIN
+    f = arm_sysctl("hw.optional.arm.FEAT_SHA3") | arm_sysctl("hw.optional.arm.FEAT_LSE") << 1;
+#else
+#if defined(HWCAP_SHA3)
+    if (getauxval(AT_HWCAP) & HWCAP_SHA3) f |= 1u;
+#endif
+#if defined(HWCAP_ATOMICS)
+    if (getauxval(AT_HWCAP) & HWCAP_ATOMICS) f |= 2u;
+#endif
+#endif
+    const char *no_lse = getenv("CW_JIT_NO_LSE");
+    if (no_lse && no_lse[0] == '1') f &= ~2u;
+    return f;
+}
+
+/* Probed once per process (bit 31 marks the cached value), so compiles pay no syscall. */
+uint32_t cw_jit_arm_features(void) {
+    static _Atomic uint32_t cached;
+    uint32_t f = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (!(f >> 31)) {
+        f = arm_features_probe() | 1u << 31;
+        atomic_store_explicit(&cached, f, memory_order_relaxed);
+    }
+    return f & ~(1u << 31);
 }
 
 static uint64_t fn_insns(const uint64_t *vm, uint32_t f) {
@@ -605,7 +657,7 @@ static int team_start(Team *t, const Build *b, unsigned threads) {
         w->work = work_map(b->work_words);
         w->done = malloc(MAX_SPANS * sizeof *w->done);
         if (!w->work || !w->done) break;
-        memcpy(w->work + CW_JIT_TYPE_BASE, b->work + CW_JIT_TYPE_BASE, 2560u * sizeof(uint32_t));
+        memcpy(w->work + CW_JIT_TYPE_BASE, b->work + CW_JIT_TYPE_BASE, CW_JIT_TYPE_WORDS * sizeof(uint32_t));
         memcpy(w->work + CW_JW_COLD, b->work + CW_JW_COLD, (CW_JW_ENTRY - CW_JW_COLD) * sizeof(uint32_t));
         if (t->n && pthread_create(&w->thread, &attr, team_thread, w)) break;
     }
@@ -810,11 +862,10 @@ int cw_jit_image_build_loaded(CwJitImage *img, const uint8_t *wasm, size_t len, 
     code_write_end();
     if (!rc) {
         for (uint32_t f = 0; f < img->meta[CW_META_NFUNCS] && f < CW_JIT_MAX_FUNCS; ++f) {
-            unsigned canon = vm[OFF_FUNCS + 2 * f + 1] & 511u;
-            uint64_t sig = work[CW_JIT_TYPE_BASE + canon] |
-                           ((uint64_t)work[CW_JIT_TYPE_BASE + 1536 + canon] << 32);
-            img->fp_results[f] = work[CW_JIT_TYPE_BASE + 1024 + canon] & 255u;
-            img->fp_params[f] = sig;
+            unsigned canon = vm[OFF_FUNCS + 2 * f + 1] & (CW_JIT_MAX_TYPES - 1u);
+            const uint32_t *t = work + CW_JIT_TYPE_BASE + CW_JIT_TYPE_STRIDE * canon;
+            img->fp_results[f] = t[2] & 255u;
+            img->fp_params[f] = t[0] | ((uint64_t)t[3] << 32);
         }
     }
     img->work_words = work_words;
@@ -928,6 +979,8 @@ int cw_jit_init(CwJit *j, uint64_t vm_words, uint64_t mem_len) {
     j->ctx->reserved[CW_CTX_LAZY] = (uintptr_t)h_lazy;
     j->ctx->reserved[CW_CTX_H_EH] = (uintptr_t)h_eh;
     j->ctx->reserved[CW_CTX_H_EH_CALL] = (uintptr_t)h_eh_call;
+    j->ctx->reserved[CW_CTX_H_GROWX] = (uintptr_t)h_growx;
+    j->ctx->reserved[CW_CTX_GC] = (uintptr_t)h_gc;
     j->ctx->reserved[0] = 0; /* active PROT_READ|PROT_WRITE bytes */
 #if CW_HOST_LINUX
     j->ctx->interp_mem = interp_mem;
@@ -1027,6 +1080,11 @@ static int load_zero_backed(CwJit *j, const uint8_t *wasm, size_t len) {
     uint32_t rc = clever_wasm_load(copy, len, j->vm, j->vm_words, j->mem + lo, hi - lo);
     munmap(copy, len);
     if (rc) return 0;
+    if (j->vm[HDR_MEM_EXT] != 0) {
+        /* A second (imported) memory or memory64 partitions all of `mem`: load normally. */
+        memset(j->mem + lo, 0, (size_t)(hi - lo));
+        return 0;
+    }
     j->vm[HDR_MEM_PAGES] = pages;
     j->init_begin = lo;
     j->init_end = hi;
@@ -1045,6 +1103,9 @@ uint32_t cw_jit_load(CwJit *j, const uint8_t *wasm, size_t len) {
         j->loaded_len = len;
     }
     uint64_t active = (rc == 0) ? j->vm[HDR_MEM_PAGES] * WASM_PAGE : 0;
+    /* Multi-memory / memory64: native code bounds-checks every access against its own memory's
+     * slot, so all of `mem` stays read-write (the guard region still follows it). */
+    if (rc == 0 && (j->vm[HDR_MEM_EXT] & 1u)) active = j->mem_len;
     if (active > j->mem_len) active = j->mem_len;
     if (j->mem_len > active) mprotect(j->mem + active, (size_t)(j->mem_len - active), PROT_NONE);
     j->ctx->reserved[0] = active;
@@ -1078,7 +1139,7 @@ int cw_jit_set_mem_pages(CwJit *j, uint32_t target_pages) {
 #define CW_CTX_BRIDGE_CHARGE 21u /* JCTX_BRIDGE_CHARGE: its charge against the fast stack window   */
 #define CW_CTX_BRIDGE_NEST 22u   /* bridge entries live on this stack                               */
 #define CW_BRIDGE_MAX_NEST 32u   /* deeper alternations of interpreted and native frames interpret  */
-#define CW_BRIDGE_SAVE 10u       /* BRIDGE_SAVE_WORDS                                               */
+#define CW_BRIDGE_SAVE 11u       /* BRIDGE_SAVE_WORDS                                               */
 
 /* Let the interpreter call the attached image's native functions (CW_JIT_BRIDGE=0: never). */
 static void bridge_mark(CwJit *j) {
@@ -1136,6 +1197,26 @@ void cw_jit_free(CwJit *j) {
     memset(j, 0, sizeof *j);
 }
 
+/* Extended layout: memory k lives in [MX_BASE, MX_BASE + (min(pages, MX_CAP) << lg)) of `mem`
+ * (descriptor words 0 base, 1 pages, 3 cap, 4 flags; memory 0's pages in HDR_MEM_PAGES). Nothing
+ * past a memory's current size is ever written, so zeroing these ranges zeroes all of `mem`
+ * without touching the rest of a large reservation. */
+static void zero_ext_memories(CwJit *j) {
+    const uint64_t *vm = j->vm;
+    uint64_t meta = vm[HDR_MEM_META], n = vm[HDR_NUM_MEMS];
+    if (n > 16u || meta == 0 || meta > j->vm_words || 8u * n > j->vm_words - meta) {
+        memset(j->mem, 0, (size_t)j->mem_len);
+        return;
+    }
+    for (uint64_t k = 0; k < n; k++) {
+        const uint64_t *d = vm + meta + 8u * k;
+        uint64_t pages = k ? d[1] : vm[HDR_MEM_PAGES], p = pages < d[3] ? pages : d[3];
+        uint64_t base = d[0] < j->mem_len ? d[0] : j->mem_len, room = j->mem_len - base;
+        uint64_t bytes = (d[4] & 4u) ? p : (p > room >> 16 ? room : p << 16);
+        memset(j->mem + base, 0, (size_t)(bytes < room ? bytes : room));
+    }
+}
+
 void cw_jit_reset(CwJit *j) {
     CwJitCtx *ctx = j->ctx;
     ctx->reserved[CW_CTX_IMAGE] = 0;
@@ -1149,7 +1230,10 @@ void cw_jit_reset(CwJit *j) {
         /* Release the memfd pages (they read back as zero) instead of dirtying them. */
         if (madvise(j->mem, (size_t)active, MADV_REMOVE))
 #endif
-            memset(j->mem, 0, (size_t)active);
+        {
+            if (j->vm[HDR_MEM_EXT] & 1u) zero_ext_memories(j);
+            else memset(j->mem, 0, (size_t)active);
+        }
         mprotect(j->mem, (size_t)active, PROT_NONE);
     }
     ctx->reserved[0] = 0;
@@ -1228,14 +1312,31 @@ static __attribute__((noinline)) uint32_t cw_jit_call_slow(
 }
 
 typedef uint32_t (*cw_trampoline_fn)(CwJitCtx *, void *);
+static __attribute__((noinline)) uint32_t run_tramp_charged(CwJitCtx *ctx, const CwJitImage *img, void *entry, uint64_t charge);
+
 static inline uint32_t run_tramp(CwJitCtx *ctx, const CwJitImage *img, void *entry) {
+    uint64_t charge = cw_stack_enter(ctx, ctx->reserved[CW_CTX_BRIDGE_CHARGE]);
+    if (__builtin_expect(charge != ctx->reserved[CW_CTX_BRIDGE_CHARGE], 0)) return run_tramp_charged(ctx, img, entry, charge);
     cw_trampoline_fn tramp = (cw_trampoline_fn)(img->code + img->meta[CW_META_FAST_TRAMPOLINE]);
     uint64_t live = ctx->reserved[CW_CTX_EH_LIVE];
     if (__builtin_expect(!live, 1)) return tramp(ctx, entry);
     uint64_t *vm = ctx_vm(ctx);
-    vm[live]++;
+    if (!vm[live]++) memset(ctx->results, 0, sizeof ctx->results);
     uint32_t rc = tramp(ctx, entry);
-    vm[live]--;
+    /* References of a finished call are dead; later calls save and scan these words. */
+    if (!--vm[live]) memset(ctx->args, 0, sizeof ctx->args);
+    return rc;
+}
+
+/* An entry near the end of the stack: its fast window is smaller or empty. */
+static uint32_t run_tramp_charged(CwJitCtx *ctx, const CwJitImage *img, void *entry, uint64_t charge) {
+    cw_trampoline_fn tramp = (cw_trampoline_fn)(img->code + img->meta[CW_META_FAST_TRAMPOLINE]);
+    uint64_t live = ctx->reserved[CW_CTX_EH_LIVE], before = ctx->reserved[CW_CTX_BRIDGE_CHARGE], *vm = ctx_vm(ctx);
+    if (live && !vm[live]++) memset(ctx->results, 0, sizeof ctx->results);
+    ctx->reserved[CW_CTX_BRIDGE_CHARGE] = charge;
+    uint32_t rc = tramp(ctx, entry);
+    ctx->reserved[CW_CTX_BRIDGE_CHARGE] = before;
+    if (live && !--vm[live]) memset(ctx->args, 0, sizeof ctx->args);
     return rc;
 }
 
@@ -1327,7 +1428,7 @@ int cw_jit_prepare(const CwJit *j, uint32_t func, CwJitFn *out) {
         out->lazy = (flags & CW_FLAG_LAZY) != 0;
         /* The interpreter preserves all 64 bits of raw local.get arguments.
          * Send noncanonical narrow values through that path. */
-        out->i32_mask = (flags >> 24) | img->narrow[sig & 511u];
+        out->i32_mask = (flags >> 24) | img->narrow[sig & (CW_JIT_MAX_TYPES - 1u)];
         out->fp_params = img->fp_params[func];
         out->fp_results = img->fp_results[func];
         if ((np & 255) == ((flags >> 8) & 255) && (nr & 255) == ((flags >> 16) & 255))
@@ -1337,20 +1438,22 @@ int cw_jit_prepare(const CwJit *j, uint32_t func, CwJitFn *out) {
     return 0;
 }
 
-/* A wide signature (wide_sig): the native function finds its arguments at the base of the value stack
- * and leaves its results there. An enclosing call may have frames in it, so a nested one interprets. */
+/* A wide signature (wide_sig): the native function finds wide arguments at the base of the value stack
+ * and leaves wide results there. An enclosing call may have frames in it, so a nested one interprets. */
 static __attribute__((noinline)) uint32_t enter_wide(CwJit *j, const CwJitFn *fn, const uint64_t *args,
                                                      uint64_t *results, uint32_t *nresults) {
     CwJitCtx *ctx = j->ctx;
     uint32_t np = fn->nparams, nr = fn->nresults;
     if (ctx->entry_sp || j->vm[HDR_HOST_FUNC] || np > VM_VSTACK_CAP || nr > VM_VSTACK_CAP || (nr && !results))
         return cw_jit_call_slow(j, fn->func, args, np, 0, results, nresults);
-    if (np) memcpy(j->vm + OFF_VSTACK, args, np * sizeof *args);
+    if (wide_args(np)) memcpy(j->vm + OFF_VSTACK, args, np * sizeof *args);
+    else pack_args(ctx, args, np, fn->fp_params);
     ctx->reserved[CW_CTX_IMAGE] = (uintptr_t)j->image;
     uint32_t rc = run_tramp(ctx, j->image, fn->entry);
     ctx->entry_sp = 0;
     if (rc) return rc;
-    if (nr) memcpy(results, j->vm + OFF_VSTACK, nr * sizeof *results);
+    if (wide_res(nr)) memcpy(results, j->vm + OFF_VSTACK, nr * sizeof *results);
+    else collect_results(results, ctx, nr, fn->fp_results);
     if (nresults) *nresults = nr;
     j->vm[HDR_LAST_NRES] = nr;
     return 0;
@@ -1402,25 +1505,45 @@ uint32_t cw_jit_call(CwJit *j, uint32_t func, const uint64_t *args, uint32_t nar
     return cw_jit_call_slow(j, func, args, nargs, fuel, results, nresults);
 }
 
+/* bridge_run's interpreter half. Its own frame: below native code the argument copy would be 512
+ * bytes of old stack contents, which the collector scans. */
+static __attribute__((noinline)) uint32_t bridge_interp(CwJitCtx *ctx, uint64_t *vm, uint8_t *mem, uint32_t f, const uint64_t *args,
+                                                        uint32_t np, uint32_t nr, uint32_t budget, uint64_t *res) {
+    uint32_t prev = clever_wasm_bridge_on(vm, ctx->vm_words, 0);
+    if (wide_sig(np, nr)) {
+        uint32_t rc = interp_wide(ctx, vm, mem, f, budget >> CW_BUDGET_SHIFT, budget & CW_BUDGET_DEPTH, np, nr, args, res);
+        clever_wasm_bridge_on(vm, ctx->vm_words, prev);
+        return rc;
+    }
+    uint64_t a[CW_JIT_MAX_PARAMS] = {0};
+    memcpy(a, args, np * sizeof *a);
+    uint32_t rc = clever_wasm_jit_interp_call(vm, ctx->vm_words, mem, ctx->mem_len, f, a, CW_JIT_MAX_PARAMS, np,
+                                              budget >> CW_BUDGET_SHIFT, budget & CW_BUDGET_DEPTH, res, 8);
+    if (rc == 24u) rc = resume_imports(ctx, mem, res, 8);
+    clever_wasm_bridge_on(vm, ctx->vm_words, prev);
+    return rc;
+}
+
 /* Run function `f` for the bridge: natively at the interpreter's depth and value-stack base when it
  * has an entry and canonical arguments, else in the interpreter with the bridge off (also once
- * CW_BRIDGE_MAX_NEST alternations deep, bounding this stack). */
+ * CW_BRIDGE_MAX_NEST alternations deep or near the end of this stack). */
 static __attribute__((noinline)) uint32_t bridge_run(CwJitCtx *ctx, uint64_t *vm, uint8_t *mem, uint32_t f, const uint64_t *args,
                            uint32_t np, uint32_t nr, uint64_t info, uint64_t *res) {
     const CwJitImage *img = (const CwJitImage *)(uintptr_t)ctx->reserved[CW_CTX_IMAGE];
     uint32_t budget = (uint32_t)info, charge = (uint32_t)(info >> 32) & 0x7fffffffu;
     uint64_t sig = vm[OFF_FUNCS + 2u * f + 1u];
     void *entry = NULL;
-    int wide = wide_sig(np, nr); /* `args` is where the callee expects its arguments and leaves its results */
-    if (img && f < img->meta[CW_META_NFUNCS] && ctx->reserved[CW_CTX_BRIDGE_NEST] < CW_BRIDGE_MAX_NEST) {
+    /* A wide half of the signature (wide_sig) stays in the value stack, where `args` points. */
+    if (img && f < img->meta[CW_META_NFUNCS] && ctx->reserved[CW_CTX_BRIDGE_NEST] < CW_BRIDGE_MAX_NEST &&
+        cw_stack_room(ctx)) {
         uint32_t flags = img->meta[CW_META_FLAGS(f)];
         if (flags & CW_FLAG_LAZY) {
             lazy_compile(img, vm, ctx->vm_words, f, LAZY_DEMAND);
             flags = img->meta[CW_META_FLAGS(f)];
         }
-        uint64_t mask = (flags >> 24) | img->narrow[sig & 511u];
+        uint64_t mask = (flags >> 24) | img->narrow[sig & (CW_JIT_MAX_TYPES - 1u)];
         if ((flags & CW_FLAG_NATIVE) && (np & 255u) == ((flags >> 8) & 255u) && (nr & 255u) == ((flags >> 16) & 255u) &&
-            (wide || canonical(args, np, mask)))
+            (wide_args(np) || canonical(args, np, mask)))
             entry = img->code + img->meta[CW_META_ENTRY(f)];
     }
     if (entry) {
@@ -1430,32 +1553,20 @@ static __attribute__((noinline)) uint32_t bridge_run(CwJitCtx *ctx, uint64_t *vm
         memcpy(sargs, ctx->args, sizeof sargs);
         memcpy(sres, ctx->results, sizeof sres);
         memcpy(sreserved, ctx->reserved + 1, sizeof sreserved);
-        if (!wide) pack_args(ctx, args, np, img->fp_params[f]);
+        if (!wide_args(np)) pack_args(ctx, args, np, img->fp_params[f]);
         ctx->reserved[CW_CTX_BRIDGE_BUDGET] = budget;
         ctx->reserved[CW_CTX_BRIDGE_CHARGE] = charge;
         ctx->reserved[CW_CTX_BRIDGE_NEST] = sreserved[CW_CTX_BRIDGE_NEST - 1u] + 1u;
         if (!ctx->reserved[CW_CTX_STACK_TOP]) ctx->reserved[CW_CTX_STACK_TOP] = entry_sp;
         uint32_t rc = run_tramp(ctx, img, entry);
-        if (!rc && !wide) collect_results(res, ctx, nr, img->fp_results[f]);
+        if (!rc && !wide_res(nr)) collect_results(res, ctx, nr, img->fp_results[f]);
         ctx->entry_sp = entry_sp;
         memcpy(ctx->args, sargs, sizeof sargs);
         memcpy(ctx->results, sres, sizeof sres);
         memcpy(ctx->reserved + 1, sreserved, sizeof sreserved);
         return rc;
     }
-    uint32_t prev = clever_wasm_bridge_on(vm, ctx->vm_words, 0);
-    if (wide) {
-        uint32_t rc = interp_wide(ctx, vm, mem, f, budget >> 12, budget & 4095u, np, nr);
-        clever_wasm_bridge_on(vm, ctx->vm_words, prev);
-        return rc;
-    }
-    uint64_t a[CW_JIT_MAX_PARAMS] = {0};
-    memcpy(a, args, np * sizeof *a);
-    uint32_t rc = clever_wasm_jit_interp_call(vm, ctx->vm_words, mem, ctx->mem_len, f, a, CW_JIT_MAX_PARAMS, np,
-                                              budget >> 12, budget & 4095u, res, 8);
-    if (rc == 24u) rc = resume_imports(ctx, mem, res, 8);
-    clever_wasm_bridge_on(vm, ctx->vm_words, prev);
-    return rc;
+    return bridge_interp(ctx, vm, mem, f, args, np, nr, budget, res);
 }
 
 static __attribute__((noinline)) uint32_t bridge_call(CwJitCtx *ctx, uint64_t *vm, uint8_t *mem, uint64_t *out, uint64_t out_len) {
@@ -1467,13 +1578,13 @@ static __attribute__((noinline)) uint32_t bridge_call(CwJitCtx *ctx, uint64_t *v
         return 22u;
     }
     uint64_t sig = vm[OFF_FUNCS + 2u * f + 1u];
-    uint32_t np = (sig >> 16) & 0xffffu, nr = (uint32_t)(sig >> 48), base = (uint32_t)info >> 12;
+    uint32_t np = (sig >> 16) & 0xffffu, nr = (uint32_t)(sig >> 48), base = (uint32_t)info >> CW_BUDGET_SHIFT;
     uint32_t rc = 22u;
     if (base + np <= VM_VSTACK_CAP && base + nr <= VM_VSTACK_CAP) {
         rc = publish_growth(ctx, 0);
         if (!rc) rc = publish_growth(ctx, bridge_run(ctx, vm, mem, f, vm + OFF_VSTACK + base, np, nr, info, res));
     }
-    if (!rc && !wide_sig(np, nr)) memcpy(vm + OFF_VSTACK + base, res, nr * sizeof *res);
+    if (!rc && !wide_res(nr)) memcpy(vm + OFF_VSTACK + base, res, nr * sizeof *res);
     rc = clever_wasm_bridge_leave(vm, ctx->vm_words, save, CW_BRIDGE_SAVE, rc);
     if (rc) {
         vm[HDR_HOST_FUNC] = 0;
@@ -1484,27 +1595,27 @@ static __attribute__((noinline)) uint32_t bridge_call(CwJitCtx *ctx, uint64_t *v
 
 /* ---- native exception handling (src/jit_eh.clvr) ---- */
 
-/* Collect the exception store below native frames: every word of the native stack (callee-saved
- * registers spilled first) up to the outermost trampoline, and of the context, may be an exnref. */
-static __attribute__((noinline)) uint64_t eh_collect(CwJitCtx *ctx) {
+/* Collect the exception store and GC arena below native frames: every word of the native stack (callee-saved
+ * registers spilled first) up to the outermost trampoline, and of the context, may be a reference.
+ * Nothing live is in xargs: every call overwrites them, so a callee has read its own by then. */
+static __attribute__((noinline)) uint64_t eh_collect(CwJitCtx *ctx, uint64_t mode) {
     uintptr_t top = ctx->reserved[CW_CTX_STACK_TOP] ? ctx->reserved[CW_CTX_STACK_TOP] : ctx->entry_sp;
-    uint64_t roots[8 + 8 + CW_JIT_MAX_PARAMS + 9];
+    uint64_t roots[8 + 8 + 9];
     memcpy(roots, ctx->args, sizeof ctx->args);
     memcpy(roots + 8, ctx->results, sizeof ctx->results);
-    memcpy(roots + 16, ctx->xargs, sizeof ctx->xargs);
-    memcpy(roots + 16 + CW_JIT_MAX_PARAMS, ctx->reserved + CW_CTX_EH_PAYLOAD, 9 * sizeof(uint64_t));
+    memcpy(roots + 16, ctx->reserved + CW_CTX_EH_PAYLOAD, 9 * sizeof(uint64_t));
     __asm__ volatile("" : : "r"(roots) : "memory");
     __builtin_unwind_init();
     uintptr_t lo;
     __asm__ volatile("mov %0, sp" : "=r"(lo));
     if (!top || lo >= top || (lo & 7u)) return 0;
-    return clever_wasm_eh_collect(ctx_vm(ctx), ctx->vm_words, (uint64_t *)lo, (top - lo) / 8u, 2);
+    return clever_wasm_eh_collect(ctx_vm(ctx), ctx->vm_words, (uint64_t *)lo, (top - lo) / 8u, mode);
 }
 
 static uint64_t h_eh(CwJitCtx *ctx, uint64_t kind, uint64_t arg) {
     uint64_t rc = clever_wasm_eh_rt(ctx_vm(ctx), ctx->vm_words, kind, arg, ctx->reserved + CW_CTX_EH_PAYLOAD, 9);
     /* A full store under native frames: collect conservatively and retry once. */
-    if (rc == 15u && (kind & 255u) == 0u && eh_collect(ctx))
+    if (rc == 15u && (kind & 255u) == 0u && eh_collect(ctx, 2))
         rc = clever_wasm_eh_rt(ctx_vm(ctx), ctx->vm_words, kind, arg, ctx->reserved + CW_CTX_EH_PAYLOAD, 9);
     return rc;
 }
@@ -1516,12 +1627,12 @@ static uint64_t h_eh(CwJitCtx *ctx, uint64_t kind, uint64_t arg) {
 static uint32_t h_eh_call(void *entry, CwJitCtx *ctx, uint64_t budget) {
     const CwJitImage *img = (const CwJitImage *)(uintptr_t)ctx->reserved[CW_CTX_IMAGE];
     if (!img) return 22u;
-    uint64_t frames = budget & 4095u, values = budget >> 12;
+    uint64_t frames = budget & CW_BUDGET_DEPTH, values = budget >> CW_BUDGET_SHIFT;
     uint64_t entry_sp = ctx->entry_sp, b = ctx->reserved[CW_CTX_BRIDGE_BUDGET], c = ctx->reserved[CW_CTX_BRIDGE_CHARGE];
     uint64_t top = ctx->reserved[CW_CTX_STACK_TOP];
     if (!top) ctx->reserved[CW_CTX_STACK_TOP] = entry_sp;
     ctx->reserved[CW_CTX_BRIDGE_BUDGET] = budget;
-    ctx->reserved[CW_CTX_BRIDGE_CHARGE] = values > 16u * frames ? values : 16u * frames;
+    ctx->reserved[CW_CTX_BRIDGE_CHARGE] = cw_stack_enter(ctx, values > 16u * frames ? values : 16u * frames);
     cw_trampoline_fn tramp = (cw_trampoline_fn)(img->code + img->meta[CW_META_FAST_TRAMPOLINE]);
     uint32_t rc = tramp(ctx, entry);
     ctx->entry_sp = entry_sp;

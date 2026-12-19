@@ -27,12 +27,15 @@ extern "C" {
 #define CW_JIT_MAX_FUNCS 32768u
 #define CW_JIT_META_WORDS (8u + 3u * CW_JIT_MAX_FUNCS)
 #define CW_JIT_TYPE_BASE 2293760u /* JW_WORDS in src/arm64_enc.clvr */
-#define CW_JIT_AVX512 (CW_JIT_TYPE_BASE + 2560u)
+#define CW_JIT_MAX_TYPES 4096u    /* MAX_TYPES in src/validator.clvr */
+#define CW_JIT_TYPE_STRIDE 5u     /* jTypeWord in src/arm64_fp.clvr */
+#define CW_JIT_TYPE_WORDS (CW_JIT_TYPE_STRIDE * CW_JIT_MAX_TYPES)
+#define CW_JIT_AVX512 (CW_JIT_TYPE_BASE + CW_JIT_TYPE_WORDS)
 #define CW_JIT_AVX512VL (CW_JIT_AVX512 + 1u) /* AVX-512 VL, BW and DQ: src/jit_simd128_x86_64.clvr */
 /* The layout is the ARM64 one (JW_TAIL in src/arm64_fn.clvr). CW_JIT_TAIL_WORDS per instruction of
  * the longest function follow. */
-#define CW_JIT_WORK_WORDS (CW_JIT_TYPE_BASE + 2560u + 14u * CW_JIT_MAX_FUNCS + 12288u + 4u * 16384u + 512u)
-#define CW_JIT_DEFAULT_VM_WORDS 1048576u
+#define CW_JIT_WORK_WORDS (CW_JIT_TYPE_BASE + CW_JIT_TYPE_WORDS + 14u * CW_JIT_MAX_FUNCS + 12288u + 4u * 65536u + 512u)
+#define CW_JIT_DEFAULT_VM_WORDS 2097152u
 #define CW_JIT_DEFAULT_MEM_BYTES (4u * 1024u * 1024u)
 #define CW_JIT_DEFAULT_CODE_BYTES (16u * 1024u * 1024u) /* 16 MiB of x86_64 code */
 
@@ -116,13 +119,13 @@ typedef struct CwJitImage {
     uint8_t *code;        /* W^X mapping (PROT_READ | PROT_EXEC after compilation) */
     size_t code_bytes;
     uint32_t meta[CW_JIT_META_WORDS];
-    uint64_t narrow[512]; /* i32/f32 slots by canonical type */
     uint32_t status;      /* WASM_OK or the compile error */
     uint64_t hash;
     size_t wasm_len;
     uint64_t vm_words;    /* cache key: v128 globals end at the top of the VM buffer */
     uint8_t *wasm_copy;   /* cache key */
     unsigned refs;
+    uint64_t narrow[CW_JIT_MAX_TYPES]; /* i32/f32 slots by canonical type; last, because it is mostly unused */
 } CwJitImage;
 
 typedef struct CwJit {
@@ -146,6 +149,9 @@ uint32_t cw_jit_compile(CwJit *j, const uint8_t *wasm, size_t len);
 /* As in arm64_jit.h. This JIT always compiles a whole module at once. */
 static inline uint32_t cw_jit_finish(CwJit *j) { (void)j; return 0; }
 void cw_jit_free(CwJit *j);
+/* The stack this thread runs on from now, for embedders with stacks of their own (fibers): call it
+ * after every switch. Without it native code uses only a little of a stack that is not the thread's. */
+void cw_jit_stack_bounds(void *lo, size_t size);
 void cw_jit_set_host_fn(CwJit *j, CwHostFn fn, void *ud);
 void cw_jit_reset(CwJit *j);
 

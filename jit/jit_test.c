@@ -20,7 +20,10 @@
 
 #define HDR_NUM_GLOBALS 3u
 #define HDR_MEM_PAGES 5u
-#define OFF_GLOBALS 32u
+#define HDR_NUM_MEMS 27u
+#define HDR_MEM_META 28u
+#define HDR_MEM_EXT 29u /* bit 0: multi-memory / memory64 / 1-byte-page slots partition mem */
+#define OFF_GLOBALS 64u
 
 static uint8_t *read_file(const char *path, size_t *len) {
     FILE *f = fopen(path, "rb");
@@ -107,11 +110,18 @@ static int run_call(CwJit *ji, CwJit *jj, const uint8_t *wasm, size_t len, const
     if (mem_match) {
         uint64_t bytes = pi * 65536u;
         if (bytes > ji->mem_len || pi > 65536u) bytes = ji->mem_len;
-        mem_match = !memcmp(ji->mem, jj->mem, bytes);
+        if (ji->vm[HDR_MEM_EXT] & 1u) {
+            /* Every memory's slot and descriptor (pages, cap, base, ...): compare all of mem. */
+            uint64_t meta = ji->vm[HDR_MEM_META], n = ji->vm[HDR_NUM_MEMS];
+            bytes = ji->mem_len;
+            mem_match = meta == jj->vm[HDR_MEM_META] && n == jj->vm[HDR_NUM_MEMS] && n <= 16u &&
+                        meta + 8u * n <= ji->vm_words && !memcmp(ji->vm + meta, jj->vm + meta, n * 64u);
+        }
+        mem_match = mem_match && !memcmp(ji->mem, jj->mem, bytes);
     }
     uint64_t ng = ji->vm[HDR_NUM_GLOBALS];
     int glob_match = ng == jj->vm[HDR_NUM_GLOBALS] &&
-                     !memcmp(ji->vm + OFF_GLOBALS, jj->vm + OFF_GLOBALS, (ng > 512 ? 512 : ng) * 8u);
+                     !memcmp(ji->vm + OFF_GLOBALS, jj->vm + OFF_GLOBALS, (ng > 3040 ? 3040 : ng) * 8u);
     int all = match && mem_match && glob_match && (!o->require_native || native);
     printf("%s status=%u nres=%u res=", name, sj, nj);
     for (uint32_t k = 0; k < nj && k < 8; k++) printf("%s%llu", k ? "," : "", (unsigned long long)rj[k]);

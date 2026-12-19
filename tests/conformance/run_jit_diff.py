@@ -7,8 +7,8 @@ and globals. Suites:
 
   conformance  the 64 execution cases of tests/conformance/run_conformance.py that the JIT compiles (expected traps
                must trap, expected values must not)
-  wasm3_fallback  the multi-memory / memory64 execution cases: the JIT must refuse the module
-               (compile=24, native=0) and the host fallback must match the interpreter bit-exactly
+  wasm3_native the multi-memory / memory64 execution cases: the JIT must compile the module
+               (compile=0, native=1) and match the interpreter bit-exactly
   adversarial  hand-written trap / edge modules: OOB memory at every width and boundary, large
                offsets, grow-then-access, memory larger than the host reservation, div0 and
                INT_MIN/-1 (variable and constant divisors), br_table OOB indices, call_indirect
@@ -40,6 +40,17 @@ import specialize_host_cases  # noqa: E402
 M32 = (1 << 32) - 1
 M64 = (1 << 64) - 1
 
+# The engine's limits (src/vm_layout.clvr): frames below the first one, and value slots.
+DEPTH_CAP, VALUE_CAP = 16382, 258048
+DEPTHS = (1023, 1024, 1025, *range(DEPTH_CAP - 2, DEPTH_CAP + 3))
+
+
+def value_edges(old):
+    """Depths around the value-stack limit for a frame that met the former 16384 slots at `old`."""
+    at = VALUE_CAP * old // 16384
+    return (old - 1, old, old + 1, *range(at - 24, at + 25))
+
+
 
 def wat2wasm(wat, td, name):
     src = os.path.join(td, f"{name}.wat")
@@ -52,13 +63,10 @@ def wat2wasm(wat, td, name):
     return out
 
 
-def run_batch(jit_test, wasm_path, calls, require_native, *, global_callback=False, arithmetic_outputs=None):
+def run_batch(jit_test, wasm_path, calls, require_native, *, global_callback=False):
     """calls: list of (export, [args], expect) with expect in {None, 'trap', 'ok', int status}."""
     def line(e, args):
-        fields = [e, *map(str, args)]
-        if arithmetic_outputs:
-            fields.extend(f"@{w},{start},{count}" for w, start, count in arithmetic_outputs(e, args))
-        return " ".join(fields) + "\n"
+        return " ".join([e, *map(str, args)]) + "\n"
     lines = "".join(line(e, args) for e, args, _ in calls)
     cmd = [jit_test, "--batch"] + (["--require-native"] if require_native else []) + [wasm_path]
     # Large batches can fill both stdin and stdout pipes on macOS.
@@ -118,7 +126,7 @@ class Tally:
 
 
 # --------------------------------------------------------------------------------------------
-# 1. The 64 natively compiled execution conformance cases (+30 Wasm 3.0 calls: JIT refusal + fallback)
+# 1. The 64 natively compiled execution conformance cases (+30 Wasm 3.0 multi-memory / memory64 calls)
 # --------------------------------------------------------------------------------------------
 
 def suite_conformance(td, jit_test, tally):
@@ -128,12 +136,13 @@ def suite_conformance(td, jit_test, tally):
             f.write(data)
         cs = [(e, [a & M64 for a in args], "trap" if trap else "ok") for e, args, trap in calls]
         if name in run_conformance.INTERP_ONLY_EXEC:
-            # Wasm 3.0 multi-memory / memory64: the JIT must refuse the module (compile=24, native=0)
-            # and the host's interpreter fallback must agree bit-exactly with the metered interpreter.
-            res = run_batch(jit_test, p, cs, require_native=False)
-            res = [(e, a, x, ok and kv.get("compile") == "24" and kv.get("native") == "0", kv, line)
+            # Wasm 3.0 multi-memory / memory64 (named for the AOT-C backend, which still refuses them):
+            # the JIT compiles the module (compile=0) and runs every call natively, bit-exactly
+            # matching the metered interpreter (src/jit_w3_mem.clvr).
+            res = run_batch(jit_test, p, cs, require_native=True)
+            res = [(e, a, x, ok and kv.get("compile") == "0" and kv.get("native") == "1", kv, line)
                    for e, a, x, ok, kv, line in res]
-            tally.add("wasm3_fallback", res)
+            tally.add("wasm3_native", res)
         else:
             tally.add("conformance", run_batch(jit_test, p, cs, require_native=True))
 
@@ -584,7 +593,7 @@ def adv_calls():
     calls += [("call_long", [n], None) for n in (0, 5, M32)] + [("call_deep", [n], None) for n in (0, 7, M32)]
     calls += [("ci_long", [n], None) for n in (1, 9)] + [("rec_long", [n], None) for n in (0, 3, 200, 255, 256, 300)]
     calls += [("call_nine", [n], None) for n in (0, 100)]
-    calls += [("rec", [n], None) for n in (0, 1, 100, 250, 254, 255, 256, 257, 258, 300, 100000)]
+    calls += [("rec", [n], None) for n in (0, 1, 100, 250, 254, 255, 256, 257, 258, 300, *DEPTHS, 100000)]
     calls += [("recw", [n], None) for n in (0, 10, 50, 90, 95, 96, 97, 98, 99, 100, 101, 102, 200, 255, 256, 1000)]
     calls += [("recd", [n], None) for n in (0, 10, 200, 255, 256, 300)]
     calls += [("mutual", [n], None) for n in (0, 1, 2, 100, 255, 256, 257, 1000)]
@@ -1192,7 +1201,7 @@ def adv_fastpaths():
         (if (result i32) (i32.lt_u (local.get 0) (i32.const 1))
           (then (local.get 1))
           (else (i32.add (i32.const 1) (call $down (i32.sub (local.get 0) (i32.const 1)) (local.get 1))))))""")
-    calls.extend(("down", [n, 11], 6 if n > 1024 else 0) for n in (0, 1, 255, 256, 257, 1023, 1024, 1025))
+    calls.extend(("down", [n, 11], 6 if n > DEPTH_CAP else 0) for n in (0, 1, 255, 256, 257, *DEPTHS))
     return ('(module (memory 1) (func $inc (param i32) (result i32) (i32.add (local.get 0) (i32.const 1)))\n'
             + "\n".join(fs) + ")"), calls
 
@@ -1243,13 +1252,14 @@ def adv_arm64_abi():
     calls += [("growth", [n], 0) for n in (0, 1, 2, 3, M32)]
     calls += [("loop", [n], 0) for n in (1, 2, 29)]
     calls += [("flags", [x, y], 0) for x in (0, 1, 2, 256, M32) for y in (0, 2, 3, M32)]
-    # Sixteen frames of 1023 slots leave exactly 16 for the last leaf.
+    # As many frames of 1023 slots as fit leave exactly `rest` for the last leaf.
+    frames, rest = divmod(VALUE_CAP, 1023)
     for extra in (0, 1):
-        fs.append(f'(func $end{extra} (result i32) (local {"i32 " * (15 + extra)}) i32.const 9)')
+        fs.append(f'(func $end{extra} (result i32) (local {"i32 " * (rest - 1 + extra)}) i32.const 9)')
         target = f"$end{extra}"
-        for j in range(16):
+        for j in range(frames):
             name = f"$frame{extra}_{j}"
-            export = f'(export "stack{extra}")' if j == 15 else ""
+            export = f'(export "stack{extra}")' if j == frames - 1 else ""
             fs.append(f'(func {name} {export} (result i32) (local {"i32 " * 1023}) call {target})')
             target = name
         calls.append((f"stack{extra}", [], 7 if extra else 0))
@@ -1400,7 +1410,7 @@ def adv_ir_frames():
     calls = [("frames", [n], "ok") for n in range(18)]
     calls.extend(("helpers", [i, x], "ok" if i == 0 else "trap") for i in (0, 1, 2, M32) for x in (1, 255))
     calls.extend(("tables", [n], "ok") for n in (*range(8), M32))
-    calls.extend(("recur", [n, 5], None) for n in (0, 1, 1022, 1023, 1024, 1025))
+    calls.extend(("recur", [n, 5], None) for n in (0, 1, *DEPTHS))
     calls.extend(("shuffle", [n, 0x8000000000000000, 0x7ff8000000000001], "ok") for n in range(1, 10))
     calls.extend(("rotate", [n, M32], "ok") for n in range(13))
     calls.extend(("loadpair", [n, 11, 19], "ok" if n <= 65524 else "trap") for n in (0, 3, 65524, 65525, 65529))
@@ -1603,7 +1613,7 @@ def adv_pinned():
         else global.get $g end))"""
     calls = [(name, [v], v) for name in ("callback", "fallback") for v in (0, 1)]
     calls += [("snapshot", [M64], 0), ("pending", [], 0), ("fault", [], 4)]
-    calls += [("rec", [n], 6 if n > 1024 else 0) for n in (0, 1, 2, 127, 1024, 1025)]
+    calls += [("rec", [n], 6 if n > DEPTH_CAP else 0) for n in (0, 1, 2, 127, *DEPTHS)]
     return wat, calls
 
 
@@ -1924,7 +1934,7 @@ def adv_inline_chains():
         calls.append(("chain", [n, bad], None))
     for n, k in ((10, 0), (10, 1), (5, 2), (5, 3), (5, 4), (40, 1)):
         calls.append(("indirect", [n, k], None))
-    for n in (0, 10, 500, 511, 512, 513, 1000, 5000):
+    for n in (0, 10, 500, 511, 512, 513, 1000, 5000, 8190, 8191, 8192, 20000):
         calls.append(("rec", [n], None))
     for n in (0, 1, 100):
         calls.append(("multi", [n], None))
@@ -2639,7 +2649,7 @@ def adv_arm_control():
             (then (call ${name} (i32.const 0) (local.get $t))))
           (if (local.get $n)
             (then (call ${name} (i32.sub (local.get $n) (i32.const 1)) (local.get $t)))))""")
-        calls += [(name, [n, 99], None) for n in (0, 1, 3, 681, 682, 683, 1023, 1024, 1025)]
+        calls += [(name, [n, 99], None) for n in (0, 1, 3, *value_edges(682), *DEPTHS)]
     return "(module (memory 1) " + " ".join(funcs) + ")", calls
 
 
@@ -4732,7 +4742,7 @@ def adv_guarded_recursion():
         funcs.append(f"""(func ${name} (export "{name}") (param i32 i32) (result i32) {locals_}
             local.get 1 i32.const 1 i32.{cmp}
             if (result i32) {yes} else {no} end)""")
-        for n in (0, 1, 2, 5, 743, 744, 745, 1022, 1023, 1024, 1025):
+        for n in (0, 1, 2, 5, *value_edges(744), *DEPTHS):
             calls.append((name, [M32 - 3, n], None))
     # A side effect on the apparently trivial edge must not be skipped.
     funcs.append("""(func $observed (export "observed") (param i32) (result i32)
@@ -4883,7 +4893,7 @@ def adv_stack_abi():
         i32.const 37 local.get 1 i64.const 123 i64.xor
         local.get 2 f32.neg local.get 3 f64.sqrt))"""
     calls = [("root", [n, s, take], None)
-             for n in (0, 1, 5, 790, *range(800, 822))
+             for n in (0, 1, 5, 790, *range(800, 822), *value_edges(810))
              for s in (7, 0xCAFE1234, 0xFFFFFFFFFFFFFFFA) for take in (0, 1)]
     return wat, calls
 
@@ -4909,7 +4919,7 @@ def adv_leaf_guard():
               i32.const 7 i32.const 2 call ${tag}_child i32.add
             else i32.const 33 end
           end)""")
-        for n in (1, 814, 815, 816, 817, 818, 819, 820, 1021, 1022, 1023, 1024, 1025):
+        for n in (1, *value_edges(817), *DEPTHS):
             calls.extend((tag, [n, take], None) for take in (0, 1))
     return "(module (memory 1) " + " ".join(funcs) + ")", calls
 
@@ -4926,7 +4936,7 @@ def adv_ir_tail():
         local.get 0 i32.eqz if return end i32.const 0 local.get 0 i32.store
         local.get 0 i32.const 1 i32.sub call $side return)''']
     calls = []
-    for n in (0, 1, 2, 17, 1023, 1024, 1025, M32):
+    for n in (0, 1, 2, 17, *DEPTHS, M32):
         calls += [("swap", [n, 3, 22], None), ("nested", [n], None), ("side", [n], None)]
     for ty in ("i32", "i64"):
         for op in ("add", "mul", "xor", "or", "and", "sub"):
@@ -4935,7 +4945,7 @@ def adv_ir_tail():
               local.get 0 {ty}.eqz if {ty}.const -7 return end
               local.get 0 {ty}.const -3 {ty}.xor
               local.get 0 {ty}.const 1 {ty}.sub call ${name} {ty}.{op})''')
-            calls.extend((name, [n], None) for n in (0, 1, 2, 3, 18, 1024, 1025))
+            calls.extend((name, [n], None) for n in (0, 1, 2, 3, 18, *DEPTHS))
     return "(module (memory 1) " + " ".join(funcs) + ")", calls
 
 
@@ -6534,7 +6544,7 @@ def adv_memcopy_lz():
     return mod, calls
 
 
-def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None, groups=""):
+def suite_adversarial(td, jit_test, tally, *, groups=""):
     for name, fn, native in (("memory", adv_memory, True), ("arm_streams", adv_arm_streams, True),
                              ("numeric_params", adv_numeric_params, True), ("arm_control", adv_arm_control, True),
                              ("bigmem", adv_bigmem, True), ("div", adv_div, True),
@@ -6594,9 +6604,7 @@ def suite_adversarial(td, jit_test, tally, *, arithmetic_outputs=None, groups=""
         wat, calls = fn()
         p = wat2wasm(wat, td, f"adv_{name}")
         tally.add("adversarial", run_batch(jit_test, p, calls, require_native=native,
-                                             global_callback=name in ("pinned", "wide_import"),
-                                             arithmetic_outputs=arithmetic_outputs if name in
-                                             ("vectors", "dsp_tail", "ir_regions") else None), group=name)
+                                             global_callback=name in ("pinned", "wide_import")), group=name)
     for name, wat, calls in specialize_host_cases.modules(Gen):
         p = wat2wasm(wat, td, f"adv_specialize_{name}")
         tally.add("adversarial", run_batch(jit_test, p, calls, require_native=True, global_callback=2), group="specialize_host")

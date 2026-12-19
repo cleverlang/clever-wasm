@@ -1,0 +1,313 @@
+package clever_wasm
+
+// x86_64 emission for Wasm 3.0 JIT track W3-3 (multi-memory, memory64, threads atomics); the
+// shared rules and the memory model are described in src/jit_w3_mem.clvr.
+//
+// r10 holds the effective address, then its physical offset from r14; r11 the memory's limit,
+// then values. Atomic loads are plain MOV / MOVZX and atomic stores XCHG (sequentially consistent
+// on x86-TSO); add / sub / xchg use LOCK XADD / XCHG, and / or / xor a LOCK CMPXCHG loop, and
+// cmpxchg LOCK CMPXCHG, each at the exact access width. RAX and RCX, which the loop and CMPXCHG
+// need, are pushed and popped around the instruction (the function is re-emitted without the
+// red-zone slot bias if one is active).
+
+// Opcode bytes of `op [r14 + r10], reg` at `width` bytes: `opc` is the byte form, opc + 1 the
+// 16/32/64-bit form (XCHG 0x86, XADD 0F C0, CMPXCHG 0F B0); 16-bit adds the 0x66 prefix, 64-bit
+// REX.W (xRex).
+const W3X_XCHG: U64 = 0x86u64
+const W3X_XADD: U64 = 0xC0u64
+const W3X_CMPXCHG: U64 = 0xB0u64
+const W3X_LOCK: U64 = 0xF0u64
+const W3X_OPSIZE: U64 = 0x66u64
+// MFENCE = 0F AE F0 (little-endian bytes of this word).
+const W3X_MFENCE: U64 = 0xF0AE0Fu64
+inline fun w3xOpByte(width: U64, opc: U64): U64 = if (width == 1u64) { opc } else { opc +% 1u64 }
+
+// LOCK (when asked) and the full instruction `op [r14 + r10], reg`.
+private fun w3xMemOp(code: &mut Slice<U8>, st: &mut JitState, width: U64, lock: Bool, twoByte: Bool, opc: U64, reg: U64) {
+  if (width == 2u64) { xB(code, st, W3X_OPSIZE) }
+  if (lock) { xB(code, st, W3X_LOCK) }
+  xRex(code, st, width == 8u64, reg, XR_S0, XR_MEMBASE, width == 1u64 && reg >= 4u64)
+  if (twoByte) { xB(code, st, 0x0Fu64) }
+  xB(code, st, w3xOpByte(width, opc))
+  xMemSib(code, st, reg, XR_MEMBASE, XR_S0, 0u64, 0u64)
+}
+
+// cmov<cc> dst, [base + disp] (64-bit)
+private fun w3xCmovRM(code: &mut Slice<U8>, st: &mut JitState, cc: U64, dst: U64, base: U64, disp: U64) {
+  xRex(code, st, true, dst, 0u64, base, false)
+  xB(code, st, 0x0Fu64)
+  xB(code, st, 0x40u64 | (cc & 15u64))
+  xMemDisp(code, st, dst, base, disp)
+}
+
+// The zero-extending load opcode of a 2^lg-byte atomic access.
+inline fun w3xZextLoadOp(lg: U64): U64 =
+  if (lg == 0u64) { 0x2Du64 } else if (lg == 1u64) { 0x2Fu64 } else if (lg == 2u64) { 0x28u64 } else { 0x29u64 }
+
+// dst = src zero-extended from 2^lg bytes.
+private fun w3xZext(code: &mut Slice<U8>, st: &mut JitState, dst: U64, src: U64, lg: U64) {
+  if (lg == 0u64) { xMovzxR(code, st, 1u64, dst, src) }
+  else if (lg == 1u64) { xMovzxR(code, st, 2u64, dst, src) }
+  else if (lg == 2u64) { xMov32(code, st, dst, src) }
+  else { xMov64(code, st, dst, src) }
+}
+
+// t = current byte size of the memory of `desc` (see w3aCur).
+private fun w3xCur(code: &mut Slice<U8>, st: &mut JitState, vm: &Slice<U64>, desc: U64, t: U64) {
+  val k = w3mK(desc)
+  val meta = vmGet(vm, HDR_MEM_META)
+  if (w3mXl(desc)) {
+    val cap = xVmOff(mxMetaWord(meta, k.truncU32(), MX_CAP))
+    xLd64(code, st, t, XR_CTX, xVmOff(w3mPagesWord(meta, k)))
+    xCmpRM(code, st, true, t, XR_CTX, cap)
+    w3xCmovRM(code, st, XC_A, t, XR_CTX, cap)
+    if (mxPageLog2(vm, k.truncU32()) == 16u64) { xShiftImm(code, st, true, 4u64, t, 16u64) }
+  } else {
+    xLd64(code, st, t, XR_CTX, xVmOff(HDR_MEM_PAGES))
+    xShiftImm(code, st, true, 4u64, t, 16u64)
+    xCmpRM(code, st, true, t, XR_CTX, JCTX_MEMLEN)
+    w3xCmovRM(code, st, XC_A, t, XR_CTX, JCTX_MEMLEN)
+  }
+}
+
+// Traps unless width <= curBytes && r10 <= curBytes - width; then r10 += the slot base.
+private fun w3xBound(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState,
+                     vm: &Slice<U64>, desc: U64, width: U64) {
+  w3xCur(code, st, vm, desc, XR_S1)
+  xAluRI(code, st, true, 5u64, XR_S1, width)
+  irxBranch(code, w, st, ir, XC_B, JP_TRAP, TRAP_MEM_OOB.toU64())
+  xAluRR(code, st, true, 0x39u64, XR_S0, XR_S1)
+  irxBranch(code, w, st, ir, XC_A, JP_TRAP, TRAP_MEM_OOB.toU64())
+  val k = w3mK(desc)
+  if (w3mXl(desc) && k != 0u64) { xAluRMDisp(code, st, true, 0x03u64, XR_S0, XR_CTX, xVmOff(mxMetaWord(vmGet(vm, HDR_MEM_META), k.truncU32(), MX_BASE))) }
+}
+
+// r10 = address A of instruction i (zero-extended for an i32 memory) + off. A carry traps for
+// plain accesses (atomicLg = 0); atomics (atomicLg = 1 + log2 width) check the alignment of the
+// wrapped sum first and keep the carry in r11 (0 or -1) until then.
+private fun w3xEa(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState,
+                  i: U64, off: U64, is64: Bool, atomicLg: U64) {
+  val a = irxReadG(code, w, st, irA(w, i), XR_S0)
+  if (is64) { xMov64(code, st, XR_S0, a) } else { xMov32(code, st, XR_S0, a) }
+  if (off != 0u64) {
+    if (off <= 0x7FFF_FFFFu64) { xAluRI(code, st, true, 0u64, XR_S0, off) }
+    else {
+      xMovImm(code, st, XR_S1, off)
+      xAluRR(code, st, true, 0x01u64, XR_S0, XR_S1)
+    }
+    if (is64) {
+      if (atomicLg == 0u64) { irxBranch(code, w, st, ir, XC_B, JP_TRAP, TRAP_MEM_OOB.toU64()) }
+      else { xAluRR(code, st, true, 0x19u64, XR_S1, XR_S1) }
+    }
+  }
+  if (atomicLg > 1u64) {
+    xTestRI(code, st, false, XR_S0, (1u64 << ((atomicLg -% 1u64) & 3u64)) -% 1u64)
+    irxBranch(code, w, st, ir, XC_NE, JP_TRAP, TRAP_UNALIGNED_ATOMIC.toU64())
+  }
+  if (atomicLg != 0u64 && is64 && off != 0u64) {
+    xTestRR(code, st, true, XR_S1, XR_S1)
+    irxBranch(code, w, st, ir, XC_NE, JP_TRAP, TRAP_MEM_OOB.toU64())
+  }
+}
+
+// dst = SSA value v after RAX and RCX were pushed (in that order); the flags say which of the two
+// registers no longer holds its original value.
+private fun w3xLoadPushed(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState, v: U64, dst: U64,
+                          raxDirty: Bool, rcxDirty: Bool) {
+  val loc = irxHome(w, v)
+  if (loc < 16u64) {
+    if (loc == XR_RCX && rcxDirty) { xLd64(code, st, dst, XR_RSP, 0u64) }
+    else if (loc == XR_RAX && raxDirty) { xLd64(code, st, dst, XR_RSP, 8u64) }
+    else { xMov64(code, st, dst, loc) }
+  } else if (loc >= IRX_SLOT && loc < IRX_CTX) {
+    xLd64(code, st, dst, XR_RSP, irxSlotDisp(w, loc -% IRX_SLOT) +% 16u64)
+  } else { irxMove(code, w, st, dst, loc, true) }
+}
+
+private fun w3xRmw(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState, i: U64, d: U64, sub: U64, lg: U64) {
+  val g = atomicGroup(sub.truncU32()).toU64()
+  val width = 1u64 << (lg & 3u64)
+  val v = irxReadG(code, w, st, irB(w, i), XR_S1)
+  if (g == AG_ADD.toU64() || g == AG_SUB.toU64() || g == AG_XCHG.toU64()) {
+    xMov64(code, st, XR_S1, v)
+    if (g == AG_SUB.toU64()) { xNeg(code, st, true, XR_S1) }
+    if (g == AG_XCHG.toU64()) { w3xMemOp(code, st, width, false, false, W3X_XCHG, XR_S1) }
+    else { w3xMemOp(code, st, width, true, true, W3X_XADD, XR_S1) }
+    w3xZext(code, st, d, XR_S1, lg)
+    return
+  }
+  irxPush(code, w, st, XR_RAX)
+  irxPush(code, w, st, XR_RCX)
+  xMov64(code, st, XR_RCX, v)
+  xEmitMemLoadOp(code, st, w3xZextLoadOp(lg), XR_RAX, XR_MEMBASE, XR_S0, 0u64, 0u64)
+  val top = st.pos
+  xMov64(code, st, XR_S1, XR_RAX)
+  xAluRR(code, st, true, if (g == AG_AND.toU64()) { 0x21u64 } else if (g == AG_OR.toU64()) { 0x09u64 } else { 0x31u64 },
+         XR_S1, XR_RCX)
+  w3xMemOp(code, st, width, true, true, W3X_CMPXCHG, XR_S1)
+  xBranchKnown(code, st, XC_NE, top)
+  xMov64(code, st, XR_S1, XR_RAX)
+  xPop(code, st, XR_RCX)
+  xPop(code, st, XR_RAX)
+  xMov64(code, st, d, XR_S1)
+}
+
+private fun w3xCmpxchg(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState, i: U64, d: U64, lg: U64) {
+  irxPush(code, w, st, XR_RAX)
+  irxPush(code, w, st, XR_RCX)
+  w3xLoadPushed(code, w, st, irC(w, i), XR_RCX, false, false)
+  w3xLoadPushed(code, w, st, irB(w, i), XR_RAX, false, true)
+  w3xMemOp(code, st, 1u64 << (lg & 3u64), true, true, W3X_CMPXCHG, XR_RCX)
+  w3xZext(code, st, XR_S1, XR_RAX, lg)
+  xPop(code, st, XR_RCX)
+  xPop(code, st, XR_RAX)
+  xMov64(code, st, d, XR_S1)
+}
+
+private fun w3xTrapCode(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, tc: U64) {
+  xMovImm(code, st, XR_RAX, tc)
+  irxBranch(code, w, st, ir, IR_NONE, JP_TRAP, 0u64)
+}
+
+// Instructions IR_MX_LOAD .. IR_MX_EA; d is the result register (r11 / xmm9 when spilled).
+fun w3mX86(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState, ir: &mut IrState, i: U64, d: U64) {
+  val op = irOp(w, i)
+  val desc = w3mDescOf(w, i)
+  val meta = vmGet(vm, HDR_MEM_META)
+  val lo = w3mLo(desc)
+  if (op == IR_AT_FENCE) {
+    xB(code, st, W3X_MFENCE & 255u64)
+    xB(code, st, (W3X_MFENCE >> 8u64) & 255u64)
+    xB(code, st, (W3X_MFENCE >> 16u64) & 255u64)
+    return
+  }
+  if (op == IR_MX_SIZE) {
+    xLd64(code, st, d, XR_CTX, xVmOff(if (w3mXl(desc)) { w3mPagesWord(meta, w3mK(desc)) } else { HDR_MEM_PAGES }))
+    return
+  }
+  if (op == IR_MX_LOAD || op == IR_MX_STORE) {
+    val load = op == IR_MX_LOAD
+    w3xEa(code, w, st, ir, i, irImm(w, i), w3mIs64(desc), 0u64)
+    w3xBound(code, w, st, ir, vm, desc, w3mWidth(lo))
+    val fp = lo == 0x2Au64 || lo == 0x2Bu64 || lo == 0x38u64 || lo == 0x39u64
+    if (fp) {
+      val r = if (load) { d } else { irxReadF(code, w, st, irB(w, i), IRX_FP_SCRATCH) }
+      xVex3(code, st, false, r, XR_S0, XR_MEMBASE, 0u64, false, 1u64, 2u64 +% (lo & 1u64))
+      xB(code, st, if (load) { 0x10u64 } else { 0x11u64 })
+      xMemSib(code, st, r, XR_MEMBASE, XR_S0, 0u64, 0u64)
+    } else if (load) { xEmitMemLoadOp(code, st, lo, d, XR_MEMBASE, XR_S0, 0u64, 0u64) }
+    else {
+      val r = irxReadG(code, w, st, irB(w, i), XR_S1)
+      xEmitMemStoreOp(code, st, lo, r, XR_MEMBASE, XR_S0, 0u64, 0u64)
+    }
+    return
+  }
+  val lg = atomicWidthLog2(lo.truncU32()).toU64()
+  if (op == IR_MX_EA) {
+    w3xEa(code, w, st, ir, i, irImm(w, i), true, lg +% 1u64)
+    xMov64(code, st, d, XR_S0)
+    return
+  }
+  val off = if (op == IR_AT_CMPXCHG || op == IR_AT_WAIT) { irImmLo(w, i) } else { irImm(w, i) }
+  w3xEa(code, w, st, ir, i, off, w3mIs64(desc), lg +% 1u64)
+  w3xBound(code, w, st, ir, vm, desc, 1u64 << (lg & 3u64))
+  if (op == IR_AT_LOAD) { xEmitMemLoadOp(code, st, w3xZextLoadOp(lg), d, XR_MEMBASE, XR_S0, 0u64, 0u64) }
+  else if (op == IR_AT_STORE) {
+    val v = irxReadG(code, w, st, irB(w, i), XR_S1)
+    xMov64(code, st, XR_S1, v)
+    w3xMemOp(code, st, 1u64 << (lg & 3u64), false, false, W3X_XCHG, XR_S1)
+  } else if (op == IR_AT_RMW) { w3xRmw(code, w, st, i, d, lo, lg) }
+  else if (op == IR_AT_CMPXCHG) { w3xCmpxchg(code, w, st, i, d, lg) }
+  else if (op == IR_AT_NOTIFY) { xMovImm(code, st, d, 0u64) }
+  else if (op == IR_AT_WAIT) {
+    if (!w3mShared(desc)) { w3xTrapCode(code, w, st, ir, TRAP_WAIT_UNSHARED.toU64()); return }
+    val wide = lg == 3u64
+    xEmitMemLoadOp(code, st, if (wide) { 0x29u64 } else { 0x28u64 }, XR_S1, XR_MEMBASE, XR_S0, 0u64, 0u64)
+    val e = irxReadG(code, w, st, irB(w, i), XR_S0)
+    xAluRR(code, st, wide, 0x39u64, XR_S1, e)
+    val ne = xJccRel(code, st, XC_NE)
+    val t = irxReadG(code, w, st, irC(w, i), XR_S0)
+    xTestRR(code, st, true, t, t)
+    val timed = xJccRel(code, st, 9u64)
+    w3xTrapCode(code, w, st, ir, TRAP_WAIT_DEADLOCK.toU64())
+    xPatchRel32(code, st, timed, st.pos)
+    xMovImm(code, st, d, 2u64)
+    val done = xJmpRel(code, st)
+    xPatchRel32(code, st, ne, st.pos)
+    xMovImm(code, st, d, 1u64)
+    xPatchRel32(code, st, done, st.pos)
+  }
+}
+
+// Range [r, r + n) of the memory of `desc` (r, n hold U64 values): traps unless it lies in the
+// memory (checkRangeBounds with an explicit carry); then r += the memory's slot base.
+private fun w3mX86Range(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState,
+                     vm: &Slice<U64>, desc: U64, r: U64, n: U64) {
+  w3xCur(code, st, vm, desc, XR_S0)
+  xMov64(code, st, XR_S1, r)
+  xAluRR(code, st, true, 0x01u64, XR_S1, n)
+  irxBranch(code, w, st, ir, XC_B, JP_TRAP, TRAP_MEM_OOB.toU64())
+  xAluRR(code, st, true, 0x39u64, XR_S1, XR_S0)
+  irxBranch(code, w, st, ir, XC_A, JP_TRAP, TRAP_MEM_OOB.toU64())
+  val k = w3mK(desc)
+  if (k != 0u64) { xAluRMDisp(code, st, true, 0x03u64, r, XR_CTX, xVmOff(mxMetaWord(vmGet(vm, HDR_MEM_META), k.truncU32(), MX_BASE))) }
+}
+
+// Extended-layout memory.grow / init / copy / fill (call-like: the SysV caller-saved registers
+// are free).
+fun w3mX86Call(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState, ir: &mut IrState, i: U64) {
+  irxRedZoneFree(w, st)
+  val op = irOp(w, i)
+  val meta = vmGet(vm, HDR_MEM_META)
+  val lo = irImmLo(w, i)
+  var n = irxCopy(w, 0u64, XR_RDI, irxHome(w, irA(w, i)), irWide(w, irA(w, i)))
+  if (irBulk(op)) {
+    n = irxCopy(w, n, XR_RSI, irxHome(w, irB(w, i)), irWide(w, irB(w, i)))
+    n = irxCopy(w, n, XR_RDX, irxHome(w, irC(w, i)), irWide(w, irC(w, i)))
+  }
+  irxEmitCopyList(code, w, st, n)
+  if (op == IR_MEM_GROW) {
+    val is64 = w3mIs64(lo)
+    if (!is64) { xMov32(code, st, XR_RDI, XR_RDI) }
+    xMov64(code, st, XR_RSI, XR_CTX)
+    xMovImm(code, st, XR_RDX, w3mK(lo))
+    if (jwRead(w, X_MOD_FP) != 0u64) {
+      xAluRI(code, st, true, 5u64, XR_RSP, 96u64)
+      xSaveXmm(code, st, false, 0xFC00u64, 0u64)
+    }
+    xCallMem(code, st, XR_CTX, JCTX_H_GROWX)
+    if (jwRead(w, X_MOD_FP) != 0u64) {
+      xSaveXmm(code, st, true, 0xFC00u64, 0u64)
+      xAluRI(code, st, true, 0u64, XR_RSP, 96u64)
+    }
+    if (!is64) { xMov32(code, st, XR_RAX, XR_RAX) }
+    irxMove(code, w, st, irxHome(w, i), XR_RAX, is64)
+    return
+  }
+  if (op == IR_MEM_INIT) {
+    val hi = irImmHi(w, i)
+    val is64 = (hi & 2u64) != 0u64
+    if (!is64) { xMov32(code, st, XR_RDI, XR_RDI) }
+    xMov32(code, st, XR_RCX, XR_RDX)
+    xMov32(code, st, XR_RSI, XR_RSI)
+    xLeaSib(code, st, true, XR_S0, XR_RSI, XR_RCX, 0u64, 0u64)
+    xAluRMDisp(code, st, true, 0x3Bu64, XR_S0, XR_CTX, lo & 0x7FFF_FFF8u64)
+    irxBranch(code, w, st, ir, XC_A, JP_TRAP, TRAP_MEM_OOB.toU64())
+    w3mX86Range(code, w, st, ir, vm, w3mDesc(0u64, w3mInitK(lo, hi), is64, true, false), XR_RDI, XR_RCX)
+    xLeaSib(code, st, true, XR_RSI, XR_CTX, XR_RSI, 0u64, hi & 0x7FFF_FFF8u64)
+    xAluRR(code, st, true, 1u64, XR_RDI, XR_MEMBASE)
+    xB(code, st, 0xF3u64)
+    xB(code, st, 0xA4u64)
+    return
+  }
+  val copy = op == IR_MEM_COPY
+  val s64 = (lo & W3M_SRC64) != 0u64
+  if (!w3mIs64(lo)) { xMov32(code, st, XR_RDI, XR_RDI) }
+  if (copy) {
+    if (!s64) { xMov32(code, st, XR_RSI, XR_RSI) }
+    if (!(s64 && w3mIs64(lo))) { xMov32(code, st, XR_RDX, XR_RDX) }
+    w3mX86Range(code, w, st, ir, vm, w3mDesc(0u64, w3mLo(lo), s64, true, false), XR_RSI, XR_RDX)
+  } else if (!w3mIs64(lo)) { xMov32(code, st, XR_RDX, XR_RDX) }
+  w3mX86Range(code, w, st, ir, vm, w3mDesc(0u64, w3mK(lo), w3mIs64(lo), true, false), XR_RDI, XR_RDX)
+  imAvxBulkBody(code, st, copy)
+}

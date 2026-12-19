@@ -56,19 +56,22 @@ law ir_region_live_in_pool(j0: U32):
 // shares a number with a local.
 law ir_region_home_round_trip(h0: U16, floor0: U16, locals0: U16):
   {
-    val h = h0.toU64() & 0x7FFFu64
-    val floor = floor0.toU64() & 0x7FFFu64
+    val h = h0.toU64()
+    val floor = floor0.toU64()
     val locals = locals0.toU64() & 511u64
     val bias = locals -% floor
     h < floor || (h +% bias >= locals && (h +% bias) -% locals +% floor == h)
   }
   proof by bv
 
-// Operand B of a call in a region keeps the height and the guard apart.
-law ir_region_call_height(h: U64, guarded: Bool):
-  h > JIT_VSTACK_CAP || {
-    val b = h | (if (guarded) { IR_CALL_GUARDED } else { 0u64 })
-    (b & 0x7FFFu64) == h && ((b & IR_CALL_GUARDED) != 0u64) == guarded && b <= IR_NONE
+// The word of a call in a region keeps the callee, the result count and the guard apart, and its
+// height has all 16 bits of operand B.
+law ir_region_call_site(callee0: U16, results: U64, guarded: Bool, h: U64):
+  results > JIT_MAX_ARGS || h > JI_HMASK || {
+    val callee = callee0.toU64()
+    val info = w3cCallInfo(callee, results, 0u64) | (if (guarded) { IR_CALL_GUARDED } else { 0u64 })
+    (info & IR_NONE) == callee && ((info >> 16u64) & 15u64) == results && (info >> 30u64) == 0u64 &&
+      ((info & IR_CALL_GUARDED) != 0u64) == guarded && h <= 0xFFFFu64
   }
   proof by bv
 
@@ -114,16 +117,13 @@ law ir_region_table_chain(index: U32, from0: U32, n0: U32):
 
 // ---- Frames and the stack budget ----
 
-// Five steps of at most 4095 add up to any height of the value stack.
-law ir_region_stack_steps(values: U64):
-  values > JIT_VSTACK_CAP || {
-    val m = J_STACK_DEPTH_MASK
-    val a = if (values > m) { values -% m } else { 0u64 }
-    val b = if (a > m) { a -% m } else { 0u64 }
-    val c = if (b > m) { b -% m } else { 0u64 }
-    val d = if (c > m) { c -% m } else { 0u64 }
-    val e = if (d > m) { d -% m } else { 0u64 }
-    e == 0u64 && (values << J_STACK_SHIFT) <= 0xFFFF_FFFFu64 && (m << J_STACK_SHIFT) <= 0xFF_F000u64
+// A frame whose end the guard does not check fits the reserve below the limit of native frames with
+// room for the registers it saves, and the size of any other is an exact immediate for the check.
+law ir_region_frame_guard(maxH: U64, saved: U64):
+  maxH > JI_HMASK || saved > 512u64 || {
+    val bytes = (IR_FRAME_BASE +% maxH) *% 8u64
+    val round = (bytes +% saved +% 4095u64) & 0xFFFF_F000u64
+    (bytes > IR_FRAME_LARGE || bytes +% saved +% 32768u64 <= 65536u64) && round >= bytes +% saved && round <= 0xFF_F000u64
   }
   proof by bv
 
@@ -132,12 +132,18 @@ law ir_region_stack_steps(values: U64):
 // The ARM64 address of a value-stack word: the page part is an ADD immediate, the rest a scaled
 // load offset of either width, and together they reach the word of the interpreter's frame.
 law ir_region_vs_address(height: U64, locals: U64, base: U64):
-  height > JIT_VSTACK_CAP || locals > JIT_VSTACK_CAP || base > JIT_VSTACK_CAP || {
+  height > JI_HMASK || locals > JI_HMASK || base > JIT_VSTACK_CAP || {
     val at = jVmOff(OFF_VSTACK) +% (height -% locals) *% 8u64
     val low = at & 4095u64
     (at & 0xFF_F000u64) +% low == at && (low & 7u64) == 0u64 && low >> 2u64 < 4096u64 &&
       (base +% locals) *% 8u64 +% at == jVmOff(OFF_VSTACK +% base +% height)
   }
+  proof by bv
+
+// Whether results travel in the value stack depends on them alone, so a function and one it tail
+// calls agree with their caller about it.
+law ir_region_tail_results(p: U64, q: U64, nr: U64):
+  jWideSig(p, nr) == (jWideArgs(p) || jWideRes(nr)) && (jWideArgs(p) || jWideArgs(q) || jWideSig(p, nr) == jWideSig(q, nr))
   proof by bv
 
 // Any signature that is not wide fits the registers and the context's overflow area.

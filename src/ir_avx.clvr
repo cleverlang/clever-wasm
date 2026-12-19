@@ -27,53 +27,6 @@ private fun ivAvxHorizontal(code: &mut Slice<U8>, st: &mut JitState, full: Bool,
   xAvxRR(code, st, false, 2u64, 1u64, 0x02u64, r, r, r)
 }
 
-// Normalize once at the arithmetic result. Raw vector copies, including
-// NaN payloads and the signs of zeros, never pass through this step.
-private inline fun ivAvxNaN(v: &IvRun): U64 =
-  v.fp[(v.regs +% v.folds +% (if (v.folds == 0u64) { 0u64 } else { 1u64 })) & 15u64]
-
-inline fun irxHasRange(w: &Slice<U32>): Bool = jwRead(w, JW_TYPES_END +% 1u64) == 1u64
-
-// AVX-512DQ RANGE with sign control 01 selects the numeric operand,
-// retaining its exact sign and magnitude. With two quiet NaNs it
-// selects the first, here always canonical. The second operand must
-// be a rounded arithmetic result, never an arbitrary signaling input.
-fun irxRange(code: &mut Slice<U8>, st: &mut JitState, wide: Bool, scalar: Bool,
-             ll: U64, d: U64, nan: U64, r: U64) {
-  xB(code, st, 0x62u64)
-  xB(code, st, xjitEvexP0(d, 0u64, r, 3u64))
-  xB(code, st, xjitEvexP1(wide, nan, 1u64))
-  xB(code, st, xjitEvexP2(ll) ^ ((nan & 16u64) >> 1u64))
-  xB(code, st, if (scalar) { 0x51u64 } else { 0x50u64 })
-  xB(code, st, xjitModRM(3u64, d, r))
-  xB(code, st, 4u64)
-}
-
-private fun ivAvxCanonical(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, wide: Bool, full: Bool, pair: Bool, r: U64, nan: U64): U64 {
-  val d = IRX_FP_SCRATCH
-  val pp = if (wide) { 1u64 } else { 0u64 }
-  if (irxHasRange(w)) {
-    val ll = if (full) { 2u64 } else if (pair) { 0u64 } else { 1u64 }
-    irxRange(code, st, wide, false, ll, d, nan, r)
-  } else if (full) {
-    // vcmpunordp{s,d} k1, r, r then vblendmp{s,d} d{k1}, r, nan.
-    xEvexRR(code, st, wide, 1u64, pp, 0xC2u64, 1u64, r, r)
-    xB(code, st, 3u64)
-    xB(code, st, 0x62u64)
-    xB(code, st, xjitEvexP0(d, 0u64, nan, 2u64))
-    xB(code, st, xjitEvexP1(wide, r, 1u64))
-    xB(code, st, xjitEvexP2(2u64) | 1u64)
-    xB(code, st, 0x65u64)
-    xB(code, st, xjitModRM(3u64, d, nan))
-  } else {
-    xAvxRR(code, st, !pair, 1u64, pp, 0xC2u64, d, r, r)
-    xB(code, st, 3u64)
-    xAvxRR(code, st, !pair, 3u64, 1u64, if (wide) { 0x4Bu64 } else { 0x4Au64 }, d, r, nan)
-    xB(code, st, d << 4u64)
-  }
-  d
-}
-
 private fun ivAvxFolds(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, v: &IvRun,
                        i: U64, phase: U64, full: Bool) {
   val wide = v.width == 8u64
@@ -85,15 +38,6 @@ private fun ivAvxFolds(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, 
     val r = v.fp[(v.regs +% k) & 15u64]
     val slot = v.base +% i64Popcnt(v.saves) +% k
     if (phase == 2u64 && ivOp(f) == 0x6Au64) { ivAvxHorizontal(code, st, full, r) }
-    if (phase == 2u64 && ivOp(f) != 0x6Au64 && irxHasRange(w)) {
-      irxRange(code, st, wide, true, 0u64, r, if (wide) { 16u64 } else { 17u64 }, r)
-    } else if (phase == 2u64 && ivOp(f) != 0x6Au64) {
-      xVexRR(code, st, false, 1u64, if (wide) { 1u64 } else { 0u64 }, 0x2Eu64, r, 0u64, r)
-      val ordered = xJccRel(code, st, 11u64)
-      xMovImm(code, st, XR_S0, if (wide) { F64_CANON_NAN } else { F32_CANON_NAN.toU64() })
-      xVmovGpr(code, st, wide, true, r, XR_S0)
-      xPatchRel32(code, st, ordered, st.pos)
-    }
     if (src >= 8u64) {
       if (phase == 0u64) {
         val arg = ivArg(w, i, src -% 8u64)
@@ -121,12 +65,6 @@ private fun ivAvxSplat(code: &mut Slice<U8>, st: &mut JitState,
 
 private fun ivAvxSetup(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, v: &IvRun, i: U64, full: Bool) {
   val wide = v.width == 8u64
-  if (v.numeric != 0u64) {
-    val nan = ivAvxNaN(v)
-    xMovImm(code, st, XR_S0, if (wide) { F64_CANON_NAN } else { F32_CANON_NAN.toU64() })
-    xVmovGpr(code, st, wide, true, nan, XR_S0)
-    ivAvxSplat(code, st, full, wide, v.mode >= IV_BUNDLE, nan, nan)
-  }
   val narrow = if (v.width == 1u64) { 0x78u64 } else { 0x79u64 }
   for (k in 0u64 until 64u64) {
     if (k >= v.nodes) { break }
@@ -158,7 +96,6 @@ private fun ivAvxSetup(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, 
 
 // With AVX-512F, a last group can cover just the remaining words.
 // k2 masks both loads and stores. Inactive lanes never touch memory.
-// k1 remains available to canonicalize active arithmetic results.
 private fun ivAvxMasked(code: &mut Slice<U8>, st: &mut JitState, wide: Bool, load: Bool, r: U64, p: U64, off: U64) {
   xB(code, st, 0x62u64)
   xB(code, st, xjitEvexP0(r, 0u64, p, 1u64))
@@ -201,9 +138,7 @@ private fun ivAvxBody(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, v
   for (k in 0u64 until 8u64) {
     if (k >= v.count) { break }
     if (jFpBit(v.moving & v.writes, k)) {
-      val src = ivStore(w, v, k)
-      val d = if (jFpBit(v.numeric, k)) { ivAvxCanonical(code, w, st, v.width == 8u64, full, v.mode >= IV_BUNDLE, src, ivAvxNaN(v)) }
-              else { src }
+      val d = ivStore(w, v, k)
       if (masked) { ivAvxMasked(code, st, v.width == 8u64, false, d, v.gp[k], off) }
       else if (full) { xEvexStore512(code, st, false, false, d, v.gp[k], off) }
       else { xVmovdquDisp(code, st, v.mode < IV_BUNDLE, false, d, v.gp[k], off) }
@@ -226,8 +161,8 @@ private fun ivAvxBody(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, v
         if (ivB(f) == 0u64) { xVexRR(code, st, false, 1u64, 3u64, op, acc, acc, t) }
         else { xVexRR(code, st, false, 1u64, 3u64, op, acc, t, acc) }
       }
-    } else if (full) { xEvexReduceInOrder(code, st, v.width == 8u64, acc, vec, IRX_FP_SCRATCH, tmp) }
-    else { xAvxReduceInOrder(code, st, v.width == 8u64, acc, vec, IRX_FP_SCRATCH, tmp) }
+    } else if (full) { xEvexReduceInOrder(code, st, v.width == 8u64, ivB(f) != 0u64, acc, vec, IRX_FP_SCRATCH, tmp) }
+    else { xAvxReduceInOrder(code, st, v.width == 8u64, ivB(f) != 0u64, acc, vec, IRX_FP_SCRATCH, tmp) }
   }
 }
 
@@ -254,7 +189,6 @@ private fun ivAvxOverlap(code: &mut Slice<U8>, st: &mut JitState, v: &IvRun, k: 
 private fun ivAvxBundle(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, v: &IvRun, i: U64, d: U64) {
   var slow = [0u64; 16]
   var n = 0u64
-  if (v.numeric != 0u64) { st.fpPairs = st.fpPairs | 0x200u64 }
   ivAvxSave(code, w, st, v, false)
   for (k in 0u64 until 8u64) {
     if (k >= v.count) { break }
@@ -530,7 +464,7 @@ fun ivAvx(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, i: U64, d: U6
   val bytes = v.gp[v.count & 15u64]
   var slow = [0u64; 64]
   var n = 0u64
-  if (v.folds != 0u64 || v.numeric != 0u64) { st.fpPairs = st.fpPairs | 0x200u64 }
+  if (v.folds != 0u64) { st.fpPairs = st.fpPairs | 0x200u64 }
   ivAvxSave(code, w, st, v, false)
   ivAvxFolds(code, w, st, v, i, 0u64, full)
   val fixed = ivAvxFixedExtent(w, v, i, full, tail)

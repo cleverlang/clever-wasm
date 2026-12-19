@@ -6,7 +6,8 @@
 
 Every module must compile with no function left to the interpreter for its size, and `run` must give
 the same result or the same trap on all three engines. FILE.wasm arguments run instead of generated
-modules. Wasmtime is optional (WASMTIME or PATH); it canonicalizes NaNs as clever-wasm does.
+modules. Wasmtime is optional (WASMTIME or PATH). NaN bits are those of the
+host's instructions in every engine, so its answers hold for one architecture.
 """
 import argparse
 import concurrent.futures
@@ -14,6 +15,7 @@ import hashlib
 import json
 import os
 import pathlib
+import platform
 import re
 import shutil
 import subprocess
@@ -65,13 +67,13 @@ def run(o, path, arg):
 
 def oracle(o, path, arg):
     """Wasmtime's answer, from --oracle-cache when this module ran before: it takes up to a minute."""
-    key = hashlib.sha256(path.read_bytes() + f"/{arg}".encode()).hexdigest()
+    key = hashlib.sha256(path.read_bytes() + f"/{arg}/{platform.machine()}".encode()).hexdigest()
     cached = pathlib.Path(o.oracle_cache) / key if o.oracle_cache else None
     if cached and cached.exists():
         return tuple(json.loads(cached.read_text()))
     if not o.wasmtime:
         return None
-    p, seconds = timed([o.wasmtime, "run", "-C", "cache=n", "-W", "exceptions=y,gc=y,function-references=y,nan-canonicalization=y,max-wasm-stack=67108864",
+    p, seconds = timed([o.wasmtime, "run", "-C", "cache=n", "-W", "exceptions=y,gc=y,function-references=y,max-wasm-stack=67108864",
                                       "-W", "async-stack-size=134217728", "--invoke", "run", str(path), str(arg)])
     if cached:
         cached.parent.mkdir(parents=True, exist_ok=True)

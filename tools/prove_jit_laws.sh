@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Prove the ARM64 JIT laws (src/jit_laws.clvr), the interpreter laws (src/laws.clvr) and every Wasm 3.0
-# law file (src/wasm3*_laws.clvr), the native exception laws (src/jit_eh*_laws.clvr) and the region
-# laws (src/ir_region_laws.clvr), and check that no law is vacuous.
+# Prove the ARM64 JIT laws (src/jit_laws.clvr), the interpreter laws (src/laws.clvr), every Wasm 3.0
+# law file (src/wasm3*_laws.clvr), the native exception laws (src/jit_eh*_laws.clvr) and the native Wasm
+# 3.0 laws (src/jit_w3*_laws.clvr: calls and tables, memories and atomics) and the region laws (src/ir_region_laws.clvr), and check
+# that none is vacuous.
 #
 #   tools/prove_jit_laws.sh            prove every file (certificates cached in $PROVE_CACHE,
 #                                      default out/prove-cache; tools/build_jit.sh starts empty)
@@ -29,7 +30,7 @@ OUT="$ROOT/out/proofs"
 CACHE="${PROVE_CACHE:-$ROOT/out/prove-cache}"
 mkdir -p "$OUT" "$CACHE"
 
-files=(src/jit_laws.clvr src/laws.clvr src/wasm3*_laws.clvr src/jit_eh*_laws.clvr src/ir_region_laws.clvr)
+files=(src/jit_laws.clvr src/laws.clvr src/wasm3*_laws.clvr src/jit_eh*_laws.clvr src/jit_w3*_laws.clvr src/ir_region_laws.clvr)
 if [[ "${1:-}" == "--jit-only" ]]; then files=(src/jit_laws.clvr); fi
 
 status=0
