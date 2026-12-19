@@ -1,0 +1,163 @@
+package clever_wasm
+
+// ---------------------------------------------------------------------------------------------
+// x86_64 selection of the Wasm 3.0 gc / stack-switching IR (Track W3-4, src/jit_w3_gc.clvr);
+// the same operations as src/jit_w3_gc_arm64.clvr with r10/r11 as the only scratch registers.
+// The thunk CwJitCtx.reserved[18](pc word, budget, ctx) returns (status, value) in rax, rdx.
+// ---------------------------------------------------------------------------------------------
+
+// `mov eax, code; jmp trap` (trap target 0 takes eax as the code).
+private fun gxTrapStub(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, tc: U64) {
+  xMovImm(code, st, XR_RAX, tc & 0xFFFFu64)
+  if (ir.nPatches >= IR_MAX_PATCHES) { st.fnFailed = 1u64; return }
+  val at = ir.nPatches *% 2u64
+  val site = xJmpRel(code, st)
+  irSetPatchWord(w, at, site)
+  irSetPatchWord(w, at +% 1u64, jitPatchPack(JP_TRAP, 0u64))
+  ir.nPatches = ir.nPatches +% 1u64
+  st.trapUsed = st.trapUsed | 1u64
+}
+
+// Byte displacement of vmBuf word `disp` past an index scaled by 8 from ctx.
+private fun gxDisp(st: &mut JitState, disp: U64): U64 {
+  val off = (JCTX_VMWORDS +% disp) *% 8u64
+  if (disp >= 0x1000_0000u64 || !xjitDisp32Fits(off)) { st.fnFailed = 1u64; return 0u64 }
+  off
+}
+
+private fun gxObj(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, i: U64, d: U64) {
+  val a = irxReadG(code, w, st, irA(w, i), XR_S0)
+  // The tag: bits 63..32 must be GC_REF_TAG >> 32.
+  xMov64(code, st, XR_S1, a)
+  xShiftImm(code, st, true, 5u64, XR_S1, 32u64)
+  xAluRI(code, st, false, 7u64, XR_S1, GC_REF_TAG >> 32u64)
+  val tagAt = xJccRel(code, st, XC_NE)
+  xMov32(code, st, XR_S0, a)
+  // r11 = w3x: the extension header (absent: no heap).
+  xLdCtx(code, st, XR_S1, xVmOff(HDR_W3X))
+  xTestRR(code, st, true, XR_S1, XR_S1)
+  val noHeapAt = xJccRel(code, st, XC_E)
+  xAluRM(code, st, true, 0x3Bu64, XR_S0, XR_CTX, XR_S1, 3u64, xVmOff(W3X_GC_HANDLES))
+  val boundAt = xJccRel(code, st, XC_AE)
+  // Handle entry vmBuf[end - 1 - h]: bit 63 marks a free handle, the low half is the offset.
+  xEmitMemLoadOp(code, st, 0x29u64, XR_S1, XR_CTX, XR_S1, 3u64, xVmOff(W3X_GC_END))
+  xAluRR(code, st, true, 0x29u64, XR_S1, XR_S0)
+  xEmitMemLoadOp(code, st, 0x29u64, XR_S1, XR_CTX, XR_S1, 3u64, xVmOff(0u64) -% 8u64)
+  xTestRR(code, st, true, XR_S1, XR_S1)
+  val liveAt = xJccRel(code, st, XC_GE)
+  xPatchRel32(code, st, tagAt, st.pos)
+  xPatchRel32(code, st, noHeapAt, st.pos)
+  xPatchRel32(code, st, boundAt, st.pos)
+  gxTrapStub(code, w, st, ir, TRAP_NULL_REF.toU64())
+  xPatchRel32(code, st, liveAt, st.pos)
+  xMov32(code, st, d, XR_S1)
+}
+
+private fun gxLoad(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState, i: U64, d: U64) {
+  val a = irxReadG(code, w, st, irA(w, i), XR_S0)
+  val off = gxDisp(st, irImm(w, i))
+  val wide = irWide(w, i)
+  if (irFp(w, i)) {
+    xLeaSib(code, st, true, XR_S0, XR_CTX, a, 3u64, 0u64)
+    xVexMemDisp(code, st, false, 1u64, if (wide) { 3u64 } else { 2u64 }, 0x10u64, d, 0u64, XR_S0, off)
+  } else {
+    xEmitMemLoadOp(code, st, if (wide) { 0x29u64 } else { 0x28u64 }, d, XR_CTX, a, 3u64, off)
+  }
+}
+
+private fun gxStore(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState, i: U64) {
+  val v = irB(w, i)
+  val wide = irWide(w, v)
+  var r = XR_S1
+  // The whole word: zero-extended i32 values and f32 bits. The value first: materializing
+  // a constant may use r10.
+  if (irFp(w, v)) {
+    val x = irxReadF(code, w, st, v, IRX_FP_SCRATCH)
+    xVmovGpr(code, st, wide, false, x, XR_S1)
+  } else {
+    r = irxReadG(code, w, st, v, XR_S1)
+    if (!wide) { xMov32(code, st, XR_S1, r); r = XR_S1 }
+  }
+  val a = irxReadG(code, w, st, irA(w, i), XR_S0)
+  val off = gxDisp(st, irImm(w, i))
+  xEmitMemStoreOp(code, st, 0x37u64, r, XR_CTX, a, 3u64, off)
+}
+
+private fun gxCheck(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, i: U64) {
+  val a = irA(w, i)
+  val b = irB(w, i)
+  val x = irxReadG(code, w, st, a, XR_S0)
+  var okAt = 0u64
+  if (irOp(w, b) == IR_CONST && irImm(w, b) == 1u64) {
+    // x < 1: x is zero.
+    xTestRR(code, st, irWide(w, a), x, x)
+    okAt = xJccRel(code, st, XC_E)
+  } else {
+    val y = irxReadG(code, w, st, b, XR_S1)
+    xAluRR(code, st, irWide(w, a), 0x39u64, x, y)
+    okAt = xJccRel(code, st, XC_B)
+  }
+  gxTrapStub(code, w, st, ir, irImm(w, i))
+  xPatchRel32(code, st, okAt, st.pos)
+}
+
+// IR_GC_OBJ .. IR_GC_RES except IR_GC_CALL, result in register d (GPR, or xmm when irFp).
+fun w3gcX86Inst(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, i: U64, d: U64) {
+  val op = irOp(w, i)
+  if (op == IR_GC_OBJ) { gxObj(code, w, st, ir, i, d) }
+  else if (op == IR_VM_LOAD) { gxLoad(code, w, st, i, d) }
+  else if (op == IR_VM_STORE) { gxStore(code, w, st, i) }
+  else if (op == IR_GC_CHECK) { gxCheck(code, w, st, ir, i) }
+  else if (op == IR_GC_RES) {
+    irxMove(code, w, st, if (irFp(w, i)) { 32u64 +% d } else { d },
+            IRX_CTX +% (JCTX_XARGS >> 3u64) +% (irImm(w, i) & 63u64), irWide(w, i))
+  } else { st.fnFailed = 1u64 }
+}
+
+// IR_GC_CALL: operands to xargs, then the thunk; a nonzero status is the trap code.
+fun w3gcX86Call(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState, ir: &mut IrState, i: U64) {
+  if (jwRead(w, IRX_SLOT_BIAS) != 0u64) { st.fnFailed = 1u64; return }
+  val n = irC(w, i)
+  if (n > W3GC_MAX_ARGS) { st.fnFailed = 1u64; return }
+  for (k in 0u64 until W3GC_MAX_ARGS) {
+    if (k >= n) { break }
+    val v = irArg(w, irImmLo(w, i) +% k)
+    val off = JCTX_XARGS +% k *% 8u64
+    val wide = irWide(w, v)
+    // The whole word: zero-extended i32 values and f32 bits.
+    if (irFp(w, v)) {
+      val x = irxReadF(code, w, st, v, IRX_FP_SCRATCH)
+      xVmovGpr(code, st, wide, false, x, XR_S0)
+      xStCtx(code, st, off, XR_S0)
+    } else if (wide) {
+      irxMove(code, w, st, IRX_CTX +% (off >> 3u64), irxHome(w, v), true)
+    } else {
+      irxMove(code, w, st, XR_S0, irxHome(w, v), false)
+      xMov32(code, st, XR_S0, XR_S0)
+      xStCtx(code, st, off, XR_S0)
+    }
+  }
+  xMovImm(code, st, XR_RDI, w3gcPcWord(vm, w, i))
+  xMov64(code, st, XR_RSI, XR_BUDGET)
+  xMov64(code, st, XR_RDX, XR_CTX)
+  // SysV may destroy even untouched registers inherited from an outer Wasm caller.
+  if (jwRead(w, X_MOD_FP) != 0u64) {
+    xAluRI(code, st, true, 5u64, XR_RSP, 96u64)
+    xSaveXmm(code, st, false, 0xFC00u64, 0u64)
+  }
+  xCallMem(code, st, XR_CTX, W3GC_CTX_H_GC)
+  if (jwRead(w, X_MOD_FP) != 0u64) {
+    xSaveXmm(code, st, true, 0xFC00u64, 0u64)
+    xAluRI(code, st, true, 0u64, XR_RSP, 96u64)
+  }
+  xTestRR(code, st, false, XR_RAX, XR_RAX)
+  if (ir.nPatches >= IR_MAX_PATCHES) { st.fnFailed = 1u64; return }
+  val at = ir.nPatches *% 2u64
+  val site = xJccRel(code, st, XC_NE)
+  irSetPatchWord(w, at, site)
+  irSetPatchWord(w, at +% 1u64, jitPatchPack(JP_TRAP, 0u64))
+  ir.nPatches = ir.nPatches +% 1u64
+  st.trapUsed = st.trapUsed | 1u64
+  if (irTy(w, i) == IR_TY_VOID || (irAFlags(w, i) & IRA_DEAD) != 0u64) { return }
+  irxMove(code, w, st, irxHome(w, i), XR_RDX, irWide(w, i))
+}

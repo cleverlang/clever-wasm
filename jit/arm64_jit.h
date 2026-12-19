@@ -81,6 +81,7 @@ typedef struct CwJitCtx {
                               [3..16] exception handling (src/jit_eh.clvr and jit_host.c);
                               [17] extended-layout memory.grow helper (h_growx) and [19], [23], [24]
                               registers an atomic LL/SC loop saves (src/jit_w3_mem.clvr);
+                              [18] gc and stack-switching helper (h_gc, src/jit_w3_gc.clvr);
                               [20..22] the re-entry bridge; [25] the native stack limit;
                               [27..34] floating-point arguments and results */
     uint8_t *interp_mem;  /* 488  writable alias for interpreter growth (Darwin: lazy mach_vm_remap; Linux: memfd view) */

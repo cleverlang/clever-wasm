@@ -1,0 +1,156 @@
+package clever_wasm
+
+// ---------------------------------------------------------------------------------------------
+// ARM64 selection of the Wasm 3.0 gc / stack-switching IR (Track W3-4, src/jit_w3_gc.clvr).
+//
+//   IR_GC_OBJ    reference -> object word index, against the handle table at the end of the
+//                GC arena: tag, handle bound, freed handle each trap 18 (one cold stub).
+//   IR_VM_LOAD   vmBuf[a + imm] (ldr W/X/S/D at ctx + 1024 + 8 (a + imm)).
+//   IR_VM_STORE  vmBuf[a + imm] = b (always the whole word: zero-extended i32, f32 bits).
+//   IR_GC_CHECK  trap imm unless a < b (unsigned).
+//   IR_GC_RES    CwJitCtx.xargs[imm].
+//   IR_GC_CALL   the host thunk CwJitCtx.reserved[18](pc word, budget, ctx), operands in xargs;
+//                it returns (status, value) in x0, x1 and status != 0 is the trap code.
+// ---------------------------------------------------------------------------------------------
+
+// Byte offset of the gc thunk in CwJitCtx (reserved[18]; both hosts set it).
+const W3GC_CTX_H_GC: U64 = 344u64
+
+private inline fun gaTbz(nonZero: Bool, bit: U64, t: U64): U64 =
+  (if (nonZero) { JO_TBNZ } else { JO_TBZ }) | ((bit >> 5u64) << 31u64) | ((bit & 31u64) << 19u64) | (t & 31u64)
+
+// `movz w0, #code; b trap` (trap target 0 takes w0 as the code).
+private fun gaTrapStub(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, tc: U64) {
+  jEmit(code, st, jitEncMovWide(JO_MOVZ, false, 0u64, tc & 0xFFFFu64, 0u64))
+  irBranch(code, w, st, ir, JO_B, JP_TRAP, 0u64)
+}
+
+// S0 = ctx + 8 a: the byte address of vmBuf word a - 128.
+private fun gaWordAddr(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, i: U64) {
+  val a = irReadG(code, w, st, irA(w, i), JR_S0)
+  jEmit(code, st, jitEncAddExt(JR_S0, JR_CTX, a, 3u64, 3u64))
+}
+
+// The scaled immediate of word disp past S0 for an access of 2^sz bytes, or move a large
+// displacement into S0 and use 0.
+private fun gaDisp(code: &mut Slice<U32>, st: &mut JitState, disp: U64, sz: U64): U64 {
+  val words = JCTX_VMWORDS +% disp
+  val imm = if (sz == 3u64) { words } else { words *% 2u64 }
+  if (disp < 0x1000_0000u64 && imm < 4096u64) { return imm }
+  jMovImm(code, st, JR_S2, words *% 8u64)
+  jEmit(code, st, jitEncRRR(JO_ADD_R, true, JR_S0, JR_S0, JR_S2, 0u64, 0u64))
+  0u64
+}
+
+private fun gaObj(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, i: U64, d: U64) {
+  val a = irReadG(code, w, st, irA(w, i), JR_S0)
+  // The tag: bits 63..32 must be GC_REF_TAG >> 32.
+  jEmit(code, st, jitEncBitfield(JO_UBFM, true, JR_S1, a, 32u64, 63u64))
+  jMovImm(code, st, JR_S2, GC_REF_TAG >> 32u64)
+  jEmit(code, st, jitEncRRR(JO_SUBS_R, false, JR_ZR, JR_S1, JR_S2, 0u64, 0u64))
+  val tagAt = st.pos
+  jEmit(code, st, jitEncBcond(JC_NE))
+  jEmit(code, st, jitEncRRR(JO_ORR_R, false, JR_S0, JR_ZR, a, 0u64, 0u64))
+  // S1 = ctx + 8 w3x: the extension header (absent: no heap).
+  jLdrCtx(code, st, JR_S1, jVmOff(HDR_W3X))
+  val noHeapAt = st.pos
+  jEmit(code, st, jitEncCbz(false, true, JR_S1))
+  jEmit(code, st, jitEncAddExt(JR_S1, JR_CTX, JR_S1, 3u64, 3u64))
+  jEmit(code, st, jitEncLdStImm(JO_LDR_X, JR_S2, JR_S1, JCTX_VMWORDS +% W3X_GC_HANDLES))
+  jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, JR_S0, JR_S2, 0u64, 0u64))
+  val boundAt = st.pos
+  jEmit(code, st, jitEncBcond(JC_HS))
+  // Handle entry vmBuf[end - 1 - h]: bit 63 marks a free handle, the low half is the offset.
+  jEmit(code, st, jitEncLdStImm(JO_LDR_X, JR_S2, JR_S1, JCTX_VMWORDS +% W3X_GC_END))
+  jEmit(code, st, jitEncRRR(JO_SUB_R, true, JR_S2, JR_S2, JR_S0, 0u64, 0u64))
+  jEmit(code, st, jitEncAddExt(JR_S2, JR_CTX, JR_S2, 3u64, 3u64))
+  jEmit(code, st, jitEncLdStImm(JO_LDR_X, JR_S2, JR_S2, JCTX_VMWORDS -% 1u64))
+  val liveAt = st.pos
+  jEmit(code, st, gaTbz(false, 63u64, JR_S2))
+  jPatchAt(code, st, tagAt, st.pos)
+  jPatchAt(code, st, noHeapAt, st.pos)
+  jPatchAt(code, st, boundAt, st.pos)
+  gaTrapStub(code, w, st, ir, TRAP_NULL_REF.toU64())
+  jPatchAt(code, st, liveAt, st.pos)
+  jEmit(code, st, jitEncRRR(JO_ORR_R, false, d, JR_ZR, JR_S2, 0u64, 0u64))
+}
+
+private fun gaLoad(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState, i: U64, d: U64) {
+  gaWordAddr(code, w, st, i)
+  val fp = irFp(w, i)
+  val wide = irWide(w, i)
+  val sz = if (wide) { 3u64 } else { 2u64 }
+  val imm = gaDisp(code, st, irImm(w, i), sz)
+  val op = if (fp) { if (wide) { 0xFD40_0000u64 } else { 0xBD40_0000u64 } } else if (wide) { JO_LDR_X } else { JO_LDR_W }
+  jEmit(code, st, jitEncLdStImm(op, d, JR_S0, imm))
+}
+
+private fun gaStore(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState, i: U64) {
+  gaWordAddr(code, w, st, i)
+  val v = irB(w, i)
+  val fp = irFp(w, v)
+  val r = if (fp) { irReadF(code, w, st, v, 7u64) } else { irReadG(code, w, st, v, JR_S1) }
+  val imm = gaDisp(code, st, irImm(w, i), 3u64)
+  jEmit(code, st, jitEncLdStImm(if (fp) { 0xFD00_0000u64 } else { JO_STR_X }, r, JR_S0, imm))
+}
+
+private fun gaCheck(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, i: U64) {
+  val a = irA(w, i)
+  val b = irB(w, i)
+  val x = irReadG(code, w, st, a, JR_S0)
+  var okAt = st.pos
+  if (irOp(w, b) == IR_CONST && irImm(w, b) == 1u64) {
+    // x < 1: x is zero.
+    jEmit(code, st, jitEncCbz(false, irWide(w, a), x))
+  } else {
+    val y = irReadG(code, w, st, b, JR_S1)
+    jEmit(code, st, jitEncRRR(JO_SUBS_R, irWide(w, a), JR_ZR, x, y, 0u64, 0u64))
+    okAt = st.pos
+    jEmit(code, st, jitEncBcond(JC_LO))
+  }
+  gaTrapStub(code, w, st, ir, irImm(w, i))
+  jPatchAt(code, st, okAt, st.pos)
+}
+
+// IR_GC_OBJ .. IR_GC_RES except IR_GC_CALL, result in register d (GPR, or FP when irFp).
+fun w3gcArmInst(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, i: U64, d: U64) {
+  val op = irOp(w, i)
+  if (op == IR_GC_OBJ) { gaObj(code, w, st, ir, i, d) }
+  else if (op == IR_VM_LOAD) { gaLoad(code, w, st, i, d) }
+  else if (op == IR_VM_STORE) { gaStore(code, w, st, i) }
+  else if (op == IR_GC_CHECK) { gaCheck(code, w, st, ir, i) }
+  else if (op == IR_GC_RES) {
+    irMove(code, w, st, if (irFp(w, i)) { 32u64 +% d } else { d }, IRC_CTX +% (irImm(w, i) & 63u64), irWide(w, i))
+  } else { st.fnFailed = 1u64 }
+}
+
+// IR_GC_CALL: operands to xargs, then the thunk; a nonzero status is the trap code.
+fun w3gcArmCall(code: &mut Slice<U32>, w: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState, ir: &mut IrState, i: U64) {
+  val n = irC(w, i)
+  if (n > W3GC_MAX_ARGS) { st.fnFailed = 1u64; return }
+  for (k in 0u64 until W3GC_MAX_ARGS) {
+    if (k >= n) { break }
+    val v = irArg(w, irImmLo(w, i) +% k)
+    // The whole word: i32 values are zero-extended in X registers, f32 ones in D registers.
+    irMove(code, w, st, IRC_CTX +% k, irHome(w, v), true)
+  }
+  jMovImm(code, st, 0u64, w3gcPcWord(vm, w, i))
+  jMov(code, st, 1u64, JR_BUDGET)
+  jMov(code, st, 2u64, JR_CTX)
+  jLdrCtx(code, st, JR_S0, W3GC_CTX_H_GC)
+  if (st.pinGlobal0 != 0u64) { jStrCtx(code, st, JR_GLOB0, jVmOff(OFF_GLOBALS)) }
+  jEmit(code, st, jitEncBlr(JR_S0))
+  // A resume runs interpreter code, which may write global 0.
+  if (st.pinGlobal0 != 0u64) { jEmit(code, st, jitEncLdStImm(JO_LDR_X, JR_GLOB0, JR_CTX, JCTX_VMWORDS +% OFF_GLOBALS)) }
+  st.immValid = 0u64
+  jClearSlots(st)
+  irBranch(code, w, st, ir, jitEncCbz(true, false, 0u64), JP_TRAP, 0u64)
+  if (irTy(w, i) == IR_TY_VOID || (irAFlags(w, i) & IRA_DEAD) != 0u64) { return }
+  val home = irHome(w, i)
+  if (irFp(w, i)) { irMove(code, w, st, home, 1u64, irWide(w, i)) }
+  else if (irWide(w, i)) { irMove(code, w, st, home, 1u64, true) }
+  else {
+    jEmit(code, st, jitEncRRR(JO_ORR_R, false, if (home < 32u64) { home } else { 1u64 }, JR_ZR, 1u64, 0u64, 0u64))
+    if (home >= 32u64) { irMove(code, w, st, home, 1u64, false) }
+  }
+}

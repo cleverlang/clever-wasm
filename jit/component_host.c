@@ -123,11 +123,12 @@ typedef struct {
     uint64_t off;             /* in the component */
     const char **types; uint32_t ntypes;
     CoreImport *imports; uint32_t nimports;
-    uint32_t nif, nit, nim, nig;      /* imported functions, tables, memories, globals */
+    uint32_t nif, nit, nim, nig, nitag; /* imported functions, tables, memories, globals, tags */
     uint32_t *funcs; uint32_t nfuncs; /* type of each defined function */
     CoreLimits *tables; uint32_t ntables;
     CoreLimits *mems; uint32_t nmems;
     CoreGlobal *globals; uint32_t nglobals;
+    const char **tags; uint32_t ntags; /* signature of each defined tag (section 13) */
     CoreExport *exports; uint32_t nexports;
     int64_t start;
     CoreElem *elems; uint32_t nelems;
@@ -152,13 +153,14 @@ struct CFunc {
 typedef struct { CInst *inst; uint32_t local, gidx; CoreLimits lim; } CTable;
 typedef struct CMem { CInst *inst; uint32_t local, gidx; CoreLimits lim; int canon; } CMem;
 typedef struct { CInst *inst; uint32_t local, gidx; const CoreGlobal *def; } CGlobal;
+typedef struct { CInst *inst; uint32_t local, gidx; const char *sig; } CTag; /* exception tag */
 
 struct CInst {
     CoreMod *m;               /* NULL: a bag of exports */
     uint32_t id;
     CInst *uf;                /* union-find parent */
     Group *g;
-    CFunc **fn; CTable **tb; CMem **me; CGlobal **gl;
+    CFunc **fn; CTable **tb; CMem **me; CGlobal **gl; CTag **tg;
     uint32_t nexp; Str *names; Item *exps;
     uint32_t elem_base, data_base, *type_map;
     uint32_t nmem;            /* union-find root: memories defined in the set */
@@ -598,6 +600,7 @@ static char type_char(Host *h, uint8_t t) {
     case 0x7b: return 'v';
     case 0x70: return 'r';
     case 0x6f: return 'e';
+    case 0x69: return 'x';
     default: fail(h, "unsupported core value type 0x%02x", t);
     }
 }
@@ -609,6 +612,7 @@ static uint8_t type_byte(char c) {
     case 'F': return 0x7c;
     case 'v': return 0x7b;
     case 'r': return 0x70;
+    case 'x': return 0x69;
     default: return 0x6f;
     }
 }
@@ -657,6 +661,14 @@ static void read_elem(Cur *c, CoreElem *e) {
     e->items = c->p;
     for (uint32_t i = 0; i < e->n; i++) { if (fl & 4) c_expr(c); else c_u32(c); }
     e->end = c->p;
+}
+
+/* tagtype: attribute 0x00 and a type index. The validator already checked both. */
+static const char *core_tag_type(Cur *c, const CoreMod *m) {
+    if (c_u8(c) != 0) bad_core(c->h);
+    uint32_t t = c_u32(c);
+    if (t >= m->ntypes) bad_core(c->h);
+    return m->types[t];
 }
 
 static CoreMod *read_core(Host *h, uint64_t off, uint64_t len) {
@@ -715,6 +727,7 @@ static CoreMod *read_core(Host *h, uint64_t off, uint64_t len) {
                     x->t = l.t; x->flags = l.flags; x->min = l.min; x->max = l.max;
                     if (x->kind == 1) m->nit++; else m->nim++;
                 } else if (x->kind == 3) { x->t = c_u8(&s); x->flags = c_u8(&s); m->nig++; }
+                else if (x->kind == 4) { x->sig = core_tag_type(&s, m); m->nitag++; }
                 else fail(h, "unsupported core import kind %u", x->kind);
             }
             break;
@@ -783,6 +796,11 @@ static CoreMod *read_core(Host *h, uint64_t off, uint64_t len) {
             }
             break;
         case 12: break;
+        case 13: /* exception tags: attribute 0 (exception) and a function type without results */
+            m->tags = NEWN(h, const char *, n);
+            m->ntags = n;
+            for (uint32_t i = 0; i < n; i++) m->tags[i] = core_tag_type(&s, m);
+            break;
         default: fail(h, "unsupported core section %u", id);
         }
     }
@@ -824,16 +842,17 @@ static int limits_ok(const CoreLimits *have, const CoreImport *want) {
 }
 
 static CInst *instantiate_core(Host *h, CoreMod *m, uint32_t nargs, const Str *names, CInst *const *args) {
-    static const char *const kinds[] = {"function", "table", "memory", "global"};
-    static const int spaces[] = {X_CFUNC, X_CTABLE, X_CMEM, X_CGLOBAL};
+    static const char *const kinds[] = {"function", "table", "memory", "global", "tag"};
+    static const int spaces[] = {X_CFUNC, X_CTABLE, X_CMEM, X_CGLOBAL, X_CTAG};
     CInst *ci = new_cinst(h);
     ci->m = m;
     ci->fn = NEWN(h, CFunc *, (size_t)m->nif + m->nfuncs);
     ci->tb = NEWN(h, CTable *, (size_t)m->nit + m->ntables);
     ci->me = NEWN(h, CMem *, (size_t)m->nim + m->nmems);
     ci->gl = NEWN(h, CGlobal *, (size_t)m->nig + m->nglobals);
+    ci->tg = NEWN(h, CTag *, (size_t)m->nitag + m->ntags);
     ci->nmem = m->nmems;
-    uint32_t nf = 0, nt = 0, nm = 0, ng = 0;
+    uint32_t nf = 0, nt = 0, nm = 0, ng = 0, nx = 0;
     for (uint32_t i = 0; i < m->nimports; i++) {
         const CoreImport *x = &m->imports[i];
         CInst *from = NULL;
@@ -857,11 +876,16 @@ static CInst *instantiate_core(Host *h, CoreMod *m, uint32_t nargs, const Str *n
             ok = limits_ok(&t->lim, x);
             ci->me[nm++] = t;
             uf_join(ci, t->inst);
-        } else {
+        } else if (x->kind == 3) {
             CGlobal *g = it->p;
             ok = g->def->t == x->t && g->def->mut == x->flags;
             ci->gl[ng++] = g;
             uf_join(ci, g->inst);
+        } else { /* a tag's identity is its defining instance: both must share one merged module */
+            CTag *t = it->p;
+            ok = strcmp(t->sig, x->sig) == 0;
+            ci->tg[nx++] = t;
+            uf_join(ci, t->inst);
         }
         if (!ok) fail(h, "core import '%.*s' '%.*s': incompatible %s type", S(x->mod), S(x->name), kinds[x->kind]);
     }
@@ -885,17 +909,22 @@ static CInst *instantiate_core(Host *h, CoreMod *m, uint32_t nargs, const Str *n
         *g = (CGlobal){.inst = ci, .local = i, .def = &m->globals[i]};
         ci->gl[ng++] = g;
     }
+    for (uint32_t i = 0; i < m->ntags; i++) {
+        CTag *t = NEW(h, CTag);
+        *t = (CTag){.inst = ci, .local = i, .sig = m->tags[i]};
+        ci->tg[nx++] = t;
+    }
     ci->nexp = m->nexports;
     ci->names = NEWN(h, Str, m->nexports);
     ci->exps = NEWN(h, Item, m->nexports);
     for (uint32_t i = 0; i < m->nexports; i++) {
         const CoreExport *e = &m->exports[i];
-        uint32_t limit[] = {nf, nt, nm, ng};
-        if (e->kind > 3 || e->idx >= limit[e->kind]) fail(h, "unsupported core export '%.*s'", S(e->name));
+        uint32_t limit[] = {nf, nt, nm, ng, nx};
+        if (e->kind > 4 || e->idx >= limit[e->kind]) fail(h, "unsupported core export '%.*s'", S(e->name));
         ci->names[i] = e->name;
         ci->exps[i].space = spaces[e->kind];
         ci->exps[i].p = e->kind == 0 ? (void *)ci->fn[e->idx] : e->kind == 1 ? (void *)ci->tb[e->idx] :
-                        e->kind == 2 ? (void *)ci->me[e->idx] : (void *)ci->gl[e->idx];
+                        e->kind == 2 ? (void *)ci->me[e->idx] : e->kind == 3 ? (void *)ci->gl[e->idx] : (void *)ci->tg[e->idx];
     }
     Action *a = NEW(h, Action);
     a->inst = ci;
@@ -1316,6 +1345,10 @@ static uint32_t map_mem(Merge *m, const CInst *i, uint32_t x) {
     if (x >= i->m->nim + i->m->nmems) bad_core(m->h);
     return i->me[x]->gidx;
 }
+static uint32_t map_tag(Merge *m, const CInst *i, uint32_t x) {
+    if (x >= i->m->nitag + i->m->ntags) bad_core(m->h);
+    return i->tg[x]->gidx;
+}
 static const CGlobal *inst_global(Merge *m, const CInst *i, uint32_t x) {
     if (x >= i->m->nig + i->m->nglobals) bad_core(m->h);
     return i->gl[x];
@@ -1357,6 +1390,14 @@ static void put_memarg(Merge *m, const CInst *i, Cur *c, CwBuf *out) {
     wleb(out, off);
 }
 
+/* Block type: empty, a value type, or a type index that moves to the merged type section. */
+static void put_blocktype(Merge *m, const CInst *i, Cur *c, CwBuf *out) {
+    if (c->p < c->end && (*c->p & 0xc0) == 0x40) { w8(out, *c->p++); return; }
+    uint32_t t = c_u32(c);
+    if (t >= i->m->ntypes) bad_core(m->h);
+    wsleb(out, i->type_map[t]);
+}
+
 /* Re-encodes one function body with merged indices. */
 static void put_body(Merge *m, const CInst *i, const uint8_t *p, uint32_t len, CwBuf *out) {
     Host *h = m->h;
@@ -1377,11 +1418,28 @@ static void put_body(Merge *m, const CInst *i, const uint8_t *p, uint32_t len, C
         case 0xd0: c_u8(&c); break;
         case 0x0e: for (uint32_t n = c_u32(&c); n; n--) c_leb(&c); c_leb(&c); break;
         case 0x1c: for (uint32_t n = c_u32(&c); n; n--) c_u8(&c); break;
-        case 0x02: case 0x03: case 0x04:
-            if (c.p < c.end && (*c.p & 0xc0) == 0x40) { c.p++; break; }
+        case 0x02: case 0x03: case 0x04: case 0x06: /* block loop if try */
             w8(out, op);
-            { uint32_t t = c_u32(&c); if (t >= i->m->ntypes) bad_core(h); wsleb(out, i->type_map[t]); }
+            put_blocktype(m, i, &c, out);
             continue;
+        /* exception handling: tag indices move to the merged tag space */
+        case 0x07: case 0x08: { uint32_t x = map_tag(m, i, c_u32(&c)); w8(out, op); wleb(out, x); continue; } /* catch throw */
+        case 0x09: case 0x18: c_u32(&c); break;                     /* rethrow delegate (labels) */
+        case 0x0a: case 0x19: break;                                 /* throw_ref catch_all */
+        case 0x1f: {                                                 /* try_table */
+            w8(out, op);
+            put_blocktype(m, i, &c, out);
+            uint32_t n = c_u32(&c);
+            wleb(out, n);
+            for (; n; n--) {
+                uint8_t k = c_u8(&c);
+                if (k > 3) bad_core(h);
+                w8(out, k);
+                if (k < 2) wleb(out, map_tag(m, i, c_u32(&c)));      /* catch, catch_ref */
+                wleb(out, c_u32(&c));
+            }
+            continue;
+        }
         case 0x10: case 0x12: case 0xd2: {
             uint32_t f = map_func(m, i, c_u32(&c));
             w8(out, op);
@@ -1444,9 +1502,9 @@ static void put_limits(CwBuf *b, const CoreLimits *l, int table) {
 
 static void merge_group(Host *h, Group *g) {
     Merge m = {.h = h, .g = g};
-    CwBuf imp = {0}, fun = {0}, tab = {0}, mem = {0}, glo = {0}, ele = {0}, cod = {0}, dat = {0};
+    CwBuf imp = {0}, fun = {0}, tab = {0}, mem = {0}, tag = {0}, glo = {0}, ele = {0}, cod = {0}, dat = {0};
     Vec imports = {0};
-    uint32_t nfun = 0, ntab = 0, nmem = 0, nglo = 0, nele = 0, ndat = 0, ncode = 0;
+    uint32_t nfun = 0, ntab = 0, nmem = 0, ntag = 0, nglo = 0, nele = 0, ndat = 0, ncode = 0;
     /* host imports: canonical built-ins and functions of other groups */
     for (uint32_t k = 0; k < g->ninsts; k++) {
         CInst *i = g->insts[k];
@@ -1496,6 +1554,11 @@ static void merge_group(Host *h, Group *g) {
             nfun++;
         }
         for (uint32_t x = 0; x < i->m->nglobals; x++) i->gl[i->m->nig + x]->gidx = nglo++;
+        for (uint32_t x = 0; x < i->m->ntags; x++) {
+            i->tg[i->m->nitag + x]->gidx = ntag++;
+            w8(&tag, 0);
+            wleb(&tag, merged_type(&m, i->m->tags[x]));
+        }
         i->elem_base = nele;
         nele += i->m->nelems;
         i->data_base = ndat;
@@ -1592,6 +1655,7 @@ static void merge_group(Host *h, Group *g) {
     wsection(o, 3, nfun, &fun);
     wsection(o, 4, ntab, &tab);
     wsection(o, 5, nmem, &mem);
+    wsection(o, 13, ntag, &tag);
     wsection(o, 6, nglo, &glo);
     wsection(o, 9, nele, &ele);
     if (ndat) { w8(o, 12); CwBuf n = {0}; wleb(&n, ndat); wleb(o, n.len); cw_buf_put(o, n.p, n.len); cw_buf_free(&n); }

@@ -10,8 +10,8 @@ package clever_wasm
 // results in place of the arguments, or, when the callee let an exception escape, with that
 // exception thrown from the call site so the interpreter's try_table handlers see it.
 
-// Words `vmBridgeEnter` saves: HDR_FUEL_REM, HDR_HOST_FUNC .. HDR_HOST_NRES, W3X_EXN_GC_OK.
-const BRIDGE_SAVE_WORDS: U64 = 10u64
+// Words `vmBridgeEnter` saves: HDR_FUEL_REM, HDR_HOST_FUNC .. HDR_HOST_NRES, W3X_EXN_GC_OK, W3X_CLEAN.
+const BRIDGE_SAVE_WORDS: U64 = 11u64
 // Ok bit of `vmBridgeEnter`'s result, above the packed native stack budget.
 const BRIDGE_OK: U64 = 0x8000_0000_0000_0000u64
 // A function shorter than this, without a loop or a call, is cheaper to interpret than to enter.
@@ -90,6 +90,8 @@ fun vmBridgeEnter(vmBuf: &mut Slice<U64>, save: &mut Slice<U64>): U64 {
   save[0u64] = vmGet(vmBuf, HDR_FUEL_REM)
   for (k in 0u64 until 8u64) { save[1u64 +% k] = vmGet(vmBuf, HDR_HOST_FUNC +% k) }
   save[9u64] = w3Get(vmBuf, W3X_EXN_GC_OK)
+  save[10u64] = w3Get(vmBuf, W3X_CLEAN)
+  w3Set(vmBuf, W3X_CLEAN, base)
   // An earlier escaped exception has been handled by now; the callee's own must be told apart.
   val escaped = w3Get(vmBuf, W3X_ESCAPED)
   if (escaped != 0u64) {
@@ -113,6 +115,7 @@ fun vmBridgeLeave(vmBuf: &mut Slice<U64>, save: &Slice<U64>, rc: U32): U32 {
   vmSet(vmBuf, HDR_FUEL_REM, save[0u64])
   for (k in 0u64 until 8u64) { vmSet(vmBuf, HDR_HOST_FUNC +% k, save[1u64 +% k]) }
   w3Set(vmBuf, W3X_EXN_GC_OK, save[9u64])
+  w3Set(vmBuf, W3X_CLEAN, save[10u64])
   if (rc == TRAP_UNCAUGHT_EXN) {
     val escaped = w3Get(vmBuf, W3X_ESCAPED)
     if (escaped == 0u64) { return rc }
@@ -240,34 +243,32 @@ fun vmEhCatch(vmBuf: &mut Slice<U64>, pc: U64, buf: &mut Slice<U64>): U64 {
   0u64
 }
 
-// Collect the exception store below native frames: `roots` holds every word that may be an
-// exnref there (the JIT host scans its stacks and context conservatively), the value stack is
-// taken whole, and the exceptions in flight stay.
+// Collect the exception store and the GC arena below native frames: `roots` holds every word that
+// may be a reference there (the JIT host scans its stacks and context conservatively), the value
+// stack is taken up to the last word in use, and the exceptions in flight stay. Returns the free exception slots. With
+// `pending` an interpreted instruction waits for room (src/vm_exec.clvr vmStoreFull): when it wants
+// the GC arena, returns 1 if this collection freed some of it, else its trap code << 32. An
+// instruction that still does not fit comes back, and the second collection then frees nothing.
 @noabort(strict)
-fun vmEhCollect(vmBuf: &mut Slice<U64>, roots: &Slice<U64>): U64 {
-  if (w3Get(vmBuf, W3X_EXN_POOL) == 0u64 || exnSlotWords(vmBuf) == 0u64 || w3Get(vmBuf, W3X_GC_BASE) != 0u64) { return 0u64 }
-  for (k in 0u64 until 1048576u64) {
-    if (k >= roots.len) { break }
-    exnMarkRef(vmBuf, roots[k])
+fun vmEhCollect(vmBuf: &mut Slice<U64>, roots: &Slice<U64>, pending: Bool): U64 {
+  val store = w3Get(vmBuf, W3X_EXN_POOL) != 0u64 && exnSlotWords(vmBuf) != 0u64
+  if (!store && w3Get(vmBuf, W3X_GC_BASE) == 0u64) { return 0u64 }
+  val top = w3Get(vmBuf, W3X_GC_TOP)
+  val used = if (pending) { vmGet(vmBuf, HDR_HOST_BASE) } else { vmStackTop(vmBuf) }
+  vmCollectRoots(vmBuf, if (used < VM_VSTACK_CAP.toU64()) { used.truncU32() } else { VM_VSTACK_CAP }, roots)
+  if (pending) {
+    val pc = vmGet(vmBuf, HDR_HOST_PC)
+    val w0 = if (pc < vmGet(vmBuf, HDR_CODE_LEN)) { vmGet(vmBuf, OFF_CODE +% pc *% 2u64) } else { 0u64 }
+    if (insnOp(w0) == OP_GC || (insnOp(w0) == OP_CONT && insnAux1(w0) != CT_RESUME_THROW)) {
+      return if (w3Get(vmBuf, W3X_GC_TOP) < top) { 1u64 } else { TRAP_GC_HEAP_FULL.toU64() << 32u64 }
+    }
   }
-  val esc = w3Get(vmBuf, W3X_ESCAPED)
-  if (esc != 0u64) { exnMarkRef(vmBuf, exnRefMake((esc -% 1u64).truncU32())) }
-  val ht = w3Get(vmBuf, W3X_HOST_THROW)
-  if (ht != 0u64) { exnMarkRef(vmBuf, exnRefMake((ht -% 1u64).truncU32())) }
-  vmCollect(vmBuf, VM_VSTACK_CAP)
+  if (!store) { return 0u64 }
   var free = 0u64
   for (s in 0u32 until EXN_SLOTS) {
     if ((vmGet(vmBuf, exnSlotBase(vmBuf, s)) & EXN_LIVE) == 0u64) { free = free +% 1u64 }
   }
   free
-}
-
-@noabort(strict)
-private fun exnMarkRef(vmBuf: &mut Slice<U64>, v: U64) {
-  if (!exnRefIs(v)) { return }
-  val b = exnSlotBase(vmBuf, exnRefSlot(v))
-  val h = vmGet(vmBuf, b)
-  if ((h & EXN_LIVE) != 0u64) { vmSet(vmBuf, b, h | EXN_MARK) }
 }
 
 @noabort(strict)
