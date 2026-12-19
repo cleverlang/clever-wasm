@@ -287,3 +287,7 @@ In the three suites, every function that is not native uses an instruction outsi
 | `table.get` on a non-zero table, `return_call` (0x12), `call_ref` (0xEE) | `ref_test`, `ref_cast`, `cont`, `stack_switching.wast` |
 
 They run in the verified interpreter inside the same process, and the result is identical.
+
+That table describes the track's own branch. After the integration with W3-1, W3-2 and W3-3 only the
+first two rows are left (`gc`: 586 of 611 calls native, `stack-switching`: 40 of 40, `exceptions`: 86
+of 86, `legacy-exceptions`: 11 of 78).
