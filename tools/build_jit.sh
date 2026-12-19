@@ -11,7 +11,7 @@
 #   1. both CleverLang translation units compile with --require-noabort, and out/jit_test and
 #      out/jit_bench are linked from exactly that C (byte-compared)
 #   2. 0 trap sites (`clever checks`, and per source file through `clever trust`), 0 `unsafe` and
-#      0 heap constructs in the sources, every export @noabort(strict), no trap / abort / exit /
+#      0 heap constructs in the runtime core, every export @noabort(strict), no trap / abort / exit /
 #      allocator / fused multiply-add call in the generated C, for the ARM64 and x86_64 JITs, the
 #      interpreter, the Component Model and the WebGPU core (tools/jit_gate.py safety)
 #   3. 100% of src/jit_laws.clvr, src/laws.clvr and src/wasm3_mem64_laws.clvr proven from an empty certificate cache (every
@@ -28,8 +28,10 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 [[ $(uname -s)/$(uname -m) == Darwin/arm64 ]] || { echo "build_jit: Apple Silicon macOS is required" >&2; exit 2; }
-: "${CLEVER_BIN:=/Users/betterclever/projects/clever/worktrees/evm-fastest/out/ecrecover-world-record/compiler/clever-05ebaffe}"
-: "${CLEVER_PROOF_AUDIT:=/Users/betterclever/projects/clever/cleverlang/tools/proof_audit.lean}"
+# Use the installed 0.4 toolchain unless the caller selects a local build.
+: "${CLEVER_BIN:=clever}"
+CLEVER_BIN="$(command -v "$CLEVER_BIN" || printf '%s' "$CLEVER_BIN")"
+: "${CLEVER_PROOF_AUDIT:=$(dirname "$CLEVER_BIN")/../../../tools/proof_audit.lean}"
 export CLEVER_BIN CLEVER_PROOF_AUDIT CLEVER_TV=strict PATH="$HOME/.elan/bin:$PATH"
 [[ -x $CLEVER_BIN ]] || { echo "build_jit: CLEVER_BIN=$CLEVER_BIN is not executable" >&2; exit 2; }
 

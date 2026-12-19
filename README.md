@@ -2,7 +2,7 @@
   <img alt="clever-wasm — Formally verified WebAssembly 2.0/3.0 runtime" src="docs/banner.png" width="100%">
 </p>
 
-**`clever-wasm`** is a formally verified WebAssembly 2.0 / 3.0 runtime written in [CleverLang](https://cleverlang.org). It ships unified Tier-2 SSA native **ARM64** and **x86_64 (AVX2 / AVX-512)** JITs, a strict validator, a deterministic fuel-metered interpreter, an AOT-to-C11 compiler, and a WASI Preview 1 & 2 CLI from a single zero-`unsafe`, zero-heap codebase.
+**`clever-wasm`** is a formally verified WebAssembly 2.0 / 3.0 runtime written in [CleverLang](https://cleverlang.org). Its allocation-free core includes Tier-2 SSA native **ARM64** and **x86_64 (AVX2 / AVX-512)** JITs, a strict validator, a deterministic fuel-metered interpreter and an AOT-to-C11 compiler. Choose the WASI Preview 1 & 2 CLI or the pure CleverLang Preview 1 host.
 
 ---
 
@@ -37,6 +37,24 @@ out/clever-wasm run --dir ./data::/data app.wasm arg1 arg2
 out/clever-wasm run --invoke 'ns:pkg/api#greet' component.wasm -- '"world"'
 ```
 
+On Apple Silicon, the standalone Preview 1 runner uses CleverLang 0.4 with
+`Jit.callGuardedVm` and guarded memory. Put `clever` on `PATH` or set `CLEVER_BIN`.
+No C host or generated C is needed.
+
+```sh
+tools/build_cli.sh --pure
+out/clever-wasm-pure run --interp app.wasm -- arg1 arg2
+CLEVER_ROOT=/path/to/modules out/clever-wasm-pure run --jit --stats app.wasm -- arg1 arg2
+```
+
+Use a relative module path under `CLEVER_ROOT` (default: current directory).
+The guest gets standard streams, its arguments and an empty environment.
+`--dir .` explicitly grants file access under that root. The pure host supports
+command modules up to 32 MiB and a 64 MiB linear-memory buffer. It defaults to
+the interpreter. `--stats` writes to stderr. For a zero-argument compute
+export returning an i32 or i64, use `--invoke NAME` before the module path.
+The host lives in `cli/` so its capabilities are not part of the library.
+
 ### 2. Test & Verify Locally
 ```sh
 # Build JIT + run differential conformance & fuzzing vs verified interpreter
@@ -70,7 +88,7 @@ clever_wasm_call(vm_buf, 1 << 20, guest_mem, sizeof(guest_mem), fn, args, 1, 1, 
 
 ## Safety & Spec Coverage
 
-- **Zero traps, zero `unsafe`, zero heap:** `0` trap sites across both JITs (`@noabort(strict)`, `--require-noabort`), `0` `unsafe` blocks, `0` dynamic allocations in `src/*.clvr`.
+- **Zero traps, zero `unsafe`, zero heap in the runtime core:** both JITs use `@noabort(strict)` and `--require-noabort`. The standalone host allocates the buffers it lends to the core.
 - **1,648 certified formal proofs:** Machine-checked CaDiCaL LRAT `bv` + Lean 4 proofs across all **31/31** `src/*.proofs.json` files (`0` failed, `0` vacuous).
 - **Wasm 2.0 & 3.0 conformance:** `63,583` official `WebAssembly/spec` assertions passing (`0` fail) — `simd128`, `relaxed-simd`, `wide-arithmetic`, `tail-call`, `multi-memory`, `memory64`, `GC`, `exceptions`, `stack-switching`, and Component Model.
 - **Differential fuzzing:** `128,000+` 3-mode ARM64 diff-fuzz calls + 4-mode high-pressure stress suite + `520,000+` `wasm-smith` modules across ARM64 & x86_64 (`0` disagreements vs interpreter, V8, and Wasmtime).

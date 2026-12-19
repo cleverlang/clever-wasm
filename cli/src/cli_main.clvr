@@ -1,0 +1,130 @@
+package clever_wasm_cli
+import clever_wasm.*
+
+@limits(heap = 4096 MiB)
+
+// A pending import is a suspension, not a trap. proc_exit deliberately never
+// resumes the guest (including when the caller was the module's start section).
+suspend fun pureResume(w: &mut P1, vm: &mut Slice<U64>, mem: &mut Bytes, result: &mut Slice<U64>, initial: U32,
+                       out: &mut Out, err: &mut Out, inp: &mut In, fs: &mut Fs, clock: &mut Clock, rng: &mut Rng): U32 {
+  var rc = initial
+  while (rc == ERR_UNSUPPORTED_RUNTIME) {
+    val pending = vm[HDR_HOST_FUNC]
+    if (pending == 0 || pending > w.imports.len) { return rc }
+    val f = pending - 1
+    val base = OFF_VSTACK + vm[HDR_HOST_BASE]
+    val n = (w.imports[f] >> 8) & 255
+    val limit = pureMemBytes(vm)
+    val errno = p1Call(w, mem.sub(0, limit), f, vm.sub(base, n), out, err, inp, fs, clock, rng)
+    if (w.exit < 256) { return WASM_OK }
+    vm[base] = errno
+    rc = clever_wasm_resume_host(vm, mem, result)
+  }
+  rc
+}
+
+fun pureMemBytes(vm: &Slice<U64>): U64 =
+  if (vmMemxLayout(vm)) mxCurBytes(vm, 0u32) else vm[HDR_MEM_PAGES] << vmPageLog2(vm)
+
+private fun pureUsage(err: &mut Out): U8 {
+  err.println("usage: clever-wasm-pure run [--interp|--jit] [--stats] [--dir .] [--invoke NAME] FILE.wasm [-- args...]")
+  err.println("FILE must be relative to CLEVER_ROOT (default: current directory)")
+  2u8
+}
+
+private partial fun pureRead(fs: &mut Fs, path: &Bytes): Bytes? {
+  val size = fs.size(path)
+  if (size > 32u64 * 1024 * 1024) { return null }
+  val h = fs.open(path, 0)
+  if (h == 0) { return null }
+  var bytes = Bytes.zeros(size)
+  var at = 0u64
+  while (at < size) {
+    val n = fs.read(h, bytes.sub(at, size - at))
+    if (n == fsFail || n == 0) { break }
+    at = at + n
+  }
+  val ignored = fs.close(h)
+  if (at != size) { return null }
+  bytes
+}
+
+private suspend fun pureRun(w: &mut P1, bytes: &Bytes, entry: &Bytes, invoke: Bool, native: Bool, stats: Bool,
+                            result: &mut Slice<U64>, out: &mut Out, err: &mut Out, inp: &mut In, fs: &mut Fs,
+                            clock: &mut Clock, rng: &mut Rng, jit: &mut Jit): U32 {
+  // The context precedes the ordinary interpreter layout, as in arm64_enc.
+  val vmWords = VM_MIN_WORDS + 1048576u64 + bytes.len * 8
+  var block = Buf<U64>()
+  block.resize(JCTX_VMWORDS + vmWords, 0u64)
+  var mem = Bytes.zeros(64u64 * 1024 * 1024)
+  val loaded = clever_wasm_load(bytes, block.sub(JCTX_VMWORDS, vmWords), mem)
+  if (loaded != WASM_OK && (loaded != ERR_UNSUPPORTED_RUNTIME || block[JCTX_VMWORDS + HDR_HOST_FUNC] == 0)) { return loaded }
+  val f = clever_wasm_find_export(bytes, block.sub(JCTX_VMWORDS, vmWords), entry)
+  val sig = if (f == 0xffffffffu32) 0u64 else block[JCTX_VMWORDS + OFF_FUNCS + 2 * f.toU64() + 1]
+  if (!p1Link(w, bytes, sig, result)) {
+    err.println("unsupported import or incorrect Preview 1 signature")
+    return ERR_BAD_IMPORT_KIND
+  }
+  if (loaded != WASM_OK) {
+    val rc = pureResume(w, block.sub(JCTX_VMWORDS, vmWords), mem, result, loaded, out, err, inp, fs, clock, rng)
+    if (rc != WASM_OK || w.exit < 256) { return rc }
+  }
+  if (f == 0xffffffffu32) { return ERR_EXPORT_NOT_FOUND }
+  val nr = sig >> 48
+  if (((sig >> 16) & 65535) != 0 || nr > (if (invoke) 1u64 else 0u64)) { return ERR_ARG_COUNT }
+  if (nr == 1 && result[1] != VAL_I32.toU64() && result[1] != VAL_I64.toU64()) { return ERR_UNSUPPORTED_RUNTIME }
+  if (native) { return pureJit(w, block, mem, f, stats, result, out, err, inp, fs, clock, rng, jit) }
+  if (stats) { err.println("mode=interp funcs=${block[JCTX_VMWORDS + HDR_NUM_FUNCS]} imports=${w.imports.len}") }
+  val empty = [0u64]
+  val rc = clever_wasm_call(block.sub(JCTX_VMWORDS, vmWords), mem, f, empty, 0u32, fsFail, result)
+  pureResume(w, block.sub(JCTX_VMWORDS, vmWords), mem, result, rc, out, err, inp, fs, clock, rng)
+}
+
+suspend fun main(io: Io, jit: Jit): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  if (args.bytes(0) != b"run") { return pureUsage(err) }
+  var native = false; var stats = false; var preopen = false; var invoke = false
+  var entry = b"_start"
+  var i = 1u64
+  while (i < args.len()) {
+    val arg = args.bytes(i)
+    if (arg == b"--jit") { native = true }
+    else if (arg == b"--interp") { native = false }
+    else if (arg == b"--stats") { stats = true }
+    else if (arg == b"--dir" && args.bytes(i + 1) == b".") { preopen = true; i = i + 1 }
+    else if (arg == b"--invoke") { invoke = true; i = i + 1; entry = args.bytes(i) }
+    else { break }
+    i = i + 1
+  }
+  val path = args.bytes(i)
+  if (path.len == 0 || path[0] == 45u8) { return pureUsage(err) }
+  i = i + 1
+  if (i < args.len()) {
+    if (args.bytes(i) != b"--") { return pureUsage(err) }
+    i = i + 1
+  }
+  var from = 0u64
+  while (from + 2 <= path.len && path[from] == 46u8 && path[from + 1] == 47u8) { from = from + 2 }
+  val bytes = pureRead(fs, path.sub(from, path.len - from)) ?: { err.println("cannot read module (use a relative path under CLEVER_ROOT, maximum 32 MiB)"); return 1u8 }
+  var w = p1New(args, path, i, preopen)
+  var result = [0u64; 2]
+  val start = clock.now()
+  val rc = pureRun(w, bytes, entry, invoke, native, stats, result, out, err, inp, fs, clock, rng, jit)
+  if (stats) { err.println("elapsed_ns=${clock.now() -% start}") }
+  for (k in 0u64 until w.files.len) {
+    val h = w.files[k].handle
+    if (h != 0) { val ignored = fs.close(h) }
+  }
+  if (w.exit < 256) { return w.exit.truncU8() }
+  if (rc != WASM_OK) {
+    err.println("clever-wasm-pure: status $rc")
+    return if (rc < 20u32) 134u8 else 1u8
+  }
+  if (invoke && result[1] != 0) {
+    val mask = if (result[1] == VAL_I32.toU64()) 0xffffffffu64 else fsFail
+    val v = result[0] & mask
+    if (v > (mask >> 1)) { out.write(b"-"); out.printU64((0u64 -% v) & mask) }
+    else { out.printU64(v) }
+  }
+  0u8
+}

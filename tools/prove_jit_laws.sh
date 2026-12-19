@@ -20,9 +20,10 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-: "${CLEVER_BIN:=/Users/betterclever/projects/clever/worktrees/evm-fastest/out/ecrecover-world-record/compiler/clever-05ebaffe}"
+: "${CLEVER_BIN:=clever}"
+CLEVER_BIN="$(command -v "$CLEVER_BIN" || printf '%s' "$CLEVER_BIN")"
 : "${CLEVER_TV:=strict}"
-: "${CLEVER_PROOF_AUDIT:=/Users/betterclever/projects/clever/cleverlang/tools/proof_audit.lean}"
+: "${CLEVER_PROOF_AUDIT:=$(dirname "$CLEVER_BIN")/../../../tools/proof_audit.lean}"
 export CLEVER_BIN CLEVER_TV CLEVER_PROOF_AUDIT
 export PATH="$HOME/.elan/bin:$PATH"
 
@@ -30,7 +31,7 @@ OUT="$ROOT/out/proofs"
 CACHE="${PROVE_CACHE:-$ROOT/out/prove-cache}"
 mkdir -p "$OUT" "$CACHE"
 
-files=(src/jit_laws.clvr src/laws.clvr src/wasm3*_laws.clvr src/jit_eh*_laws.clvr src/jit_w3*_laws.clvr src/ir_region_laws.clvr)
+files=(src/jit_laws.clvr src/laws.clvr src/wasm3*_laws.clvr src/jit_eh*_laws.clvr src/jit_w3*_laws.clvr src/ir_region_laws.clvr cli/src/wasi_p1_pure_laws.clvr)
 if [[ "${1:-}" == "--jit-only" ]]; then files=(src/jit_laws.clvr); fi
 
 status=0

@@ -4,6 +4,7 @@
 #   tools/build_cli.sh            native build for this host -> out/clever-wasm
 #                                  (Apple Silicon macOS, Linux / Android AArch64: ARM64 JIT;
 #                                  Linux x86_64: x86_64 JIT)
+#   tools/build_cli.sh --pure     Darwin ARM64, CleverLang 0.4 with guarded Jit -> out/clever-wasm-pure
 #   tools/build_cli.sh --asan     additionally out/clever-wasm-asan (host C under
 #                                  -fsanitize=address,undefined; verified generated C linked as is)
 #   tools/build_cli.sh --emit-x86 (macOS) regenerate out/jit_x86_64/{cw_jit_x86_64,cw_interp,cw_component}.{c,h}
@@ -17,7 +18,13 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
-: "${CLEVER_BIN:=/Users/betterclever/projects/clever/worktrees/cleverlang-031-flow-switch/.lake/build/bin/clever}"
+# Use the installed 0.4 toolchain unless the caller selects a local build.
+: "${CLEVER_BIN:=clever}"
+CLEVER_BIN="$(command -v "$CLEVER_BIN" || printf '%s' "$CLEVER_BIN")"
+if [[ $# == 1 && $1 == --pure ]]; then
+  mkdir -p out
+  exec "$CLEVER_BIN" c cli/src/cli_main.clvr --exe --llvm --cleverlibc --platform darwin-arm64 --release -o out/clever-wasm-pure
+fi
 export CLEVER_BIN CLEVER_TV=strict
 CC=${CC:-clang}
 asan=0
@@ -26,7 +33,7 @@ for a in "$@"; do
   case $a in
     --asan) asan=1 ;;
     --emit-x86) emit_x86=1 ;;
-    *) echo "usage: $0 [--asan] [--emit-x86]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--asan] [--emit-x86] | --pure" >&2; exit 2 ;;
   esac
 done
 WARN=(-Wall -Wextra -Werror)
