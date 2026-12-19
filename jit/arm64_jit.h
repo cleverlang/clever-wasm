@@ -37,12 +37,15 @@ uint32_t cw_jit_arm_features(void);
 /* Module state between the calls of the lazy and the parallel driver (JW_SAVE in src/arm64_fn.clvr) */
 #define CW_JW_SAVE (CW_JW_COLD + 4096u)
 #define CW_JW_POS CW_JW_SAVE
-#define CW_JW_ENTRY (CW_JW_SAVE + 8192u)
+#define CW_JW_CALLS (CW_JW_SAVE + 1u)
+#define CW_JW_RUN (CW_JW_SAVE + 7232u) /* bit set: the functions of the current wave */
+#define CW_JW_ENTRY (CW_JW_SAVE + 10240u)
 #define CW_JW_WAITING (CW_JW_ENTRY + 2u * CW_JIT_MAX_FUNCS)
-#define CW_JIT_WORK_WORDS (CW_JW_WAITING + CW_JIT_MAX_FUNCS)
+#define CW_JW_LINKS (CW_JW_WAITING + CW_JIT_MAX_FUNCS) /* (code word, callee) per unbound call */
+#define CW_JW_LINKS_CAP 4194304u
+#define CW_JIT_WORK_WORDS (CW_JW_LINKS + 2u * CW_JW_LINKS_CAP)
 #define CW_JIT_DEFAULT_VM_WORDS 2097152u
 #define CW_JIT_DEFAULT_MEM_BYTES (4u * 1024u * 1024u)
-#define CW_JIT_DEFAULT_CODE_WORDS (1u << 22) /* 16 MiB default (scales to 128 MiB for >=1 MiB modules) */
 
 /* meta[] layout written by clever_wasm_jit_compile */
 #define CW_META_STATUS 0u
@@ -106,8 +109,10 @@ _Static_assert(__builtin_offsetof(CwJitCtx, h_fill) == 56, "JCTX_H_FILL");
 _Static_assert(__builtin_offsetof(CwJitCtx, args) == 64, "JCTX_ARGS");
 _Static_assert(__builtin_offsetof(CwJitCtx, results) == 128, "JCTX_RESULTS");
 
-/* A compiled module image: position-independent and instance-independent (all instance
- * state is reached through x28), so one image serves every instance of the same bytes. */
+/* A compiled module image: instance-independent (all instance state is reached through x28), so
+ * one image serves every instance of the same bytes, and position-independent at any address that
+ * is a multiple of 4 KiB. The code of each function depends on the module and the CPU features
+ * only: not on the number of threads or on timing. Those change where a function is placed. */
 typedef struct CwJitImage {
     uint32_t *code;       /* W^X mapping (R-X except while compiling) */
     size_t code_bytes;
