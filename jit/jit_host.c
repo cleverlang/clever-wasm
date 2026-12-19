@@ -456,7 +456,8 @@ struct Team {
     void (*job)(Worker *);
     pthread_mutex_t lock; /* the fields below */
     pthread_cond_t start, done;
-    unsigned round, running;
+    unsigned round, running; /* threads now in `job`, without the first */
+    int over;
     uint32_t next_word; /* first word of the mapping in no segment */
     Span *pool;         /* space left over in earlier segments */
     uint32_t npool;
@@ -510,6 +511,7 @@ static int take_segment(Worker *w, uint64_t need, uint64_t size) {
 static void compile_chunks(Worker *w) {
     Team *t = w->team;
     const Build *b = t->b;
+    if (atomic_load_explicit(&t->next_chunk, memory_order_relaxed) >= t->nchunks) return; /* too late to help */
     clever_wasm_jit_merge(w->work, CW_JIT_WORK_WORDS, b->work, CW_JIT_WORK_WORDS);
     for (uint32_t i; (i = atomic_fetch_add_explicit(&t->next_chunk, 1, memory_order_relaxed)) < t->nchunks;) {
         uint32_t lo = t->chunks[i].lo, hi = t->chunks[i].hi;
@@ -539,16 +541,21 @@ static void compile_chunks(Worker *w) {
     pthread_mutex_unlock(&t->lock);
 }
 
-/* All entries are final. Bind this thread's calls, then publish its code. */
-static void link_code(Worker *w) {
-    const Build *b = w->team->b;
-    clever_wasm_jit_merge(w->work, CW_JIT_WORK_WORDS, b->work, CW_JIT_WORK_WORDS);
-    if (!clever_wasm_jit_link(b->code, b->words, w->work, CW_JIT_WORK_WORDS))
-        atomic_store_explicit(&w->team->failed, 1, memory_order_relaxed);
+/* All entries are final. Bind the calls that each thread emitted, then publish its code. Any thread
+ * does this for any other. */
+static void link_code(Worker *self) {
+    Team *t = self->team;
+    const Build *b = t->b;
+    for (uint32_t k; (k = atomic_fetch_add_explicit(&t->next_chunk, 1, memory_order_relaxed)) < t->n;) {
+        Worker *w = &t->w[k];
+        clever_wasm_jit_merge(w->work, CW_JIT_WORK_WORDS, b->work, CW_JIT_WORK_WORDS);
+        if (!clever_wasm_jit_link(b->code, b->words, w->work, CW_JIT_WORK_WORDS))
+            atomic_store_explicit(&t->failed, 1, memory_order_relaxed);
 #if CW_HOST_DARWIN
-    for (uint32_t i = 0; i < w->ndone; i++)
-        sys_icache_invalidate(b->code + w->done[i].at, (size_t)(w->done[i].end - w->done[i].at) * 4u);
+        for (uint32_t i = 0; i < w->ndone; i++)
+            sys_icache_invalidate(b->code + w->done[i].at, (size_t)(w->done[i].end - w->done[i].at) * 4u);
 #endif
+    }
 }
 
 static void *team_thread(void *arg) {
@@ -557,28 +564,36 @@ static void *team_thread(void *arg) {
     code_write_begin();
     for (unsigned seen = 0;;) {
         pthread_mutex_lock(&t->lock);
-        while (t->round == seen) pthread_cond_wait(&t->start, &t->lock);
+        while (t->round == seen || !t->job) {
+            if (t->over) {
+                pthread_mutex_unlock(&t->lock);
+                return NULL;
+            }
+            pthread_cond_wait(&t->start, &t->lock);
+        }
         seen = t->round;
         void (*job)(Worker *) = t->job;
+        t->running++;
         pthread_mutex_unlock(&t->lock);
-        if (job) job(w);
+        job(w);
         pthread_mutex_lock(&t->lock);
         if (--t->running == 0) pthread_cond_signal(&t->done);
         pthread_mutex_unlock(&t->lock);
-        if (!job) return NULL;
     }
 }
 
-/* Run `job` on every thread, this one included. NULL ends the other threads. */
+/* Run `job` on this thread and every other one that wakes up before this one is through. The job
+ * shares out its work, so then none is left, and a thread that the system has not scheduled yet
+ * holds nobody up. */
 static void team_run(Team *t, void (*job)(Worker *)) {
     pthread_mutex_lock(&t->lock);
     t->job = job;
-    t->running = t->n - 1;
     t->round++;
     pthread_cond_broadcast(&t->start);
     pthread_mutex_unlock(&t->lock);
-    if (job) job(&t->w[0]);
+    job(&t->w[0]);
     pthread_mutex_lock(&t->lock);
+    t->job = NULL;
     while (t->running) pthread_cond_wait(&t->done, &t->lock);
     pthread_mutex_unlock(&t->lock);
 }
@@ -636,7 +651,10 @@ static int team_start(Team *t, const Build *b, unsigned threads) {
 }
 
 static void team_stop(Team *t) {
-    if (t->n > 1) team_run(t, NULL);
+    pthread_mutex_lock(&t->lock);
+    t->over = 1;
+    pthread_cond_broadcast(&t->start);
+    pthread_mutex_unlock(&t->lock);
     for (unsigned i = 1; i < t->n; i++) pthread_join(t->w[i].thread, NULL);
     for (unsigned i = 0; i < MAX_THREADS; i++) { /* the last one may be half made */
         work_unmap(t->w[i].work);
@@ -679,6 +697,7 @@ static uint32_t build_parallel(Build *b, unsigned threads) {
                                     b->work, CW_JIT_WORK_WORDS, last, t->wave);
     }
     if (!rc) {
+        atomic_store(&t->next_chunk, 0);
         team_run(t, link_code);
         if (!clever_wasm_jit_link(b->code, b->words, b->work, CW_JIT_WORK_WORDS) || atomic_load(&t->failed)) rc = 25u;
     }
