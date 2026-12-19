@@ -207,7 +207,7 @@ private fun jCompileFunction(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf
   st.noRoom = 0u64
   st.nCanon = JIT_NCANON
   val moved = spStubOnly(spBit(st.moved, f), spBit(st.pending, f))
-  if (moved) { jwWrite(work, JW_WHY +% (f & 32767u64), WHY_MOVED) }
+  if (moved) { jwWrite(work, JW_REASON, WHY_MOVED) }
   if (moved) { st.nParams = (vmGet(vmBuf, OFF_FUNCS +% f *% 2u64 +% 1u64) >> 16u64) & 65535u64 }
   if (!moved && jitAnalyze(vmBuf, work, st, f)) {
     if (wave == 0u64 && st.leaf == 0u64) { return }
@@ -222,7 +222,6 @@ private fun jCompileFunction(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf
     if (irCompileFnArm64(code, work, vmBuf, st, f)) {
       st.funcEntry[f & 32767u64] = entry
       st.funcNative[f & 32767u64] = st.funcNative[f & 32767u64] | 1u8
-      jwWrite(work, JW_WHY +% (f & 32767u64), WHY_NATIVE)
       return
     }
     st.pos = startPos
@@ -234,6 +233,7 @@ private fun jCompileFunction(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf
   if (st.failed == 0u64) {
     st.funcEntry[f & 32767u64] = st.pos
     st.funcNative[f & 32767u64] = 0u8
+    jwWrite(work, JW_WHY +% (f & 32767u64), jwRead(work, JW_REASON))
     jFallbackArgs(code, st, jParamFp(work, vmBuf, f), jParamF64(work, vmBuf, f))
     jEmitFallbackStub(code, st, f)
   }
@@ -535,7 +535,8 @@ const JW_NATIVE: U64 = JW_ENTRY +% JIT_MAX_FUNCS
 const JW_WAITING: U64 = JW_NATIVE +% JIT_MAX_FUNCS
 const JW_SAVE_END: U64 = JW_WAITING +% JIT_MAX_FUNCS
 
-// Why each function is not native (WHY_*, src/ir_region.clvr), copied to meta.
+// Why each function that is not native is not (WHY_*, src/ir_region.clvr), copied to meta. Native
+// functions leave their word alone: touching a page costs as much as compiling a small function.
 const JW_WHY: U64 = JW_SAVE_END
 // Facts of the function being compiled by frame slot: whether a local is referenced, its type,
 // and the region that last numbered the slot with the number it got.
@@ -761,9 +762,10 @@ private fun jModuleEntry(code: &mut Slice<U32>, work: &Slice<U32>, vmBuf: &Slice
 }
 
 // The reason words follow the flags in a host's meta that has room for them.
-private fun jWriteWhy(meta: &mut Slice<U32>, f: U64, native: U64, why: U64) {
-  jwWrite(meta, 8u64 +% 2u64 *% JIT_MAX_FUNCS +% f, if ((native & 1u64) != 0u64) { WHY_NATIVE } else { why })
+fun jWriteWhy(meta: &mut Slice<U32>, work: &Slice<U32>, f: U64, native: U64) {
+  if ((native & 1u64) == 0u64) { jwWrite(meta, jWhyWord(f), jwRead(work, JW_WHY +% f)) }
 }
+inline fun jWhyWord(f: U64): U64 = 8u64 +% 2u64 *% JIT_MAX_FUNCS +% f
 
 private fun jWriteFlags(vmBuf: &Slice<U64>, meta: &mut Slice<U32>, f: U64, entry: U64, native: U64) {
   val fw1 = vmGet(vmBuf, OFF_FUNCS +% (f *% 2u64) +% 1u64)
@@ -780,7 +782,7 @@ private fun jModuleEnd(code: &mut Slice<U32>, meta: &mut Slice<U32>, work: &Slic
     jHardPatch(code, st, st.functab +% f, st.funcEntry[f & 32767u64])
     nNative = nNative +% (native & 1u64)
     jWriteFlags(vmBuf, meta, f, st.funcEntry[f & 32767u64], native)
-    jWriteWhy(meta, f, native, jwRead(work, JW_WHY +% f))
+    jWriteWhy(meta, work, f, native)
   }
   if (st.failed != 0u64) { return ERR_OUT_BUF_TOO_SMALL }
   jwWrite(meta, 0u64, 0u64)
@@ -896,7 +898,7 @@ private fun jEmitLazyStubs(code: &mut Slice<U32>, meta: &mut Slice<U32>, vmBuf: 
     jHardPatch(code, st, at +% 2u64, tramp)
     jHardPatch(code, st, st.functab +% f, at)
     jWriteFlags(vmBuf, meta, f, at, 0u64)
-    jWriteWhy(meta, f, 0u64, WHY_LAZY)
+    jwWrite(meta, jWhyWord(f), WHY_LAZY)
     val flags = 8u64 +% JIT_MAX_FUNCS +% f
     jwWrite(meta, flags, jwRead(meta, flags) | J_META_LAZY)
   }
@@ -1004,7 +1006,8 @@ fun jitPublishOne(vmBuf: &Slice<U64>, code: &mut Slice<U32>, meta: &mut Slice<U3
   }
   val native = jwRead(work, JW_NATIVE +% f)
   jWriteFlags(vmBuf, meta, f, entry, native)
-  jWriteWhy(meta, f, native, jwRead(work, JW_WHY +% f))
+  if ((native & 1u64) != 0u64) { jwWrite(meta, jWhyWord(f), WHY_NATIVE) }
+  jWriteWhy(meta, work, f, native)
   jwWrite(meta, 1u64, jwRead(work, JW_SV_POS))
   jwWrite(meta, 3u64, jwRead(meta, 3u64) +% (native & 1u64))
   ok
@@ -1103,7 +1106,7 @@ fun jitMergeState(dst: &mut Slice<U32>, src: &Slice<U32>): U64 {
       if (entry != 0u64) {
         jwWrite(dst, JW_ENTRY +% f, entry)
         jwWrite(dst, JW_NATIVE +% f, jwRead(src, JW_NATIVE +% f))
-        jwWrite(dst, JW_WHY +% f, jwRead(src, JW_WHY +% f))
+        if ((jwRead(src, JW_NATIVE +% f) & 1u64) == 0u64) { jwWrite(dst, JW_WHY +% f, jwRead(src, JW_WHY +% f)) }
         for (k in 0u64 until 10u64) { jwWrite(dst, jSummary(f) +% k, jwRead(src, jSummary(f) +% k)) }
       } else {
         val word = JW_SV_SETS +% 2u64 *% (f >> 6u64) +% ((f >> 5u64) & 1u64)

@@ -63,7 +63,7 @@ static inline const char *cw_jit_why_name(uint32_t why) {
     return why < sizeof names / sizeof *names ? names[why] : "unknown";
 }
 /* Function tables of the compiler, in words of `work` per instruction of the longest function */
-#define CW_JIT_REGION_TEST (CW_JIT_WORK_WORDS - 2u) /* JW_REGION_TEST in src/ir_region.clvr */
+#define CW_JIT_REGION_TEST (CW_JIT_TYPE_BASE + 2560u + 10u * CW_JIT_MAX_FUNCS + 4u) /* JW_REGION_TEST in src/arm64_fp.clvr */
 #define CW_JIT_TAIL_WORDS 8u           /* JT_WORDS in src/arm64_fn.clvr */
 #define CW_JIT_MAX_FN_INSNS (1u << 24) /* JIT_MAX_FN_INSNS in src/arm64_enc.clvr */
 

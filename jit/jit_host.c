@@ -606,7 +606,6 @@ static int team_start(Team *t, const Build *b, unsigned threads) {
         w->done = malloc(MAX_SPANS * sizeof *w->done);
         if (!w->work || !w->done) break;
         memcpy(w->work + CW_JIT_TYPE_BASE, b->work + CW_JIT_TYPE_BASE, 2560u * sizeof(uint32_t));
-        w->work[CW_JIT_REGION_TEST] = b->work[CW_JIT_REGION_TEST];
         memcpy(w->work + CW_JW_COLD, b->work + CW_JW_COLD, (CW_JW_ENTRY - CW_JW_COLD) * sizeof(uint32_t));
         if (t->n && pthread_create(&w->thread, &attr, team_thread, w)) break;
     }
