@@ -9,6 +9,7 @@ tests/conformance/regressions/cases.json lists the modules of that directory wit
 one instance and the expected results. The values come from V8, never from clever-wasm. nan_ops.wasm
 (nan_gen.py) holds every float operation; the NaN bits it returns depend on the host, so nan_ops.json has
 one list per architecture, recorded from Wasmtime on that architecture. limits_gen.py writes the limits_*.wasm modules.
+spill_div_gen.py writes spill_div.wasm.
 The adapter compiles on one thread, as wasm.fyi does. Needs no Wasm tools, so the same command runs on every host the adapter builds on (adapters/wasm-fyi/build.sh).
 
 Exit status: 0 iff every call of every module agrees on both tiers.
