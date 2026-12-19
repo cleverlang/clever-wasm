@@ -25,7 +25,6 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "../.."))
 sys.path.insert(0, HERE)
 import run_jit_diff as base  # noqa: E402
-from run_jit_x86_64_diff import arithmetic_outputs  # noqa: E402
 
 F32_EDGES = [0x00000000, 0x80000000, 0x3F800000, 0xBF800000, 0x7F800000, 0xFF800000, 0x7FC00000,
              0xFFC00000, 0x7F800001, 0x7FA00005, 0x00000001, 0x80000001, 0x3F800001, 0x7F7FFFFF,
@@ -295,7 +294,7 @@ def main():
             td = args.keep
             os.makedirs(td, exist_ok=True)
         suites = [("conformance", lambda: base.suite_conformance(td, args.jit_test, tally)),
-                  ("adversarial", lambda: base.suite_adversarial(td, args.jit_test, tally, arithmetic_outputs=arithmetic_outputs)),
+                  ("adversarial", lambda: base.suite_adversarial(td, args.jit_test, tally)),
                   ("matrix", lambda: base.suite_matrix(td, args.jit_test, tally)),
                   ("fuzz", lambda: base.suite_fuzz(td, args.jit_test, tally, args.fuzz, args.seed)),
                   ("x86_minmax", lambda: suite_minmax(td, args.jit_test, tally)),
