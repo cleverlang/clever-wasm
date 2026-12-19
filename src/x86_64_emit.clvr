@@ -428,6 +428,7 @@ const X_UNIQUE: U64 = JW_SLOW +% JIT_MAX_FUNCS
 const X_MOD_FP: U64 = X_UNIQUE +% 512u64
 const X_FROZEN: U64 = X_MOD_FP +% 1u64
 const X_TYPED_TABLE: U64 = X_MOD_FP +% 2u64
+const X_CALL_SLOTS: U64 = X_MOD_FP +% 15u64     // jumps to the typed entries, or zero
 const X_LEAF_GUARD: U64 = JW_REGION -% 2048u64
 
 private fun xModuleFacts(vm: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState) {
@@ -501,11 +502,36 @@ private fun xModuleFacts(vm: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitSta
   }
 }
 
+// Whether the module has more direct calls than JW_CALLP_CAP.
+private fun xCallsOverflow(vm: &Slice<U64>, st: &JitState): Bool {
+  if (vmGet(vm, HDR_CODE_LEN) <= JW_CALLP_CAP) { return false }
+  var n = 0u64
+  for (f in vmGet(vm, HDR_NUM_IMPORTED_FUNCS) until JIT_MAX_FUNCS) {
+    if (f >= st.nFuncs) { break }
+    val range = vmGet(vm, OFF_FUNCS +% 2u64 *% f)
+    for (pc in (range & 0xFFFF_FFFFu64) until (range >> 32u64)) {
+      val op = jInsnW0(vm, pc) & 255u64
+      if (op == 0x10u64 || op == 0x11u64) { n = n +% 1u64 }
+    }
+  }
+  n > JW_CALLP_CAP
+}
+
 // Each immutable slot contains JMP rel32, one padding byte and the
 // canonical signature index. The all-ones tag denotes a null element.
 // The host always uses the canonical function table. Mutable Wasm
 // tables look up the current function index before dispatching.
 private fun xFixedTable(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState) {
+  // Only a module with more calls than the list of unlinked ones holds needs a slot per function.
+  jwWrite(w, X_CALL_SLOTS, 0u64)
+  if (xCallsOverflow(vm, st)) {
+    jwWrite(w, X_CALL_SLOTS, st.pos)
+    for (f in 0u64 until JIT_MAX_FUNCS) {
+      if (f >= st.nFuncs) { break }
+      xJmpRel(code, st)
+      xB(code, st, 0xCCu64); xB(code, st, 0xCCu64); xB(code, st, 0xCCu64)
+    }
+  }
   if (jwRead(w, X_FROZEN) == 0u64) {
     if (jwRead(w, X_TYPED_TABLE) != 0u64) {
       jwWrite(w, X_TYPED_TABLE, st.pos)
@@ -592,6 +618,8 @@ fun xjitCompileModule(vmBuf: &Slice<U64>, code: &mut Slice<U8>, meta: &mut Slice
   for (f in 0u64 until JIT_MAX_FUNCS) {
     if (f >= nFuncs) { break }
     xHardPatchRel32(code, st, st.functab +% (f *% 8u64) +% 1u64, st.funcEntry[f & 32767u64])
+    val slots = jwRead(work, X_CALL_SLOTS)
+    if (slots != 0u64) { xHardPatchRel32(code, st, slots +% f *% 8u64 +% 1u64, jwRead(work, JW_SLOW +% f)) }
     if (typed != 0u64) {
       xHardPatchRel32(code, st, typed +% f *% 8u64 +% 1u64, jwRead(work, JW_SLOW +% f))
     }
