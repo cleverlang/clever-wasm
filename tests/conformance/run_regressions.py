@@ -8,8 +8,8 @@ usage: run_regressions.py [--adapter PATH] [--jobs N] [NAME...]
 tests/conformance/regressions/cases.json lists the modules of that directory with a sequence of calls on
 one instance and the expected results. The values come from V8, never from clever-wasm. nan_ops.wasm
 (nan_gen.py) holds every float operation; the NaN bits it returns depend on the host, so nan_ops.json has
-one list per architecture, recorded from Wasmtime on that architecture. The adapter compiles on one thread, as wasm.fyi does. Needs no Wasm tools, so the same command
-runs on every host the adapter builds on (adapters/wasm-fyi/build.sh).
+one list per architecture, recorded from Wasmtime on that architecture. limits_gen.py writes the limits_*.wasm modules.
+The adapter compiles on one thread, as wasm.fyi does. Needs no Wasm tools, so the same command runs on every host the adapter builds on (adapters/wasm-fyi/build.sh).
 
 Exit status: 0 iff every call of every module agrees on both tiers.
 """
@@ -64,7 +64,7 @@ def run(adapter, backend, case):
     if backend == "jit" and not out[0].get("tier", "").startswith("jit"):
         bad.append(f"{backend}: compiled to tier {out[0].get('tier')}")
     for (name, args, want), o in zip(case["calls"], out[2:]):
-        got = o.get("results") if o.get("ok") else "trap" if o.get("status") == "trap" else f"{o.get('status')}: {o.get('error')}"
+        got = o.get("results") if o.get("ok") else "trap" if "wasm trap" in o.get("error", "") else f"{o.get('status')}: {o.get('error')}"
         if got != want:
             bad.append(f"{backend}: {name}({', '.join(map(str, args))}) = {got}, expected {want}")
     if p.returncode or len(out) != len(reqs):
