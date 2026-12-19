@@ -65,7 +65,10 @@ Both targets, at the last commit that changes code:
 * Laws: 33 files, 1,697 laws. `src/ir_region_laws.clvr` is new (15 laws): the work-buffer layout, the
   numbering of homes, long tables, stack steps, wide signatures. `ir_region_vector_slot` was removed with
   the code it described, and `ir_region_frame_homes` now covers far slots.
-@GATE@
+* `tools/build_jit.sh --no-bench --fuzz 600 --stress 160` (ARM64): ok in 2,046 s. 122,446 of 122,446 calls
+  agree with the interpreter, 160 stress modules have 0 findings, and the safety check finds 0 trap sites,
+  `unsafe` or heap use. In the full law sweep one law (`xjit_pow2_remu64_exact`, not changed here) hit the
+  60 s solver limit on the loaded machine; it proved when run again.
 
 The tests found these bugs of this branch, all fixed: the loader did not record types past local 1,024; a
 12-bit compare immediate on tables of 4,096 entries; a call of 64 parameters and 8 results treated as a wide
