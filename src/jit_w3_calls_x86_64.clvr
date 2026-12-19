@@ -1,0 +1,321 @@
+package clever_wasm
+
+// ---------------------------------------------------------------------------------------------
+// x86_64 instruction selection for Track W3-2 (src/jit_w3_calls.clvr), the counterpart of
+// src/jit_w3_calls_arm64.clvr.
+//
+// Tail call. The arguments go to their typed ABI homes and the callee index to r11 by one parallel
+// copy. The frame restore pops every preserved register, steps the depth budget (rbp) back to its
+// entry value and leaves RSP at this function's return address. A `jmp` (direct) or `jmp r10`
+// (through the typed dispatch table) enters the callee's typed entry, which returns straight to
+// this function's caller: the stack stays O(1) over any chain of tail calls.
+//
+// Calls through a function index use the function-indexed dispatch slots: the typed table when
+// the module has one (any function with FP parameters or results), else the function table.
+// Modules with these instructions never use the frozen, table-indexed layout (src/x86_64_emit.clvr).
+// Table-element and table checks follow the interpreter's order, as on ARM64.
+// ---------------------------------------------------------------------------------------------
+
+// x = vmBuf word `word` (absolute index).
+private inline fun w3xLdVm(code: &mut Slice<U8>, st: &mut JitState, x: U64, word: U64) {
+  xLd64(code, st, x, XR_CTX, xVmOff(word))
+}
+
+private fun w3xTableLen(code: &mut Slice<U8>, vm: &Slice<U64>, st: &mut JitState, t: U64, x: U64) {
+  w3xLdVm(code, st, x, if (t == 0u64) { HDR_TABLE_LEN } else { w3cTableMeta(vm, t) +% 1u64 })
+}
+
+// MOV reg, [ctx + idx*8 + disp] (load) or MOV [ctx + idx*8 + disp], reg.
+private fun w3xSlot(code: &mut Slice<U8>, st: &mut JitState, load: Bool, reg: U64, idx: U64, disp: U64) {
+  xRex(code, st, true, reg, idx, XR_CTX, false)
+  xB(code, st, if (load) { 0x8Bu64 } else { 0x89u64 })
+  xMemSib(code, st, reg, XR_CTX, idx, 3u64, disp)
+}
+
+// idx += base word of table t (t != 0); then [ctx + idx*8 + xVmOff(0)] is slot idx. tmp != idx.
+private fun w3xRebase(code: &mut Slice<U8>, vm: &Slice<U64>, st: &mut JitState, t: U64, idx: U64, tmp: U64) {
+  w3xLdVm(code, st, tmp, w3cTableMeta(vm, t))
+  xAluRR(code, st, true, 0x01u64, idx, tmp)
+}
+
+// x = address of slot `idx` of table t; x != idx.
+private fun w3xSlotAddr(code: &mut Slice<U8>, vm: &Slice<U64>, st: &mut JitState, t: U64, idx: U64, x: U64) {
+  if (t == 0u64) { xLeaSib(code, st, true, x, XR_CTX, idx, 3u64, xVmOff(OFF_TABLE)); return }
+  w3xLdVm(code, st, x, w3cTableMeta(vm, t))
+  xAluRR(code, st, true, 0x01u64, x, idx)
+  xLeaSib(code, st, true, x, XR_CTX, x, 3u64, xVmOff(0u64))
+}
+
+// TRAP_NULL_REF unless condition `ok` holds (trap stub zero takes the code in eax).
+private fun w3xTrapNull(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, ok: U64) {
+  val skip = xJccRel(code, st, ok)
+  xMovImm(code, st, XR_RAX, W3C_TRAP_NULL)
+  irxBranch(code, w, st, ir, IR_NONE, JP_TRAP, 0u64)
+  xPatchRel32(code, st, skip, st.pos)
+}
+
+// r10 = dispatch slot of function r11.
+private fun w3xDispatch(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState) {
+  val site = xLeaRip(code, st, XR_S0)
+  val typed = jwRead(w, X_TYPED_TABLE)
+  xPatchRel32(code, st, site, if (typed == 0u64) { st.functab } else { typed })
+  xLeaSib(code, st, true, XR_S0, XR_S0, XR_S1, 3u64, 0u64)
+}
+
+// IR_TCALL, IR_TCALL_REF and IR_CALL_REF.
+fun w3xCall(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState, ir: &mut IrState, i: U64) {
+  irxRedZoneFree(w, st)
+  val op = irOp(w, i)
+  val info = irImmHi(w, i)
+  val target = info & IR_NONE
+  val depth = (info >> 20u64) & 1023u64
+  val results = (info >> 16u64) & 15u64
+  val canon = w3cCallCanon(vm, w, i)
+  val sig = jTypeMask(w, canon, false)
+  val resSig = jResultMask(w, canon) & 255u64
+  var n = 0u64
+  for (k in 0u64 until JIT_MAX_PARAMS) {
+    if (k >= irC(w, i)) { break }
+    val v = irArg(w, irImmLo(w, i) +% k)
+    n = irxCopy(w, n, irxAbi(sig, k, false), irxHome(w, v), irWide(w, v))
+  }
+  // r11 holds the callee index through the copies (cycles then use xmm9).
+  if (op != IR_TCALL) { n = irxCopy(w, n, XR_S1, irxHome(w, irA(w, i)), true) }
+  irxEmitCopyList(code, w, st, n)
+  if (op != IR_TCALL && irOp(w, irA(w, i)) != IR_FUNC_OF) {
+    xAluRI(code, st, true, 7u64, XR_S1, st.nFuncs)
+    w3xTrapNull(code, w, st, ir, XC_B)
+  }
+  if (op == IR_CALL_REF) {
+    irxAdjust(code, st, 0u64, depth, true)
+    w3xDispatch(code, w, st)
+    if (irB(w, i) == IR_EH_MARK) {
+      // Inside a try_table region: through the EH stub, as in irxCall (src/jit_eh.clvr).
+      if (st.ehStub == 0u64) { st.fnFailed = 1u64; return }
+      irxEhEnter(code, st)
+    } else { xCallReg(code, st, XR_S0) }
+    irxAdjust(code, st, 0u64, depth, false)
+    n = 0u64
+    for (k in 0u64 until JIT_MAX_ARGS) {
+      if (k >= results) { break }
+      val v = i +% k
+      if ((irAFlags(w, v) & IRA_DEAD) == 0u64) {
+        n = irxCopy(w, n, irxHome(w, v), irxAbi(resSig, k, true), irWide(w, v))
+      }
+    }
+    irxEmitCopyList(code, w, st, n)
+    return
+  }
+  // Tail call: leave the frame, then enter the callee with this function's return address.
+  irxFrame(code, st, ir, true)
+  if (op == IR_TCALL_REF) {
+    w3xDispatch(code, w, st)
+    xJmpReg(code, st, XR_S0)
+    return
+  }
+  val site = xJmpRel(code, st)
+  if (st.funcEntry[target & 32767u64] != 0u64 && target != st.curFn) {
+    xPatchRel32(code, st, site, jwRead(w, JW_SLOW +% target))
+  } else { xCallPatch(w, st, site, target | 32768u64) }
+}
+
+// IR_FUNC_OF: the checked function index of element A of table immHi, into d.
+private fun w3xFuncOf(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState, ir: &mut IrState,
+                      i: U64, d: U64) {
+  val hi = irImmHi(w, i)
+  val t = hi & 0xFFFFu64
+  val canon = irImmLo(w, i) & 4095u64
+  val idx = irxReadG(code, w, st, irA(w, i), XR_S0)
+  if ((hi & W3C_IDX64) != 0u64) { xMov64(code, st, XR_S0, idx) } else { xMov32(code, st, XR_S0, idx) }
+  if (t == 0u64) { xCmpRM(code, st, true, XR_S0, XR_CTX, xVmOff(HDR_TABLE_LEN)) }
+  else {
+    w3xTableLen(code, vm, st, t, XR_S1)
+    xAluRR(code, st, true, 0x39u64, XR_S0, XR_S1)
+  }
+  irxBranch(code, w, st, ir, XC_AE, JP_TRAP, 8u64)
+  if (t == 0u64) { w3xSlot(code, st, true, XR_S0, XR_S0, xVmOff(OFF_TABLE)) }
+  else {
+    w3xRebase(code, vm, st, t, XR_S0, XR_S1)
+    w3xSlot(code, st, true, XR_S0, XR_S0, xVmOff(0u64))
+  }
+  xAluRI(code, st, true, 7u64, XR_S0, 0xFFFF_FFFF_FFFF_FFFFu64)
+  irxBranch(code, w, st, ir, XC_E, JP_TRAP, 9u64)
+  xAluRI(code, st, true, 7u64, XR_S0, st.nFuncs)
+  irxBranch(code, w, st, ir, XC_AE, JP_TRAP, 8u64)
+  // r11 = vmBuf[OFF_FUNCS + 2 * r10 + 1] & 0xFFFF
+  xMov64(code, st, XR_S1, XR_S0)
+  xShiftImm(code, st, true, 4u64, XR_S1, 4u64)
+  xRex(code, st, true, XR_S1, XR_S1, XR_CTX, false)
+  xB(code, st, 0x8Bu64)
+  xMemSib(code, st, XR_S1, XR_CTX, XR_S1, 0u64, xVmOff(OFF_FUNCS +% 1u64))
+  xAluRI(code, st, false, 4u64, XR_S1, 0xFFFFu64)
+  xAluRI(code, st, false, 7u64, XR_S1, canon)
+  irxBranch(code, w, st, ir, XC_NE, JP_TRAP, 10u64)
+  xMov64(code, st, d, XR_S0)
+}
+
+// Non-call instructions of this track; the result, if any, goes to `d`.
+fun w3xEmit(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState, ir: &mut IrState,
+            i: U64, d: U64) {
+  val op = irOp(w, i)
+  if (op == IR_FUNC_OF) { w3xFuncOf(code, w, vm, st, ir, i, d); return }
+  if (op == IR_AS_NON_NULL) {
+    val r = irxReadG(code, w, st, irA(w, i), XR_S0)
+    xAluRI(code, st, true, 7u64, r, 0xFFFF_FFFF_FFFF_FFFFu64)
+    w3xTrapNull(code, w, st, ir, XC_NE)
+    xMov64(code, st, d, r)
+    return
+  }
+  if (op == IR_TABLE_SIZE) { w3xTableLen(code, vm, st, irImmLo(w, i), d); return }
+  if (op == IR_ELEM_DROP) {
+    xMovMI64(code, st, XR_CTX, xVmOff(w3cElemDesc(vm, irImmLo(w, i)) +% 1u64), 0u64)
+    return
+  }
+  // table.get / table.set of a table other than zero.
+  val t = irImmLo(w, i)
+  val idx = irxReadG(code, w, st, irA(w, i), XR_S0)
+  if (irC(w, i) != 0u64) { xMov64(code, st, XR_S0, idx) } else { xMov32(code, st, XR_S0, idx) }
+  w3xTableLen(code, vm, st, t, XR_S1)
+  xAluRR(code, st, true, 0x39u64, XR_S0, XR_S1)
+  irxBranch(code, w, st, ir, XC_AE, JP_TRAP, TRAP_TABLE_OOB.toU64())
+  w3xRebase(code, vm, st, t, XR_S0, XR_S1)
+  if (op == IR_TABLE_GET) { w3xSlot(code, st, true, d, XR_S0, xVmOff(0u64)) }
+  else {
+    val v = irxReadG(code, w, st, irB(w, i), XR_S1)
+    w3xSlot(code, st, false, v, XR_S0, xVmOff(0u64))
+  }
+}
+
+// rax = rdi + rsi-like range end: x(a) + x(n) <= x(lim), else TRAP_TABLE_OOB.
+private fun w3xRange(code: &mut Slice<U8>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, a: U64, n: U64, lim: U64) {
+  xMov64(code, st, XR_RAX, a)
+  xAluRR(code, st, true, 0x01u64, XR_RAX, n)
+  irxBranch(code, w, st, ir, XC_B, JP_TRAP, TRAP_TABLE_OOB.toU64())
+  xAluRR(code, st, true, 0x39u64, XR_RAX, lim)
+  irxBranch(code, w, st, ir, XC_A, JP_TRAP, TRAP_TABLE_OOB.toU64())
+}
+
+// rdx words from [rsi] to [rdi], ascending or descending; rdx may be zero.
+private fun w3xCopyWords(code: &mut Slice<U8>, st: &mut JitState, back: Bool) {
+  xTestRR(code, st, true, XR_RDX, XR_RDX)
+  val skip = xJccRel(code, st, XC_E)
+  if (back) {
+    xLeaSib(code, st, true, XR_RDI, XR_RDI, XR_RDX, 3u64, 0u64)
+    xLeaSib(code, st, true, XR_RSI, XR_RSI, XR_RDX, 3u64, 0u64)
+  }
+  val loop = st.pos
+  if (back) {
+    xAluRI(code, st, true, 5u64, XR_RDI, 8u64)
+    xAluRI(code, st, true, 5u64, XR_RSI, 8u64)
+  }
+  xLd64(code, st, XR_RAX, XR_RSI, 0u64)
+  xSt64(code, st, XR_RDI, 0u64, XR_RAX)
+  if (!back) {
+    xAluRI(code, st, true, 0u64, XR_RDI, 8u64)
+    xAluRI(code, st, true, 0u64, XR_RSI, 8u64)
+  }
+  xAluRI(code, st, true, 5u64, XR_RDX, 1u64)
+  val again = xJccRel(code, st, XC_NE)
+  xPatchRel32(code, st, again, loop)
+  xPatchRel32(code, st, skip, st.pos)
+}
+
+// x(count) copies of x(value) from address x(at) on; x(count) may be zero.
+private fun w3xFillWords(code: &mut Slice<U8>, st: &mut JitState, at: U64, value: U64, count: U64) {
+  xTestRR(code, st, true, count, count)
+  val skip = xJccRel(code, st, XC_E)
+  val loop = st.pos
+  xSt64(code, st, at, 0u64, value)
+  xAluRI(code, st, true, 0u64, at, 8u64)
+  xAluRI(code, st, true, 5u64, count, 1u64)
+  val again = xJccRel(code, st, XC_NE)
+  xPatchRel32(code, st, again, loop)
+  xPatchRel32(code, st, skip, st.pos)
+}
+
+// table.fill / table.copy / table.init / table.grow, call-like: A, B, C arrive in rdi, rsi, rdx.
+fun w3xBulk(code: &mut Slice<U8>, w: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState, ir: &mut IrState, i: U64) {
+  irxRedZoneFree(w, st)
+  val op = irOp(w, i)
+  var n = irxCopy(w, 0u64, XR_RDI, irxHome(w, irA(w, i)), irWide(w, irA(w, i)))
+  n = irxCopy(w, n, XR_RSI, irxHome(w, irB(w, i)), irWide(w, irB(w, i)))
+  if (op != IR_TABLE_GROW) { n = irxCopy(w, n, XR_RDX, irxHome(w, irC(w, i)), irWide(w, irC(w, i))) }
+  irxEmitCopyList(code, w, st, n)
+  val lo = irImmLo(w, i)
+  val hi = irImmHi(w, i)
+  if (op == IR_TABLE_GROW) {
+    // [value rdi, delta rsi] -> old length in rax, or all ones.
+    val t = lo
+    val meta = w3cTableMeta(vm, t)
+    val wide = hi != 0u64
+    if (!wide) { xMov32(code, st, XR_RSI, XR_RSI) }
+    w3xTableLen(code, vm, st, t, XR_RCX)
+    w3xLdVm(code, st, XR_R8, meta +% 2u64)
+    xAluRI(code, st, true, 7u64, XR_RSI, VM_TABLE_CAP.toU64())
+    val fail0 = xJccRel(code, st, XC_A)
+    xLeaSib(code, st, true, XR_R9, XR_RCX, XR_RSI, 0u64, 0u64)
+    xAluRR(code, st, true, 0x39u64, XR_R9, XR_R8)
+    val fail1 = xJccRel(code, st, XC_A)
+    xAluRI(code, st, true, 7u64, XR_R9, VM_TABLE_CAP.toU64())
+    val fail2 = xJccRel(code, st, XC_A)
+    w3xSlotAddr(code, vm, st, t, XR_RCX, XR_S0)
+    xMov64(code, st, XR_S1, XR_RSI)
+    w3xFillWords(code, st, XR_S0, XR_RDI, XR_S1)
+    xSt64(code, st, XR_CTX, xVmOff(meta +% 1u64), XR_R9)
+    if (t == 0u64) { xStCtx(code, st, xVmOff(HDR_TABLE_LEN), XR_R9) }
+    xMov64(code, st, XR_RAX, XR_RCX)
+    val done = xJmpRel(code, st)
+    xPatchRel32(code, st, fail0, st.pos)
+    xPatchRel32(code, st, fail1, st.pos)
+    xPatchRel32(code, st, fail2, st.pos)
+    xMovImm(code, st, XR_RAX, if (wide) { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0xFFFF_FFFFu64 })
+    xPatchRel32(code, st, done, st.pos)
+    if ((irAFlags(w, i) & IRA_DEAD) == 0u64) { irxMove(code, w, st, irxHome(w, i), XR_RAX, wide) }
+    return
+  }
+  if (op == IR_TABLE_FILL) {
+    // [start rdi, value rsi, count rdx]
+    if ((hi & 1u64) == 0u64) { xMov32(code, st, XR_RDI, XR_RDI); xMov32(code, st, XR_RDX, XR_RDX) }
+    w3xTableLen(code, vm, st, lo, XR_RCX)
+    w3xRange(code, w, st, ir, XR_RDI, XR_RDX, XR_RCX)
+    w3xSlotAddr(code, vm, st, lo, XR_RDI, XR_S0)
+    w3xFillWords(code, st, XR_S0, XR_RSI, XR_RDX)
+    return
+  }
+  // [dst rdi, src rsi, count rdx]: both ranges are checked before any slot changes.
+  val init = op == IR_TABLE_INIT
+  val dt = lo & 0xFFFFu64
+  val second = (lo >> 16u64) & 0xFFFFu64
+  if ((hi & 1u64) == 0u64) { xMov32(code, st, XR_RDI, XR_RDI) }
+  if (init || (hi & 2u64) == 0u64) { xMov32(code, st, XR_RSI, XR_RSI) }
+  if (init || (hi & 4u64) == 0u64) { xMov32(code, st, XR_RDX, XR_RDX) }
+  w3xTableLen(code, vm, st, dt, XR_RCX)
+  w3xRange(code, w, st, ir, XR_RDI, XR_RDX, XR_RCX)
+  if (init) {
+    val desc = w3cElemDesc(vm, second)
+    w3xLdVm(code, st, XR_RCX, desc +% 1u64)
+    w3xRange(code, w, st, ir, XR_RSI, XR_RDX, XR_RCX)
+    // Segment storage is disjoint from every table: copy ascending.
+    w3xLdVm(code, st, XR_RCX, desc)
+    xAluRR(code, st, true, 0x01u64, XR_RSI, XR_RCX)
+    xLeaSib(code, st, true, XR_RSI, XR_CTX, XR_RSI, 3u64, xVmOff(0u64))
+    w3xSlotAddr(code, vm, st, dt, XR_RDI, XR_S0)
+    xMov64(code, st, XR_RDI, XR_S0)
+    w3xCopyWords(code, st, false)
+    return
+  }
+  w3xTableLen(code, vm, st, second, XR_RCX)
+  w3xRange(code, w, st, ir, XR_RSI, XR_RDX, XR_RCX)
+  w3xSlotAddr(code, vm, st, dt, XR_RDI, XR_S0)
+  w3xSlotAddr(code, vm, st, second, XR_RSI, XR_S1)
+  xMov64(code, st, XR_RDI, XR_S0)
+  xMov64(code, st, XR_RSI, XR_S1)
+  // Overlapping ranges move like memmove: descending when the destination is above the source.
+  xAluRR(code, st, true, 0x39u64, XR_RDI, XR_RSI)
+  val up = xJccRel(code, st, XC_A)
+  w3xCopyWords(code, st, false)
+  val done = xJmpRel(code, st)
+  xPatchRel32(code, st, up, st.pos)
+  w3xCopyWords(code, st, true)
+  xPatchRel32(code, st, done, st.pos)
+}

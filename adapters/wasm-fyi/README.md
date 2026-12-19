@@ -39,8 +39,9 @@ stack switching. Those run in the interpreter on either backend. Modules with ex
 (docs/WASM3_JIT_EH.md). The `compile` response says which
 happened: `"tier":"jit"` or `"tier":"interpreter"`. Every module in the current corpus compiles.
 
-Inside a compiled module the choice is per function: tail calls, references, table instructions and
-`memory.init` / `data.drop` put the function that uses them in the interpreter.
+Inside a compiled module the choice is per function. Tail calls, typed function references and the
+instructions of every table run natively (docs/WASM3_JIT_CALLS_TABLES.md); a function the JIT cannot compile,
+for example one whose signature exceeds its argument limits, runs in the interpreter.
 
 ## What is timed
 
