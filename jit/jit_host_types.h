@@ -24,7 +24,7 @@ static void fp_types(const uint8_t *wasm, size_t len, uint32_t *types, uint64_t 
         if (id == 0) { p += size; continue; }
         if (id != 1) return;
         end = p + size;
-        if (!read_uleb(&p, end, &count) || count > 512) return;
+        if (!read_uleb(&p, end, &count) || count > CW_JIT_MAX_TYPES) return;
         for (unsigned i = 0; i < count; ++i) {
             if (p == end || *p++ != 0x60) return;
             uint64_t fp[2] = {0}, wide[2] = {0}, mask = 0;
@@ -49,12 +49,13 @@ static void fp_types(const uint8_t *wasm, size_t len, uint32_t *types, uint64_t 
             narrow[i] = mask;
             if (!small) continue;
             /* Keep the two banks independent even for a late FP argument.
-             * The two JITs consume the same five columns as jTypeMask. */
-            types[i] = (uint32_t)fp[0];
-            types[512 + i] = (uint32_t)wide[0];
-            types[1024 + i] = (uint32_t)(fp[1] | (wide[1] << 8));
-            types[1536 + i] = (uint32_t)(fp[0] >> 32);
-            types[2048 + i] = (uint32_t)(wide[0] >> 32);
+             * The two JITs consume the same five words as jTypeMask. */
+            uint32_t *t = types + CW_JIT_TYPE_STRIDE * i;
+            t[0] = (uint32_t)fp[0];
+            t[1] = (uint32_t)wide[0];
+            t[2] = (uint32_t)(fp[1] | (wide[1] << 8));
+            t[3] = (uint32_t)(fp[0] >> 32);
+            t[4] = (uint32_t)(wide[0] >> 32);
         }
         return;
     }

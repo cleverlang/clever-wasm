@@ -752,7 +752,7 @@ law cve_115889_info_roundtrip(join: Bool, h: U64):
   proof by bv
 
 law cve_115889_capacities_fit():
-  JIT_VSTACK_CAP <= JI_HMASK && JIT_MAX_FN_INSNS -% 1u64 <= 0xFF_FFFFu64 &&
+  JI_HMASK < JIT_VSTACK_CAP && JIT_MAX_FN_INSNS -% 1u64 <= 0xFF_FFFFu64 &&
     JW_CALLP +% (2u64 *% JW_CALLP_CAP) <= JW_INFO && JW_INFO +% JIT_MAX_FN_INSNS <= JW_LABEL &&
     JW_LABEL +% JIT_MAX_FN_INSNS <= JW_PATCH && JW_PATCH +% (2u64 *% JW_PATCH_CAP) <= JW_SLOW &&
     JW_SLOW +% (2u64 *% JW_SLOW_CAP) <= JW_WORDS && JIT_MAX_CODE_WORDS <= 0x1_0000_0000u64 &&
@@ -774,19 +774,54 @@ law cve_115889_frame_slot_exact(slot: U64, t: U64):
 // Context / vmBuf words addressed from x28 with a scaled imm12 (globals, table base, memory page count)
 // and non-overlapping layout invariants for scaled table/function descriptor tables.
 law cve_115889_ctx_offsets_exact(g: U64, f: U64, tableLim: U64, nFuncs: U64):
-  g >= 512u64 || f >= JIT_MAX_FUNCS || tableLim > VM_TABLE_CAP.toU64() || nFuncs > JIT_MAX_FUNCS ||
+  g >= MAX_GLOBALS.toU64() || f >= JIT_MAX_FUNCS || tableLim > VM_TABLE_CAP.toU64() || nFuncs > JIT_MAX_FUNCS ||
     (JCTX_VMWORDS +% OFF_GLOBALS +% g < 4096u64 && JCTX_VMWORDS +% OFF_TABLE < 4096u64 &&
      OFF_TABLE +% tableLim <= OFF_FUNCS &&
      OFF_FUNCS +% 1u64 +% (2u64 *% f) < OFF_TYPES && JCTX_VMWORDS +% HDR_MEM_PAGES < 4096u64 &&
      JCTX_RESULTS +% 64u64 <= JCTX_VMWORDS *% 8u64 && JCTX_ARGS +% 64u64 <= JCTX_RESULTS)
   proof by bv
 
-// The value-stack guard materializes its full bound before the register compare.
-law jit_vfp_limit_exact(height: U64):
-  height > JIT_VSTACK_CAP || {
-    val limit = JIT_VSTACK_CAP -% height
-    val w = jitEncMovWide(JO_MOVZ, true, JR_S1, limit, 0u64)
-    lmMovWide(w, 0u64) == limit && lmRd(w) == JR_S1
+// The exact guard compares the value-stack height with a shifted immediate that is the whole cap,
+// and the depth with a limit one MOVZ holds.
+law jit_vfp_limit_exact(inlined: U64):
+  inlined > JIT_CSTACK_CAP || {
+    val w = jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_S2, JIT_VSTACK_CAP >> 12u64, true)
+    val limit = JIT_CSTACK_CAP +% 1u64 -% inlined
+    val m = jitEncMovWide(JO_MOVZ, false, JR_S2, limit, 0u64)
+    lmAddSubImm(w) == JIT_VSTACK_CAP && lmMovWide(m, 0u64) == limit && lmRd(m) == JR_S2
+  }
+  proof by bv
+
+// The import stub tests the depth without a compare: it is at most one above the cap, and only
+// there are all bits of its field set.
+law jit_import_depth_full(depth: U64, fp: U64):
+  depth > JIT_CSTACK_CAP +% 1u64 || fp > 0x3_FFFFu64 || {
+    val inverted = (jStackExtra(depth, fp) ^ 0xFFFF_FFFFu64) & 0xFFFF_FFFFu64
+    ((inverted & J_STACK_DEPTH_MASK) == 0u64) == (depth > JIT_CSTACK_CAP) &&
+      (jStackExtra(depth, fp) >> J_STACK_SHIFT) == fp
+  }
+  proof by bv
+
+// Every callee of a checked caller stays inside the budget word, and the two immediates
+// jStepStack splits a large step into add up to it.
+law jit_budget_step_split(depth: U64, fp: U64, values: U64):
+  depth > JIT_CSTACK_CAP || fp > JIT_VSTACK_CAP || values > JIT_MAX_LOCALS +% JIT_MAX_DEPTH || {
+    val hi = if (values > 1023u64) { 1023u64 << J_STACK_SHIFT } else { 0u64 }
+    val lo = jStepRest(values) << J_STACK_SHIFT
+    val a = jitEncAddSubImm(JO_ADD_I, false, JR_BUDGET, JR_BUDGET, jitImmField(hi), hi >= 4096u64)
+    val b = jitEncAddSubImm(JO_ADD_I, false, JR_BUDGET, JR_BUDGET, jitImmField(lo), lo >= 4096u64)
+    lmAddSubImm(a) +% lmAddSubImm(b) == values << J_STACK_SHIFT &&
+      (fp +% values > 0x3_FFFFu64 || jStackExtra(depth +% 1u64, fp +% values) <= 0xFFFF_FFFFu64)
+  }
+  proof by bv
+
+// A global within reach of a 32-bit access has its exact scaled offset; every global is within
+// reach of a 64-bit one.
+law jit_global_reach(g: U64):
+  g >= MAX_GLOBALS.toU64() || {
+    val off = jVmOff(OFF_GLOBALS +% g)
+    (!armNearWord(OFF_GLOBALS +% g) || lmLdStImmOk(JO_LDR_W, JR_S0, JR_CTX, off >> 2u64)) &&
+      lmLdStImmOk(JO_LDR_X, JR_S0, JR_CTX, off >> 3u64)
   }
   proof by bv
 
@@ -2196,23 +2231,47 @@ law jit_recursion_limits(depth: U64, fp: U64, peak: U64, step: U64):
   fp +% peak > JIT_VSTACK_CAP || step > 255u64 || {
     val bias = ARM_DEPTH_BIAS | ((ARM_STACK_BIAS +% peak) << 16u64)
     val incoming = (depth | (fp << 16u64)) +% bias
-    val bump = jitEncAddSubImm(JO_ADD_I, false, JR_S0, JR_S0, jitImmField(step << 16u64), true)
-    val child = (incoming +% 1u64 +% lmAddSubImm(bump)) & 0xFFFF_FFFFu64
+    val bump = jitEncAddSubImm(JO_ADD_I, true, JR_S0, JR_S0, jitImmField(step << 16u64), true)
+    val child = incoming +% 1u64 +% lmAddSubImm(bump)
     val restored = child -% bias
-    (incoming & 0x8000_8000u64) == 0u64 &&
+    (incoming & ARM_REC_FLAGS) == 0u64 &&
       ((child & 0x8000u64) != 0u64) == (depth == JIT_CSTACK_CAP) &&
-      ((child & 0x8000_0000u64) != 0u64) == (fp +% step +% peak > JIT_VSTACK_CAP) &&
+      ((child & 0x8000_0000_0000u64) != 0u64) == (fp +% step +% peak > JIT_VSTACK_CAP) &&
+      (child >> 48u64) == 0u64 &&
       (restored & 65535u64) == depth +% 1u64 && (restored >> 16u64) == fp +% step
   }
   proof by bv
 
 law jit_recursion_pack(depth: U64, fp: U64, peak: U64):
   depth > JIT_CSTACK_CAP || fp > JIT_VSTACK_CAP || peak > JIT_VSTACK_CAP || {
-    val word = jitEncRRR(JO_ORR_R, false, JR_S0, JR_S0, JR_S1, 0u64, 16u64)
+    val word = jitEncRRR(JO_ORR_R, true, JR_S0, JR_S0, JR_S1, 0u64, 16u64)
     val packed = depth | (fp << ((word >> 10u64) & 31u64))
-    word == 0x2A11_4210u64 && (packed & 65535u64) == depth &&
-      (packed >> 16u64) == fp && ARM_STACK_BIAS +% peak < 32768u64 &&
+    word == 0xAA11_4210u64 && (packed & 65535u64) == depth &&
+      (packed >> 16u64) == fp && ARM_STACK_BIAS +% peak < 0x8000_0000u64 &&
       IRW_SCRATCH +% ARM_REC_BODY < JW_WORDS && ARM_REC_REG > 2048u64 +% IR_MAX_INSTS
+  }
+  proof by bv
+
+// With room for `fits` more frames, the raised depth flags the k-th nested call exactly when the
+// logical cap or the native stack ends there, whichever is first (armRecursiveReserve).
+law jit_recursion_reserve(depth: U16, fits: U16, k: U16):
+  {
+    val d = depth.toU64()
+    val n = fits.toU64()
+    val j = k.toU64()
+    val low = d +% ARM_DEPTH_BIAS
+    val raised = if (32768u64 -% n > low) { 32768u64 -% n } else { low }
+    d > JIT_CSTACK_CAP || n > JIT_CSTACK_CAP || j > JIT_CSTACK_CAP +% 1u64 ||
+      (((raised +% j) & 0x8000u64) != 0u64) == (d +% j > JIT_CSTACK_CAP || j >= n)
+  }
+  proof by bv
+
+// SUB Xd, SP, Xm is the extended-register form: the shifted one would read XZR.
+law jit_sub_sp_encoding(d: U8, m: U8):
+  {
+    val w = jitEncSubSp(d.toU64() & 31u64, m.toU64() & 31u64)
+    (w & 31u64) == (d.toU64() & 31u64) && ((w >> 5u64) & 31u64) == 31u64 && ((w >> 16u64) & 31u64) == (m.toU64() & 31u64) &&
+      (w & 0xFFE0_FC00u64) == 0xCB20_6000u64
   }
   proof by bv
 

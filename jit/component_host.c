@@ -54,11 +54,11 @@ enum {
 #define VM_HOST_FUNC 16u     /* suspended interpreter: imported function + 1 */
 #define VM_HOST_BASE 17u
 #define VM_HOST_CSP 21u
-#define VM_FUNCS 16928u
-#define VM_VSTACK 84000u
-#define VM_VSTACK_WORDS 16384u
-#define VM_CSTACK 100384u
-#define VM_CSTACK_FRAMES 1024u
+#define VM_FUNCS 68640u
+#define VM_VSTACK 159264u
+#define VM_VSTACK_WORDS 258048u
+#define VM_CSTACK 417312u
+#define VM_CSTACK_FRAMES 16382u
 #define VM_PAGES 5u
 
 #define MAX_COMPONENT_INSTANCES 4096u
@@ -67,7 +67,7 @@ enum {
 #define MAX_RECORDS (1u << 20)  /* records elaborated, all instantiations together */
 #define MAX_TYPE_WORDS (1ull << 24)
 #define MAX_GLOBAL_CHAIN 64u    /* global initialized from a global initialized from ... */
-#define STACK_RESERVE (2u << 20) /* host stack one guest activation may use (1024 frames) */
+#define STACK_RESERVE (2u << 20) /* host stack kept for a guest activation */
 #define STACK_MAX (64u << 20)
 #define MAX_STREAM (1ull << 29)
 #define MAX_HANDLE_WORDS (1ull << 23)

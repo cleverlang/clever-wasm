@@ -5,9 +5,70 @@
 #define HDR_NUM_IMPORTED_FUNCS 15u
 #define HDR_HOST_FUNC 16u
 #define HDR_HOST_BASE 17u
-#define OFF_FUNCS 16928u
-#define OFF_VSTACK 84000u
-#define VM_VSTACK_CAP 16384u
+#define OFF_FUNCS 68640u   /* src/vm_layout.clvr */
+#define OFF_VSTACK 159264u
+#define VM_VSTACK_CAP 258048u
+#define VM_CSTACK_CAP 16382u
+/* The packed stack budget of native code (src/jit_stack.clvr): depth, then value-stack base. */
+#define CW_BUDGET_SHIFT 14u
+#define CW_BUDGET_DEPTH ((1u << CW_BUDGET_SHIFT) - 1u)
+#define CW_STACK_FAST 196608u /* J_STACK_FAST: native bytes below an entry that need no exact check */
+
+/* ---- native stack limit ----
+ * Native frames stop CW_STACK_RESERVE bytes above the end of the thread's stack; deeper calls run in
+ * the interpreter, whose frames are in the VM workspace. The reserve holds the interpreter itself and
+ * host callbacks. */
+#define CW_CTX_STACK_LIMIT 25u /* JCTX_STACK_LIMIT */
+#define CW_STACK_RESERVE 65536u
+
+typedef struct { uintptr_t lo, hi; } CwStackBounds;
+static _Thread_local CwStackBounds cw_stack; /* lo: the limit for native frames */
+
+static __attribute__((noinline)) CwStackBounds cw_stack_find(uintptr_t sp) {
+    uintptr_t lo = 0, hi = 0;
+#if defined(__APPLE__)
+    hi = (uintptr_t)pthread_get_stackaddr_np(pthread_self());
+    lo = hi - pthread_get_stacksize_np(pthread_self());
+#else
+    pthread_attr_t attr;
+    if (!pthread_getattr_np(pthread_self(), &attr)) {
+        void *base;
+        size_t size;
+        if (!pthread_attr_getstack(&attr, &base, &size)) lo = (uintptr_t)base, hi = lo + size;
+        pthread_attr_destroy(&attr);
+    }
+#endif
+    CwStackBounds b = {lo + CW_STACK_RESERVE, hi};
+    if (lo && sp >= lo && sp < hi) return cw_stack = b;
+    /* A stack the embedder made (a fiber): its size is unknown, so stay near the entry. */
+    b.lo = sp - CW_STACK_RESERVE;
+    b.hi = sp;
+    return b;
+}
+
+/* Publishes the limit for an entry from here. Returns what the entry must charge so that its fast
+ * window ends above the limit: zero except near the end of a stack. */
+static inline uint64_t cw_stack_enter(CwJitCtx *ctx, uint64_t charge) {
+    uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
+    CwStackBounds b = cw_stack;
+    if (__builtin_expect(sp < b.lo || sp >= b.hi, 0)) b = cw_stack_find(sp);
+    ctx->reserved[CW_CTX_STACK_LIMIT] = b.lo;
+    /* The trampoline's own frame is below this one, but far less than 4 KiB. */
+    uintptr_t end = b.lo + CW_STACK_FAST + 4096u;
+    if (__builtin_expect(sp >= end, 1)) return charge;
+    uint64_t need = end - sp;
+    return need > charge ? need : charge;
+}
+
+/* Whether the interpreter should enter native code again. Below the limit every native entry would
+ * come straight back to the interpreter, deeper each time. */
+static inline int cw_stack_room(const CwJitCtx *ctx) {
+    return (uintptr_t)__builtin_frame_address(0) >= ctx->reserved[CW_CTX_STACK_LIMIT] + 16384u;
+}
+
+void cw_jit_stack_bounds(void *lo, size_t size) {
+    cw_stack = (CwStackBounds){(uintptr_t)lo + CW_STACK_RESERVE, (uintptr_t)lo + size};
+}
 
 /* Native code calls the context's callback without testing it. An instance without one
  * has this function, which reports an unsupported import. */
@@ -24,7 +85,7 @@ void cw_jit_set_host_fn(CwJit *j, CwHostFn fn, void *ud) {
 /* Imported functions use the same stub as interpreter fallback. */
 static uint32_t call_import(CwJitCtx *ctx, uint32_t f, uint64_t fp, uint64_t depth,
                             uint32_t np, uint32_t nr) {
-    if (depth > 1024u) return 6u;
+    if (depth > VM_CSTACK_CAP) return 6u;
     if (fp > VM_VSTACK_CAP || np > VM_VSTACK_CAP - fp || nr > VM_VSTACK_CAP - fp) return 7u;
     if (!ctx->h_host_call || nr > 8u) return 24u;
     if (np > 8u) {

@@ -81,7 +81,7 @@ TRAP_TEXT = {"unreachable": {1}, "integer divide by zero": {2}, "integer overflo
 EXHAUSTION = {6, 7}
 UNCAUGHT_EXN = 12
 UNHANDLED_SUSPENSION = 29
-GLOBALS_WORD = 32  # OFF_GLOBALS in src/vm_layout.clvr
+GLOBALS_WORD = 64  # OFF_GLOBALS in src/vm_layout.clvr
 GC_TAG, I31_TAG = 0x47435245, 0x49333130  # top words of object and i31 references (src/vm_gc.clvr)
 SPECTEST_MEM = b"\x01\x01\x02"  # i32, min 1, max 2
 # kind and valtype -> definition bound in place of a spectest import
