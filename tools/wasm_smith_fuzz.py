@@ -714,6 +714,9 @@ def compare_wasmtime(opts, tmp, v8_text, ours, loaded, info, c, found):
         if what in ("results", "trap") and ("stack overflow" in err or "stack exhausted" in err or "allocation size too large" in err):
             c["wasmtime_resource"] += 1
             return
+        if what == "results" and "expected FuncRef { value: None } got ExnRef(Some(" in err:
+            c["wasmtime_exnref_not_compared"] += 1  # both are non-null, but `.wast` has no pattern for that
+            return
         found(f"wasmtime_{what}", ident, directive=line[-600:], error=err[-900:], interpreter=ours.get(ident))
 
     if script.blocks:
