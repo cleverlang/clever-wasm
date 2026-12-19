@@ -95,14 +95,14 @@ immediate. Code: `src/jit_w3_mem.clvr` (analysis, lowering, type inference, ARM6
 
 ## Proofs
 
-`src/jit_w3_mem_laws.clvr`: **32/32 proven** (bv, CaDiCaL + LRAT re-checked by the Clever kernel), 0
+`src/jit_w3_mem_laws.clvr`: **33/33 proven** (bv, CaDiCaL + LRAT re-checked by the Clever kernel), 0
 failed, 0 vacuous. The certificate is `src/jit_w3_mem_laws.proofs.json`. The native check sequences are stated as
 arithmetic (`w3mNative*`) and proved equal to the shipped interpreter checks and to U128 arithmetic:
 
 - effective address and bounds: `w3m_access_i64_exact`, `w3m_access_i32_exact`, `w3m_access_exact_u128`,
   `w3m_access_carry_traps`, `w3m_access_no_wrap` (= `mxEaOk`, = `addr + off + width <= cur` over U128)
 - size and slot safety: `w3m_cur_exact` (= `mxCurOf`, now shared by `mxCurBytes`), `w3m_cur_page_sizes`,
-  `w3m_cur_within_slot`, `w3m_slot_access_in_mem`, `w3m_legacy_atomic_limit`
+  `w3m_cur_within_slot`, `w3m_access_end_exact`, `w3m_slot_end_in_mem`, `w3m_legacy_atomic_limit`
 - atomics: `w3m_align_mask_exact` (= `atomicAligned`), `w3m_atomic_trap_order_i64` / `_i32` (alignment,
   then bounds, as `vmAtomic`), `w3m_atomic_split_exact`
 - sub-word RMW and cmpxchg: `w3m_rmw_w32_exact` (W-register RMW on the zero-extended value, low bytes
@@ -176,7 +176,7 @@ The two extremes, re-run 6× alternating with 25 iterations each, have medians o
 (kissfft-real-stft) and 98.6 vs 99.8 µs (moonbit-markdown-lexer). That is noise on identical code.
 
 **Gate.** `tools/build_jit.sh --no-bench --fuzz 200 --stress 100` → **`build_jit: ok`, exit 0** (1037 s, darwin/arm64).
-`--require-noabort` builds ok; safety ok; `prove_jit_laws` ok, including `jit_w3_mem_laws` 32/32. The
+`--require-noabort` builds ok; safety ok; `prove_jit_laws` ok, including `jit_w3_mem_laws` 33/33. The
 differential run (seed 21) gives 120846 / 120846, with `wasm3_native` 30 / 30 native, and
 `run_jit_stress` gives 100 modules, 13152 calls and 0 findings.
 
