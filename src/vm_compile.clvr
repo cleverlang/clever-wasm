@@ -1,12 +1,20 @@
 package clever_wasm
 
+// Locals of one function, as the validator bounds them (MAX_LOCALS).
+const VM_MAX_LOCALS: U64 = 4096u64
+
+// Local x has type `ty` and starts at `slot`. Returns the slot after it.
+private fun addLocal(cs: &mut CompileState, x: U64, ty: U8, slot: U32): U32 {
+  cs.localTypes[x & 4095u64] = ty
+  cs.localSlot[x & 4095u64] = (slot & 0xFFFFu32).truncU16()
+  slot +% (if (ty == VAL_V128) { 2u32 } else { 1u32 })
+}
+
 // Compile a constant expression with the v128 and GC instructions the fast evaluator leaves out:
 // the code of a parameterless function with `nRes` result slots. Returns (next, err).
 @noabort(strict)
 private fun compileConstCode(cs: &mut CompileState, vmBuf: &mut Slice<U64>, buf: &Slice<U8>, pos: U64, end: U64, nRes: U32): (U64, U32) {
-  var localTypes: Array<U8, 1024> = [0u8; 1024]
-  var localSlot: Array<U16, 1024> = [0u16; 1024]
-  compileCode(cs, vmBuf, buf, pos, end, 0u32, 0u32, nRes, localTypes, localSlot, 0u32, true)
+  compileCode(cs, vmBuf, buf, pos, end, 0u32, 0u32, nRes, true)
 }
 
 // Evaluate a validated constant expression of type `ty` (a tyByte). Returns (value, high word of a
@@ -72,18 +80,18 @@ fun compileFunctionBody(
   val nParamVals = cs.typeParamLen[ti & 511u64].toU32()
   val canonType = cs.typeCanon[ti & 511u64].toU32()
 
-  // Preserve declared types for the native allocator in local instructions' unused a1.
-  // Locals beyond the native limit still use the interpreter's original representation.
-  var localTypes: Array<U8, 1024> = [0u8; 1024]
-  for (x in 0u64 until 1024u64) {
+  // Preserve declared types for the native allocator in local instructions' unused a1, and map
+  // each local to its slot. Validation admits at most VM_MAX_LOCALS locals.
+  var slots = 0u32
+  for (x in 0u64 until VM_MAX_LOCALS) {
     if (x >= nParamVals.toU64()) { break }
     val at = cs.typeParamOff[ti].toU64() +% x
-    if (at < 8192u64) { localTypes[x] = cs.sigPool[at] }
+    slots = addLocal(cs, x, if (at < 8192u64) { cs.sigPool[at] } else { 0u8 }, slots)
   }
   val codeStart = cs.codeLen
   bhBeginFunction(cs, buf, fi, bodyStart)
   // Count locals. `totalVals` counts local values, `totalLocals` their slots (simd128: a v128
-  // local takes two, so every v128 must sit among the first 1024 locals to be slot-mapped).
+  // local takes two).
   val (nDeclGroups, p0, okG) = decodeU32(buf, bodyStart, bodyEnd)
   if (!okG) { return ERR_BAD_LEB128 }
   var p = p0
@@ -96,37 +104,24 @@ fun compileFunctionBody(
     val (lTy, pTy, eTy) = readValType(cs.tt, buf, p1, bodyEnd)
     if (eTy != WASM_OK) { return eTy }
     val lByte = tyByte(lTy)
-    if (totalVals < 1024u32) {
-      for (k in 0u64 until 1024u64) {
-        val x = totalVals.toU64() +% k
-        if (k >= cnt.toU64() || x >= 1024u64) { break }
-        localTypes[x] = lByte
-      }
+    if (cnt.toU64() > VM_MAX_LOCALS || totalVals.toU64() +% cnt.toU64() > VM_MAX_LOCALS) { return ERR_UNSUPPORTED_RUNTIME }
+    for (k in 0u64 until VM_MAX_LOCALS) {
+      if (k >= cnt.toU64()) { break }
+      slots = addLocal(cs, totalVals.toU64() +% k, lByte, slots)
     }
     if (tyIsRef(lTy) && cnt != 0u32) {
       val (_, err) = emitInsn(cs, vmBuf, packInsn0(OP_REF_LOCALS, cnt, 0u32, 0u32), totalLocals.toU64())
       if (err != WASM_OK) { return err }
     }
     val v128 = lByte == VAL_V128
-    if (v128 && cnt != 0u32) {
-      if (cnt > 1024u32 || totalVals > 1024u32 -% cnt) { return ERR_UNSUPPORTED_RUNTIME }
-      w3Set(vmBuf, W3X_SIMD, 1u64)
-    }
+    if (v128 && cnt != 0u32) { w3Set(vmBuf, W3X_SIMD, 1u64) }
     totalVals = totalVals +% cnt
     totalLocals = totalLocals +% (if (v128) { cnt +% cnt } else { cnt })
     p = pTy
     g = g +% 1u32
   }
-  // Slot of each of the first 1024 locals; later locals follow all v128 slots.
-  var localSlot: Array<U16, 1024> = [0u16; 1024]
-  var slotAcc = 0u32
-  for (x in 0u64 until 1024u64) {
-    localSlot[x] = (slotAcc & 0xFFFFu32).truncU16()
-    slotAcc = slotAcc +% (if (localTypes[x] == VAL_V128) { 2u32 } else { 1u32 })
-  }
-  val extraSlots = slotAcc -% 1024u32
 
-  val (_, eCode) = compileCode(cs, vmBuf, buf, p, bodyEnd, nParams, totalLocals, nResults, localTypes, localSlot, extraSlots, false)
+  val (_, eCode) = compileCode(cs, vmBuf, buf, p, bodyEnd, nParams, totalLocals, nResults, false)
   if (eCode != WASM_OK) { return eCode }
 
   // Record function descriptor in vmBuf
@@ -152,9 +147,6 @@ fun compileCode(
   nParams: U32,
   totalLocals: U32,
   nResults: U32,
-  localTypes: &Array<U8, 1024>,
-  localSlot: &Array<U16, 1024>,
-  extraSlots: U32,
   isConst: Bool
 ): (U64, U32) {
   var p = pos
@@ -498,9 +490,9 @@ fun compileCode(
       val (lIdx, p1, okL) = decodeU32(buf, p, bodyEnd)
       if (!okL) { return (pos, ERR_BAD_LEB128) }
       p = p1
-      val ty = if (lIdx < 1024u32) { localTypes[lIdx.toU64() & 1023u64].toU32() } else { 0u32 }
+      val ty = cs.localTypes[lIdx.toU64() & 4095u64].toU32()
       // Slot index (the local index itself unless an earlier local is a v128).
-      val slot = if (lIdx < 1024u32) { localSlot[lIdx.toU64() & 1023u64].toU64() } else { lIdx.toU64() +% extraSlots.toU64() }
+      val slot = cs.localSlot[lIdx.toU64() & 4095u64].toU64()
       if (ty == VAL_V128.toU32()) {
         // A v128 local is two slots: get pushes lo then hi; set pops hi then lo; tee = set + get.
         if (op != 0x20u8) {
