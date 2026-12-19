@@ -71,10 +71,11 @@ def oracle(o, path, arg):
     cached = pathlib.Path(o.oracle_cache) / key if o.oracle_cache else None
     if cached and cached.exists():
         return tuple(json.loads(cached.read_text()))
-    if not o.wasmtime:
+    if not o.wasmtime or (path.stem == "cont" and platform.machine() != "x86_64"):  # its only host with stack switching
         return None
-    p, seconds = timed([o.wasmtime, "run", "-C", "cache=n", "-W", "exceptions=y,gc=y,function-references=y,max-wasm-stack=67108864",
-                                      "-W", "async-stack-size=134217728", "--invoke", "run", str(path), str(arg)])
+    p, seconds = timed([o.wasmtime, "run", "-C", "cache=n", "-W", "exceptions=y,gc=y,function-references=y,tail-call=y,threads=y",
+                                      "-W", "multi-memory=y,memory64=y,max-wasm-stack=67108864,async-stack-size=134217728",
+                                      *(["-W", "stack-switching=y"] if path.stem == "cont" else []), "--invoke", "run", str(path), str(arg)])
     if cached:
         cached.parent.mkdir(parents=True, exist_ok=True)
         cached.write_text(json.dumps([outcome(p), seconds]))

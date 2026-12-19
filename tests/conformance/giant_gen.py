@@ -525,10 +525,11 @@ def tails(rng, scale):
             for i, t in enumerate(rs):
                 w.e(f"local.get {acc}", f"i64.const {2 * i + 1}", "i64.mul", *({"i64": [], "i32": ["i32.wrap_i64"]}.get(t, [f"{t}.convert_i64_s"])))
             w.e("return", "end")
-            for j in rng.sample(range(5), 5) + [k]:
-                last = j == k and w.out[-1] == "end" and w.out.count("return") > 5
+            sel, order = w.pick("i32"), rng.sample(range(5), 5)
+            for j in order:
+                last = j == order[-1]
                 if not last:
-                    w.e("local.get 0", f"local.get {w.pick('i32')}", "i32.add", "i32.const 5", "i32.rem_u", f"i32.const {j}", "i32.eq", "if")
+                    w.e("local.get 0", f"local.get {sel}", "i32.add", "i32.const 5", "i32.rem_u", f"i32.const {j}", "i32.eq", "if")
                 guarded = rng.random() < 0.3
                 if guarded:
                     w.e("block $no", "try_table (catch_all $no)")

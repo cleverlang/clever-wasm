@@ -34,7 +34,7 @@ extern "C" {
 #define CW_JIT_AVX512VL (CW_JIT_AVX512 + 1u) /* AVX-512 VL, BW and DQ: src/jit_simd128_x86_64.clvr */
 /* The layout is the ARM64 one (JW_TAIL in src/arm64_fn.clvr). CW_JIT_TAIL_WORDS per instruction of
  * the longest function follow. */
-#define CW_JIT_WORK_WORDS (CW_JIT_TYPE_BASE + CW_JIT_TYPE_WORDS + 14u * CW_JIT_MAX_FUNCS + 12288u + 4u * 65536u + 512u)
+#define CW_JIT_WORK_WORDS (CW_JIT_TYPE_BASE + CW_JIT_TYPE_WORDS + 14u * CW_JIT_MAX_FUNCS + 14336u + 2u * 4194304u + 4u * 65536u + 512u)
 #define CW_JIT_DEFAULT_VM_WORDS 2097152u
 #define CW_JIT_DEFAULT_MEM_BYTES (4u * 1024u * 1024u)
 #define CW_JIT_DEFAULT_CODE_BYTES (16u * 1024u * 1024u) /* 16 MiB of x86_64 code */
