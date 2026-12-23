@@ -65,3 +65,20 @@ Interleaved A/B vs baseline (`b5e466e`) and Wasmtime 51.0.1:
 - `fib`: `17,586,716 -> 14,435,737` insns (**-17.9%**), `2,594,215 -> 1,994,161` cyc (**-23.1%**), **0.48× wall / 0.42× cyc** vs Wasmtime!
 - `quicksort`: `308,017 -> 281,613` cyc (**-8.6%**), **0.54× wall / 0.65× cyc** vs Wasmtime!
 - Verification: `--require-noabort` + `0` trap sites (ARM64), `122,531 / 122,531` differential calls (0 disagreements, including all call-stack and value-stack overflow adversarial tests).
+
+---
+
+## Round 4: Guarded constant-stride 4x loop unrolling, selectable-diamond loop flattening, and NEON constant address folding
+
+Changes (`src/ir_opt.clvr`, `src/ir_neon.clvr`):
+- Added `irConstStrideLoop` in `src/ir_opt.clvr`: guarded 4x unrolling (with `TERM_JMP` preheader + scalar tail, exact 64-bit unsigned guard `zext(idx) + 4*step <u zext(end)`) for small unsigned counted loops with constant stride, removing 3/4 of per-iteration exit branches.
+- Extended `irSmallLoopCopies` (`irDiamondTrips`, `irFindInitConst`) in `src/ir_opt.clvr`: fully flatten small 4-block selectable-diamond loops with known constant trip count `2..8` (converting the loop into a straight-line chain of selectable diamonds with zero inner counter/branch overhead).
+- Folded constant base + offset in `ivNeonAddress` (`src/ir_neon.clvr`), removing redundant `lsr #0` + `add #off` in constant-address SLP bundles.
+
+Interleaved A/B vs baseline (`b5e466e`) and Wasmtime 51.0.1:
+- `crc32`: `1,210,049 -> 567,391` insns (**-53.1%**), `454,099 -> 440,507` cyc (**-3.0%**), **0.30× wall / 0.31× cyc** vs Wasmtime.
+- `memscan`: `99,763 -> 71,093` insns (**-28.7%**), `25,870 -> 25,688` cyc (**-0.7%**).
+- `bsearch`: `810,975 -> 742,798` insns (**-8.4%**), `299,419 -> 288,943` cyc (**-3.5%**), **0.37× wall / 0.41× cyc** vs Wasmtime.
+- `chacha20`: `38,097 -> 37,660` insns (**-1.1%**), **0.46× wall / 0.44× cyc** vs Wasmtime.
+- Cumulative geomean vs baseline (`b5e466e`): **-16.1% insns**, **-7.4% cyc**; vs Wasmtime: **0.60× wall / 0.61× cyc**.
+- Verification: `--require-noabort` + `0` trap sites (ARM64 + x86_64), `122,531 / 122,531` differential calls (0 disagreements).
