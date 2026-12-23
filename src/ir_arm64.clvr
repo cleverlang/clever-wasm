@@ -1265,6 +1265,86 @@ const ARM_REC_REG: U64 = IR_MAX_INSTS +% 2050u64
 const ARM_REC_FRAME: U64 = ARM_REC_REG +% 1u64
 const ARM_REC_BODY: U64 = ARM_REC_REG +% 2u64
 const ARM_REC_EXIT: U64 = ARM_REC_REG +% 3u64
+const ARM_REC_ACC: U64 = ARM_REC_REG +% 5u64
+const ARM_REC_ACC_OP: U64 = ARM_REC_REG +% 6u64
+const ARM_REC_BODY_BLK: U64 = ARM_REC_REG +% 7u64
+const ARM_REC_NSLOW: U64 = ARM_REC_REG +% 8u64
+const ARM_REC_SLOW_AT: U64 = ARM_REC_REG +% 9u64
+const ARM_REC_SLOW_DONE: U64 = ARM_REC_REG +% 25u64
+
+private inline fun armAccOpOk(op: U64): Bool =
+  op == 0x6Au64 || op == 0x6Cu64 || (op >= 0x71u64 && op <= 0x73u64) ||
+  op == 0x7Cu64 || op == 0x7Eu64 || (op >= 0x83u64 && op <= 0x85u64)
+
+private inline fun armAccIdentity(op: U64): U64 =
+  if (op == 0x6Cu64 || op == 0x7Eu64) { 1u64 }
+  else if (op == 0x71u64) { 0xFFFF_FFFFu64 }
+  else if (op == 0x83u64) { 0xFFFF_FFFF_FFFF_FFFFu64 }
+  else { 0u64 }
+
+private fun armEmitAccOp(code: &mut Slice<U32>, st: &mut JitState, op: U64, d: U64, a: U64, b: U64) {
+  val wide = op >= 0x7Cu64
+  if (op == 0x6Au64 || op == 0x7Cu64) { jEmit(code, st, jitEncRRR(JO_ADD_R, wide, d, a, b, 0u64, 0u64)) }
+  else if (op == 0x6Cu64 || op == 0x7Eu64) { jEmit(code, st, jitEncDp3(JO_MADD, wide, d, a, b, JR_ZR)) }
+  else if (op == 0x71u64 || op == 0x83u64) { jEmit(code, st, jitEncRRR(JO_AND_R, wide, d, a, b, 0u64, 0u64)) }
+  else if (op == 0x72u64 || op == 0x84u64) { jEmit(code, st, jitEncRRR(JO_ORR_R, wide, d, a, b, 0u64, 0u64)) }
+  else { jEmit(code, st, jitEncRRR(JO_EOR_R, wide, d, a, b, 0u64, 0u64)) }
+}
+
+// A self-call whose sole user is an associative-commutative integer binop
+// immediately followed by returning that binop's result (directly or through
+// a phi-only return block).
+private fun armAccTailBin(w: &Slice<U32>, i: U64): U64 {
+  if (irOp(w, i) != IR_CALL || irUses(w, i) != 1u64 || irColdMask(w, i) != 0u64) { return IR_NONE }
+  val bin = irNext(w, i)
+  if (bin == IR_NONE || irOp(w, bin) != IR_BINOP || irFp(w, bin) || irFused(w, bin) ||
+      !armAccOpOk(irC(w, bin)) || irNext(w, bin) != IR_NONE) { return IR_NONE }
+  val a = irA(w, bin)
+  val z = irB(w, bin)
+  if ((a != i && z != i) || a == z) { return IR_NONE }
+  val other = if (a == i) { z } else { a }
+  if (other >= IR_MAX_INSTS || irFp(w, other) || irTy(w, other) != irTy(w, bin)) { return IR_NONE }
+  val b = irBlock(w, i)
+  if (irTermKind(w, b) == TERM_RET) {
+    return if (irSucc1(w, b) == 1u64 && irArg(w, irSucc0(w, b)) == bin) { bin } else { IR_NONE }
+  }
+  if (irTermKind(w, b) != TERM_JMP) { return IR_NONE }
+  val t = irSucc0(w, b)
+  if (t == b || irTermKind(w, t) != TERM_RET || irSucc1(w, t) != 1u64) { return IR_NONE }
+  var p = irFirst(w, t)
+  for (k in 0u64 until 16u64) {
+    if (p == IR_NONE) { break }
+    if (irOp(w, p) != IR_PHI) { return IR_NONE }
+    p = irNext(w, p)
+  }
+  if (p != IR_NONE) { return IR_NONE }
+  val rv = irArg(w, irSucc0(w, t))
+  if (rv == bin) { return bin }
+  if (irOp(w, rv) == IR_PHI && irBlock(w, rv) == t) {
+    for (k in 0u64 until IR_MAX_BLOCKS) {
+      if (k >= irC(w, rv)) { break }
+      val arg = irArg(w, irImmLo(w, rv) +% k)
+      if ((arg >> 16u64) == b) { return if ((arg & IR_NONE) == bin) { bin } else { IR_NONE } }
+    }
+  }
+  IR_NONE
+}
+
+private fun armAccPlan(w: &Slice<U32>, st: &JitState, ir: &IrState, rec: U64, resSig: U64): (U64, U64) {
+  if (rec == 0u64 || st.nResults != 1u64 || resSig != 0u64) { return (0u64, 0u64) }
+  val free = 0x03F8_0000u64 & ((ir.usedCalleeGpr | (1u64 << (rec & 63u64))) ^ 0xFFFF_FFFFu64)
+  if (free == 0u64) { return (0u64, 0u64) }
+  var accOp = 0u64
+  for (i in 0u64 until IR_MAX_INSTS) {
+    if (i >= ir.nInsts) { break }
+    if ((irAFlags(w, i) & IRA_DEAD) == 0u64 && irOp(w, i) == IR_CALL) {
+      val bin = armAccTailBin(w, i)
+      if (bin != IR_NONE) { accOp = irC(w, bin); break }
+    }
+  }
+  if (accOp == 0u64) { return (0u64, 0u64) }
+  (i64Ctz(free), accOp)
+}
 
 // An entry edge which only returns the first integer argument already
 // has its result in the ABI return register. Check the child's budget
@@ -1360,23 +1440,49 @@ private fun armSelfCall(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitS
   jEmit(code, st, 0xF200_0000u64 | jLogicalMask(ARM_REC_FLAGS, 64u64) | (JR_S0 << 5u64) | JR_ZR)
   val at = st.pos
   if (tail) {
-    jEmit(code, st, jitEncBcond(JC_EQ))
-    jPatchAt(code, st, at, irScratch(w, ARM_REC_BODY))
-    irBranch(code, w, st, ir, JO_BL, JP_FALLBACK, 1u64)
-    irBranch(code, w, st, ir, JO_B, JP_EPI, 0u64)
-  } else {
-    jEmit(code, st, jitPatchField(jitEncBcond(JC_EQ), 3u64))
-    irBranch(code, w, st, ir, JO_BL, JP_FALLBACK, 1u64)
-    val done = st.pos
-    jEmit(code, st, JO_B)
-    val guard = irScratch(w, ARM_REC_EXIT)
-    if (guard != 0u64) {
-      jEmit(code, st, guard)
-      jEmit(code, st, jitPatchField(jitEncBcond(irScratch(w, ARM_REC_EXIT +% 1u64)), 2u64))
+    if (irScratch(w, ARM_REC_BODY_BLK) != IR_NO_BLK) {
+      jEmit(code, st, jitPatchField(jitEncBcond(JC_EQ), 3u64))
+      irBranch(code, w, st, ir, JO_BL, JP_FALLBACK, 1u64)
+      irBranch(code, w, st, ir, JO_B, JP_EPI, 0u64)
+      jEmit(code, st, irScratch(w, ARM_REC_EXIT))
+      val loop = st.pos
+      jEmit(code, st, jitEncBcond(jitInvertCond(irScratch(w, ARM_REC_EXIT +% 1u64))))
+      jPatchAt(code, st, loop, irScratch(w, ARM_REC_BODY))
+      irBranch(code, w, st, ir, JO_B, JP_EPI, 0u64)
+    } else {
+      jEmit(code, st, jitEncBcond(JC_EQ))
+      jPatchAt(code, st, at, irScratch(w, ARM_REC_BODY))
+      irBranch(code, w, st, ir, JO_BL, JP_FALLBACK, 1u64)
+      irBranch(code, w, st, ir, JO_B, JP_EPI, 0u64)
     }
-    jEmit(code, st, JO_BL)
-    jPatchAt(code, st, st.pos -% 1u64, irScratch(w, ARM_REC_FRAME))
-    jPatchAt(code, st, done, st.pos)
+  } else {
+    val ns = irScratch(w, ARM_REC_NSLOW)
+    if (ns < 16u64) {
+      irSetScratch(w, ARM_REC_SLOW_AT +% ns, st.pos)
+      jEmit(code, st, jitEncBcond(JC_NE))
+      val guard = irScratch(w, ARM_REC_EXIT)
+      if (guard != 0u64) {
+        jEmit(code, st, guard)
+        jEmit(code, st, jitPatchField(jitEncBcond(irScratch(w, ARM_REC_EXIT +% 1u64)), 2u64))
+      }
+      jEmit(code, st, JO_BL)
+      jPatchAt(code, st, st.pos -% 1u64, irScratch(w, ARM_REC_FRAME))
+      irSetScratch(w, ARM_REC_SLOW_DONE +% ns, st.pos)
+      irSetScratch(w, ARM_REC_NSLOW, ns +% 1u64)
+    } else {
+      jEmit(code, st, jitPatchField(jitEncBcond(JC_EQ), 3u64))
+      irBranch(code, w, st, ir, JO_BL, JP_FALLBACK, 1u64)
+      val done = st.pos
+      jEmit(code, st, JO_B)
+      val guard = irScratch(w, ARM_REC_EXIT)
+      if (guard != 0u64) {
+        jEmit(code, st, guard)
+        jEmit(code, st, jitPatchField(jitEncBcond(irScratch(w, ARM_REC_EXIT +% 1u64)), 2u64))
+      }
+      jEmit(code, st, JO_BL)
+      jPatchAt(code, st, st.pos -% 1u64, irScratch(w, ARM_REC_FRAME))
+      jPatchAt(code, st, done, st.pos)
+    }
   }
 }
 
@@ -1400,6 +1506,42 @@ private fun armRecursiveSlow(code: &mut Slice<U32>, st: &mut JitState, ir: &IrSt
   jEmit(code, st, jitEncPair(JO_LDP_X, JR_BUDGET, JR_LR, JR_SP, 0u64))
   jAddImm(code, st, false, true, JR_SP, JR_SP, 16u64)
   jEmit(code, st, JO_RET)
+}
+
+private fun armEmitAccTail(code: &mut Slice<U32>, w: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState,
+                           ir: &mut IrState, i: U64, bin: U64, accReg: U64, accOp: U64, fallEpi: Bool) {
+  val other = if (irA(w, bin) == i) { irB(w, bin) } else { irA(w, bin) }
+  val ro = irReadG(code, w, st, other, JR_S1)
+  armEmitAccOp(code, st, accOp, accReg, accReg, ro)
+  val info = irImmHi(w, i)
+  val target = info & IR_NONE
+  val depth = irCallDepth(w, st, ir, i)
+  val paramSig = jParamFp(w, vm, target)
+  var n = 0u64
+  for (k in 0u64 until JIT_MAX_PARAMS) {
+    if (k >= irC(w, i)) { break }
+    val v = irArg(w, irImmLo(w, i) +% k)
+    n = irCopy(w, n, irAbiParam(paramSig, k), irHome(w, v), irWide(w, v))
+  }
+  irEmitCopyList(code, w, st, n)
+  val step = st.nLocals +% depth
+  jAddImm(code, st, false, true, JR_S0, irScratch(w, ARM_REC_REG), 1u64)
+  if (step != 0u64) { jAddImm(code, st, false, true, JR_S0, JR_S0, step << 16u64) }
+  jEmit(code, st, 0xF200_0000u64 | jLogicalMask(ARM_REC_FLAGS, 64u64) | (JR_S0 << 5u64) | JR_ZR)
+  if (irScratch(w, ARM_REC_BODY_BLK) != IR_NO_BLK) {
+    irBranch(code, w, st, ir, jitEncBcond(JC_NE), JP_FALLBACK, 3u64)
+    jEmit(code, st, irScratch(w, ARM_REC_EXIT))
+    val loop = st.pos
+    jEmit(code, st, jitEncBcond(jitInvertCond(irScratch(w, ARM_REC_EXIT +% 1u64))))
+    jPatchAt(code, st, loop, irScratch(w, ARM_REC_BODY))
+    if (!fallEpi) { irBranch(code, w, st, ir, JO_B, JP_EPI, 0u64) }
+  } else {
+    val loop = st.pos
+    jEmit(code, st, jitEncBcond(JC_EQ))
+    jPatchAt(code, st, loop, irScratch(w, ARM_REC_BODY))
+    irBranch(code, w, st, ir, JO_BL, JP_FALLBACK, 1u64)
+    if (!fallEpi) { irBranch(code, w, st, ir, JO_B, JP_EPI, 0u64) }
+  }
 }
 
 private fun irCall(code: &mut Slice<U32>, w: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState, ir: &mut IrState, i: U64) {
@@ -2381,13 +2523,24 @@ private fun irPrologue(code: &mut Slice<U32>, w: &mut Slice<U32>, vm: &Slice<U64
     jMovImm(code, st, JR_S2, ARM_DEPTH_BIAS | ((ARM_STACK_BIAS +% ir.maxH) << 16u64))
     jEmit(code, st, jitEncRRR(JO_ADD_R, true, JR_S0, JR_S0, JR_S2, 0u64, 0u64))
     armRecursiveReserve(code, st, jFrameTotal(st))
-    irSetScratch(w, ARM_REC_FRAME, st.pos)
     val guard = armEntryExit(w, paramSig)
+    val bodyBlk = if (guard != 0u64 && irFused(w, irCondVal(w, 0u64))) {
+      if (armIdentityEdge(w, irSucc1(w, 0u64), paramSig)) { irSucc0(w, 0u64) } else { irSucc1(w, 0u64) }
+    } else { IR_NO_BLK }
     irSetScratch(w, ARM_REC_EXIT, guard & 0xFFFF_FFFFu64)
     irSetScratch(w, ARM_REC_EXIT +% 1u64, guard >> 32u64)
+    irSetScratch(w, ARM_REC_BODY_BLK, bodyBlk)
+    if (bodyBlk != IR_NO_BLK) {
+      jEmit(code, st, guard & 0xFFFF_FFFFu64)
+      jEmit(code, st, jitPatchField(jitEncBcond(jitInvertCond(guard >> 32u64)), 2u64))
+      jEmit(code, st, JO_RET)
+    }
+    irSetScratch(w, ARM_REC_FRAME, st.pos)
   }
   jFrame(code, st, false)
   if (rec != 0u64) {
+    val acc = irScratch(w, ARM_REC_ACC)
+    if (acc != 0u64) { irRematBits(code, st, acc, armAccIdentity(irScratch(w, ARM_REC_ACC_OP))) }
     irSetScratch(w, ARM_REC_BODY, st.pos)
     jMov(code, st, rec, JR_S0)
   }
@@ -2540,15 +2693,21 @@ private fun irEmitPass(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Sli
   }
   st.guardChildren = if (ir.inlined != 0u64 || hasFast) { 1u64 } else { 0u64 }
   st.skipDepthUpdate = if (ir.hasCalls != 0u64 && !realDepth) { 1u64 } else { 0u64 }
+  val paramSig = jParamFp(work, vmBuf, st.curFn)
+  val resSig = jResSig(work, vmBuf, st.curFn)
   val rec = if (ir.regionEnd == 0u64) { armRecursiveReg(work, st, ir) } else { 0u64 }
   irSetScratch(work, ARM_REC_REG, rec)
+  irSetScratch(work, ARM_REC_BODY_BLK, IR_NO_BLK)
+  irSetScratch(work, ARM_REC_NSLOW, 0u64)
+  val (acc, accOp) = if (rec != 0u64 && !irClearsFrame(vmBuf, ir)) { armAccPlan(work, st, ir, rec, resSig) } else { (0u64, 0u64) }
+  irSetScratch(work, ARM_REC_ACC, acc)
+  irSetScratch(work, ARM_REC_ACC_OP, accOp)
   if (rec != 0u64) {
     st.savedRegs = st.savedRegs | (1u64 << (rec & 63u64))
+    if (acc != 0u64) { st.savedRegs = st.savedRegs | (1u64 << (acc & 63u64)) }
     st.skipDepthUpdate = 1u64
     st.stackCharge = 0u64
   }
-  val paramSig = jParamFp(work, vmBuf, st.curFn)
-  val resSig = jResSig(work, vmBuf, st.curFn)
   if (ir.regionStart == 0u64) { irPrologue(code, work, vmBuf, st, ir, paramSig) }
   var stubAt: Array<U32, 128> = [0u32; 128]
   var stubFrom: Array<U16, 128> = [0u16; 128]
@@ -2581,14 +2740,29 @@ private fun irEmitPass(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Sli
     irSetBlockPos(work, b, st.pos)
     if (header == b) { armStreamPrefix(code, work, st, ir, b) }
     jClearSlots(st)
+    val fall = if (idx +% 1u64 < ir.nBlocks) { irBcBlk(work, idx +% 1u64) } else { IR_NO_BLK }
+    var tailDone = false
     var i = irFirst(work, b)
     for (j in 0u64 until IR_MAX_INSTS) {
       if (i == IR_NONE || st.fnFailed != 0u64 || st.failed != 0u64) { break }
+      if (acc != 0u64 && irOp(work, i) == IR_CALL) {
+        val bin = armAccTailBin(work, i)
+        if (bin != IR_NONE && irC(work, bin) == accOp) {
+          armEmitAccTail(code, work, vmBuf, st, ir, i, bin, acc, accOp,
+                         fall == IR_NO_BLK && nStubs == 0u64 && ir.regionStart == 0u64)
+          tailDone = true
+          break
+        }
+      }
       irEmitInst(code, work, vmBuf, st, ir, i)
       i = irNext(work, i)
     }
-    val fall = if (idx +% 1u64 < ir.nBlocks) { irBcBlk(work, idx +% 1u64) } else { IR_NO_BLK }
-    if (irTermKind(work, b) == TERM_JMP && irTailDupAt(work, ir, b, irSucc0(work, b), fall)) {
+    val bodyBlk = irScratch(work, ARM_REC_BODY_BLK)
+    if (tailDone) {
+      // Accumulator tail call already emitted the loop / epilogue branches.
+    } else if (b == 0u64 && bodyBlk != IR_NO_BLK) {
+      irJumpEdge(code, work, st, ir, 0u64, bodyBlk, fall)
+    } else if (irTermKind(work, b) == TERM_JMP && irTailDupAt(work, ir, b, irSucc0(work, b), fall)) {
       nStubs = armTailCopy(code, work, vmBuf, st, ir, b, irSucc0(work, b), fall, resSig, stubAt, stubFrom, stubTo, nStubs, relax)
     } else { nStubs = irTerm(code, work, st, ir, b, fall, resSig, stubAt, stubFrom, stubTo, nStubs, relax) }
   }
@@ -2606,10 +2780,29 @@ private fun irEmitPass(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Sli
     // the cold recheck after it, reserving its trap label here.
     val cold = ir.regionStart == 0u64 && rec == 0u64 && jStackSafe(ir.maxH, ir.inlineDepth) && !irFrameLarge(st, ir)
     if (cold && st.guardChildren == 0u64) { st.trapUsed = st.trapUsed | 64u64 }
+    val accEpi = st.pos
+    if (acc != 0u64) { armEmitAccOp(code, st, accOp, 0u64, acc, 0u64) }
     jEmitTail(code, work, vmBuf, st, ir.regionStart == 0u64)
+    if (acc != 0u64) { st.epiOff = accEpi }
     if (st.litN != 0u64) { vaPool(code, st) }
     val coldEntry = st.pos
     if (rec != 0u64) { armRecursiveSlow(code, st, ir) }
+    val tailSlow = st.pos
+    if (rec != 0u64 && acc != 0u64) {
+      jEmit(code, st, JO_BL)
+      jPatchAt(code, st, st.pos -% 1u64, coldEntry)
+      jEmit(code, st, JO_B)
+      jPatchAt(code, st, st.pos -% 1u64, st.epiOff)
+    }
+    val nRecSlow = irScratch(work, ARM_REC_NSLOW)
+    for (k in 0u64 until 16u64) {
+      if (k >= nRecSlow || st.failed != 0u64 || st.fnFailed != 0u64) { break }
+      jPatchAt(code, st, irScratch(work, ARM_REC_SLOW_AT +% k), st.pos)
+      jEmit(code, st, JO_BL)
+      jPatchAt(code, st, st.pos -% 1u64, coldEntry)
+      jEmit(code, st, JO_B)
+      jPatchAt(code, st, st.pos -% 1u64, irScratch(work, ARM_REC_SLOW_DONE +% k))
+    }
     if (cold) {
       armExactGuard(code, work, st, ir)
       jEmit(code, st, JO_B)
@@ -2624,7 +2817,10 @@ private fun irEmitPass(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Sli
       val t = jitPatchTarget(kt)
       val target = if (kind == JP_LABEL) { irBlockPos(work, t) }
                    else if (kind == JP_TRAP) { st.trapOff[t & 15u64] }
-                   else if (kind == JP_EPI) { st.epiOff } else if (t == 1u64 || t == 2u64) { coldEntry } else { st.fbOff }
+                   else if (kind == JP_EPI) { st.epiOff }
+                   else if (t == 1u64 || t == 2u64) { coldEntry }
+                   else if (t == 3u64) { tailSlow }
+                   else { st.fbOff }
       if (kind == JP_LOOKUP) {
         val delta = st.pos -% at
         if (!jitDispFits(delta, 19u64)) { st.fnFailed = 1u64; break }

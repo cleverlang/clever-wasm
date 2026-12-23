@@ -51,3 +51,17 @@ Interleaved A/B vs baseline (`b5e466e`) and Wasmtime 51.0.1:
 - `bsearch`: `812,863 -> 766,321` insns (**-5.7%**), **0.52× wall / 0.52× cyc** vs Wasmtime.
 - All 10/10 workloads now beat Wasmtime on both wall time and cycles! Geomean vs baseline: **-4.8% insns**, **-3.7% cyc**; vs Wasmtime: **0.69× wall / 0.68× cyc**.
 - Verification: `--require-noabort` + `0` trap sites (ARM64 + x86_64), `122,531 / 122,531` differential calls (0 disagreements).
+
+---
+
+## Round 3: ARM64 accumulator tail-recursion, post-guard private recursive entry, and out-of-line recursion slow-path stubs
+
+Changes (`src/ir_arm64.clvr`):
+- Accumulator tail-recursion elimination for isolated self-recursive functions (`armAccPlan`, `armAccTailBin`, `armEmitAccTail`): when a self-call is immediately combined via an associative-commutative integer op (`add`/`mul`/`and`/`or`/`xor`) and returned, fold the sibling operand into a callee-saved accumulator register and loop back to `ARM_REC_BODY` with exact `(depth, vstack)` budget tracking in `ARM_REC_REG`, folding the accumulator into `x0` at the shared epilogue.
+- Post-guard private recursive entry (`ARM_REC_BODY_BLK`): when `armEntryExit` proves a base-case identity return guard on entry, check it once on the public entry before pushing a frame (fast-returning `x0` directly with `ret`), and elide the duplicate base-case test on private recursive entries.
+- Out-of-line slow-path stubs (`ARM_REC_SLOW_AT`/`ARM_REC_SLOW_DONE` and shared `tailSlow`) for `armSelfCall` budget checks so the hot call path falls straight through (`b.ne slow_stub`) instead of taking a branch over inline `bl slow; b done` on every recursive call.
+
+Interleaved A/B vs baseline (`b5e466e`) and Wasmtime 51.0.1:
+- `fib`: `17,586,716 -> 14,435,737` insns (**-17.9%**), `2,594,215 -> 1,994,161` cyc (**-23.1%**), **0.48× wall / 0.42× cyc** vs Wasmtime!
+- `quicksort`: `308,017 -> 281,613` cyc (**-8.6%**), **0.54× wall / 0.65× cyc** vs Wasmtime!
+- Verification: `--require-noabort` + `0` trap sites (ARM64), `122,531 / 122,531` differential calls (0 disagreements, including all call-stack and value-stack overflow adversarial tests).
