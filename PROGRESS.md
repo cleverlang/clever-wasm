@@ -35,3 +35,19 @@ Interleaved A/B vs baseline (`b5e466e`) and Wasmtime 51.0.1:
 - `memscan`: `99,717 -> 91,455` insns (**-8.3%**), `25,952 -> 25,781` cyc (**-0.7%**), **0.95× wall / 0.96× cyc** vs Wasmtime.
 - Geomean: **-2.3% insns**, **-3.8% cyc**, **0.65× wall / 0.66× cyc** vs Wasmtime.
 - Verification: `--require-noabort` + `0` trap sites (ARM64 + x86_64), `122,531 / 122,531` differential calls (0 disagreements).
+
+---
+
+## Round 2: Balanced compare-chain linearization, CCMP loop-constant pinning, `irSelect` flag reuse, and back-edge branch preference
+
+Changes (`src/ir_regalloc.clvr`, `src/ir_arm64_sched.clvr`, `src/ir_arm64.clvr`):
+- In `irClaimChains`: linearize balanced same-op compare trees `A op (C op D) -> (A op C) op D` when both sides are single-use chains in the same block and one side is a 2-leaf chain, fusing 4-way OR/AND predicates into a single `cmp / ccmp / ccmp / ccmp` chain.
+- In `armPinLoopConstants`: also pin loop-invariant integer constants (`>= 32`, `-x >= 32`) used by `CCMP` leaves of compare chains into idle caller-saved GPRs (`x8..x14`), eliminating per-iteration `mov w17, #imm`.
+- In `irSelect`: reuse NZCV flags from an immediately preceding integer `CSEL` on the same cross-block/phi non-fused condition, eliminating duplicate `cmp r, #0`.
+- In `irTerm`: when neither successor is `fall` and both edges have 0 phi copies, prefer branching conditionally on the backward loop edge (`s0`) instead of `b.cond exit; b header`.
+
+Interleaved A/B vs baseline (`b5e466e`) and Wasmtime 51.0.1:
+- `json_scan`: `85,137 -> 69,528` insns (**-18.3%**), `17,313 -> 15,277` cyc (**-11.8%**), flipped from 1.05× to **0.95× wall / 0.91× cyc** vs Wasmtime.
+- `bsearch`: `812,863 -> 766,321` insns (**-5.7%**), **0.52× wall / 0.52× cyc** vs Wasmtime.
+- All 10/10 workloads now beat Wasmtime on both wall time and cycles! Geomean vs baseline: **-4.8% insns**, **-3.7% cyc**; vs Wasmtime: **0.69× wall / 0.68× cyc**.
+- Verification: `--require-noabort` + `0` trap sites (ARM64 + x86_64), `122,531 / 122,531` differential calls (0 disagreements).
