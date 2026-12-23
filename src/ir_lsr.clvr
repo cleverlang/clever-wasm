@@ -401,13 +401,56 @@ private fun lsOnce(w: &Slice<U32>, blocks: &Array<U64, 4>, nb: U64, a: U64): Boo
   n == 1u64
 }
 
+// The counter of an unrolled loop is a chain phi + c, (phi + c) + c, ...
+// with one link per copy, so its recurrence takes a cycle per copy. Add
+// each partial sum to the phi instead: as many additions, and a
+// recurrence of one. Only sums that fit an add or sub immediate.
+private fun lsCounters(w: &mut Slice<U32>, ir: &mut IrState, h: U64, pre: U64) {
+  var blocks = [IR_NO_BLK; 4]
+  val nb = lsChain(w, h, blocks)
+  if (nb == 0u64) { return }
+  val latch = blocks[(nb -% 1u64) & 3u64]
+  var phi = irFirst(w, h)
+  for (j in 0u64 until 32u64) {
+    if (phi == IR_NONE || irOp(w, phi) != IR_PHI || ir.nInsts +% 16u64 > IR_EXPAND_LIMIT) { return }
+    val after = irNext(w, phi)
+    if (irTy(w, phi) == IR_TY_I32 && irC(w, phi) == 2u64) {
+      val (step, slot) = lsStep(w, phi, pre, latch)
+      if (step != 0u64) {
+        // From the back edge up: v = phi + sum, its operand = phi + (sum - k).
+        var v = irArg(w, irImmLo(w, phi) +% (slot ^ 1u64)) & IR_NONE
+        var sum = step
+        for (k in 0u64 until 8u64) {
+          val up = irA(w, v)
+          if (v == phi || up == phi) { break }
+          val here = irImmLo(w, irB(w, v))
+          if (sum <= 4095u64 || 0x1_0000_0000u64 -% sum <= 4095u64) {
+            val c = irEmit(w, ir, irBlock(w, v), IR_CONST, IR_TY_I32, IR_PURE, IR_NONE, IR_NONE, 0u64, sum)
+            if (ir.failed != 0u64) { return }
+            irUnlinkInst(w, c)
+            irInsertBefore(w, irBlock(w, v), v, c)
+            irSetA(w, v, phi)
+            irSetB(w, v, c)
+          }
+          sum = (sum -% here) & 0xFFFF_FFFFu64
+          v = up
+        }
+      }
+    }
+    phi = after
+  }
+}
+
 fun irModularSteps(w: &mut Slice<U32>, ir: &mut IrState): Bool {
   if (ir.targetX86 || ir.hasLoops == 0u64 || ir.vectorHead > IR_NONE || ir.nInsts > IR_EXPAND_LIMIT) { return false }
   irCountUses(w, ir)
   var changed = false
   for (h in 1u64 until IR_MAX_BLOCKS) {
     if (h >= ir.nBlocks || ir.failed != 0u64) { break }
-    if (irLoopHeader(w, h) == h && irPreheader(w, h) != IR_NO_BLK && lsLoop(w, ir, h, irPreheader(w, h))) { changed = true }
+    if (irLoopHeader(w, h) == h && irPreheader(w, h) != IR_NO_BLK) {
+      if (lsLoop(w, ir, h, irPreheader(w, h))) { changed = true }
+      if (ir.failed == 0u64) { lsCounters(w, ir, h, irPreheader(w, h)) }
+    }
   }
   if (changed) { irFlatten(w, ir) }
   changed
