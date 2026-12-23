@@ -661,6 +661,26 @@ private fun irSimplify(w: &mut Slice<U32>, ir: &mut IrState, i: U64, narrow: Boo
       return
     }
   }
+  if (code == 0x6Au64 && irOp(w, a) == IR_BINOP && irC(w, a) == c &&
+      irBlock(w, a) == irBlock(w, i) && ir.nInsts < IR_MAX_INSTS) {
+    val a2 = irResolve(w, irB(w, a))
+    if (irOp(w, a2) == IR_CONST) {
+      val base = irResolve(w, irA(w, a))
+      val sum = (irImm(w, a2) +% x) & full
+      if (sum == 0u64) { irReplace(w, i, base); return }
+      if (jitImm12Ok(sum)) {
+        val block = irBlock(w, i)
+        val kc = irEmit(w, ir, block, IR_CONST, irTy(w, i), IR_PURE, IR_NONE, IR_NONE, IR_NONE, sum)
+        if (kc != IR_NONE) {
+          irUnlinkInst(w, kc)
+          irInsertBefore(w, block, i, kc)
+          irSetA(w, i, base)
+          irSetB(w, i, kc)
+          return
+        }
+      }
+    }
+  }
   if (x == 0u64) {
     if (code == 0x6Cu64 || code == 0x71u64) { irMakeConst(w, i, 0u64) } else { irReplace(w, i, a) }
   } else if ((code == 0x71u64 && x == full) || (code == 0x6Cu64 && x == 1u64)) {
@@ -3647,6 +3667,98 @@ private fun irWrapAddress(w: &mut Slice<U32>, ir: &IrState) {
   }
 }
 
+// Extract a single-use constant rotate in block `b` as (ok, rightAmount, src).
+private fun irRotConst(w: &Slice<U32>, b: U64, v: U64, rotlOp: U64, mask: U64): (Bool, U64, U64) {
+  if (v >= IR_MAX_INSTS || irOp(w, v) != IR_BINOP || irBlock(w, v) != b || irUses(w, v) != 1u64) {
+    return (false, 0u64, IR_NONE)
+  }
+  val c = irC(w, v)
+  val rotrOp = rotlOp +% 1u64
+  if (c != rotlOp && c != rotrOp) { return (false, 0u64, IR_NONE) }
+  val amt = irB(w, v)
+  if (irOp(w, amt) != IR_CONST) { return (false, 0u64, IR_NONE) }
+  val k = irImm(w, amt) & mask
+  val right = if (c == rotrOp) { k } else { ((mask +% 1u64) -% k) & mask }
+  (right != 0u64, right, irA(w, v))
+}
+
+// Reassociate linear rotate-XOR recurrences over GF(2)^W:
+//   rotr(rotr(phi, k1) ^ e, k2) ^ d  ==  rotr(phi, (k1 + k2) mod W) ^ (rotr(e, k2) ^ d)
+// Pushes the loop-carried phi to the outermost XOR so unrolled bodies
+// execute independent word rotations in parallel off the critical path.
+private fun irReassocRotXor(w: &mut Slice<U32>, ir: &mut IrState) {
+  irCountUses(w, ir)
+  for (b in 0u64 until IR_MAX_BLOCKS) {
+    if (b >= ir.nBlocks || ir.failed != 0u64) { break }
+    var i = irFirst(w, b)
+    for (step in 0u64 until IR_MAX_INSTS) {
+      if (i == IR_NONE || ir.nInsts +% 4u64 > IR_MAX_INSTS) { break }
+      val next = irNext(w, i)
+      val c = irC(w, i)
+      if (irOp(w, i) == IR_BINOP && (c == 0x73u64 || c == 0x85u64)) {
+        val wide = c == 0x85u64
+        val rotlOp = if (wide) { 0x89u64 } else { 0x77u64 }
+        val rotrOp = rotlOp +% 1u64
+        val mask = if (wide) { 63u64 } else { 31u64 }
+        var r2 = irA(w, i)
+        var d = irB(w, i)
+        val (o2a, k2a, x1a) = irRotConst(w, b, r2, rotlOp, mask)
+        var ok2 = o2a
+        var k2 = k2a
+        var x1 = x1a
+        if (!ok2) {
+          r2 = irB(w, i)
+          d = irA(w, i)
+          val (o2, kk2, xx1) = irRotConst(w, b, r2, rotlOp, mask)
+          ok2 = o2; k2 = kk2; x1 = xx1
+        }
+        if (ok2 && x1 < IR_MAX_INSTS && irOp(w, x1) == IR_BINOP && irC(w, x1) == c &&
+            irBlock(w, x1) == b && irUses(w, x1) == 1u64) {
+          var r1 = irA(w, x1)
+          var e = irB(w, x1)
+          val (o1a, k1a, aa1) = irRotConst(w, b, r1, rotlOp, mask)
+          var ok1 = o1a
+          var k1 = k1a
+          var a = aa1
+          if (!ok1) {
+            r1 = irB(w, x1)
+            e = irA(w, x1)
+            val (o1, kk1, aa) = irRotConst(w, b, r1, rotlOp, mask)
+            ok1 = o1; k1 = kk1; a = aa
+          }
+          if (ok1 && a < IR_MAX_INSTS && irOp(w, a) == IR_PHI && irBlock(w, a) == b) {
+            val ty = irTy(w, i)
+            val k12 = (k1 +% k2) & mask
+            val ck2 = irEmit(w, ir, b, IR_CONST, ty, IR_PURE, IR_NONE, IR_NONE, IR_NONE, k2)
+            if (ck2 != IR_NONE) {
+              irUnlinkInst(w, ck2); irInsertBefore(w, b, i, ck2)
+              irUnlinkInst(w, r2); irInsertBefore(w, b, i, r2)
+              irSetA(w, r2, e); irSetB(w, r2, ck2); irSetC(w, r2, rotrOp)
+              irUnlinkInst(w, x1); irInsertBefore(w, b, i, x1)
+              irSetA(w, x1, r2); irSetB(w, x1, d)
+              irSetUses(w, ck2, 1u64)
+              if (k12 == 0u64) {
+                irSetA(w, i, a); irSetB(w, i, x1)
+                irSetUses(w, r1, 0u64)
+              } else {
+                val ck12 = irEmit(w, ir, b, IR_CONST, ty, IR_PURE, IR_NONE, IR_NONE, IR_NONE, k12)
+                if (ck12 != IR_NONE) {
+                  irUnlinkInst(w, ck12); irInsertBefore(w, b, i, ck12)
+                  irUnlinkInst(w, r1); irInsertBefore(w, b, i, r1)
+                  irSetA(w, r1, a); irSetB(w, r1, ck12); irSetC(w, r1, rotrOp)
+                  irSetA(w, i, r1); irSetB(w, i, x1)
+                  irSetUses(w, ck12, 1u64)
+                }
+              }
+            }
+          }
+        }
+      }
+      i = next
+    }
+  }
+}
+
 fun irOptimizeFunc(work: &mut Slice<U32>, st: &JitState, ir: &mut IrState) {
   if (ir.failed != 0u64 || ir.nBlocks == 0u64) { return }
   // MOVSX makes a narrow extraction cheap on x86. ARM can fold
@@ -3673,6 +3785,8 @@ fun irOptimizeFunc(work: &mut Slice<U32>, st: &JitState, ir: &mut IrState) {
     irDominatorGVN(work, st, ir)
   }
   irFoldAndSimplify(work, ir, narrow)
+  if (ir.failed != 0u64) { return }
+  irReassocRotXor(work, ir)
   if (ir.failed != 0u64) { return }
   if (irNonNegFold(work, ir)) {
     irFoldAndSimplify(work, ir, narrow)

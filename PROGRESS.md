@@ -82,3 +82,17 @@ Interleaved A/B vs baseline (`b5e466e`) and Wasmtime 51.0.1:
 - `chacha20`: `38,097 -> 37,660` insns (**-1.1%**), **0.46× wall / 0.44× cyc** vs Wasmtime.
 - Cumulative geomean vs baseline (`b5e466e`): **-16.1% insns**, **-7.4% cyc**; vs Wasmtime: **0.60× wall / 0.61× cyc**.
 - Verification: `--require-noabort` + `0` trap sites (ARM64 + x86_64), `122,531 / 122,531` differential calls (0 disagreements).
+
+---
+
+## Round 5: Constant-add chain folding and GF(2) rotate-XOR linear reassociation
+
+Changes (`src/ir_opt.clvr`):
+- In `irSimplify`: fold same-block `add(add(x, c1), c2) -> add(x, (c1 + c2) & full)` (when `sum == 0` or `jitImm12Ok(sum)`), breaking serial induction-add chains in unrolled loops so offsets `i+4, i+8, i+12, i+16` execute in parallel.
+- Added `irReassocRotXor` in `src/ir_opt.clvr`: reassociate linear rotate-XOR recurrences `rotr(rotr(phi, k1) ^ e, k2) ^ d -> rotr(phi, (k1 + k2) mod W) ^ (rotr(e, k2) ^ d)` (exact bitvector identity over GF(2)^W for both i32 and i64), pulling the loop-carried accumulator to the outermost XOR and cutting the 4x-unrolled critical path by 4×.
+
+Interleaved A/B vs baseline (`b5e466e`) and Wasmtime 51.0.1:
+- `memscan`: `99,658 -> 70,994` insns (**-28.8%**), `25,631 -> 9,824` cyc (**-61.7% cycles!!**), **2.12 µs vs 5.83 µs Wasmtime (0.36× wall / 0.38× cyc)**!
+- `matmul_i32`: `25,523 -> 21,236` cyc (**-16.8%**), **0.82× wall / 0.81× cyc** vs Wasmtime.
+- `sha256`: `44,349 -> 42,595` cyc (**-4.0%**), **0.90× wall / 0.91× cyc** vs Wasmtime.
+- Verification: `--require-noabort` + `0` trap sites (ARM64 + x86_64), `122,531 / 122,531` differential calls (0 disagreements).
