@@ -5628,6 +5628,57 @@ def adv_flag_reuse():
     return "(module " + " ".join(funcs) + ")", calls
 
 
+def adv_modular_steps():
+    """Address chains with unknown or wrapping strides (src/ir_lsr.clvr): every link on either side,
+    symbolic and constant multipliers, sums that wrap 2^32 back into the memory, several streams of
+    one shape, unrolled bodies with and without exits, live chain values and traps in mid-loop."""
+    funcs, calls = [], []
+    i, base, m = "(local.get 4)", "(local.get 1)", "(local.get 2)"
+    chains = {
+        "row": f"(i32.shl (i32.add {base} {i}) (i32.const 2))",
+        "col": f"(i32.shl (i32.add (i32.mul {i} {m}) {base}) (i32.const 2))",
+        "swap": f"(i32.add {base} (i32.mul {m} (i32.sub {i} (i32.const 3))))",
+        "down": f"(i32.shl (i32.sub {base} {i}) (i32.const 2))",
+        "mulc": f"(i32.add (i32.mul (i32.add {i} (i32.const 5)) (i32.const 12)) {base})",
+        "deep": f"(i32.sub {base} (i32.mul (i32.shl (i32.sub {m} {i}) (i32.const 1)) {m}))",
+        "zero": f"(i32.shl (i32.mul {i} {m}) (i32.const 31))",
+    }
+    ends = {"lt": "(i32.lt_u {n} (local.get 3))", "ne": "(i32.ne {n} (local.get 3))"}
+    for name, addr in chains.items():
+        for step in (1, 3):
+            nxt = f"(local.tee 4 (i32.add {i} (i32.const {step})))"
+            for cmp in ("lt", "ne") if step == 1 else ("lt",):
+                br = "(br_if $l " + ends[cmp].format(n=nxt) + ")"
+                bodies = {
+                    # A sum: split accumulators, unrolled without exits.
+                    "sum": f"(local.set 5 (i32.add (local.get 5) (i32.mul (i32.load {addr}) (i32.load offset=4096 {addr}))))",
+                    # An ordered hash: unrolled with every exit.
+                    "hash": f"(local.set 5 (i32.xor (i32.rotl (local.get 5) (i32.const 5)) (i32.load offset=64 {addr})))",
+                    # Stores: a trap leaves the earlier ones visible.
+                    "store": f"(i32.store offset=128 {addr} (i32.add {i} (local.get 5))) (local.set 5 (i32.add (i32.load offset=132 {addr}) (local.get 5)))",
+                    # The address is itself a result.
+                    "live": f"(local.set 6 {addr}) (local.set 5 (i32.xor (i32.add (i32.load8_u (local.get 6)) (i32.mul (local.get 5) (i32.const 33))) (local.get 6)))",
+                    # Neighbours of one stream at several distances.
+                    "near": " ".join(f"(local.set 5 (i32.add (i32.rotl (local.get 5) (i32.const 7)) (i32.load offset=512 {addr.replace(i, f'(i32.sub {i} (i32.const {d}))')})))" for d in (15, 2, 16, 7))
+                            + f" (i32.store offset=512 {addr} (local.get 5))",
+                }
+                for kind, body in bodies.items():
+                    f = f"mod_{name}_{step}_{cmp}_{kind}"
+                    funcs.append(f'''(func (export "{f}") (param i32 i32 i32 i32) (result i32) (local i32 i32 i32)
+                      (local.set 4 (local.get 0))
+                      (loop $l {body} {br})
+                      (i32.xor (i32.xor (local.get 5) (local.get 6)) (local.get 4)))''')
+                    top = 1 << 32
+                    for start, b, mul, trips in ((0, 0, 24, 24), (1, 100, 7, 1), (16, 40, 4, 48), (3, 900, 8, 6), (0, 16000, 12, 300),
+                                                 (top - 6, 200, 4, 5), (5, top - 5, 16, 9), (40, 400, top - 4, 37), (2, 0x40000010, 1, 11),
+                                                 (0, 3, 0, 13), (100, 64, 0x10001, 30), (7, 5000, 0x80000004, 10)):
+                        end = start + step * trips
+                        if end < top:
+                            calls.append((f, [start, b, mul, end], None))
+    init = "".join(f"\\{(k * 37 + (k >> 5)) & 255:02x}" for k in range(8192))
+    return f'(module (memory 1) (data (i32.const 0) "{init}") {" ".join(funcs)})', calls
+
+
 def adv_host_iv_bounded():
     """Native pointer loops the static proof accepts: constant or masked origins and ends, an
     invariant masked base, unrolled bodies (a chain of increments) and large bodies, every exit
@@ -6596,7 +6647,7 @@ def suite_adversarial(td, jit_test, tally, *, groups=""):
                              ("const_uses", adv_const_uses, True),
                              ("dispatch_data", adv_dispatch_data, True), ("simd_crypto", adv_simd_crypto, True), ("mul_epu32", adv_mul_epu32, True), ("lane_pressure", adv_lane_pressure, True), ("reload_reach", adv_reload_reach, True),
                              ("unswitch", adv_unswitch, True), ("multi_acc", adv_multi_acc, True),
-                             ("host_iv", adv_host_iv, True), ("host_iv_bounded", adv_host_iv_bounded, True), ("dominating_access", adv_dominating_access, True),
+                             ("host_iv", adv_host_iv, True), ("modular_steps", adv_modular_steps, True), ("host_iv_bounded", adv_host_iv_bounded, True), ("dominating_access", adv_dominating_access, True),
                              ("flag_reuse", adv_flag_reuse, True), ("bytevec", adv_bytevec, True), ("f64_lanes", adv_f64_lanes, True),
                              ("memcopy_lz", adv_memcopy_lz, True), ("vec_ext", adv_vec_ext, True), ("canon_cfg", adv_canon_cfg, True), ("arm64_sched", adv_arm64_sched, True)):
         if groups and name not in groups.split(","):
