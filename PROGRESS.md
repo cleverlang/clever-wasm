@@ -96,3 +96,19 @@ Interleaved A/B vs baseline (`b5e466e`) and Wasmtime 51.0.1:
 - `matmul_i32`: `25,523 -> 21,236` cyc (**-16.8%**), **0.82× wall / 0.81× cyc** vs Wasmtime.
 - `sha256`: `44,349 -> 42,595` cyc (**-4.0%**), **0.90× wall / 0.91× cyc** vs Wasmtime.
 - Verification: `--require-noabort` + `0` trap sites (ARM64 + x86_64), `122,531 / 122,531` differential calls (0 disagreements).
+
+---
+
+## Round 6: Affine IV strength reduction, rotated whole-group 4x unrolling, negative-offset native streams, and Boolean distributive factoring
+
+Changes (`src/ir_opt.clvr`, `src/ir_streams.clvr`):
+- Added `irStrengthReduce` in `src/ir_opt.clvr`: exact $\mathbb{Z}/2^{32}\mathbb{Z}$ affine induction-variable strength reduction for single-block loops with a `TERM_JMP` preheader, replacing `(((iv + delta) * mult + bias) << sh)` memory addresses with a loop-carried address phi and simple additions (`matmul_i32` Matrix A & B inner-loop multiplies and shifts eliminated).
+- Extended `irWholeGroups` in `src/ir_opt.clvr` to also match rotated loops (`irSucc0(w, h) == h` with `eq`/`ge_u`/`le_u`), use `irFindInitConst` (4-block walk) for empty rotated preheaders, allow 4x whole-group unrolling up to `cost <= 56`, and count only true loop-carried phis (upward-exposed reads paired with writes) in `irLoopSize` so pure block-local scratch temps do not block unrolling (`sha256` `$wl0`, `$wl1`, `$rl` all 4x unroll with zero middle exits and zero spills).
+- Extended `irNativeSteps` (`src/ir_streams.clvr`) to run before `irStrengthReduce`, bumped `ipLoop` body scan limit to 256, and taught `ipAddress` to fold safe `(iv - c) << sh` (and `add(iv, -c) << sh`) with constant `origin >= c` into reduced positive `memOff - (c << sh)` (`sha256` `$wl1` uses direct `[xPtr, #448..524]` with zero `sub`/`lsl`).
+- Extended `irSimplify` (`src/ir_opt.clvr`) to fold `sub(add(x, c1), c2)` into `add/sub(x, ...)` and apply exact Boolean distributivity `(common & u) op (common & v) -> common & (u op v)` for `op in {or, xor}` (`sha256` `Maj`).
+
+Interleaved A/B vs baseline (`b5e466e`) and Wasmtime 51.0.1:
+- `sha256`: `255,659 -> 161,211` insns (**-36.9%**), `46,714 -> 40,061` cyc (**-14.2%**), **0.83× wall / 0.83× cyc** vs Wasmtime.
+- `matmul_i32`: `159,263 -> 119,727` insns (**-24.8%**), `29,633 -> 17,942` cyc (**-39.5%**), **0.61× wall / 0.58× cyc** vs Wasmtime.
+- Cumulative geomean vs baseline (`b5e466e`): **-21.0% insns**, **-21.3% cyc**; vs Wasmtime 51.0.1: **0.55× wall / 0.54× cyc** (every workload `<= 0.85×` Wasmtime!).
+- Verification: `--require-noabort` + `0` trap sites (ARM64 + x86_64), `122,531 / 122,531` differential calls (0 disagreements).

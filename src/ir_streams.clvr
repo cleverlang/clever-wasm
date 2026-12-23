@@ -1,16 +1,19 @@
 package clever_wasm
 
-// Recover a nonnegative affine address without assuming the first
-// access succeeds. The maximum of every intermediate i32 expression
-// is bounded by the final sum since only positive terms are accepted.
-// Return (invariant base, shift, constant bias) or shift = IR_NONE.
-private fun ipAddress(w: &Slice<U32>, ir: &IrState, pre: U64, iv: U64, addr: U64): (U64, U64, U64) {
+// Recover an affine address relative to `iv` without assuming the first
+// access succeeds. When `originConst` is true (`iv >= startVal` on all
+// iterations), a leaf `(iv - c)` with `c <= startVal` never underflows
+// and reduces the constant memarg offset by `c << shift` (returned as
+// `negBias`, checked against `memOff`).
+// Return (invariant base, shift, posBias, negBias) or shift = IR_NONE.
+private fun ipAddress(w: &Slice<U32>, ir: &IrState, pre: U64, iv: U64, addr: U64,
+                      originConst: Bool, startVal: U64): (U64, U64, U64, U64) {
   var v = addr
   var base = IR_NONE
   var shift = 0u64
   var bias = 0u64
   for (k in 0u64 until 8u64) {
-    if (v == iv) { return (base, shift, bias) }
+    if (v == iv) { return (base, shift, bias, 0u64) }
     if (irOp(w, v) != IR_BINOP) { break }
     val op = irC(w, v)
     val a = irA(w, v)
@@ -20,15 +23,25 @@ private fun ipAddress(w: &Slice<U32>, ir: &IrState, pre: U64, iv: U64, addr: U64
       if (shift > 4u64) { break }
       v = a
     } else if (op == 0x6Au64 && irOp(w, b) == IR_CONST) {
-      bias = bias +% (irImmLo(w, b) << (shift & 7u64))
+      val imm = irImmLo(w, b)
+      if (imm >= 0x8000_0000u64 && originConst && bias == 0u64 && a == iv) {
+        val dec = (0x1_0000_0000u64 -% imm) & 0xFFFF_FFFFu64
+        if (dec <= startVal) { return (base, shift, 0u64, dec << (shift & 7u64)) }
+        break
+      }
+      bias = bias +% (imm << (shift & 7u64))
       v = a
+    } else if (op == 0x6Bu64 && originConst && bias == 0u64 && a == iv && irOp(w, b) == IR_CONST) {
+      val dec = irImmLo(w, b)
+      if (dec <= startVal) { return (base, shift, 0u64, dec << (shift & 7u64)) }
+      break
     } else if (op == 0x6Au64 && base == IR_NONE && shift == 0u64) {
       base = if (irDominates(w, ir, irBlock(w, a), pre)) { a } else { b }
       if (!irDominates(w, ir, irBlock(w, base), pre)) { break }
       v = if (base == a) { b } else { a }
     } else { break }
   }
-  (IR_NONE, IR_NONE, 0u64)
+  (IR_NONE, IR_NONE, 0u64, 0u64)
 }
 
 private fun ipStart(w: &mut Slice<U32>, ir: &mut IrState, b: U64, value: U64, shift: U64, base: U64): U64 {
@@ -114,29 +127,33 @@ private fun ipLoop(w: &mut Slice<U32>, ir: &mut IrState, h: U64, pre: U64): Bool
   if (high +% step > top) { return false }
   // Choose one stream per latch. Bound the search and pressure even
   // for irregular loop bodies with many disjoint base expressions.
+  val originConst = irOp(w, origin) == IR_CONST
+  val startVal = if (originConst) { irImmLo(w, origin) } else { 0u64 }
   var shift = IR_NONE
   var base = IR_NONE
   var ptrMax = 0u64
   var last = IR_NONE
   var count = 0u64
   var i = irFirst(w, h)
-  for (j in 0u64 until 160u64) {
+  for (j in 0u64 until 256u64) {
     if (i == IR_NONE) { break }
     val op = irOp(w, i)
     if (irIsCall(op) || op == IR_RUN || op == IR_MAP || op == IR_PACK) { return false }
     if (irRawMemory(w, i)) {
-      val (b, s, off) = ipAddress(w, ir, pre, iv, irA(w, i))
-      if (s != IR_NONE && (shift == IR_NONE || (shift == s && base == b))) {
+      val (b, s, off, neg) = ipAddress(w, ir, pre, iv, irA(w, i), originConst, startVal)
+      val memOff = irImmLo(w, i)
+      if (s != IR_NONE && neg <= memOff +% off && (shift == IR_NONE || (shift == s && base == b))) {
+        val netOff = memOff +% off -% neg
         val lim = if (b == IR_NONE) { 0u64 } else { irMaxU32(w, b) }
         val peak = lim +% (high << (s & 7u64))
         val width = if (op == IR_LOAD) { jitLoadWidth(irC(w, i)) } else { jitStoreWidth(irC(w, i)) }
-        if (ipFits(lim, high, s, step, off +% irImmLo(w, i), width)) {
+        if (ipFits(lim, high, s, step, netOff, width)) {
           shift = s
           base = b
           ptrMax = peak
           last = i
           irSetScratch(w, count, i)
-          irSetScratch(w, 160u64 +% count, off)
+          irSetScratch(w, 256u64 +% count, netOff)
           count = count +% 1u64
         }
       }
@@ -159,11 +176,11 @@ private fun ipLoop(w: &mut Slice<U32>, ir: &mut IrState, h: U64, pre: U64): Bool
   irInsertBefore(w, h, irNext(w, last), update)
   irSetArg(w, at +% slot, irPair(a, pre))
   irSetArg(w, at +% (slot ^ 1u64), irPair(update, h))
-  for (j in 0u64 until 160u64) {
+  for (j in 0u64 until 256u64) {
     if (j >= count) { break }
     val mem = irScratch(w, j)
     irSetA(w, mem, phi)
-    irSetImmLo(w, mem, irImmLo(w, mem) +% irScratch(w, 160u64 +% j))
+    irSetImmLo(w, mem, irScratch(w, 256u64 +% j))
     if (irOp(w, mem) == IR_LOAD) { irSetB(w, mem, 1u64) } else { irSetImmHi(w, mem, 1u64) }
   }
   // The base and scale are identical on both sides. Leave other users
