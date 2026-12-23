@@ -23,7 +23,7 @@ law ir_arena_bounds_disjoint(i0: U64, b0: U64):
     val ok_regions =
       IR_MAX_INSTS < IR_NONE && IR_MAX_ARGS <= IR_NONE && IR_MAX_EDGES < IR_NONE &&
       IR_MAX_BLOCKS <= IR_BLOCK_MASK && IR_BLOCK_MASK +% 1u64 == (1u64 << IR_BLOCK_BITS) &&
-      IRW_META >= JW_INFO +% JIT_MAX_FN_INSNS && IR_MAX_BC <= JIT_MAX_FN_INSNS &&
+      IRW_META >= JW_INFO +% JIT_NEAR_INSNS && IR_MAX_BC <= JIT_NEAR_INSNS && JIT_NEAR_INSNS <= JIT_MAX_FN_INSNS &&
       IRW_META +% IR_MAX_INSTS <= IRW_AB &&
       IRW_AB +% IR_MAX_INSTS <= IRW_CUSE &&
       IRW_CUSE +% IR_MAX_INSTS <= IRW_IMMLO &&
@@ -56,7 +56,7 @@ law ir_arena_bounds_disjoint(i0: U64, b0: U64):
       IRW_BCBLK +% IR_MAX_BLOCKS < JW_SLOW && JW_SLOW -% IRW_BCBLK <= (1u64 << (32u64 -% IR_BLOCK_BITS)) &&
       IRW_PATCH +% IR_MAX_PATCHES *% 2u64 <= IRW_SCRATCH &&
       IRW_SCRATCH +% IRS_WORDS <= JW_SLOW && JW_SLOW +% 2u64 *% JW_SLOW_CAP <= JW_REGION &&
-      JW_REGION +% JIT_MAX_FN_INSNS <= JW_WORDS && IR_FRAME_BASE +% JIT_MAX_LOCALS +% JIT_MAX_DEPTH <= 2048u64
+      JW_REGION +% JIT_NEAR_INSNS <= JW_WORDS
     val ok_idx = (i >= IR_MAX_INSTS || IRW_ALIAS +% i < IRW_BHEAD) &&
                  (IRW_BPRE +% b < IRW_PRED)
     ok_regions && ok_idx
@@ -126,6 +126,27 @@ law ir_opcode_predicates_consistent(op0: U64):
       (op != IR_SELECT || (!irIsCall(op) && irHasC(op))) &&
       (op != IR_STORE_OFF || (!irIsCall(op) && irHasC(op)))
   }
+  proof by bv
+
+// The bit sets the passes test are the operand shapes ir_types.clvr defines, for every op.
+law ir_op_set_is_call(op: U64):
+  irIsCall(op) == irIsCallSpec(op)
+  proof by bv
+
+law ir_op_set_has_a(op: U64):
+  irHasA(op) == irHasASpec(op)
+  proof by bv
+
+law ir_op_set_has_b(op: U64):
+  irHasB(op) == irHasBSpec(op)
+  proof by bv
+
+law ir_op_set_has_c(op: U64):
+  irHasC(op) == irHasCSpec(op)
+  proof by bv
+
+law ir_op_set_has_args(op: U64):
+  irHasArgs(op) == irHasArgsSpec(op)
   proof by bv
 
 // ==== 4. Integer algebraic identities & annihilators (i32 & i64) ==============================
@@ -544,7 +565,8 @@ law ir_allocator_storage(v: U64, ord: U64):
     IRW_GVN +% v < IRW_PATCH && IRW_UNDO +% ord < IRW_BCBLK &&
     IRW_BCBLK +% IR_MAX_BLOCKS +% ord < IRW_GVN &&
     ord < IRS_SORT && IRS_SORT +% v < IRS_HINT && IRS_HINT +% v < IRS_WORDS &&
-    IR_MAX_INSTS +% v < IRS_WORDS && IR_MAX_INSTS +% 4608u64 <= IRS_WORDS
+    IR_MAX_INSTS +% v < IRS_WORDS && IR_MAX_INSTS +% 64u64 *% IRT_WORDS <= IRS_WORDS &&
+    IRT_RESULTS >= MAX_GLOBALS.toU64() && IRT_RESULTS +% 8u64 *% MAX_TYPES.toU64() == 64u64 *% IRT_WORDS
   }
   proof by bv
 
@@ -663,6 +685,64 @@ law ir_copy_word_roundtrip(dst: U64, src: U64, wide: Bool):
     val pair = irCopyWord(dst, src, wide).truncU32().toU64()
     pair != IR_COPY_DONE && irCopyDst(pair) == dst && irCopySrc(pair) == src &&
       irCopyWide(pair) == wide
+  }
+  proof by bv
+
+// ==== Where a value may be read (irLocOf, ir_types.clvr) ====
+// A node folded into its user, deleted, or never allocated has no location,
+// whatever its register and slot fields say. irEmit writes 0xF_FFFF.
+law ir_loc_unmaterialized(alloc: U32, id: U16, fp: Bool):
+  {
+    val a = alloc.toU64()
+    val gone = ((a >> 20u64) & (IRA_DEAD | IRA_FUSED)) != 0u64
+    val noSlot = (a & 255u64) == IR_REG_NONE && ((a >> 8u64) & 4095u64) >= 512u64
+    (a & 255u64) == IR_REG_REMAT || !(gone || noSlot) || irLocOf(a, id.toU64(), fp) == IR_LOC_BAD
+  }
+  proof by bv
+
+law ir_loc_fresh_node(id: U16, fp: Bool, flags: U32):
+  irLocOf(0xF_FFFFu64, id.toU64(), fp) == IR_LOC_BAD &&
+    irLocOf(0xF_FFFFu64 | ((flags.toU64() & 4095u64) << 20u64), id.toU64(), fp) == IR_LOC_BAD
+  proof by bv
+
+// Every real location is below IR_LOC_BAD and in its own range, so no
+// register, slot or instruction ID can be mistaken for it, or it for them.
+law ir_loc_ranges(alloc: U32, id: U16, fp: Bool):
+  {
+    val a = alloc.toU64()
+    val r = a & 255u64
+    val s = (a >> 8u64) & 4095u64
+    val loc = irLocOf(a, id.toU64(), fp)
+    val live = ((a >> 20u64) & (IRA_DEAD | IRA_FUSED)) == 0u64
+    IR_LOC_SLOT == IRC_SLOT && IR_LOC_CONST == IRC_CONST && IR_LOC_SLOT == IRX_SLOT && IR_LOC_CONST == IRX_CONST &&
+      (r == IR_REG_REMAT || r == IR_REG_NONE || r < 32u64 || !live || loc == (if (fp) { 32u64 +% r } else { r })) &&
+      (r != IR_REG_REMAT || (loc == IRC_CONST +% id.toU64() && loc < IR_LOC_BAD)) &&
+      (r != IR_REG_NONE || !live || s >= 512u64 || (loc == IRC_SLOT +% s && loc < IRC_CTX)) &&
+      (r >= 32u64 || !live || (loc == (if (fp) { 32u64 +% r } else { r }) && loc < IRC_SLOT))
+  }
+  proof by bv
+
+// A parallel copy keeps the marker: from a source without a home, or into a
+// destination without one. Neither packs to the "done" word.
+law ir_copy_keeps_bad(dst: U32, src: U32, wide: Bool):
+  {
+    val d = dst.toU64() & 1023u64
+    val from = irCopyPack(d, IR_LOC_BAD, wide).truncU32().toU64()
+    val into = irCopyPack(IR_LOC_BAD, src.toU64(), wide).truncU32().toU64()
+    irCopySrc(from) == IR_LOC_BAD && irCopyDst(from) == d && from != IR_COPY_DONE &&
+      (from | IR_COPY_Q) != IR_COPY_DONE && irCopySrc(into) == IR_LOC_BAD && into != IR_COPY_DONE
+  }
+  proof by bv
+
+// Compare fusion (irCmpShiftFree). SUBS shifts its register operand once. No
+// single LSL, LSR or ASR of x equals the sign extension (x << 16) >>s 16, so
+// a shift pair that is already one SBFX cannot also become the operand.
+law ir_cmp_operand_is_one_shift(kind: U32, n: U32):
+  {
+    val x = 0x0001_8000u32
+    val pair = i32ShrS(i32Shl(x, 16u32), 16u32)
+    val one = if (kind == 0u32) { i32Shl(x, n) } else if (kind == 1u32) { i32ShrU(x, n) } else { i32ShrS(x, n) }
+    pair == 0xFFFF_8000u32 && one != pair
   }
   proof by bv
 
@@ -877,23 +957,32 @@ law ir_table_mask_default(mask: U64, index: U32, count: U64):
   }
   proof by bv
 
-law ir_tail_depth_guard(depth: U64):
-  depth > JIT_CSTACK_CAP || (depth >= JIT_CSTACK_CAP) == (depth +% 1u64 > JIT_CSTACK_CAP)
+// The loop counts the calls that still fit down to zero.
+law ir_tail_depth_guard(depth: U64, k: U64):
+  depth > JIT_CSTACK_CAP || k > JIT_CSTACK_CAP -% depth || {
+    val left = JIT_CSTACK_CAP -% depth -% k
+    (left == 0u64) == (depth +% k +% 1u64 > JIT_CSTACK_CAP) && left <= JIT_CSTACK_CAP
+  }
   proof by bv
 
 // Bound the actual slot demand for every depth through the maximum,
 // including the case in which even the worst frame does not fit. Wider
 // than necessary inputs cover every admitted frame without sparse guards.
-law ir_tail_frame_bound(d: U16, s: U16, h: U32, base: U32):
+law ir_tail_frame_bound(d: U16, s: U8, h: U32, base: U32):
   {
     val depth = if (d.toU64() > JIT_CSTACK_CAP) { JIT_CSTACK_CAP } else { d.toU64() }
-    val slots = s.toU64()
+    val slots = s.toU64() & 15u64
     val used = base.toU64() +% h.toU64()
     val actual = used +% depth *% slots
     val worst = used +% JIT_CSTACK_CAP *% slots
     actual >= used && actual <= worst &&
       (worst > JIT_VSTACK_CAP || actual <= JIT_VSTACK_CAP)
   }
+  proof by bv
+
+// Wider frames never fit, whatever is below them: such a function keeps its calls.
+law ir_tail_frame_wide(s: U16, h: U32):
+  s.toU64() <= 15u64 || h.toU64() +% JIT_CSTACK_CAP *% s.toU64() > JIT_VSTACK_CAP
   proof by bv
 
 law ir_accumulator_bitwise(a: U64, b: U64, c: U64):
@@ -1151,39 +1240,26 @@ law ir_region_labels(pc0: U64, offset0: U64):
     val pc = pc0 & (JIT_MAX_FN_INSNS -% 1u64)
     val offset = offset0 & (XJIT_MAX_CODE_BYTES -% 1u64)
     val bound = offset | IR_BOUND_LABEL
-    irPair(pc & IR_NONE, pc >> 16u64) == pc && JW_REGION +% pc < JW_WORDS &&
+    irPair(pc & IR_NONE, pc >> 16u64) == pc && (pc >= JIT_NEAR_INSNS || JW_REGION +% pc < JW_WORDS) &&
       JIT_MAX_CODE_WORDS <= XJIT_MAX_CODE_BYTES && offset < IR_BOUND_LABEL &&
       bound >= IR_BOUND_LABEL && bound -% IR_BOUND_LABEL == offset
   }
   proof by bv
 
-law ir_region_frame_homes(var0: U64, spill0: U64):
+// The scaled immediate of a frame access names the slot for both widths, directly or past the
+// 4 KiB page added to SP, and homes lie above every spill.
+law ir_region_frame_homes(var0: U64, spill0: U64, wide: Bool):
   {
-    val v = var0 & 2047u64
+    val v = var0 & 0x7FFFu64
     val slot = IR_FRAME_BASE +% v
     val spill = spill0 & 511u64
-    val load = jitEncLdStImm(JO_LDR_X, 0u64, JR_SP, slot)
-    (v >= JIT_MAX_LOCALS +% JIT_MAX_DEPTH || slot *% 2u64 < 4096u64) &&
-      (spill >= IR_FRAME_BASE || spill < slot) &&
-      ((load >> 10u64) & 4095u64) == slot
-  }
-  proof by bv
-
-// A region reuses a scalar word independently of the other half of the
-// pair. An aligned Q home may only reuse two expired words. The x86
-// emitter also needs a disjoint pair of scratch words after the spills.
-law ir_region_vector_slot(k0: U16, live0: U16, wide: Bool, x86: Bool):
-  {
-    val k = k0.toU64() & 511u64
-    val live = live0.toU64() & 511u64
-    val size = if (wide) { 2u64 } else { 1u64 }
-    val cap = IR_FRAME_BASE -% (if (x86) { 2u64 } else { 0u64 })
-    val available = k +% size <= cap && (!wide || (k & 1u64) == 0u64) &&
-                    live != k && (!wide || live != k +% 1u64)
-    !available || ((live < k || live >= k +% size) &&
-                   (!wide || ((k *% 8u64) & 15u64) == 0u64) &&
-                   ((k +% size -% 1u64) & 511u64) == k +% size -% 1u64 &&
-                   (!x86 || k +% size +% 2u64 <= IR_FRAME_BASE))
+    val far = armFrameFar(slot, wide)
+    val page = if (far) { (slot >> 9u64) << 12u64 } else { 0u64 }
+    val near = if (far) { slot & 511u64 } else { slot }
+    val imm = if (wide) { near } else { near *% 2u64 }
+    val load = jitEncLdStImm(if (wide) { JO_LDR_X } else { JO_LDR_W }, 0u64, JR_SP, imm)
+    (spill >= IR_FRAME_BASE || spill < slot) && imm < 4096u64 && ((load >> 10u64) & 4095u64) == imm &&
+      page +% imm *% (if (wide) { 8u64 } else { 4u64 }) == slot *% 8u64 && page <= 0xFF_F000u64
   }
   proof by bv
 

@@ -15,25 +15,57 @@ private inline fun jcIsBinary(op: U64): Bool =
     (op >= 0x6Au64 && op <= 0x78u64) || (op >= 0x7Cu64 && op <= 0x8Au64) ||
     (op >= 0x92u64 && op <= 0x98u64) || (op >= 0xA0u64 && op <= 0xA6u64)
 
+// A try_table entry in a compiled function: every clause label of its region is a jump target
+// with the label's height plus the payload (src/jit_eh.clvr).
+private fun jcEhMark(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, i: U64, h: U64, r: U64): Bool {
+  val (ok, start, end, at, n) = jitEhRegion(vmBuf, r)
+  if (!ok || start != st.codeStart +% i +% 1u64 || end < start || end > st.codeStart +% st.codeLen) { return false }
+  for (c in 0u64 until EH_MAX_SITE_CLAUSES) {
+    if (c >= n) { break }
+    val (okC, _, _, pc, th, ar) = jitEhClause(vmBuf, at +% 2u64 *% c)
+    if (!okC || th < st.nLocals || th > h || !jcTarget(work, st, i, pc, th +% ar)) { return false }
+    // The label's operands arrive from the runtime: count them even when the handler pops first.
+    if (th +% ar > st.maxH) { st.maxH = th +% ar }
+  }
+  st.ehOps = 1u64
+  if (r < st.ehRegLo) { st.ehRegLo = r }
+  if (r >= st.ehRegHi) { st.ehRegHi = r +% 1u64 }
+  true
+}
+
 inline fun jitInfoPack(join: Bool, h: U64): U64 = (if (join) { JI_JOIN } else { 0u64 }) | JI_REACHED | h
 inline fun jitInfoHeight(inf: U64): U64 = inf & JI_HMASK
 
-private fun jcTarget(work: &mut Slice<U32>, st: &mut JitState, i: U64, t: U64, h: U64): Bool {
+fun jcTarget(work: &mut Slice<U32>, st: &mut JitState, i: U64, t: U64, h: U64): Bool {
   if (t < st.codeStart || h > JI_HMASK) { return false }
   val ti = t -% st.codeStart
   if (ti >= st.codeLen) { return false }
-  val inf = jwRead(work, JW_INFO +% ti)
+  val inf = jwRead(work, jwInfoAt(ti))
   if ((inf & JI_REACHED) != 0u64) {
     if ((inf & JI_HMASK) != h) { return false }
   } else if (ti <= i) {
     return false
   }
-  jwWrite(work, JW_INFO +% ti, jitInfoPack(true, h) | (if ((inf & JI_REACHED) != 0u64) { JI_MULTI_PRED } else { 0u64 }))
+  jwWrite(work, jwInfoAt(ti), jitInfoPack(true, h) | (if ((inf & JI_REACHED) != 0u64) { JI_MULTI_PRED } else { 0u64 }))
   true
 }
 
+// More parameters, or more results, than the register ABI and the context's overflow area carry.
+// They travel in the callee's slots of the interpreter's value stack (src/ir_region.clvr). Each
+// rule looks at one of the two only: a function and the one it tail calls have the same results,
+// so they agree on where the caller of both finds them.
+inline fun jWideArgs(params: U64): Bool = params > JIT_MAX_PARAMS
+inline fun jWideRes(results: U64): Bool = results > JIT_MAX_ARGS
+inline fun jWideSig(params: U64, results: U64): Bool = jWideArgs(params) || jWideRes(results)
+
+// Record why function st.curFn gets no native code, and fail.
+fun jWhy(work: &mut Slice<U32>, st: &JitState, why: U64): Bool {
+  jwWrite(work, JW_REASON, why)
+  false
+}
+
 // Analyze function `f`. On success fills JW_INFO for the function and st.{codeStart, codeLen,
-// nParams, nLocals, nResults, leaf, maxH, maxDepth, localW}. SSA computes
+// nParams, nLocals, nResults, leaf, maxH, maxDepth} and JW_LSET. SSA computes
 // its own intervals, weights and register choices after building the graph.
 fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: U64): Bool {
   val fw0 = vmGet(vmBuf, OFF_FUNCS +% (f *% 2u64))
@@ -52,20 +84,25 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
   st.maxH = nLocals
   st.maxDepth = 0u64
   st.hasCalls = 0u64
+  st.ehOps = 0u64
+  st.ehRegLo = MAX_EH_REGIONS.toU64()
+  st.ehRegHi = 0u64
+  jwWrite(work, JW_REASON, WHY_ANALYSIS)
   if (f >= st.nFuncs || ce <= cs || ce > vmGet(vmBuf, HDR_CODE_LEN)) { return false }
   val len = ce -% cs
-  if (len > JIT_MAX_FN_INSNS || nParams > JIT_MAX_PARAMS || nResults > JIT_MAX_ARGS) { return false }
-  if (nLocals > JIT_MAX_LOCALS || nParams > nLocals) { return false }
+  st.wide = if (jWideSig(nParams, nResults)) { 1u64 } else { 0u64 }
+  if (work.len < JW_TAIL || (len > JIT_NEAR_INSNS && !jwTailFits(work.len, len))) { return jWhy(work, st, WHY_WORKSPACE) }
+  if (nLocals > JIT_MAX_LOCALS || nParams > nLocals) { return jWhy(work, st, WHY_STACK) }
   if (OFF_CODE +% (ce *% 2u64) > vmBuf.len) { return false }
   if ((vmGet(vmBuf, OFF_CODE +% ((ce -% 1u64) *% 2u64)) & 0xFFu64) != 0xF4u64) { return false }
   st.codeLen = len
   for (i in 0u64 until JIT_MAX_FN_INSNS) {
     if (i >= len) { break }
-    jwWrite(work, JW_INFO +% i, 0u64)
+    jwWrite(work, jwInfoAt(i), 0u64)
   }
   for (x in 0u64 until JIT_MAX_LOCALS) {
     if (x >= nLocals) { break }
-    st.localW[x & 1023u64] = 0u32
+    jwWrite(work, JW_LSET +% x, 0u64)
   }
   var helper = false
   val brLen = vmGet(vmBuf, HDR_BRTAB_LEN)
@@ -75,11 +112,11 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
   var maxH = nLocals
   for (i in 0u64 until JIT_MAX_FN_INSNS) {
     if (i >= len) { break }
-    val inf = jwRead(work, JW_INFO +% i)
+    val inf = jwRead(work, jwInfoAt(i))
     var active = fall
     if (fall) {
       if ((inf & JI_REACHED) != 0u64 && (inf & JI_HMASK) != h) { return false }
-      jwWrite(work, JW_INFO +% i, jitInfoPack((inf & JI_JOIN) != 0u64, h) | (if ((inf & JI_REACHED) != 0u64) { JI_MULTI_PRED } else { 0u64 }))
+      jwWrite(work, jwInfoAt(i), jitInfoPack((inf & JI_JOIN) != 0u64, h) | (if ((inf & JI_REACHED) != 0u64) { JI_MULTI_PRED } else { 0u64 }))
     } else if ((inf & JI_REACHED) != 0u64) {
       h = inf & JI_HMASK
       active = true
@@ -93,7 +130,7 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
       val a2 = (w0 >> 24u64) & 0xFFFFu64
       val a3 = (w0 >> 40u64) & 0xFF_FFFFu64
       var term = false
-      if (op >= 0x20u64 && op <= 0x22u64) { st.localW[w1 & 1023u64] = 1u32 }
+      if (op >= 0x20u64 && op <= 0x22u64) { if (w1 < nLocals) { jwWrite(work, JW_LSET +% w1, 1u64) } }
       if (op == 0x40u64 || op == 0xF2u64 || op == 0xF3u64) { helper = true }
       if (op == 0x00u64) {
         term = true
@@ -109,7 +146,7 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
         if (h < base +% 1u64) { return false }
         h = h -% 1u64
         if (a3 +% a2 >= brLen || a3 +% a2 >= VM_BRTAB_CAP.toU64()) { return false }
-        for (k in 0u64 until 2049u64) {
+        for (k in 0u64 until VM_BRTAB_CAP.toU64()) {
           if (k > a2) { break }
           val ent = vmGet(vmBuf, OFF_BRTAB +% a3 +% k)
           val ar = (ent >> 32u64) & 0xFFFFu64
@@ -126,11 +163,13 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
         if (w1 >= st.nFuncs) { return false }
         val cfw1 = vmGet(vmBuf, OFF_FUNCS +% (w1 *% 2u64) +% 1u64)
         if (((cfw1 >> 16u64) & 0xFFFFu64) != a1 || ((cfw1 >> 48u64) & 0xFFFFu64) != a2) { return false }
-        if (a1 > JIT_MAX_PARAMS || a2 > JIT_MAX_ARGS || h < base +% a1) { return false }
+        if (jWideSig(a1, a2)) { st.wide = 1u64 }
+        if (h < base +% a1) { return false }
         st.hasCalls = 1u64
         h = h -% a1 +% a2
-      } else if (op == 0x11u64) {
-        if (a1 > JIT_MAX_PARAMS || a2 > JIT_MAX_ARGS || h < base +% a1 +% 1u64) { return false }
+      } else if (op == 0x11u64 && a3 == 0u64) {
+        if (jWideSig(a1, a2)) { st.wide = 1u64 }
+        if (h < base +% a1 +% 1u64) { return false }
         st.hasCalls = 1u64
         h = h -% a1 -% 1u64 +% a2
       } else if (op == 0x1Au64) {
@@ -155,7 +194,8 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
         // The pinned VM area contains the live length and slots of
         // table zero. Nonzero tables retain their own descriptors.
         val pop = if (op == 0x26u64) { 2u64 } else { 1u64 }
-        if (w1 != 0u64 || h < base +% pop) { return false }
+        if (!w3cTableOk(vmBuf, w1)) { return jWhy(work, st, WHY_OPCODE) }
+        if (h < base +% pop) { return false }
         if (op == 0x26u64) { h = h -% 2u64 }
       } else if (op == 0xD0u64 || op == 0xD2u64) {
         h = h +% 1u64
@@ -182,10 +222,16 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
         if (h < base +% 1u64) { return false }
         h = h -% 1u64
         if (!jcTarget(work, st, i, w1, h)) { return false }
+      } else if (w3cOwns(op, a1, a3)) {
+        // Tail calls, typed function references, other tables (src/jit_w3_calls.clvr).
+        val r = w3cAnalyze(vmBuf, st, op, w0, w1, h, base)
+        if (r == W3C_REJECT) { return jWhy(work, st, WHY_OPCODE) }
+        h = r & 0xFFFF_FFFFu64
+        term = (r & W3C_TERM) != 0u64
       } else if (op == OP_BULK.toU64()) {
         // Single-memory memory.init / data.drop. Both read the runtime
         // descriptor, whose length can be cleared by another function.
-        if ((a1 != 8u64 && a1 != 9u64) || a2 != 0u64 || a3 != 0u64) { return false }
+        if ((a1 != 8u64 && a1 != 9u64) || a2 != 0u64 || a3 != 0u64) { return jWhy(work, st, WHY_OPCODE) }
         if (a1 == 8u64) {
           if (h < base +% 3u64) { return false }
           h = h -% 3u64
@@ -201,18 +247,64 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
       } else if (op == 0xF2u64 || op == 0xF3u64) {
         if (h < base +% 3u64) { return false }
         h = h -% 3u64
+      } else if (op == OP_REF_LOCALS.toU64()) {
+        // Null reference locals: stores into frame locals only.
+        if (w1 > nLocals || a1 > nLocals -% w1) { return false }
+        for (k in 0u64 until JIT_MAX_LOCALS) {
+          if (k >= a1) { break }
+          jwWrite(work, JW_LSET +% w1 +% k, 1u64)
+        }
+      } else if (op == OP_TRY_MARK.toU64()) {
+        if (!jcEhMark(vmBuf, work, st, i, h, w1)) { return jWhy(work, st, WHY_EXCEPTION) }
+      } else if (op == OP_THROW.toU64()) {
+        val tw = jitEhTag(vmBuf, w1)
+        if (tw == IR_NONE || jitEhTagSlots(tw) != a1 || h < base +% a1) { return jWhy(work, st, WHY_EXCEPTION) }
+        h = h -% a1
+        helper = true
+        st.ehOps = 1u64
+        term = true
+      } else if (op == OP_THROW_REF.toU64()) {
+        if (h < base +% 1u64) { return false }
+        h = h -% 1u64
+        helper = true
+        st.ehOps = 1u64
+        term = true
+      } else if (op == OP_GC.toU64() || op == OP_CONT.toU64()) {
+        // Wasm 3.0 gc and stack switching (src/jit_w3_gc.clvr).
+        val (pops, pushes, kind) = w3gcArity(w0, w1)
+        if (kind == 0u64) { return jWhy(work, st, WHY_OPCODE) }
+        if (h < base +% pops) { return false }
+        if ((kind & W3GC_HELPER) != 0u64) { helper = true }
+        // The runtime works on the homes of an instruction with many operands (st.wide).
+        if (w3gcWide(vmBuf, w0, w1)) {
+          st.wide = 1u64
+          val need = h -% pops +% w3gcWords(vmBuf, w0, w1)
+          if (need > maxH) { maxH = need }
+        }
+        h = h -% pops +% pushes
+        val (ok, peak) = w3gcTargets(vmBuf, work, st, i, w0, w1, base, h)
+        if (!ok) { return false }
+        if (peak > maxH) { maxH = peak }
       } else if (op == OP_SIMD.toU64()) {
         val (pops, pushes) = vsArity(w0)
-        if (pops == 0u64 || h < base +% pops || w1 > 0xFFFF_FFFFu64) { return false }
+        if (pops == 0u64 || h < base +% pops || w1 > 0xFFFF_FFFFu64 || !w3mSimdOk(vmBuf, w0)) { return jWhy(work, st, WHY_OPCODE) }
         h = h -% pops +% pushes
+      } else if (w3mIsOp(op)) {
+        // Wasm 3.0 multi-memory / memory64 (OP_MEMX) and threads atomics (src/jit_w3_mem.clvr).
+        val (h2, ok, calls) = w3mAnalyze(vmBuf, w0, w1, h, base)
+        if (!ok) { return jWhy(work, st, WHY_OPCODE) }
+        h = h2
+        if (calls) { helper = true }
       } else {
-        return false
+        return jWhy(work, st, WHY_OPCODE)
       }
       if (h > maxH) { maxH = h }
-      if (h > JIT_VSTACK_CAP || h -% base > JIT_MAX_DEPTH) { return false }
+      if (h > JI_HMASK) { return jWhy(work, st, WHY_STACK) }
       fall = !term
     }
   }
+  if (st.maxH > maxH) { maxH = st.maxH }
+  if (maxH > JI_HMASK) { return jWhy(work, st, WHY_STACK) }
   st.maxH = maxH
   st.maxDepth = maxH -% nLocals
   st.leaf = if (st.hasCalls == 0u64 && !helper) { 1u64 } else { 0u64 }
@@ -221,6 +313,6 @@ fun jitAnalyze(vmBuf: &Slice<U64>, work: &mut Slice<U32>, st: &mut JitState, f: 
 
 // Use the loaded canonical signature for both imported and defined functions.
 fun jitFuncFlags(vmBuf: &Slice<U64>, fw1: U64, native: U64): U64 {
-  val mask = vmGet(vmBuf, OFF_TYPES +% (fw1 & 511u64)) & 0xFF00_0000u64
+  val mask = vmGet(vmBuf, OFF_TYPES +% (fw1 & 4095u64)) & 0xFF00_0000u64
   native | (((fw1 >> 16u64) & 0xFFu64) << 8u64) | (((fw1 >> 48u64) & 0xFFu64) << 16u64) | mask
 }

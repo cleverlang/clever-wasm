@@ -1,0 +1,252 @@
+package clever_wasm
+
+// Wasm 3.0 exception handling in the JITs, and the interpreter -> JIT re-entry bridge.
+//
+// Re-entry bridge. The interpreter suspends at a call of a function the host runs natively
+// (src/vm_bridge.clvr). The host enters that function at the depth and value-stack base of the
+// interpreter call, which the entry reads from the context: the stack budget register starts at
+// JCTX_BRIDGE_BUDGET, and the fast native stack window shrinks by JCTX_BRIDGE_CHARGE bytes, the
+// native charge of that budget (jStackCharge), so the fast prologue test still implies both
+// logical caps (law jit_bridge_fast_window in src/jit_eh_laws.clvr). ARM64 reads them in the
+// module trampoline (zero for an ordinary host entry), which follows all function code; x86_64
+// in a thunk (xEmitBridgeThunk).
+
+// CwJitCtx.reserved[20] and [21] on both targets.
+const JCTX_BRIDGE_BUDGET: U64 = 360u64
+const JCTX_BRIDGE_CHARGE: U64 = 368u64
+// CwJitCtx.reserved[25]: the lowest stack address native frames may reach (src/jit_stack.clvr).
+const JCTX_STACK_LIMIT: U64 = 400u64
+// CwJitCtx.reserved[24]: the function an x86_64 bridge entry runs.
+const JCTX_BRIDGE_TARGET: U64 = 392u64
+
+// x86_64 bridge entry. The host enters the module trampoline with this thunk as the target. The
+// trampoline starts every entry at budget 0 and the full fast window; the thunk replaces those
+// with the interpreter call's budget and charge, then jumps to JCTX_BRIDGE_TARGET. It is emitted
+// after all other code and the trampoline is the one before the bridge: a longer trampoline
+// moves every function by its growth, and the x86_64 backend aligns no function or loop (16
+// bytes cost 5..20% on several wasm.fyi workloads). Returns its offset (meta word 4).
+fun xEmitBridgeThunk(code: &mut Slice<U8>, st: &mut JitState): U64 {
+  val at = st.pos
+  xLdCtx(code, st, XR_BUDGET, JCTX_BRIDGE_BUDGET)
+  xAluRMDisp(code, st, true, 3u64, XR_LIMIT, XR_CTX, JCTX_BRIDGE_CHARGE) // add limit, [ctx + charge]
+  xRex(code, st, false, 0u64, 0u64, XR_CTX, false)
+  xB(code, st, 0xFFu64)
+  xMemDisp(code, st, 4u64, XR_CTX, JCTX_BRIDGE_TARGET) // jmp [ctx + target]
+  at
+}
+
+// ---- Native exception handling ----
+//
+// A try_table costs nothing at run time. Its static region (src/wasm3_ops.clvr) decides, while
+// compiling, how each instruction inside it can raise:
+//   * `throw` whose handler is in the same function jumps to the clause's label with the payload
+//     as ordinary SSA values; no exception object exists.
+//   * a call is "guarded": it enters the callee through a fresh trampoline (the module's EH call
+//     stub and the host's h_eh_call), so a trap still unwinds every frame, while an exception
+//     (status 12, the exception in W3X_ESCAPED) returns to the call site. A status test after the
+//     call then branches to the site's dispatch block.
+//   * `throw_ref` hands its exnref to the runtime, then dispatches like a guarded call.
+// A dispatch block asks the runtime (vmEhCatch) for the 1-based position of the first matching
+// clause among the site's clauses, innermost region first (jitEhSiteClause numbers them the same
+// way), and a br_table on it reaches one block per clause, which loads the payload and jumps to
+// the label. Position 0 (no handler here) leaves the exception in flight: status 12, as from an
+// uncaught throw, which the caller's guarded call site sees in turn.
+
+// CwJitCtx.reserved[3..14] on both targets.
+const JCTX_H_EH: U64 = 224u64        // uint64_t (*)(CwJitCtx *, uint64_t kind, uint64_t arg)
+const JCTX_EH_STATUS: U64 = 232u64   // nonzero after a guarded call let an exception escape
+const JCTX_EH_PAYLOAD: U64 = 240u64  // EH_BUF_WORDS words: the payload, then a caught exnref
+const JCTX_H_EH_CALL: U64 = 312u64   // uint32_t (*)(void *entry, CwJitCtx *, uint64_t budget)
+const EH_MAX_PAYLOAD: U64 = 8u64     // payload words of a tag compiled code raises or catches
+const EH_BUF_WORDS: U64 = 9u64
+// Clauses one site may have, over all regions around it.
+const EH_MAX_SITE_CLAUSES: U64 = 64u64
+// Runtime kinds (vmEhRuntime).
+const JEH_THROW: U64 = 0u64
+const JEH_THROW_REF: U64 = 1u64
+const JEH_CATCH: U64 = 2u64
+
+// The kind word of an exception helper call (vmEhRuntime): the operation, and for a throw the
+// number of payload words it passes.
+inline fun jitEhKind(op: U64, n: U64): U64 = op | ((n & 255u64) << 8u64)
+
+// Context offset of exchange word k: the payload, then a caught exnref (k < EH_BUF_WORDS).
+inline fun jitEhPayloadOff(k: U64): U64 = JCTX_EH_PAYLOAD +% (k & 15u64) *% 8u64
+
+// Operands a clause's label receives: the payload unless catch_all, then the exnref of a _ref clause.
+inline fun jitEhArity(kind: U64, slots: U64): U64 =
+  (if (jitEhCatchAll(kind)) { 0u64 } else { slots }) +% (if (jitEhCatchRef(kind)) { 1u64 } else { 0u64 })
+
+// The tag word (W3X_TAGS) of a tag a compiled function can raise or catch: its payload has at
+// most EH_MAX_PAYLOAD values and no v128. IR_NONE otherwise.
+fun jitEhTag(vm: &Slice<U64>, tag: U64): U64 {
+  val tab = w3Get(vm, W3X_TAGS)
+  if (tab == 0u64 || tag >= MAX_TAGS.toU64() || tab +% tag >= vm.len) { return IR_NONE }
+  val word = vmGet(vm, tab +% tag)
+  val slots = (word >> 16u64) & 0xFFFFu64
+  if ((word & TAG_PRESENT) == 0u64) { return IR_NONE }
+  if (slots != ((word >> 32u64) & 0xFFFFu64) || slots > EH_MAX_PAYLOAD) { IR_NONE } else { word & 0xFFFF_FFFFu64 }
+}
+
+inline fun jitEhTagSlots(word: U64): U64 = (word >> 16u64) & 0xFFFFu64
+
+// Region `r`: (ok, start pc, end pc, first clause br-table index, clause count). Only try_table
+// regions qualify: a delegate or a legacy region keeps its function interpreted.
+fun jitEhRegion(vm: &Slice<U64>, r: U64): (Bool, U64, U64, U64, U64) {
+  val tab = w3Get(vm, W3X_EH_REGIONS)
+  val nR = w3Get(vm, W3X_EH_NREGIONS)
+  if (tab == 0u64 || r >= nR || r >= MAX_EH_REGIONS.toU64()) { return (false, 0u64, 0u64, 0u64, 0u64) }
+  val span = vmGet(vm, tab +% r *% 2u64)
+  val info = vmGet(vm, tab +% r *% 2u64 +% 1u64)
+  if ((info & EH_DELEGATE) != 0u64) { return (false, 0u64, 0u64, 0u64, 0u64) }
+  val at = info & 0xFFFF_FFFFu64
+  val n = info >> 32u64
+  if (n > EH_MAX_SITE_CLAUSES || at +% 2u64 *% n > VM_BRTAB_CAP.toU64()) { return (false, 0u64, 0u64, 0u64, 0u64) }
+  (true, span & 0xFFFF_FFFFu64, span >> 32u64, at, n)
+}
+
+// Clause at br-table index `at`: (ok, kind, tag, label pc, label height, label arity). The label
+// receives the payload (catch, catch_ref), then the exnref (catch_ref, catch_all_ref).
+fun jitEhClause(vm: &Slice<U64>, at: U64): (Bool, U64, U64, U64, U64, U64) {
+  val ent = vmGet(vm, OFF_BRTAB +% at)
+  val cl = vmGet(vm, OFF_BRTAB +% at +% 1u64)
+  val kind = cl & 0xFFu64
+  val tag = (cl >> 8u64) & 0xFFFF_FFFFu64
+  val pc = ent & 0xFFFF_FFFFu64
+  val h = (ent >> 48u64) & 0xFFFFu64
+  val arity = (ent >> 32u64) & 0xFFFFu64
+  if (ehClauseNext(cl) != 0u64 || kind > CATCH_ALL_REF.toU64()) { return (false, 0u64, 0u64, 0u64, 0u64, 0u64) }
+  if (jitEhCatchAll(kind)) { return (arity == jitEhArity(kind, 0u64), kind, 0u64, pc, h, arity) }
+  val word = jitEhTag(vm, tag)
+  (word != IR_NONE && jitEhArity(kind, jitEhTagSlots(word)) == arity, kind, tag, pc, h, arity)
+}
+
+inline fun jitEhCatchAll(kind: U64): Bool = kind == CATCH_ALL.toU64() || kind == CATCH_ALL_REF.toU64()
+inline fun jitEhCatchRef(kind: U64): Bool = kind == CATCH_TAG_REF.toU64() || kind == CATCH_ALL_REF.toU64()
+
+// The `ord`-th (0-based) clause of the site at `pc`, counting the clauses of the function's
+// regions [lo, hi) that contain `pc` from the innermost region (the highest index) outwards,
+// as vmEhCatch does over the whole table. Returns its br-table index, or IR_NONE past the end.
+fun jitEhSiteClause(vm: &Slice<U64>, lo: U64, hi: U64, pc: U64, ord: U64): U64 {
+  var seen = 0u64
+  for (k in 0u64 until MAX_EH_REGIONS.toU64()) {
+    if (lo +% k >= hi) { break }
+    val r = hi -% 1u64 -% k
+    val (ok, start, end, at, n) = jitEhRegion(vm, r)
+    if (ok && start <= pc && pc < end) {
+      if (ord < seen +% n) { return at +% 2u64 *% (ord -% seen) }
+      seen = seen +% n
+    }
+  }
+  IR_NONE
+}
+
+// ---- ARM64 ----
+
+// Module stub behind every guarded call: x17 = the callee's function-table slot, arguments in their ABI registers
+// (overflow arguments already in the context). Enters the callee through h_eh_call and returns
+// its results in their ABI registers. Status 12 (an exception) sets JCTX_EH_STATUS and returns;
+// any other trap unwinds to the outer trampoline.
+fun jEmitEhStub(code: &mut Slice<U32>, st: &mut JitState) {
+  st.ehStub = st.pos
+  jEmit(code, st, jitEncPair(0xA980_0000u64, 29u64, 30u64, JR_SP, 0x7Eu64))
+  for (k in 0u64 until 4u64) {
+    jEmit(code, st, jitEncPair(JO_STP_X, 2u64 *% k, 2u64 *% k +% 1u64, JR_CTX, (JCTX_ARGS >> 3u64) +% 2u64 *% k))
+  }
+  jFpCtx(code, st, false, 416u64, 255u64)
+  jMov(code, st, 0u64, JR_S1)
+  jMov(code, st, 1u64, JR_CTX)
+  jMov(code, st, 2u64, JR_BUDGET)
+  jLdrCtx(code, st, JR_S0, JCTX_H_EH_CALL)
+  if (st.pinGlobal0 != 0u64) { jStrCtx(code, st, JR_GLOB0, jVmOff(OFF_GLOBALS)) }
+  jEmit(code, st, jitEncBlr(JR_S0))
+  if (st.pinGlobal0 != 0u64) { jEmit(code, st, jitEncLdStImm(JO_LDR_X, JR_GLOB0, JR_CTX, JCTX_VMWORDS +% OFF_GLOBALS)) }
+  val okAt = st.pos
+  jEmit(code, st, jitEncCbz(false, false, 0u64))
+  jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, 0u64, TRAP_UNCAUGHT_EXN.toU64(), false))
+  jEmit(code, st, jitEncBcond(JC_NE))
+  jHardPatch(code, st, st.pos -% 1u64, st.trapExit)
+  jEmit(code, st, jitEncLdStImm(JO_STR_W, 0u64, JR_CTX, JCTX_EH_STATUS >> 2u64))
+  jEmit(code, st, jitEncPair(0xA8C0_0000u64, 29u64, 30u64, JR_SP, 2u64))
+  jEmit(code, st, JO_RET)
+  jHardPatch(code, st, okAt, st.pos)
+  for (k in 0u64 until 4u64) {
+    jEmit(code, st, jitEncPair(JO_LDP_X, 2u64 *% k, 2u64 *% k +% 1u64, JR_CTX, (JCTX_RESULTS >> 3u64) +% 2u64 *% k))
+  }
+  jFpCtx(code, st, true, 416u64, 255u64)
+  jEmit(code, st, jitEncPair(0xA8C0_0000u64, 29u64, 30u64, JR_SP, 2u64))
+  jEmit(code, st, JO_RET)
+}
+
+// x17 = the function-table slot of `f`, the entry the stub calls (the table precedes every body).
+fun jEhSlot(code: &mut Slice<U32>, st: &mut JitState, f: U64) {
+  jSharedAddr(code, st, JR_S1, st.functab +% f)
+}
+
+// ---- x86_64 ----
+
+const X_EH_XMM_BYTES: U64 = 96u64
+const JCTX_STACK_TOP: U64 = 320u64  // reserved[15]: the outermost entry_sp while frames nest (host)
+
+// Module stub behind every guarded call: r10 = the callee's typed entry, arguments in their ABI
+// registers. The callee runs below a frame shaped like the trampoline's, which ctx.entry_sp names
+// meanwhile: a trap inside unwinds to it through trapExit. Status 12 (an exception) sets
+// JCTX_EH_STATUS and returns; any other trap continues to the enclosing entry. The callee's
+// results stay in their ABI registers on a normal return. An exception skips the epilogues that
+// restore xmm10..15, so the stub keeps their values for it.
+fun xEmitEhStub(code: &mut Slice<U8>, st: &mut JitState) {
+  st.ehStub = st.pos
+  // [entry_sp][stack top][pad][xmm10..15]: the frame below is aligned as the trampoline's.
+  xLdCtx(code, st, XR_S1, JCTX_ENTRY_SP)
+  xPush(code, st, XR_S1)
+  xLdCtx(code, st, XR_S1, JCTX_STACK_TOP)
+  xPush(code, st, XR_S1)
+  xPush(code, st, XR_S1)
+  // The host scans for exnrefs up to the outermost entry.
+  xTestRR(code, st, true, XR_S1, XR_S1)
+  val known = xJccRel(code, st, XC_NE)
+  xLdCtx(code, st, XR_S1, JCTX_ENTRY_SP)
+  xStCtx(code, st, JCTX_STACK_TOP, XR_S1)
+  xHardPatchRel32(code, st, known, st.pos)
+  xAluRI(code, st, true, 5u64, XR_RSP, X_EH_XMM_BYTES)
+  xSaveXmm(code, st, false, 0xFC00u64, 0u64)
+  val inner = xCallRel(code, st)
+  // Trap landing, eax = the trap code.
+  xSaveXmm(code, st, true, 0xFC00u64, 0u64)
+  xEhStubPop(code, st)
+  xAluRI(code, st, false, 7u64, XR_RAX, TRAP_UNCAUGHT_EXN.toU64())
+  val other = xJccRel(code, st, XC_NE)
+  xHardPatchRel32(code, st, other, st.trapExit)
+  xStCtx(code, st, JCTX_EH_STATUS, XR_RAX)
+  xRet(code, st)
+  // The trampoline's frame: trapExit pops it and returns to the landing above.
+  xHardPatchRel32(code, st, inner, st.pos)
+  xPush(code, st, XR_RBX)
+  xPush(code, st, XR_RBP)
+  xPush(code, st, XR_R12)
+  xPush(code, st, XR_R13)
+  xPush(code, st, XR_CTX)
+  xPush(code, st, XR_MEMBASE)
+  xAluRI(code, st, true, 5u64, XR_RSP, 8u64)
+  xStCtx(code, st, JCTX_ENTRY_SP, XR_RSP)
+  xCallReg(code, st, XR_S0)
+  xAluRI(code, st, true, 0u64, XR_RSP, 8u64)
+  xPop(code, st, XR_MEMBASE)
+  xPop(code, st, XR_CTX)
+  xPop(code, st, XR_R13)
+  xPop(code, st, XR_R12)
+  xPop(code, st, XR_RBP)
+  xPop(code, st, XR_RBX)
+  // Normal return: drop the landing's return address, keep the result registers.
+  xAluRI(code, st, true, 0u64, XR_RSP, 8u64)
+  xEhStubPop(code, st)
+  xRet(code, st)
+}
+
+private fun xEhStubPop(code: &mut Slice<U8>, st: &mut JitState) {
+  xAluRI(code, st, true, 0u64, XR_RSP, X_EH_XMM_BYTES +% 8u64)
+  xPop(code, st, XR_S1)
+  xStCtx(code, st, JCTX_STACK_TOP, XR_S1)
+  xPop(code, st, XR_S1)
+  xStCtx(code, st, JCTX_ENTRY_SP, XR_S1)
+}

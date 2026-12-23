@@ -1,0 +1,329 @@
+package clever_wasm_cli
+import clever_wasm.*
+
+// WASI Preview 1 command adapter. Only guest-visible bytes are lent to this
+// layer. No inherited environment, and no filesystem unless --dir . was given.
+inline fun p1IovOk(p: U64, n: U32, size: U64): Bool =
+  checkRangeBounds(p, n.toU64() << 3u64, size)
+inline fun p1Exit(code: U64): U8 = (code & 255u64).truncU8()
+inline fun p1CopyOk(p: U64, n: U64, size: U64): Bool = checkRangeBounds(p, n, size)
+
+const P1_BADF: U64 = 8u64
+const P1_FAULT: U64 = 21u64
+const P1_INVAL: U64 = 28u64
+const P1_IO: U64 = 29u64
+const P1_NOTSUP: U64 = 58u64
+const P1_NOTCAPABLE: U64 = 76u64
+const P1_READ: U64 = 2u64
+const P1_WRITE: U64 = 64u64
+const P1_SEEK: U64 = 4u64
+const P1_FILE_RIGHTS: U64 = 0x08200066u64
+
+// A descriptor is an index, never a capability handle supplied by the guest.
+data P1File(val handle: U64, val rights: U64, val pos: U64, val size: U64)
+data P1(val imports: Buf<U64>, val argv: Buf<Bytes>, val files: Buf<P1File>, val closed: U64, val exit: U64)
+
+fun p1New(args: &Args, path: &Bytes, first: U64, preopen: Bool): P1 {
+  var argv = Buf<Bytes>()
+  var start = 0u64
+  for (i in 0u64 until path.len) { if (path[i] == 47u8) { start = i + 1 } }
+  argv.push(path.sub(start, path.len - start).toBuf())
+  for (i in first until args.len()) { argv.push(args.bytes(i)) }
+  P1(Buf<U64>(), argv, Buf<P1File>(), if (preopen) 0u64 else 8u64, 256u64)
+}
+
+// Encode parameter count and i64 positions alongside the import ordinal.
+// All other parameters and all results (except proc_exit's empty result) are i32.
+private fun p1Module(name: &Bytes): Bool = name == b"wasi_snapshot_preview1"
+private fun p1Import(name: &Bytes): U64 {
+  if (name == b"fd_write") { return 0x0401u64 }
+  if (name == b"fd_read") { return 0x0402u64 }
+  if (name == b"args_sizes_get") { return 0x0203u64 }
+  if (name == b"args_get") { return 0x0204u64 }
+  if (name == b"environ_sizes_get") { return 0x0205u64 }
+  if (name == b"environ_get") { return 0x0206u64 }
+  if (name == b"clock_time_get") { return 0x020307u64 }
+  if (name == b"clock_res_get") { return 0x0208u64 }
+  if (name == b"random_get") { return 0x0209u64 }
+  if (name == b"proc_exit") { return 0x010au64 }
+  if (name == b"fd_fdstat_get") { return 0x020bu64 }
+  if (name == b"fd_prestat_get") { return 0x020cu64 }
+  if (name == b"fd_prestat_dir_name") { return 0x030du64 }
+  if (name == b"path_open") { return 0x60090eu64 }
+  if (name == b"fd_close") { return 0x010fu64 }
+  if (name == b"fd_seek") { return 0x020410u64 }
+  if (name == b"poll_oneoff") { return 0x0411u64 }
+  0u64
+}
+
+private fun p1Sig(tt: &TypeTab, t: U64, spec: U64): Bool {
+  val np = (spec >> 8) & 255
+  val nr = if ((spec & 255) == 10) 0u64 else 1u64
+  if (spec == 0 || t >= tt.num.toU64() || tt.kind[t] != TK_FUNC ||
+      tt.cnt[t].toU64() != np || tt.rCnt[t].toU64() != nr) { return false }
+  for (i in 0u64 until np) {
+    val ty = if (((spec >> (16 + i)) & 1) != 0) VAL_I64 else VAL_I32
+    if (tyByte(ttAt(tt, tt.off[t], i.truncU32())) != ty) { return false }
+  }
+  nr == 0 || tyByte(ttAt(tt, tt.rOff[t], 0u32)) == VAL_I32
+}
+
+// After validation. Resolve by module + exact name + type, not import order.
+fun p1Link(w: &mut P1, bytes: &Bytes, sig: U64, result: &mut Slice<U64>): Bool {
+  var tt = initTypeTab()
+  var pos = 8u64
+  while (pos < bytes.len) decreases (bytes.len - pos) {
+    val (size, payload, ok) = decodeU32(bytes, pos + 1, bytes.len)
+    if (!ok || !checkRangeBounds(payload, size.toU64(), bytes.len)) { return false }
+    val end = payload + size.toU64()
+    if (bytes[pos] == SEC_TYPE) {
+      if (readTypeSection(tt, bytes, payload, end) != WASM_OK) { return false }
+      if ((sig >> 48) == 1) {
+        val ti = sig & 65535
+        result[1] = tyByte(ttAt(tt, tt.rOff[ti], 0u32)).toU64()
+      }
+    }
+    if (bytes[pos] == SEC_IMPORT) {
+      val (count, p0, _) = decodeU32(bytes, payload, end)
+      var p = p0
+      for (i in 0u32 until count) {
+        val (modOff, modLen, p1, _) = readUtf8Name(bytes, p, end)
+        val (off, len, p2, _) = readUtf8Name(bytes, p1, end)
+        if (p2 >= end || bytes[p2] != 0u8 || !p1Module(bytes.sub(modOff, modLen))) { return false }
+        val (t, next, _) = decodeU32(bytes, p2 + 1, end)
+        val spec = p1Import(bytes.sub(off, len))
+        if (spec == 0) {
+          // Like the existing host, allow unused Preview 1 extensions and
+          // return ENOSYS when called. Only an errno result is supported.
+          val ti = t.toU64()
+          if (tt.rCnt[ti] != 1u16 || tyByte(ttAt(tt, tt.rOff[ti], 0u32)) != VAL_I32 ||
+              tt.cnt[ti].toU64() > JIT_MAX_PARAMS) { return false }
+          w.imports.push((tt.cnt[ti].toU64() << 8) | 255)
+        } else {
+          if (!p1Sig(tt, t.toU64(), spec)) { return false }
+          w.imports.push(spec)
+        }
+        p = next
+      }
+      return true
+    }
+    pos = end
+  }
+  true
+}
+
+private fun p1Open(w: &P1, fd: U64): Bool = if (fd < 4) { (w.closed & (1u64 << fd)) == 0 }
+  else { fd - 4 < w.files.len && w.files[fd - 4].handle != 0 }
+
+private fun p1Rights(w: &P1, fd: U64): U64 =
+  if (fd == 0) P1_READ else if (fd < 3) P1_WRITE else if (fd == 3) 0x2400u64 else w.files[fd - 4].rights
+
+private fun p1Transfer(w: &mut P1, m: &mut Bytes, a: &Slice<U64>, writing: Bool,
+                       out: &mut Out, err: &mut Out, inp: &mut In, fs: &mut Fs): U64 {
+  val fd = a[0]; val base = a[1]; val count = a[2].truncU32(); val result = a[3]
+  if (!p1Open(w, fd) || fd == 3) { return P1_BADF }
+  if ((p1Rights(w, fd) & (if (writing) P1_WRITE else P1_READ)) == 0) { return P1_NOTCAPABLE }
+  if (!p1IovOk(base, count, m.len) || !p1CopyOk(result, 4, m.len)) { return P1_FAULT }
+  // Validate the entire vector before any observable I/O; an invalid
+  // second span must not write the first one or consume input.
+  var requested = 0u64
+  for (i in 0u64 until count.toU64()) {
+    val at = base + i * 8
+    val len = m.loadLe32(at + 4).toU64()
+    if (!p1CopyOk(m.loadLe32(at).toU64(), len, m.len)) { return P1_FAULT }
+    requested = requested + len
+    if (requested > 0xffffffffu64) { return P1_INVAL }
+  }
+  var total = 0u64
+  for (i in 0u64 until count.toU64()) {
+    val at = base + i * 8
+    val p = m.loadLe32(at).toU64(); val len = m.loadLe32(at + 4).toU64()
+    var n = len
+    if (fd == 1) { out.write(m.sub(p, len)) }
+    else if (fd == 2) { err.write(m.sub(p, len)) }
+    else if (fd == 0) { n = inp.readSome(m.sub(p, len)) }
+    else {
+      val f = w.files[fd - 4]
+      n = if (writing) fs.write(f.handle, m.sub(p, len)) else fs.read(f.handle, m.sub(p, len))
+      if (n == fsFail) { if (total == 0) { return P1_IO }; break }
+      val pos = f.pos + n
+      w.files[fd - 4] = f.copy(pos = pos, size = if (writing && pos > f.size) pos else f.size)
+    }
+    total = total + n
+    // Stop on short reads, or before a read could reuse descriptors that
+    // the guest has just overwritten by aliasing its iovec table.
+    if (n < len || (!writing && n != 0 && (fd == 0 || (p < base + count.toU64() * 8 && p + n > at + 8)))) { break }
+  }
+  m.storeLe32(result, total.truncU32())
+  0u64
+}
+
+private fun p1Args(w: &P1, m: &mut Bytes, op: U64, p: U64, q: U64): U64 {
+  if (op == 6) { return if (p <= m.len && q <= m.len) 0u64 else P1_FAULT }
+  var n = 0u64
+  if (op != 5) { for (i in 0u64 until w.argv.len) { n = n + w.argv[i].len + 1 } }
+  if (op != 4) {
+    if (!p1CopyOk(p, 4, m.len) || !p1CopyOk(q, 4, m.len)) { return P1_FAULT }
+    m.storeLe32(p, if (op == 5) 0u32 else w.argv.len.truncU32())
+    m.storeLe32(q, n.truncU32())
+    return 0u64
+  }
+  if (!p1CopyOk(p, w.argv.len * 4, m.len) || !p1CopyOk(q, n, m.len)) { return P1_FAULT }
+  var pos = q
+  for (i in 0u64 until w.argv.len) {
+    val len = w.argv[i].len
+    m.storeLe32(p + i * 4, pos.truncU32())
+    m.sub(pos, len).copyFrom(w.argv[i])
+    m[pos + len] = 0u8
+    pos = pos + len + 1
+  }
+  0u64
+}
+
+private fun p1Path(w: &mut P1, m: &mut Bytes, a: &Slice<U64>, fs: &mut Fs): U64 {
+  val p = a[2]; val n = a[3]; val flags = a[4]; val rights = a[5]; val result = a[8]
+  if (!p1CopyOk(p, n, m.len) || !p1CopyOk(result, 4, m.len)) { return P1_FAULT }
+  if (n == 0) { return 44u64 }
+  if (m[p] == 47u8) { return P1_NOTCAPABLE }
+  var component = p
+  for (i in p until p + n) {
+    if (m[i] == 0u8) { return P1_INVAL }
+    if (m[i] == 47u8) { component = i + 1 }
+    if (i == component + 1 && m[component] == 46u8 && m[i] == 46u8 &&
+        (i + 1 == p + n || m[i + 1] == 47u8)) { return P1_NOTCAPABLE }
+  }
+  if ((rights & ~P1_FILE_RIGHTS) != 0) { return P1_NOTCAPABLE }
+  if ((flags & 2) != 0) { return 54u64 }
+  // Fs has no atomic exclusive-create or append+read mode.
+  if ((flags & ~9u64) != 0 || a[7] != 0) { return P1_NOTSUP }
+  val write = (rights & P1_WRITE) != 0
+  if (flags != 0 && !write) { return P1_NOTCAPABLE }
+  val size = fs.size(m.sub(p, n))
+  if (size == fsFail && (flags & 1) == 0) { return 44u64 }
+  var idx = w.files.len
+  for (i in 0u64 until w.files.len) { if (w.files[i].handle == 0) { idx = i; break } }
+  if (idx >= 1024) { return 33u64 }
+  val h = fs.open(m.sub(p, n), if (write) 3u64 else 0u64)
+  if (h == 0) { return P1_IO }
+  if ((flags & 8) != 0 && fs.truncate(h, 0) == fsFail) { val ignored = fs.close(h); return P1_IO }
+  val f = P1File(h, rights, 0, if (size == fsFail || (flags & 8) != 0) 0u64 else size)
+  if (idx == w.files.len) { w.files.push(f) } else { w.files[idx] = f }
+  m.storeLe32(result, (idx + 4).truncU32())
+  0u64
+}
+
+private fun p1Fd(w: &mut P1, m: &mut Bytes, op: U64, a: &Slice<U64>, fs: &mut Fs): U64 {
+  val fd = a[0]
+  if (!p1Open(w, fd)) { return P1_BADF }
+  if (op == 15) {
+    if (fd < 4) { w.closed = w.closed | (1u64 << fd) }
+    else {
+      val f = w.files[fd - 4]
+      if (fs.close(f.handle) == fsFail) { return P1_IO }
+      w.files[fd - 4] = f.copy(handle = 0u64)
+    }
+    return 0u64
+  }
+  val p = a[1]
+  if (op == 11) {
+    if (!p1CopyOk(p, 24, m.len)) { return P1_FAULT }
+    m.storeLe64(p, if (fd < 3) 2u64 else if (fd == 3) 3u64 else 4u64)
+    m.storeLe64(p + 8, p1Rights(w, fd))
+    m.storeLe64(p + 16, if (fd == 3) P1_FILE_RIGHTS else 0u64)
+    return 0u64
+  }
+  if (op == 16) {
+    if (fd < 4) { return 70u64 }
+    if (!p1CopyOk(a[3], 8, m.len)) { return P1_FAULT }
+    val f = w.files[fd - 4]
+    if ((f.rights & P1_SEEK) == 0) { return P1_NOTCAPABLE }
+    if (a[2] > 2) { return P1_INVAL }
+    val off = p +% (if (a[2] == 0) 0u64 else if (a[2] == 1) f.pos else f.size)
+    if (off >> 63 != 0) { return P1_INVAL }
+    if (fs.seek(f.handle, off) == fsFail) { return P1_IO }
+    w.files[fd - 4] = f.copy(pos = off)
+    m.storeLe64(a[3], off)
+    return 0u64
+  }
+  if (fd != 3) { return P1_BADF }
+  if (op == 14) { return p1Path(w, m, a, fs) }
+  if (op == 12) {
+    if (!p1CopyOk(p, 8, m.len)) { return P1_FAULT }
+    m.storeLe64(p, 1u64 << 32)
+  } else {
+    if (a[2] == 0) { return 37u64 }
+    if (!p1CopyOk(p, a[2], m.len)) { return P1_FAULT }
+    m[p] = 46u8
+  }
+  0u64
+}
+
+// WASI subscription = 48 bytes; event = 32 bytes. Gather subscriptions before
+// writing events: input and output are allowed to overlap in guest memory.
+data P1Event(val user: U64, val kind: U64, val delay: U64, val errno: U64)
+private suspend fun p1Poll(w: &P1, m: &mut Bytes, a: &Slice<U64>, clock: &mut Clock): U64 {
+  val n = a[2]
+  if (!p1CopyOk(a[0], n * 48, m.len) || !p1CopyOk(a[1], n * 32, m.len) || !p1CopyOk(a[3], 4, m.len)) { return P1_FAULT }
+  if (n == 0 || n > 65536) { return P1_INVAL }
+  val start = clock.now()
+  var events = Buf<P1Event>()
+  var wait = fsFail
+  for (i in 0u64 until n) {
+    val p = a[0] + i * 48
+    val kind = m[p + 8].toU64(); val id = m.loadLe32(p + 16).toU64()
+    var delay = 0u64; var errno = 0u64
+    if (kind == 0) {
+      val flags = m.loadLe16(p + 40)
+      if (flags > 1u16 || id > 1) { return P1_INVAL }
+      val base = if (flags == 0u16) 0u64 else if (id == 0) clock.wallNow() else start
+      val timeout = m.loadLe64(p + 24)
+      if (timeout > base) { delay = timeout - base }
+    } else if (kind <= 2) {
+      if (!p1Open(w, id)) { errno = P1_BADF }
+      else if (id == 0 || id == 3) { errno = P1_NOTSUP }
+      else if ((p1Rights(w, id) & (if (kind == 1) P1_READ else P1_WRITE)) == 0) { errno = P1_BADF }
+    } else { return P1_INVAL }
+    events.push(P1Event(m.loadLe64(p), kind, delay, errno))
+    if (delay < wait) { wait = delay }
+  }
+  var elapsed = clock.now() -% start
+  while (elapsed < wait) {
+    val ms = (wait - elapsed - 1) / 1000000 + 1
+    clock.sleepMs(if (ms > 60000) 60000u64 else ms)
+    elapsed = clock.now() -% start
+  }
+  var count = 0u64
+  for (i in 0u64 until n) {
+    val e = events[i]
+    if (e.delay <= elapsed) {
+      val p = a[1] + count * 32
+      m.storeLe64(p, e.user); m.storeLe64(p + 8, e.errno | (e.kind << 16))
+      m.storeLe64(p + 16, 0); m.storeLe64(p + 24, 0)
+      count = count + 1
+    }
+  }
+  m.storeLe32(a[3], count.truncU32())
+  0u64
+}
+
+suspend fun p1Call(w: &mut P1, m: &mut Bytes, f: U64, a: &Slice<U64>, out: &mut Out, err: &mut Out,
+                   inp: &mut In, fs: &mut Fs, clock: &mut Clock, rng: &mut Rng): U64 {
+  val op = w.imports[f] & 255
+  if (op == 255) { return 52u64 }
+  if (op <= 2) { return p1Transfer(w, m, a, op == 1, out, err, inp, fs) }
+  if (op <= 6) { return p1Args(w, m, op, a[0], a[1]) }
+  if (op <= 8) {
+    if (a[0] > 1) { return P1_INVAL }
+    val p = if (op == 7) a[2] else a[1]
+    if (!p1CopyOk(p, 8, m.len)) { return P1_FAULT }
+    m.storeLe64(p, if (op == 8) 1u64 else if (a[0] == 0) clock.wallNow() else clock.now())
+    return 0u64
+  }
+  if (op == 9) {
+    if (!p1CopyOk(a[0], a[1], m.len)) { return P1_FAULT }
+    return if (rng.fill(m.sub(a[0], a[1])) == a[1]) 0u64 else P1_IO
+  }
+  if (op == 10) { w.exit = p1Exit(a[0]).toU64(); return 0u64 }
+  if (op == 17) { return p1Poll(w, m, a, clock) }
+  p1Fd(w, m, op, a, fs)
+}

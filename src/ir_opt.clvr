@@ -74,8 +74,7 @@ private inline fun irCommutative(c: U64): Bool =
   c == 0x46u64 || c == 0x47u64 || c == 0x51u64 || c == 0x52u64 ||
   c == 0x5Bu64 || c == 0x5Cu64 || c == 0x61u64 || c == 0x62u64 ||
   c == 0x6Au64 || c == 0x6Cu64 || (c >= 0x71u64 && c <= 0x73u64) ||
-  c == 0x7Cu64 || c == 0x7Eu64 || (c >= 0x83u64 && c <= 0x85u64) ||
-  c == 0x92u64 || c == 0x94u64 || c == 0xA0u64 || c == 0xA2u64
+  c == 0x7Cu64 || c == 0x7Eu64 || (c >= 0x83u64 && c <= 0x85u64)
 
 private fun irMakeConst(w: &mut Slice<U32>, i: U64, value: U64) {
   irSetOp(w, i, IR_CONST)
@@ -542,7 +541,7 @@ private fun irSimplify(w: &mut Slice<U32>, ir: &mut IrState, i: U64, narrow: Boo
     }
     return
   }
-  if ((op == IR_BINOP || op == IR_CMP) && irCommutative(c) &&
+  if ((op == IR_BINOP || op == IR_CMP) && (irCommutative(c) || (op == IR_BINOP && ircFpComm(c) && irNumConst(w, a))) &&
       irOp(w, a) == IR_CONST && irOp(w, b) != IR_CONST) {
     val temp = a
     a = b
@@ -643,7 +642,38 @@ private fun irSimplify(w: &mut Slice<U32>, ir: &mut IrState, i: U64, narrow: Boo
     if (code == 0x6Bu64 || code == 0x73u64) { irMakeConst(w, i, 0u64); return }
     if (code == 0x71u64 || code == 0x72u64) { irReplace(w, i, a); return }
   }
-  if (code == 0x72u64 || code == 0x73u64) { irRotatePair(w, i, a, b, wide, code == 0x73u64) }
+  if (code == 0x72u64 || code == 0x73u64) {
+    irRotatePair(w, i, a, b, wide, code == 0x73u64)
+    val andCode = if (wide) { 0x83u64 } else { 0x71u64 }
+    if (irOp(w, i) == IR_BINOP && irC(w, i) == c && !known && a != b &&
+        irOp(w, a) == IR_BINOP && irC(w, a) == andCode && irBlock(w, a) == irBlock(w, i) &&
+        irOp(w, b) == IR_BINOP && irC(w, b) == andCode && irBlock(w, b) == irBlock(w, i) &&
+        ir.nInsts < IR_MAX_INSTS) {
+      val a0 = irResolve(w, irA(w, a))
+      val a1 = irResolve(w, irB(w, a))
+      val b0 = irResolve(w, irA(w, b))
+      val b1 = irResolve(w, irB(w, b))
+      var common = IR_NONE
+      var u = IR_NONE
+      var v = IR_NONE
+      if (a0 == b0) { common = a0; u = a1; v = b1 }
+      else if (a0 == b1) { common = a0; u = a1; v = b0 }
+      else if (a1 == b0) { common = a1; u = a0; v = b1 }
+      else if (a1 == b1) { common = a1; u = a0; v = b0 }
+      if (common != IR_NONE) {
+        val block = irBlock(w, i)
+        val comb = irEmit(w, ir, block, IR_BINOP, irTy(w, i), IR_PURE, u, v, c, 0u64)
+        if (comb != IR_NONE) {
+          irUnlinkInst(w, comb)
+          irInsertBefore(w, block, i, comb)
+          irSetA(w, i, common)
+          irSetB(w, i, comb)
+          irSetC(w, i, andCode)
+          return
+        }
+      }
+    }
+  }
   if (!known) { return }
   val x = irImm(w, b)
   // Sign-extension idioms emitted for targets predating the Wasm
@@ -660,6 +690,31 @@ private fun irSimplify(w: &mut Slice<U32>, ir: &mut IrState, i: U64, narrow: Boo
       irSetB(w, i, IR_NONE)
       irSetC(w, i, base +% (if (width == 8u64) { 0u64 } else if (width == 16u64) { 1u64 } else { 2u64 }))
       return
+    }
+  }
+  if ((code == 0x6Au64 || code == 0x6Bu64) && irOp(w, a) == IR_BINOP &&
+      (irC(w, a) == (if (wide) { 0x7Cu64 } else { 0x6Au64 })) &&
+      irBlock(w, a) == irBlock(w, i) && ir.nInsts < IR_MAX_INSTS) {
+    val a2 = irResolve(w, irB(w, a))
+    if (irOp(w, a2) == IR_CONST) {
+      val base = irResolve(w, irA(w, a))
+      val sum = (if (code == 0x6Au64) { irImm(w, a2) +% x } else { irImm(w, a2) -% x }) & full
+      if (sum == 0u64) { irReplace(w, i, base); return }
+      val neg = (0u64 -% sum) & full
+      if (jitImm12Ok(sum) || jitImm12Ok(neg)) {
+        val block = irBlock(w, i)
+        val useSub = !jitImm12Ok(sum)
+        val kc = irEmit(w, ir, block, IR_CONST, irTy(w, i), IR_PURE, IR_NONE, IR_NONE, IR_NONE,
+                        if (useSub) { neg } else { sum })
+        if (kc != IR_NONE) {
+          irUnlinkInst(w, kc)
+          irInsertBefore(w, block, i, kc)
+          irSetA(w, i, base)
+          irSetB(w, i, kc)
+          irSetC(w, i, if (wide) { if (useSub) { 0x7Du64 } else { 0x7Cu64 } } else { if (useSub) { 0x6Bu64 } else { 0x6Au64 } })
+          return
+        }
+      }
     }
   }
   if (x == 0u64) {
@@ -698,7 +753,7 @@ fun irRepairCFG(w: &mut Slice<U32>, ir: &mut IrState) {
   }
   for (b in 0u64 until IR_MAX_BLOCKS) {
     if (b >= ir.nBlocks) { break }
-    for (k in 0u64 until 2049u64) {
+    for (k in 0u64 until IR_MAX_SUCC) {
       if (k >= irSuccCount(w, b)) { break }
       irAddPred(w, ir, irSucc(w, b, k), b)
     }
@@ -742,7 +797,10 @@ private fun irLoopSize(w: &Slice<U32>, b: U64, guard: Bool): (U64, U64) {
   var i = irFirst(w, b)
   var cost = 0u64
   var total = 0u64
-  // Before SSA, distinct definitions on a self-edge predict header phis.
+  // Before SSA, upward-exposed reads paired with a write in `b` predict
+  // true loop-carried header phis (excluding pure block-local scratch temps).
+  var written: Array<U64, 8> = [0u64; 8]
+  var upward: Array<U64, 8> = [0u64; 8]
   var defs: Array<U64, 8> = [0u64; 8]
   var phis = 0u64
   for (j in 0u64 until IR_MAX_INSTS) {
@@ -752,14 +810,19 @@ private fun irLoopSize(w: &Slice<U32>, b: U64, guard: Bool): (U64, U64) {
         (guard && (irFlags(w, i) & (IR_MEM_WRITE | IR_CALL_FLAG | IR_TRAP)) != 0u64)) {
       return (IR_NONE, IR_NONE)
     }
-    if (!guard && op == IR_VSET && irC(w, i) >= irBlockPos(w, b) && irC(w, i) < irBlockStart(w, b)) {
+    if (!guard && (op == IR_VGET || op == IR_VSET) && irC(w, i) >= irBlockPos(w, b) && irC(w, i) < irBlockStart(w, b)) {
       val v = irC(w, i)
       val k = (v >> (6u64 & 63u64)) & 7u64
       val bit = 1u64 << (v & 63u64)
-      if ((defs[k] & bit) == 0u64) {
-        defs[k] = defs[k] | bit
-        phis = phis +% 1u64
-        if (phis > 12u64) { return (IR_NONE, IR_NONE) }
+      if (op == IR_VGET) {
+        if ((written[k] & bit) == 0u64) { upward[k] = upward[k] | bit }
+      } else {
+        written[k] = written[k] | bit
+        if ((upward[k] & bit) != 0u64 && (defs[k] & bit) == 0u64) {
+          defs[k] = defs[k] | bit
+          phis = phis +% 1u64
+          if (phis > 12u64) { return (IR_NONE, IR_NONE) }
+        }
       }
     }
     if (op != IR_VGET && op != IR_VSET) { cost = cost +% 1u64 }
@@ -865,6 +928,95 @@ private inline fun irUnrollFits(ir: &IrState, edges: U64, total: U64, extra: U64
   ir.nBlocks +% extra +% 32u64 <= IR_MAX_BLOCKS && edges +% extra *% 2u64 +% 32u64 <= IR_MAX_EDGES &&
   ir.nInsts +% total *% extra +% 1024u64 <= IR_MAX_INSTS
 
+// Walk up at most 3 single-predecessor blocks from `b` to find a constant
+// initial i32 value written to local slot `s`.
+private fun irFindInitConst(w: &Slice<U32>, b: U64, s: U64): (Bool, U64) {
+  var cur = b
+  for (step in 0u64 until 4u64) {
+    var written = false
+    var ok = false
+    var value = 0u64
+    var i = irFirst(w, cur)
+    for (q in 0u64 until IR_MAX_INSTS) {
+      if (i == IR_NONE) { break }
+      if (irOp(w, i) == IR_VSET && irC(w, i) == s) {
+        written = true
+        val x = irA(w, i)
+        ok = irOp(w, x) == IR_CONST && irTy(w, x) == IR_TY_I32
+        value = if (ok) { irImm(w, x) & 0xFFFF_FFFFu64 } else { 0u64 }
+      }
+      i = irNext(w, i)
+    }
+    if (written) { return (ok, value) }
+    val e = irPredHead(w, cur)
+    if (cur == 0u64 || e == IR_NONE || irNextEdge(w, e) != IR_NONE) { return (false, 0u64) }
+    cur = irPredBlk(w, e)
+  }
+  (false, 0u64)
+}
+
+// Constant trip count (2..8) of a 4-block selectable-diamond loop
+// (h -> arm0/arm1 -> latch -> h/exit), or 0.
+private fun irDiamondTrips(w: &Slice<U32>, pre: U64, h: U64, latch: U64,
+                           arm0: U64, arm1: U64): U64 {
+  if (irTermKind(w, h) != TERM_BR_IF || irTermKind(w, latch) != TERM_BR_IF) { return 0u64 }
+  if (!((irSucc0(w, h) == arm0 && irSucc1(w, h) == arm1) ||
+        (irSucc0(w, h) == arm1 && irSucc1(w, h) == arm0))) { return 0u64 }
+  if (irTermKind(w, arm0) != TERM_JMP || irSucc0(w, arm0) != latch ||
+      irTermKind(w, arm1) != TERM_JMP || irSucc0(w, arm1) != latch) { return 0u64 }
+  val back = irSucc1(w, latch) == h
+  if (back == (irSucc0(w, latch) == h)) { return 0u64 }
+  val cond = irCondVal(w, latch)
+  if (irOp(w, cond) != IR_CMP || irTy(w, irA(w, cond)) != IR_TY_I32 ||
+      irOp(w, irB(w, cond)) != IR_CONST) { return 0u64 }
+  var counter = IR_NONE
+  var next = IR_NONE
+  var i = irFirst(w, latch)
+  for (q in 0u64 until 64u64) {
+    if (i == IR_NONE) { break }
+    if (irHasArgs(irOp(w, i))) { return 0u64 }
+    if (irOp(w, i) == IR_VSET) {
+      val x = irA(w, i)
+      if (x == irA(w, cond) || (irOp(w, irA(w, cond)) == IR_VGET && irC(w, irA(w, cond)) == irC(w, i))) {
+        if (counter != IR_NONE || irOp(w, x) != IR_BINOP || irC(w, x) != 0x6Au64 ||
+            irOp(w, irB(w, x)) != IR_CONST || irOp(w, irA(w, x)) != IR_VGET ||
+            irC(w, irA(w, x)) != irC(w, i)) { return 0u64 }
+        counter = irC(w, i)
+        next = x
+      }
+    }
+    i = irNext(w, i)
+  }
+  if (counter == IR_NONE || i != IR_NONE) { return 0u64 }
+  var written = false
+  i = irFirst(w, latch)
+  for (q in 0u64 until 64u64) {
+    if (i == IR_NONE) { break }
+    if (irOp(w, i) == IR_VSET && irC(w, i) == counter) {
+      if (irA(w, i) != next) { return 0u64 }
+      written = true
+    }
+    if (i == irA(w, next) && written) { return 0u64 }
+    if (i == irA(w, cond) && irOp(w, i) == IR_VGET && !written) { return 0u64 }
+    i = irNext(w, i)
+  }
+  for (k in 0u64 until 3u64) {
+    val blk = if (k == 0u64) { h } else if (k == 1u64) { arm0 } else { arm1 }
+    var v = irFirst(w, blk)
+    for (q in 0u64 until 64u64) {
+      if (v == IR_NONE) { break }
+      if (irHasArgs(irOp(w, v)) || (irOp(w, v) == IR_VSET && irC(w, v) == counter)) { return 0u64 }
+      v = irNext(w, v)
+    }
+    if (v != IR_NONE) { return 0u64 }
+  }
+  val (known, start) = irFindInitConst(w, pre, counter)
+  if (!known) { return 0u64 }
+  val trips = flTrips(start.truncU32(), irImm(w, irB(w, next)).truncU32(), irC(w, cond),
+                      irImm(w, irB(w, cond)).truncU32(), back)
+  if (trips >= 2u64 && trips <= 8u64) { trips } else { 0u64 }
+}
+
 // Before SSA, values cross edges only through VGET/VSET. Clone one
 // natural loop at a time, retaining every side exit and every trap.
 private fun irSmallLoopCopies(w: &mut Slice<U32>, ir: &mut IrState, h: U64, original: U64, edges: U64): U64 {
@@ -919,14 +1071,23 @@ private fun irSmallLoopCopies(w: &mut Slice<U32>, ir: &mut IrState, h: U64, orig
     if (cost > 48u64 || total > 128u64) { return 0u64 }
   }
   if (branches == 0u64 || branches > 2u64 || (irSucc0(w, latch) != h && irSucc1(w, latch) != h)) { return 0u64 }
+  val pre = if (p == latch) { q } else { p }
   if (n == 2u64 && branches == 1u64 && irTermKind(w, latch) == TERM_JMP &&
       edges +% 16u64 < IR_MAX_EDGES &&
-      irSplitVectorLoop(w, ir, if (p == latch) { q } else { p }, h, latch)) { return 1u64 }
-  val copies = if (cost <= 14u64 && branches == 1u64) { 3u64 } else { 1u64 }
+      irSplitVectorLoop(w, ir, pre, h, latch)) { return 1u64 }
+  val trips = if (n == 4u64 && branches == 2u64 && cost <= 18u64 && irSelectHinted(ir, h)) {
+    irDiamondTrips(w, pre, h, latch, member[2u64], member[3u64])
+  } else { 0u64 }
+  val flatten = trips >= 2u64 && trips <= 8u64 &&
+    irUnrollFits(ir, edges, total, trips -% 1u64) &&
+    ir.nBlocks +% (trips -% 1u64) *% n +% 32u64 <= IR_MAX_BLOCKS &&
+    edges +% (trips -% 1u64) *% (n +% branches) +% 32u64 <= IR_MAX_EDGES
+  val copies = if (flatten) { trips -% 1u64 } else if (cost <= 14u64 && branches == 1u64) { 3u64 } else { 1u64 }
   if (!irUnrollFits(ir, edges, total, copies) || ir.nBlocks +% copies *% n +% 32u64 > IR_MAX_BLOCKS ||
       edges +% copies *% (n +% branches) +% 32u64 > IR_MAX_EDGES) { return 0u64 }
+  val exit = if (irSucc1(w, latch) == h) { irSucc0(w, latch) } else { irSucc1(w, latch) }
   val start = ir.nBlocks
-  for (k in 0u64 until 3u64) {
+  for (k in 0u64 until 7u64) {
     if (k >= copies) { break }
     val row = ir.nBlocks
     for (j in 0u64 until 4u64) {
@@ -936,20 +1097,29 @@ private fun irSmallLoopCopies(w: &mut Slice<U32>, ir: &mut IrState, h: U64, orig
       irSetBlockStart(w, dst, irBlockStart(w, src))
       irSetBlockPos(w, dst, irBlockPos(w, src))
       irCloneTestedBlock(w, ir, src, dst)
-      for (side in 0u64 until 2u64) {
-        if (side >= irSuccCount(w, src)) { break }
-        val target = irSucc(w, src, side)
-        var to = target
-        if (target == h && k +% 1u64 < copies) { to = row +% n }
-        for (m in 1u64 until 4u64) {
-          if (m < n && target == member[m & 3u64]) { to = row +% m }
+      if (flatten && src == latch) {
+        val next = if (k +% 1u64 < copies) { row +% n } else { exit }
+        irSetTerm(w, dst, TERM_JMP, IR_NONE, next, IR_NO_BLK, 0u64)
+      } else {
+        for (side in 0u64 until 2u64) {
+          if (side >= irSuccCount(w, src)) { break }
+          val target = irSucc(w, src, side)
+          var to = target
+          if (target == h && k +% 1u64 < copies) { to = row +% n }
+          for (m in 1u64 until 4u64) {
+            if (m < n && target == member[m & 3u64]) { to = row +% m }
+          }
+          if (side == 0u64) { irSetSucc0(w, dst, to) } else { irSetSucc1(w, dst, to) }
         }
-        if (side == 0u64) { irSetSucc0(w, dst, to) } else { irSetSucc1(w, dst, to) }
       }
     }
   }
-  if (irSucc0(w, latch) == h) { irSetSucc0(w, latch, start) }
-  if (irSucc1(w, latch) == h) { irSetSucc1(w, latch, start) }
+  if (flatten) {
+    irSetTerm(w, latch, TERM_JMP, IR_NONE, start, IR_NO_BLK, 0u64)
+  } else {
+    if (irSucc0(w, latch) == h) { irSetSucc0(w, latch, start) }
+    if (irSucc1(w, latch) == h) { irSetSucc1(w, latch, start) }
+  }
   copies *% (n +% branches)
 }
 
@@ -1122,17 +1292,23 @@ private fun irSLP(w: &mut Slice<U32>, ir: &IrState) {
 // neither the counter nor an intermediate update can wrap. Retain the
 // last test and all memory operations in their original order.
 private fun irWholeGroups(w: &Slice<U32>, h: U64, copies: U64): Bool {
-  if (h == 0u64 || irSucc1(w, h) != h) { return false }
+  val zero = irSucc0(w, h) == h
+  if (h == 0u64 || zero == (irSucc1(w, h) == h)) { return false }
   val test = irCondVal(w, h)
   var update = test
   var bound = 0u64
   var cmp = 0x47u64
   if (irOp(w, test) == IR_CMP) {
-    cmp = irC(w, test)
+    val raw = irC(w, test)
+    cmp = if (!zero) { raw }
+          else if (raw == 0x46u64) { 0x47u64 }
+          else if (raw == 0x4Fu64) { 0x49u64 }
+          else if (raw == 0x4Du64) { 0x4Bu64 }
+          else { 0u64 }
     if ((cmp != 0x47u64 && cmp != 0x49u64 && cmp != 0x4Bu64) || irOp(w, irB(w, test)) != IR_CONST) { return false }
     update = irA(w, test)
     bound = irImmLo(w, irB(w, test))
-  }
+  } else if (zero) { return false }
   if (irOp(w, update) != IR_BINOP || (irC(w, update) != 0x6Au64 && irC(w, update) != 0x6Bu64) ||
       irOp(w, irA(w, update)) != IR_VGET || irOp(w, irB(w, update)) != IR_CONST) { return false }
   val delta = irImmLo(w, irB(w, update))
@@ -1159,18 +1335,9 @@ private fun irWholeGroups(w: &Slice<U32>, h: U64, copies: U64): Bool {
     i = irNext(w, i)
   }
   if (!assigned) { return false }
-  i = irLast(w, pre)
-  for (j in 0u64 until 128u64) {
-    if (i == IR_NONE) { break }
-    if (irOp(w, i) == IR_VSET && irC(w, i) == local) {
-      if (irOp(w, irA(w, i)) != IR_CONST) { return false }
-      val start = irImmLo(w, irA(w, i))
-      if (if (down) { start <= bound } else { start >= bound }) { return false }
-      return ((start -% bound) & (stride *% copies -% 1u64)) == 0u64
-    }
-    i = irPrev(w, i)
-  }
-  false
+  val (known, start) = irFindInitConst(w, pre, local)
+  if (!known || (if (down) { start <= bound } else { start >= bound })) { return false }
+  ((start -% bound) & (stride *% copies -% 1u64)) == 0u64
 }
 
 // Repeated exit tests on a mixed integer-index / FP load chain do
@@ -1278,6 +1445,94 @@ private fun irStrideLoop(w: &mut Slice<U32>, ir: &mut IrState, h: U64): Bool {
   true
 }
 
+// Guarded 4x unrolling for constant-stride unsigned counted loops
+// (`next = idx + step; next <u end`): run 4 iterations in one block
+// whenever zext(idx) + 4*step <u zext(end), then finish in the scalar tail.
+private fun irConstStrideGuard(w: &mut Slice<U32>, ir: &mut IrState, b: U64,
+                               idx: U64, span: U64, endVal: U64, endIsConst: Bool,
+                               tail: U64, loop: U64) {
+  val x = irEmit(w, ir, b, IR_UNOP, IR_TY_I64, IR_PURE, idx, IR_NONE, 0xADu64, 0u64)
+  val k = irEmit(w, ir, b, IR_CONST, IR_TY_I64, IR_PURE, IR_NONE, IR_NONE, 0u64, span)
+  val next4 = irEmit(w, ir, b, IR_BINOP, IR_TY_I64, IR_PURE, x, k, 0x7Cu64, 0u64)
+  val y = if (endIsConst) {
+    irEmit(w, ir, b, IR_CONST, IR_TY_I64, IR_PURE, IR_NONE, IR_NONE, 0u64, endVal)
+  } else {
+    val e = irEmit(w, ir, b, IR_VGET, IR_TY_I32, 0u64, IR_NONE, IR_NONE, endVal, 0u64)
+    irEmit(w, ir, b, IR_UNOP, IR_TY_I64, IR_PURE, e, IR_NONE, 0xADu64, 0u64)
+  }
+  val cond = irEmit(w, ir, b, IR_CMP, IR_TY_I32, IR_PURE, next4, y, 0x54u64, 0u64)
+  irSetTerm(w, b, TERM_BR_IF, cond, tail, loop, 0u64)
+}
+
+private fun irConstStrideLoop(w: &mut Slice<U32>, ir: &mut IrState, h: U64, edges: U64): Bool {
+  if (h == 0u64 || ir.nBlocks +% 8u64 > IR_MAX_BLOCKS || edges +% 12u64 > IR_MAX_EDGES ||
+      ir.nInsts +% 256u64 > IR_EXPAND_LIMIT) { return false }
+  val test = irCondVal(w, h)
+  val zero = irSucc0(w, h) == h
+  if (irOp(w, test) != IR_CMP || irC(w, test) != (if (zero) { 0x4Fu64 } else { 0x49u64 })) { return false }
+  val next = irA(w, test)
+  val end = irB(w, test)
+  val endIsConst = irOp(w, end) == IR_CONST
+  if (!endIsConst && irOp(w, end) != IR_VGET) { return false }
+  if (irOp(w, next) != IR_BINOP || irC(w, next) != 0x6Au64) { return false }
+  val idx = irA(w, next)
+  val stepNode = irB(w, next)
+  if (irOp(w, idx) != IR_VGET || irOp(w, stepNode) != IR_CONST) { return false }
+  val step = irImmLo(w, stepNode)
+  if (step == 0u64 || step > 256u64) { return false }
+  val slot = irC(w, idx)
+  val endVal = if (endIsConst) { irImmLo(w, end) } else { irC(w, end) }
+  if (!endIsConst && endVal == slot) { return false }
+  var written = false
+  var access = false
+  var i = irFirst(w, h)
+  for (k in 0u64 until 64u64) {
+    if (i == IR_NONE) { break }
+    val op = irOp(w, i)
+    if (op == IR_VSET) {
+      val v = irC(w, i)
+      if (!endIsConst && v == endVal) { return false }
+      if (v == slot) {
+        if (written || irA(w, i) != next) { return false }
+        written = true
+      }
+    } else if (op == IR_LOAD || op == IR_STORE) { access = true }
+    else if (op != IR_VGET && op != IR_CONST && op != IR_BINOP && op != IR_UNOP &&
+             op != IR_CMP && op != IR_SELECT && op != IR_GGET) { return false }
+    if (i == idx && written) { return false }
+    i = irNext(w, i)
+  }
+  if (!access || !written || i != IR_NONE) { return false }
+  val exit = if (zero) { irSucc1(w, h) } else { irSucc0(w, h) }
+  val tail = irNewBlock(w, ir)
+  val pre = irNewBlock(w, ir)
+  val body = irNewBlock(w, ir)
+  irSetBlockStart(w, tail, irBlockStart(w, h))
+  irSetBlockPos(w, tail, irBlockPos(w, h))
+  irSetBlockStart(w, pre, irBlockStart(w, h))
+  irSetBlockPos(w, pre, irBlockPos(w, h))
+  irSetBlockStart(w, body, irBlockStart(w, h))
+  irSetBlockPos(w, body, irBlockPos(w, h))
+  i = irFirst(w, h)
+  for (k in 0u64 until 64u64) {
+    if (i == IR_NONE) { break }
+    val after = irNext(w, i)
+    irUnlinkInst(w, i)
+    irAppendInst(w, tail, i)
+    i = after
+  }
+  irSetTerm(w, tail, TERM_BR_IF, test, if (zero) { tail } else { exit }, if (zero) { exit } else { tail }, 0u64)
+  val a = irEmit(w, ir, h, IR_VGET, IR_TY_I32, 0u64, IR_NONE, IR_NONE, slot, 0u64)
+  val span = step *% 4u64
+  irConstStrideGuard(w, ir, h, a, span, endVal, endIsConst, tail, pre)
+  irSetTerm(w, pre, TERM_JMP, IR_NONE, body, IR_NO_BLK, 0u64)
+  for (k in 0u64 until 4u64) {
+    irCloneTestedBlock(w, ir, tail, body)
+  }
+  irConstStrideGuard(w, ir, body, irScratch(w, next), span, endVal, endIsConst, tail, body)
+  true
+}
+
 // Preserve every intermediate exit, including the scalar path following
 // a vector prefix. A failed guard may reach the very first iteration.
 private fun irCloneWithExits(w: &mut Slice<U32>, ir: &mut IrState, h: U64, extra: U64) {
@@ -1321,7 +1576,7 @@ private fun irUnrollLoops(w: &mut Slice<U32>, ir: &mut IrState): Bool {
         edges = edges +% 8u64
       } else if (irMultiAccLoop(w, ir, h, edges)) {
         changed = true
-        edges = edges +% 5u64
+        edges = edges +% 6u64
       } else {
         irVectorPrefix(w, ir, h)
         val (cost, total) = irLoopSize(w, h, false)
@@ -1330,9 +1585,15 @@ private fun irUnrollLoops(w: &mut Slice<U32>, ir: &mut IrState): Bool {
           if (cost <= 12u64 && irUnrollFits(ir, edges, total, 4u64) && irStrideLoop(w, ir, h)) {
             edges = edges +% 4u64
             changed = true
+          } else if (cost <= 56u64 && irUnrollFits(ir, edges, total, 3u64) && irWholeGroups(w, h, 4u64)) {
+            irCloneTestedBlock(w, ir, h, h)
+            irCloneTestedBlock(w, ir, h, h)
           } else if (irWholeGroups(w, h, extra +% 1u64)) {
             irCloneTestedBlock(w, ir, h, h)
             if (extra == 3u64) { irCloneTestedBlock(w, ir, h, h) }
+          } else if (cost <= 18u64 && irUnrollFits(ir, edges, total, 5u64) && irConstStrideLoop(w, ir, h, edges)) {
+            edges = edges +% 7u64
+            changed = true
           } else if (!ir.targetX86 || !irIndexedReads(w, h)) {
             irCloneWithExits(w, ir, h, extra)
             edges = edges +% extra *% 2u64
@@ -1662,7 +1923,7 @@ private fun irFoldPhiJoin(w: &mut Slice<U32>, ir: &mut IrState, m: U64): Bool {
   for (j in 0u64 until IR_MAX_BLOCKS) {
     if (e == IR_NONE) { break }
     val p = irPredBlk(w, e)
-    for (k in 0u64 until 2049u64) {
+    for (k in 0u64 until IR_MAX_SUCC) {
       if (k >= irSuccCount(w, p)) { break }
       if (irSucc(w, p, k) == m) {
         if (irTermKind(w, p) == TERM_BR_TAB) { irSetArg(w, irSucc0(w, p) +% k, dst) }
@@ -1778,7 +2039,7 @@ private fun irJumpThread(w: &mut Slice<U32>, ir: &mut IrState, foldJoins: Bool):
   }
   for (b in 0u64 until IR_MAX_BLOCKS) {
     if (b >= ir.nBlocks) { break }
-    for (k in 0u64 until 2049u64) {
+    for (k in 0u64 until IR_MAX_SUCC) {
       if (k >= irSuccCount(w, b)) { break }
       val old = irSucc(w, b, k)
       var dst = old
@@ -1808,7 +2069,7 @@ private fun irJumpThread(w: &mut Slice<U32>, ir: &mut IrState, foldJoins: Bool):
 
 // Call before transferring the terminator from t to b.
 fun irRenamePredecessor(w: &mut Slice<U32>, t: U64, b: U64) {
-  for (k in 0u64 until 2049u64) {
+  for (k in 0u64 until IR_MAX_SUCC) {
     if (k >= irSuccCount(w, t)) { break }
     var p = irFirst(w, irSucc(w, t, k))
     for (q in 0u64 until IR_MAX_VARS) {
@@ -1886,7 +2147,7 @@ fun irFoldAndSimplify(w: &mut Slice<U32>, ir: &mut IrState, narrow: Bool) {
     if (!edges && !changed) { break }
   }
   irFlatten(w, ir)
-  if (ir.regionEnd == 0u64 && ir.nInsts <= IR_EXPAND_LIMIT) { irJumpThread(w, ir, false) }
+  if (ir.nInsts <= IR_EXPAND_LIMIT) { irJumpThread(w, ir, false) }
 }
 
 inline fun irImmutable(ir: &IrState, g: U64): Bool =
@@ -2059,8 +2320,9 @@ fun irDominatorGVN(w: &mut Slice<U32>, st: &JitState, ir: &mut IrState) {
   // Other phases reuse this arena between functions. Clear on first
   // use as well as stamp wrap so stale entries cannot become candidates.
   // Keep the table size stable across passes as new address nodes appear.
-  val mask = if (st.codeLen <= 64u64) { 511u64 } else if (st.codeLen <= 128u64) { 2047u64 } else if (st.codeLen <= 512u64) { 4095u64 }
-             else if (st.codeLen <= IR_EXPAND_LIMIT) { 16383u64 } else { IR_GVN_SIZE -% 1u64 }
+  val size = if (ir.regionEnd != 0u64) { ir.regionEnd -% ir.regionStart } else { st.codeLen }
+  val mask = if (size <= 64u64) { 511u64 } else if (size <= 128u64) { 2047u64 } else if (size <= 512u64) { 4095u64 }
+             else if (size <= IR_EXPAND_LIMIT) { 16383u64 } else { IR_GVN_SIZE -% 1u64 }
   if (ir.gvnStamp == 0u64 || ir.gvnStamp == IR_NONE) {
     for (k in 0u64 until IR_GVN_SIZE) {
       if (k > mask) { break }
@@ -2769,7 +3031,12 @@ fun irMaterializeMemBases(w: &mut Slice<U32>, ir: &mut IrState, arm: Bool): Bool
         if (i == IR_NONE) { break }
         if (irRawMemory(w, i)) {
           val a = irA(w, i)
-          if (a < IR_MAX_INSTS) { irSetScratch(w, a, irScratch(w, a) +% 1u64) }
+          val off = irImmLo(w, i)
+          val load = irOp(w, i) == IR_LOAD
+          val shift = if (load) { jitLoadShift(irC(w, i)) } else { jitStoreShift(irC(w, i)) }
+          val outOfRange = (irLoopDepth(w, b) != 0u64 || off >= 4096u64) &&
+            (off >= (4096u64 << (shift & 63u64)) || (off & ((1u64 << (shift & 63u64)) -% 1u64)) != 0u64)
+          if (a < IR_MAX_INSTS && !outOfRange) { irSetScratch(w, a, irScratch(w, a) +% 1u64) }
         }
         i = irNext(w, i)
       }
@@ -2786,10 +3053,11 @@ fun irMaterializeMemBases(w: &mut Slice<U32>, ir: &mut IrState, arm: Bool): Bool
         val load = irOp(w, i) == IR_LOAD
         val op = irC(w, i)
         val shift = if (load) { jitLoadShift(op) } else { jitStoreShift(op) }
-        val indexed = (irLoopDepth(w, b) != 0u64 || off >= 4096u64) &&
-          (off >= (4096u64 << (shift & 63u64)) || (off & ((1u64 << (shift & 63u64)) -% 1u64)) != 0u64)
         val multi = arm && a < IR_MAX_INSTS && (irScratch(w, a) & IR_NONE) >= 2u64
         val hoistable = arm && irLoopDepth(w, irBlock(w, a)) < irLoopDepth(w, b)
+        val indexed = (irLoopDepth(w, b) != 0u64 || off >= 4096u64) &&
+          (off >= (4096u64 << (shift & 63u64)) || (off & ((1u64 << (shift & 63u64)) -% 1u64)) != 0u64 ||
+           (arm && irLoopDepth(w, b) != 0u64 && off != 0u64 && !multi && !hoistable && irOp(w, a) != IR_CONST))
         if (irScaledAddress(w, ir, i, shift, arm)) { added = true }
         else if (arm && irOp(w, a) != IR_CONST && (indexed || multi || hoistable)) {
           // The low half holds the use count, the high half a recent
@@ -3443,6 +3711,308 @@ private fun irWrapAddress(w: &mut Slice<U32>, ir: &IrState) {
   }
 }
 
+// Extract a single-use constant rotate in block `b` as (ok, rightAmount, src).
+private fun irRotConst(w: &Slice<U32>, b: U64, v: U64, rotlOp: U64, mask: U64): (Bool, U64, U64) {
+  if (v >= IR_MAX_INSTS || irOp(w, v) != IR_BINOP || irBlock(w, v) != b || irUses(w, v) != 1u64) {
+    return (false, 0u64, IR_NONE)
+  }
+  val c = irC(w, v)
+  val rotrOp = rotlOp +% 1u64
+  if (c != rotlOp && c != rotrOp) { return (false, 0u64, IR_NONE) }
+  val amt = irB(w, v)
+  if (irOp(w, amt) != IR_CONST) { return (false, 0u64, IR_NONE) }
+  val k = irImm(w, amt) & mask
+  val right = if (c == rotrOp) { k } else { ((mask +% 1u64) -% k) & mask }
+  (right != 0u64, right, irA(w, v))
+}
+
+// Reassociate linear rotate-XOR recurrences over GF(2)^W:
+//   rotr(rotr(phi, k1) ^ e, k2) ^ d  ==  rotr(phi, (k1 + k2) mod W) ^ (rotr(e, k2) ^ d)
+// Pushes the loop-carried phi to the outermost XOR so unrolled bodies
+// execute independent word rotations in parallel off the critical path.
+private fun irReassocRotXor(w: &mut Slice<U32>, ir: &mut IrState) {
+  irCountUses(w, ir)
+  for (b in 0u64 until IR_MAX_BLOCKS) {
+    if (b >= ir.nBlocks || ir.failed != 0u64) { break }
+    var i = irFirst(w, b)
+    for (step in 0u64 until IR_MAX_INSTS) {
+      if (i == IR_NONE || ir.nInsts +% 4u64 > IR_MAX_INSTS) { break }
+      val next = irNext(w, i)
+      val c = irC(w, i)
+      if (irOp(w, i) == IR_BINOP && (c == 0x73u64 || c == 0x85u64)) {
+        val wide = c == 0x85u64
+        val rotlOp = if (wide) { 0x89u64 } else { 0x77u64 }
+        val rotrOp = rotlOp +% 1u64
+        val mask = if (wide) { 63u64 } else { 31u64 }
+        var r2 = irA(w, i)
+        var d = irB(w, i)
+        val (o2a, k2a, x1a) = irRotConst(w, b, r2, rotlOp, mask)
+        var ok2 = o2a
+        var k2 = k2a
+        var x1 = x1a
+        if (!ok2) {
+          r2 = irB(w, i)
+          d = irA(w, i)
+          val (o2, kk2, xx1) = irRotConst(w, b, r2, rotlOp, mask)
+          ok2 = o2; k2 = kk2; x1 = xx1
+        }
+        if (ok2 && x1 < IR_MAX_INSTS && irOp(w, x1) == IR_BINOP && irC(w, x1) == c &&
+            irBlock(w, x1) == b && irUses(w, x1) == 1u64) {
+          var r1 = irA(w, x1)
+          var e = irB(w, x1)
+          val (o1a, k1a, aa1) = irRotConst(w, b, r1, rotlOp, mask)
+          var ok1 = o1a
+          var k1 = k1a
+          var a = aa1
+          if (!ok1) {
+            r1 = irB(w, x1)
+            e = irA(w, x1)
+            val (o1, kk1, aa) = irRotConst(w, b, r1, rotlOp, mask)
+            ok1 = o1; k1 = kk1; a = aa
+          }
+          if (ok1 && a < IR_MAX_INSTS && irOp(w, a) == IR_PHI && irBlock(w, a) == b) {
+            val ty = irTy(w, i)
+            val k12 = (k1 +% k2) & mask
+            val ck2 = irEmit(w, ir, b, IR_CONST, ty, IR_PURE, IR_NONE, IR_NONE, IR_NONE, k2)
+            if (ck2 != IR_NONE) {
+              irUnlinkInst(w, ck2); irInsertBefore(w, b, i, ck2)
+              irUnlinkInst(w, r2); irInsertBefore(w, b, i, r2)
+              irSetA(w, r2, e); irSetB(w, r2, ck2); irSetC(w, r2, rotrOp)
+              irUnlinkInst(w, x1); irInsertBefore(w, b, i, x1)
+              irSetA(w, x1, r2); irSetB(w, x1, d)
+              irSetUses(w, ck2, 1u64)
+              if (k12 == 0u64) {
+                irSetA(w, i, a); irSetB(w, i, x1)
+                irSetUses(w, r1, 0u64)
+              } else {
+                val ck12 = irEmit(w, ir, b, IR_CONST, ty, IR_PURE, IR_NONE, IR_NONE, IR_NONE, k12)
+                if (ck12 != IR_NONE) {
+                  irUnlinkInst(w, ck12); irInsertBefore(w, b, i, ck12)
+                  irUnlinkInst(w, r1); irInsertBefore(w, b, i, r1)
+                  irSetA(w, r1, a); irSetB(w, r1, ck12); irSetC(w, r1, rotrOp)
+                  irSetA(w, i, r1); irSetB(w, i, x1)
+                  irSetUses(w, ck12, 1u64)
+                }
+              }
+            }
+          }
+        }
+      }
+      i = next
+    }
+  }
+}
+
+// ---------------------------------------------------------------------
+// Affine induction variable strength reduction (`irStrengthReduce`).
+//
+// In a single-block loop `pre -> h -> h / exit` with basic i32 IV phi
+// `iv` stepping by constant `totalStep`, every memory address of the
+// form `(((iv + delta) * mult + bias) << sh)` (mod 2^32) with invariant
+// `mult`/`bias` and constant `sh <= 4` obeys the exact Z/2^32Z ring
+// identity:
+//   (((iv + d) * m + b) << s) == (((iv * m + b) << s) + d * (m << s)).
+// Grouping occurrences by `(mult, bias, sh)` replaces per-iteration
+// multiplies and shifts with one loop-carried address phi and simple
+// additions.
+
+private fun srIvDelta(w: &Slice<U32>, iv: U64, v: U64): (Bool, U64) {
+  if (v == iv) { return (true, 0u64) }
+  if (irOp(w, v) == IR_BINOP && irA(w, v) == iv && irOp(w, irB(w, v)) == IR_CONST) {
+    val c = irC(w, v)
+    val imm = irImmLo(w, irB(w, v))
+    if (c == 0x6Au64) { return (true, imm) }
+    if (c == 0x6Bu64) { return (true, (0u64 -% imm) & 0xFFFF_FFFFu64) }
+  }
+  (false, 0u64)
+}
+
+private inline fun srInv(w: &Slice<U32>, ir: &IrState, pre: U64, v: U64): Bool =
+  v < ir.nInsts && irTy(w, v) == IR_TY_I32 && irDominates(w, ir, irBlock(w, v), pre)
+
+private fun srParse(w: &Slice<U32>, ir: &IrState, h: U64, pre: U64, iv: U64, e: U64): (Bool, U64, U64, U64, U64) {
+  if (e >= ir.nInsts || irBlock(w, e) != h || irTy(w, e) != IR_TY_I32) { return (false, IR_NONE, IR_NONE, 0u64, 0u64) }
+  var cur = e
+  var sh = 0u64
+  if (irOp(w, cur) == IR_BINOP && irC(w, cur) == 0x74u64 && irOp(w, irB(w, cur)) == IR_CONST) {
+    val s = irImmLo(w, irB(w, cur)) & 31u64
+    if (s >= 1u64 && s <= 4u64) { sh = s; cur = irA(w, cur) }
+  }
+  var bias = IR_NONE
+  val (d0, _) = srIvDelta(w, iv, cur)
+  if (!d0 && irOp(w, cur) == IR_BINOP && irC(w, cur) == 0x6Au64) {
+    val a = irA(w, cur)
+    val b = irB(w, cur)
+    if (srInv(w, ir, pre, a)) { bias = a; cur = b }
+    else if (srInv(w, ir, pre, b)) { bias = b; cur = a }
+  }
+  var mult = IR_NONE
+  if (irOp(w, cur) == IR_BINOP && irC(w, cur) == 0x6Cu64) {
+    val a = irA(w, cur)
+    val b = irB(w, cur)
+    if (srInv(w, ir, pre, a)) { mult = a; cur = b }
+    else if (srInv(w, ir, pre, b)) { mult = b; cur = a }
+  }
+  val (ok, delta) = srIvDelta(w, iv, cur)
+  (ok && (mult != IR_NONE || sh != 0u64), mult, bias, sh, delta)
+}
+
+private fun irStrengthReduce(w: &mut Slice<U32>, ir: &mut IrState): Bool {
+  if (ir.hasLoops == 0u64 || ir.nInsts +% 96u64 > IR_EXPAND_LIMIT || ir.nArgs +% 16u64 > IR_MAX_ARGS) { return false }
+  var changed = false
+  for (h in 1u64 until IR_MAX_BLOCKS) {
+    if (h >= ir.nBlocks || ir.failed != 0u64 || ir.nInsts +% 64u64 > IR_EXPAND_LIMIT ||
+        ir.nArgs +% 4u64 > IR_MAX_ARGS) { break }
+    val pre = irPreheader(w, h)
+    if (irLoopHeader(w, h) == h && pre != IR_NO_BLK && pre < ir.nBlocks &&
+        irTermKind(w, pre) == TERM_JMP && irSucc0(w, pre) == h &&
+        irTermKind(w, h) == TERM_BR_IF && (irSucc0(w, h) == h) != (irSucc1(w, h) == h)) {
+      var iv = IR_NONE
+      var init = IR_NONE
+      var totalStep = 0u64
+      var p = irFirst(w, h)
+      for (k in 0u64 until 32u64) {
+        if (p == IR_NONE || irOp(w, p) != IR_PHI) { break }
+        if (irTy(w, p) == IR_TY_I32 && irC(w, p) == 2u64) {
+          val a0 = irArg(w, irImmLo(w, p))
+          val a1 = irArg(w, irImmLo(w, p) +% 1u64)
+          val b0 = a0 >> 16u64
+          val b1 = a1 >> 16u64
+          val next = if (b0 == h && b1 == pre) { a0 & IR_NONE } else if (b1 == h && b0 == pre) { a1 & IR_NONE } else { IR_NONE }
+          val start = if (b0 == h && b1 == pre) { a1 & IR_NONE } else { a0 & IR_NONE }
+          if (next != IR_NONE && irOp(w, next) == IR_BINOP && irC(w, next) == 0x6Au64 &&
+              irA(w, next) == p && irOp(w, irB(w, next)) == IR_CONST) {
+            val stp = irImmLo(w, irB(w, next))
+            if (stp >= 1u64 && stp <= 16u64) { iv = p; init = start; totalStep = stp; break }
+          }
+        }
+        p = irNext(w, p)
+      }
+      if (iv != IR_NONE) {
+        var mMem: Array<U64, 32> = [IR_NONE; 32]
+        var mGrp: Array<U64, 32> = [0u64; 32]
+        var mDel: Array<U64, 32> = [0u64; 32]
+        var nMem = 0u64
+        var gMult: Array<U64, 4> = [IR_NONE; 4]
+        var gBias: Array<U64, 4> = [IR_NONE; 4]
+        var gSh: Array<U64, 4> = [0u64; 4]
+        var gCnt: Array<U64, 4> = [0u64; 4]
+        var gBad: Array<Bool, 4> = [false; 4]
+        var nGrp = 0u64
+        var i = irFirst(w, h)
+        for (k in 0u64 until IR_MAX_INSTS) {
+          if (i == IR_NONE || nMem >= 32u64) { break }
+          val op = irOp(w, i)
+          if (irIsCall(op) || op == IR_RUN || op == IR_MAP || op == IR_PACK) { nGrp = 0u64; break }
+          if (irRawMemory(w, i)) {
+            val (ok, mult, bias, sh, delta) = srParse(w, ir, h, pre, iv, irA(w, i))
+            if (ok) {
+              var g = nGrp
+              for (q in 0u64 until 4u64) {
+                if (q >= nGrp) { break }
+                if (gMult[q] == mult && gBias[q] == bias && gSh[q] == sh) { g = q; break }
+              }
+              if (g == nGrp && nGrp < 4u64) {
+                gMult[g & 3u64] = mult
+                gBias[g & 3u64] = bias
+                gSh[g & 3u64] = sh
+                gCnt[g & 3u64] = 0u64
+                gBad[g & 3u64] = false
+                nGrp = nGrp +% 1u64
+              }
+              if (g < nGrp) {
+                if (mult != IR_NONE && (totalStep > 8u64 || delta >= totalStep)) { gBad[g & 3u64] = true }
+                mMem[nMem & 31u64] = i
+                mGrp[nMem & 31u64] = g
+                mDel[nMem & 31u64] = delta
+                nMem = nMem +% 1u64
+                gCnt[g & 3u64] = gCnt[g & 3u64] +% 1u64
+              }
+            }
+          }
+          i = irNext(w, i)
+        }
+        var afterPhi = irFirst(w, h)
+        for (k in 0u64 until 64u64) {
+          if (afterPhi == IR_NONE || irOp(w, afterPhi) != IR_PHI) { break }
+          afterPhi = irNext(w, afterPhi)
+        }
+        for (g in 0u64 until 4u64) {
+          if (g >= nGrp || ir.nInsts +% 32u64 > IR_EXPAND_LIMIT || ir.nArgs +% 2u64 > IR_MAX_ARGS) { break }
+          val mult = gMult[g]
+          val bias = gBias[g]
+          val sh = gSh[g]
+          if (!gBad[g] && (mult != IR_NONE || gCnt[g] >= 2u64)) {
+            var base0 = init
+            if (mult != IR_NONE) { base0 = irEmit(w, ir, pre, IR_BINOP, IR_TY_I32, IR_PURE, base0, mult, 0x6Cu64, 0u64) }
+            if (bias != IR_NONE) { base0 = irEmit(w, ir, pre, IR_BINOP, IR_TY_I32, IR_PURE, base0, bias, 0x6Au64, 0u64) }
+            if (sh != 0u64) {
+              val cs = irEmit(w, ir, pre, IR_CONST, IR_TY_I32, IR_PURE, IR_NONE, IR_NONE, IR_NONE, sh)
+              base0 = irEmit(w, ir, pre, IR_BINOP, IR_TY_I32, IR_PURE, base0, cs, 0x74u64, 0u64)
+            }
+            val at = irReserveArgs(ir, 2u64)
+            val gPhi = irEmit(w, ir, h, IR_PHI, IR_TY_I32, 0u64, IR_NONE, IR_NONE, 2u64, at)
+            if (gPhi == IR_NONE || at == IR_NONE) { break }
+            irUnlinkInst(w, gPhi)
+            irInsertBefore(w, h, irFirst(w, h), gPhi)
+            var gNext = IR_NONE
+            if (mult == IR_NONE) {
+              val stp = (totalStep << (sh & 31u64)) & 0xFFFF_FFFFu64
+              val cStp = irEmit(w, ir, pre, IR_CONST, IR_TY_I32, IR_PURE, IR_NONE, IR_NONE, IR_NONE, stp)
+              gNext = irEmit(w, ir, h, IR_BINOP, IR_TY_I32, IR_PURE, gPhi, cStp, 0x6Au64, 0u64)
+              for (m in 0u64 until 32u64) {
+                if (m >= nMem) { break }
+                if (mGrp[m] == g) {
+                  val mem = mMem[m]
+                  val dOff = (mDel[m] << (sh & 31u64)) & 0xFFFF_FFFFu64
+                  if (dOff == 0u64) { irSetA(w, mem, gPhi) }
+                  else {
+                    val neg = (0u64 -% dOff) & 0xFFFF_FFFFu64
+                    val useSub = !jitImm12Ok(dOff) && jitImm12Ok(neg)
+                    val dc = irEmit(w, ir, h, IR_CONST, IR_TY_I32, IR_PURE, IR_NONE, IR_NONE, IR_NONE,
+                                    if (useSub) { neg } else { dOff })
+                    val da = irEmit(w, ir, h, IR_BINOP, IR_TY_I32, IR_PURE, gPhi, dc,
+                                    if (useSub) { 0x6Bu64 } else { 0x6Au64 }, 0u64)
+                    if (dc != IR_NONE && da != IR_NONE) {
+                      irUnlinkInst(w, dc); irInsertBefore(w, h, mem, dc)
+                      irUnlinkInst(w, da); irInsertBefore(w, h, mem, da)
+                      irSetA(w, mem, da)
+                    }
+                  }
+                }
+              }
+            } else {
+              var unit = mult
+              if (sh != 0u64) {
+                val cs = irEmit(w, ir, pre, IR_CONST, IR_TY_I32, IR_PURE, IR_NONE, IR_NONE, IR_NONE, sh)
+                unit = irEmit(w, ir, pre, IR_BINOP, IR_TY_I32, IR_PURE, mult, cs, 0x74u64, 0u64)
+              }
+              var chain: Array<U64, 16> = [IR_NONE; 16]
+              chain[0u64] = gPhi
+              for (s in 1u64 until 9u64) {
+                if (s > totalStep) { break }
+                val stepV = irEmit(w, ir, h, IR_BINOP, IR_TY_I32, IR_PURE, chain[(s -% 1u64) & 15u64], unit, 0x6Au64, 0u64)
+                irUnlinkInst(w, stepV)
+                irInsertBefore(w, h, afterPhi, stepV)
+                chain[s & 15u64] = stepV
+              }
+              gNext = chain[totalStep & 15u64]
+              for (m in 0u64 until 32u64) {
+                if (m >= nMem) { break }
+                if (mGrp[m] == g) { irSetA(w, mMem[m], chain[mDel[m] & 15u64]) }
+              }
+            }
+            irSetArg(w, at, irPair(base0, pre))
+            irSetArg(w, at +% 1u64, irPair(gNext, h))
+            changed = true
+          }
+        }
+      }
+    }
+  }
+  changed
+}
+
 fun irOptimizeFunc(work: &mut Slice<U32>, st: &JitState, ir: &mut IrState) {
   if (ir.failed != 0u64 || ir.nBlocks == 0u64) { return }
   // MOVSX makes a narrow extraction cheap on x86. ARM can fold
@@ -3450,12 +4020,8 @@ fun irOptimizeFunc(work: &mut Slice<U32>, st: &JitState, ir: &mut IrState) {
   val narrow = st.nCanon != JIT_NCANON
   irFoldAndSimplify(work, ir, narrow)
   if (ir.failed != 0u64) { return }
-  if (ir.regionEnd != 0u64) {
-    // A bounded region contains no joins with a preceding region. Keep
-    // its entry and outgoing edge labels stable across optimization.
-    irDCE(work, ir)
-    return
-  }
+  // The frame setup (src/ir_region.clvr) is straight-line code without values to combine.
+  if (ir.regionEnd != 0u64 && ir.regionStart == 0u64) { irDCE(work, ir); return }
   if (ipDevirtConst(work, st, ir)) { irFoldAndSimplify(work, ir, narrow) }
   irDominatorGVN(work, st, ir)
   if (ir.explicitSimd) {
@@ -3465,13 +4031,16 @@ fun irOptimizeFunc(work: &mut Slice<U32>, st: &JitState, ir: &mut IrState) {
     irQReturns(work, ir)
     return
   }
-  irPromoteShadow(work, ir)
+  // A store to the shadow stack is dead at a return, but not where a region ends.
+  if (ir.regionEnd == 0u64) { irPromoteShadow(work, ir) }
   // Forwarded reads expose repeated address math and bounds tests.
   for (round in 0u64 until 3u64) {
     if (ir.failed != 0u64 || !irStoreLoadForward(work, ir)) { break }
     irDominatorGVN(work, st, ir)
   }
   irFoldAndSimplify(work, ir, narrow)
+  if (ir.failed != 0u64) { return }
+  irReassocRotXor(work, ir)
   if (ir.failed != 0u64) { return }
   if (irNonNegFold(work, ir)) {
     irFoldAndSimplify(work, ir, narrow)
@@ -3489,10 +4058,16 @@ fun irOptimizeFunc(work: &mut Slice<U32>, st: &JitState, ir: &mut IrState) {
     if (ir.failed == 0u64) { irDetectLoopsAndLICM(work, st, ir) }
   }
   if (ir.failed != 0u64) { return }
-  val streams = irNativeSteps(work, ir)
+  val native = irNativeSteps(work, ir)
+  if (ir.failed != 0u64) { return }
+  val modStreams = irModularSteps(work, ir)
+  if (ir.failed != 0u64) { return }
+  val streams = modStreams || native
+  val reduced = irStrengthReduce(work, ir)
+  if (ir.failed != 0u64) { return }
   val addedBases = irMaterializeMemBases(work, ir, st.nCanon == JIT_NCANON)
   if (ir.failed != 0u64) { return }
-  if (streams || addedBases) {
+  if (reduced || streams || addedBases) {
     if (ir.hasLoops != 0u64) {
       irDetectLoopsAndLICM(work, st, ir)
       if (ir.failed != 0u64) { return }

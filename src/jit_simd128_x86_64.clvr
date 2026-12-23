@@ -136,20 +136,6 @@ inline fun vxFcmp(k: U64): U64 =
   if (k == 0u64) { 0u64 } else if (k == 1u64) { 4u64 } else if (k == 2u64) { 1u64 }
   else if (k == 3u64) { 14u64 } else if (k == 4u64) { 2u64 } else { 13u64 }
 
-// Float lane width an instruction reads (as numbers, so any NaN will do), and the width it writes.
-fun vxFpIn(sub: U64): U64 {
-  if ((sub >= 65u64 && sub <= 70u64) || sub == 95u64 || (sub >= 103u64 && sub <= 106u64) || (sub >= 227u64 && sub <= 233u64) ||
-      sub == 248u64 || sub == 249u64 || sub == 0x105u64 || sub == 0x106u64) { 32u64 }
-  else if ((sub >= 71u64 && sub <= 76u64) || sub == 94u64 || sub == 116u64 || sub == 117u64 || sub == 122u64 || sub == 148u64 ||
-      (sub >= 239u64 && sub <= 245u64) || sub == 252u64 || sub == 253u64 || sub == 0x107u64 || sub == 0x108u64) { 64u64 }
-  else { 0u64 }
-}
-fun vxFpOut(sub: U64): U64 {
-  if (sub == 94u64) { 32u64 }
-  else if (sub == 95u64) { 64u64 }
-  else if ((sub >= 65u64 && sub <= 76u64) || (sub >= 248u64 && sub <= 253u64)) { 0u64 }
-  else { vxFpIn(sub) }
-}
 // VPTERNLOGD truth table of c ? a : b. The inputs are (c, a, b) when the destination is c,
 // (b, c, a) when it is b, else (a, c, b).
 inline fun vxSelectImm(isC: Bool, isB: Bool): U64 =
@@ -268,14 +254,11 @@ private fun vxConstV(code: &mut Slice<U8>, st: &mut JitState, d: U64, lo: U64, h
   else { vxLit(code, st, VX_MOVUPS_LD, d, 0u64, lo, hi, 0u64) }
 }
 
-private fun vxCanonBits(w: U64): U64 = if (w == 32u64) { 0x7FC0_0000_7FC0_0000u64 } else { 0x7FF8_0000_0000_0000u64 }
-
-// Replace every NaN lane of r by the canonical NaN. Uses xmm1.
-private fun vxCanon(code: &mut Slice<U8>, st: &mut JitState, r: U64, w: U64) {
-  val c = vxCanonBits(w)
-  vx3i(code, st, if (w == 32u64) { 0x10C2u64 } else { 0x11C2u64 }, 1u64, r, r, 3u64)
-  vxLit(code, st, if (w == 32u64) { 0x314Au64 } else { 0x314Bu64 }, r, r, c, c, 1u64)
-  xB(code, st, 0x10u64)                                        // VBLENDVPS r, r, [c], xmm1
+// d = r with the payload of every NaN lane cleared: its sign and the quiet bit remain. Uses xmm1.
+private fun vxClearPayload(code: &mut Slice<U8>, st: &mut JitState, d: U64, r: U64, wide: Bool) {
+  vx3i(code, st, if (wide) { 0x11C2u64 } else { 0x10C2u64 }, 1u64, r, r, 3u64)
+  vxShiftImm(code, st, if (wide) { 64u64 } else { 32u64 }, 2u64, 1u64, 1u64, if (wide) { 13u64 } else { 10u64 })
+  vx3(code, st, VX_PANDN, d, 1u64, r)
 }
 
 // Operands
@@ -299,17 +282,25 @@ private fun vxMask(code: &mut Slice<U8>, st: &mut JitState, cond: U64) {
 }
 
 // min and max of packed lanes: t = the hardware result in both operand orders, combined so that
-// a NaN or a negative zero in either operand survives as Wasm requires. Any NaN may result.
+// a negative zero in either operand survives as Wasm requires. A NaN keeps only its sign for max
+// and gets a set sign for min (f64PackedNaN, src/nan_ops.clvr), as in Wasmtime and V8.
 private fun vxFpMinMax(code: &mut Slice<U8>, st: &mut JitState, d: U64, a: U64, b: U64, max: Bool, wide: Bool) {
   val pp = if (wide) { 0x1100u64 } else { 0x1000u64 }
   val op = pp | (if (max) { 0x5Fu64 } else { 0x5Du64 })
   vx3(code, st, op, 0u64, a, b)
   vx3(code, st, op, 1u64, b, a)
-  if (!max) { vx3(code, st, 0x1056u64, d, 0u64, 1u64) }
-  else {
+  if (!max) {
+    // The unordered mask sets every bit first, so the sign is 1.
+    vx3(code, st, 0x1056u64, 0u64, 0u64, 1u64)
+    vx3i(code, st, pp | 0xC2u64, 1u64, 0u64, 0u64, 3u64)
+    vx3(code, st, 0x1056u64, 0u64, 0u64, 1u64)
+    vxShiftImm(code, st, if (wide) { 64u64 } else { 32u64 }, 2u64, 1u64, 1u64, if (wide) { 13u64 } else { 10u64 })
+    vx3(code, st, VX_PANDN, d, 1u64, 0u64)
+  } else {
     vx3(code, st, 0x1057u64, 1u64, 1u64, 0u64)
     vx3(code, st, 0x1056u64, 0u64, 0u64, 1u64)
-    vx3(code, st, pp | 0x5Cu64, d, 0u64, 1u64)
+    vx3(code, st, pp | 0x5Cu64, 0u64, 0u64, 1u64)
+    vxClearPayload(code, st, d, 0u64, wide)
   }
 }
 
@@ -324,7 +315,7 @@ private fun vxUnary(code: &mut Slice<U8>, st: &mut JitState, sub: U64, d: U64, a
   val w = if (sub == 97u64) { 8u64 } else if (sub == 129u64) { 16u64 } else if (sub == 161u64) { 32u64 } else { 64u64 }
   if (one != 0u64) { vx3(code, st, one, d, 0u64, a) }
   else if (vxRound(sub) != 0u64) {
-    vx3i(code, st, if (vxFpIn(sub) == 32u64) { 0x3108u64 } else { 0x3109u64 }, d, 0u64, a, vxRound(sub))
+    vx3i(code, st, if (sub <= 106u64) { 0x3108u64 } else { 0x3109u64 }, d, 0u64, a, vxRound(sub))
   } else if (sub == 77u64) { vxNot(code, st, d, a) }
   else if (sub == 97u64 || sub == 129u64 || sub == 161u64 || sub == 193u64) {
     vxZero(code, st, 0u64)
@@ -568,6 +559,7 @@ fun vxPool(code: &mut Slice<U8>, st: &mut JitState) {
 // also serve as the reload and cycle temporaries for parallel copies.
 fun irxQMove(code: &mut Slice<U8>, st: &mut JitState, dst: U64, src: U64) {
   if (dst == src) { return }
+  if (dst >= IRX_CTX || src >= IRX_CTX) { st.fnFailed = 1u64; return }
   val t = if (dst < IRX_SLOT) { dst -% 32u64 } else { 0u64 }
   val r = if (src < IRX_SLOT) { src -% 32u64 } else { t }
   if (src >= IRX_SLOT) { vxSp(code, st, VX_MOVUPS_LD, r, (src -% IRX_SLOT) *% 8u64) }
@@ -772,12 +764,6 @@ fun irxSelectQ(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64>, st:
     return
   }
   val a = irxReadQ(code, work, st, x, 2u64)
-  if (sub == IRX_Q_CANON32 || sub == IRX_Q_CANON64) {
-    val wide = sub == IRX_Q_CANON64
-    if (irxHasRange(work)) { irxRange(code, st, wide, false, 0u64, d, if (wide) { 18u64 } else { 19u64 }, a) }
-    else { vxMovV(code, st, d, a); vxCanon(code, st, d, if (wide) { 64u64 } else { 32u64 }) }
-    return
-  }
   if (sub == IR_Q_ROL32 || sub == IR_Q_ROL64) {
     val wide = sub == IR_Q_ROL64
     val width = if (wide) { 64u64 } else { 32u64 }
@@ -856,114 +842,6 @@ fun irxSelectQ(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64>, st:
       else if (op == IR_SIMD1) { vxUnary(code, st, sub, d, a) }
       else if (op == IR_SIMD2) { vxBinary(code, st, sub, d, a, b) }
       else { vxTernary(code, st, sub, d, a, b, c) }
-      val width = irxQWidth(work, i)
-      if (width != 0u64) {
-        if (irxHasRange(work) && sub != 232u64 && sub != 244u64) {
-          irxRange(code, st, width == 64u64, false, 0u64, d, if (width == 64u64) { 18u64 } else { 19u64 }, d)
-        } else { vxCanon(code, st, d, width) }
-      }
-    }
-  }
-}
-
-const IRX_Q_CANON32: U64 = 0x204u64
-const IRX_Q_CANON64: U64 = 0x205u64
-
-inline fun irxQWidth(w: &Slice<U32>, i: U64): U64 {
-  val sub = irQSub(w, i)
-  if (sub == IRX_Q_CANON32) { 32u64 } else if (sub == IRX_Q_CANON64) { 64u64 }
-  else if (irImmLo(w, i) == 0u64) { vxFpOut(sub) } else { 0u64 }
-}
-
-// On a loop exit the first observer of a rounded result can materialize
-// its canonical bits. Do this only for a direct arithmetic definition.
-// A phi may also carry bits of a raw argument or a sign operation.
-private fun irxQExit(w: &mut Slice<U32>, ir: &mut IrState) {
-  var changed = false
-  for (i in 0u64 until IR_MAX_INSTS) {
-    if (i >= ir.nInsts) { break }
-    irSetScratch(w, i, IR_NONE)
-  }
-  for (b in 0u64 until IR_MAX_BLOCKS) {
-    if (b >= ir.nBlocks) { break }
-    var i = irFirst(w, b)
-    for (k in 0u64 until IR_MAX_INSTS) {
-      if (i == IR_NONE || ir.nInsts >= IR_MAX_INSTS) { break }
-      val op = irOp(w, i)
-      if (op == IR_QPART || (op == IR_SIMD1 && irQKind(w, i) == SK_EXTRACT)) {
-        val v = irA(w, i)
-        if (irQOp(irOp(w, v)) && irLoopDepth(w, irBlock(w, v)) > irLoopDepth(w, b)) {
-          val sub = irQSub(w, v)
-          val width = vxFpOut(sub)
-          if (width != 0u64 && sub != 232u64 && sub != 244u64) {
-            var r = irScratch(w, v)
-            if (r == IR_NONE || irBlock(w, r) != b) {
-              val fix = if (width == 32u64) { IRX_Q_CANON32 } else { IRX_Q_CANON64 }
-              r = irEmit(w, ir, b, IR_SIMD1, IR_TY_V128, IR_PURE, v, IR_NONE, IR_NONE, fix << 32u64)
-              irUnlinkInst(w, r)
-              irInsertBefore(w, b, i, r)
-              irSetScratch(w, v, r)
-            }
-            irSetA(w, i, r)
-            changed = true
-          }
-        }
-      }
-      i = irNext(w, i)
-    }
-  }
-  if (changed) { irCountUses(w, ir) }
-}
-
-private inline fun irxQDemand(w: &mut Slice<U32>, v: U64, n: U64): U64 {
-  if (v >= IR_MAX_INSTS || !irQ(w, v) || irScratch(w, v) != 0u64) { return n }
-  irSetScratch(w, v, 1u64)
-  if (irOp(w, v) == IR_PHI) {
-    irSetScratch(w, IR_MAX_INSTS +% n, v)
-    return n +% 1u64
-  }
-  n
-}
-
-// For each lane width, propagate every bit-observable use backwards
-// through phis. At most one queue entry per phi, including cycles.
-// A same-width arithmetic or comparison use can only observe a NaN as
-// a number. The eventual bit consumer still sees the canonical payload.
-fun irxQNormalize(w: &mut Slice<U32>, ir: &mut IrState) {
-  if (ir.hasLoops != 0u64) { irxQExit(w, ir) }
-  for (pass in 0u64 until 2u64) {
-    val width = if (pass == 0u64) { 32u64 } else { 64u64 }
-    var n = 0u64
-    for (i in 0u64 until IR_MAX_INSTS) {
-      if (i >= ir.nInsts) { break }
-      irSetScratch(w, i, 0u64)
-    }
-    for (i in 0u64 until IR_MAX_INSTS) {
-      if (i >= ir.nInsts) { break }
-      val op = irOp(w, i)
-      if ((irAFlags(w, i) & IRA_DEAD) == 0u64 && (irQOp(op) || op == IR_QPART)) {
-        val sub = irQSub(w, i)
-        val input = if (sub == IRX_Q_CANON32) { 32u64 } else if (sub == IRX_Q_CANON64) { 64u64 } else { vxFpIn(sub) }
-        if (input != width) {
-          n = irxQDemand(w, irA(w, i), n)
-          if (irHasB(op)) { n = irxQDemand(w, irB(w, i), n) }
-          if (irHasC(op)) { n = irxQDemand(w, irC(w, i), n) }
-        }
-      }
-    }
-    for (k in 0u64 until IR_MAX_INSTS) {
-      if (k >= n) { break }
-      val p = irScratch(w, IR_MAX_INSTS +% k)
-      for (j in 0u64 until IR_MAX_BLOCKS) {
-        if (j >= irC(w, p)) { break }
-        n = irxQDemand(w, irArg(w, irImmLo(w, p) +% j) & IR_NONE, n)
-      }
-    }
-    for (i in 0u64 until IR_MAX_INSTS) {
-      if (i >= ir.nInsts) { break }
-      if (irQOp(irOp(w, i)) && irScratch(w, i) == 0u64 && vxFpOut(irQSub(w, i)) == width) {
-        irSetImmLo(w, i, 1u64)
-      }
     }
   }
 }

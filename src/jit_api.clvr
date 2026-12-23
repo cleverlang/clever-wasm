@@ -1,5 +1,9 @@
 package clever_wasm
 
+// The compiler proves that every call chain of the strict exports fits this many bytes of
+// frames (at most 646 KB). Hosts must provide it: jit_host.c gives its workers 4 MiB.
+@limits(stack = 1 MiB)
+
 // Public C entry points of the formally verified ARM64 JIT.
 //
 // Compiled as its own translation unit (`clever c src/jit_api.clvr --require-noabort`) and
@@ -35,6 +39,7 @@ export fun clever_wasm_jit_compile_cpu(bytes: &Slice<U8>, vmBuf: &Slice<U64>, co
 export fun clever_wasm_jit_compile_loaded(vmBuf: &Slice<U64>, code: &mut Slice<U32>, meta: &mut Slice<U32>,
                                           work: &mut Slice<U32>, features: U32): U32 {
   jwWrite(work, JW_ARM_FEATURES, features.toU64() & 1u64)
+  jwWrite(work, JW_ARM_LSE, (features.toU64() >> 1u64) & 1u64)
   val r = jitCompileModule(vmBuf, code, meta, work)
   if (r != WASM_OK) { jwWrite(meta, 0u64, r.toU64()) }
   r
@@ -55,6 +60,7 @@ export fun clever_wasm_jit_prepare_lazy(bytes: &Slice<U8>, vmBuf: &Slice<U64>, c
 export fun clever_wasm_jit_prepare_loaded(vmBuf: &Slice<U64>, code: &mut Slice<U32>, meta: &mut Slice<U32>,
                                           work: &mut Slice<U32>, features: U32, lazy: U32): U32 {
   jwWrite(work, JW_ARM_FEATURES, features.toU64() & 1u64)
+  jwWrite(work, JW_ARM_LSE, (features.toU64() >> 1u64) & 1u64)
   val r = jitPrepareModule(vmBuf, code, meta, work, lazy != 0u32)
   if (r != WASM_OK) { jwWrite(meta, 0u64, r.toU64()) }
   r
@@ -82,9 +88,13 @@ export fun clever_wasm_jit_compile_range(vmBuf: &Slice<U64>, code: &mut Slice<U3
                                          lo: U32, hi: U32, wave: U32, pos: U32): U32 =
   (jitCompileRange(vmBuf, code, work, lo.toU64(), hi.toU64(), wave.toU64(), pos.toU64()) & 0xFFFF_FFFFu64).truncU32()
 
+// Between waves, with no thread compiling. Returns the number of functions in `wave`.
 @noabort(strict)
-export fun clever_wasm_jit_merge(dst: &mut Slice<U32>, src: &Slice<U32>): U32 =
-  (jitMergeState(dst, src) & 0xFFFF_FFFFu64).truncU32()
+export fun clever_wasm_jit_plan(vmBuf: &Slice<U64>, work: &mut Slice<U32>, wave: U32): U32 =
+  (jitPlanWave(vmBuf, work, wave.toU64()) & 0xFFFF_FFFFu64).truncU32()
+
+@noabort(strict)
+export fun clever_wasm_jit_merge(dst: &mut Slice<U32>, src: &Slice<U32>) { jitMergeState(dst, src) }
 
 @noabort(strict)
 export fun clever_wasm_jit_link(code: &mut Slice<U32>, work: &Slice<U32>): U32 =
@@ -92,8 +102,8 @@ export fun clever_wasm_jit_link(code: &mut Slice<U32>, work: &Slice<U32>): U32 =
 
 @noabort(strict)
 export fun clever_wasm_jit_finish(vmBuf: &Slice<U64>, code: &mut Slice<U32>, meta: &mut Slice<U32>,
-                                  work: &mut Slice<U32>, pos: U32): U32 {
-  val r = jitFinishModule(vmBuf, code, meta, work, pos.toU64())
+                                  work: &mut Slice<U32>, pos: U32, wave: U32): U32 {
+  val r = jitFinishModule(vmBuf, code, meta, work, pos.toU64(), wave.toU64())
   if (r != WASM_OK) { jwWrite(meta, 0u64, r.toU64()) }
   r
 }
@@ -105,6 +115,32 @@ export fun clever_wasm_jit_interp_call(vmBuf: &mut Slice<U64>, mem: &mut Slice<U
                                        args: &Slice<U64>, nArgs: U32, fp0: U32, csp0: U32,
                                        outRes: &mut Slice<U64>): U32 =
   vmExecFrom(vmBuf, mem, funcIdx, args, nArgs, fp0, csp0, 0xFFFF_FFFF_FFFF_FFFFu64, outRes)
+
+// memory.grow of memory `k` of an extended-layout (multi-memory / memory64) module, exactly as
+// the interpreter executes it (`vmMemXGrow`). Returns the old page count or -1 in the memory's
+// address type (all ones for an invalid call).
+@noabort(strict)
+export fun clever_wasm_jit_memx_grow(vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>, k: U32, delta: U64): U64 {
+  if (!vmMemxLayout(vmBuf) || !mxIdxOk(k, vmGet(vmBuf, HDR_NUM_MEMS).truncU32())) { return 0xFFFF_FFFF_FFFF_FFFFu64 }
+  vmMemXGrow(vmBuf, mem, k, delta)
+}
+
+// Wasm 3.0 gc / stack-switching runtime call of native code (src/jit_w3_gc.clvr, host thunk
+// jit/jit_w3_gc_host.h): the instruction at pc (`pcw`) of a frame with budget word `budget`,
+// operands and results in `args`, native roots `roots` for a resume.
+@noabort(strict)
+export fun clever_wasm_jit_gc_call(vmBuf: &mut Slice<U64>, mem: &mut Slice<U8>, pcw: U64, budget: U64,
+                                   args: &mut Slice<U64>, roots: &Slice<U64>): U32 =
+  w3gcCall(vmBuf, mem, pcw, budget, args, roots)
+
+@noabort(strict)
+export fun clever_wasm_jit_gc_finish(vmBuf: &mut Slice<U64>, pcw: U64, budget: U64, args: &mut Slice<U64>, rc: U32): U32 =
+  w3gcFinish(vmBuf, pcw, budget, args, rc)
+
+@noabort(strict)
+export fun clever_wasm_jit_gc_collect(vmBuf: &mut Slice<U64>, pcw: U64, budget: U64, roots: &Slice<U64>) {
+  w3gcCollect(vmBuf, pcw, budget, roots)
+}
 
 // memory.grow, exactly as the interpreter executes it. Returns the old page count or 0xFFFFFFFF.
 @noabort(strict)

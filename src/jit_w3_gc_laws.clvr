@@ -1,0 +1,148 @@
+package clever_wasm
+
+// Machine-checked laws for the native Wasm 3.0 gc / stack-switching lowering (Track W3-4,
+// src/jit_w3_gc.clvr, src/jit_w3_gc_arm64.clvr, src/jit_w3_gc_x86_64.clvr). Each law states that
+// the operation sequence the JIT emits, written with the interpreter's own operator semantics
+// (src/ops.clvr), computes what the interpreter's definition (src/vm_gc.clvr) computes, or that a
+// packing the native code and the runtime share is lossless. Verified by
+// `clever prove src/jit_w3_gc_laws.clvr` (bit-blasted, CaDiCaL refutation, LRAT certificate
+// re-checked by the Clever kernel) and `clever laws --vacuity` (tools/prove_jit_laws.sh).
+
+// ---- i31 ----
+
+// ref.i31: i64.or(i64.and(i64.extend_i32_u(x), 0x7FFF_FFFF), I31_TAG).
+inline fun w3gcNatRefI31(x: U32): U64 = (x.toU64() & 0x7FFF_FFFFu64) | I31_TAG
+
+// i31.get_u: i32.and(i32.wrap_i64(v), 0x7FFF_FFFF).
+inline fun w3gcNatI31GetU(v: U64): U32 = i32WrapI64(v) & 0x7FFF_FFFFu32
+
+// i31.get_s: i32.shr_s(i32.shl(i32.wrap_i64(v), 1), 1).
+inline fun w3gcNatI31GetS(v: U64): U32 = i32ShrS(i32Shl(i32WrapI64(v), 1u32), 1u32)
+
+law w3gc_ref_i31_lowering(x: U32):
+  w3gcNatRefI31(x) == i31Make(x.toU64())
+  proof by bv
+
+// The i31 test before a getter is one masked compare, and it is exactly i31Is: no heap
+// reference, exception reference or null passes it.
+law w3gc_i31_check_lowering(v: U64):
+  ((v & W3GC_I31_MASK) == I31_TAG) == i31Is(v) && (VM_NULL_REF & W3GC_I31_MASK) != I31_TAG
+  proof by bv
+
+law w3gc_i31_get_lowering(v: U64):
+  w3gcNatI31GetU(v).toU64() == i31GetU(v) && w3gcNatI31GetS(v).toU64() == i31GetS(v)
+  proof by bv
+
+// Native ref.i31 followed by a native getter: zero extension of the low 31 bits, or sign
+// extension from bit 30.
+law w3gc_i31_native_round_trip(x: U32):
+  w3gcNatI31GetU(w3gcNatRefI31(x)) == (x & 0x7FFF_FFFFu32) &&
+    w3gcNatI31GetS(w3gcNatRefI31(x)) ==
+      ((x & 0x7FFF_FFFFu32) | (if ((x & 0x4000_0000u32) != 0u32) { 0x8000_0000u32 } else { 0u32 }))
+  proof by bv
+
+// ref.eq of two i31 references is the equality of their values (i64.eq on the words).
+law w3gc_ref_eq_i31(x: U32, y: U32):
+  (w3gcNatRefI31(x) == w3gcNatRefI31(y)) == ((x & 0x7FFF_FFFFu32) == (y & 0x7FFF_FFFFu32))
+  proof by bv
+
+// ---- Heap references ----
+
+// The native object check: bits 63..32 against the tag, the handle (low half) below the handle
+// count, bit 63 of the handle word clear; the offset is its low half. `e` is the handle word.
+inline fun w3gcNatObjOk(v: U64, handles: U64, e: U64): Bool =
+  (v >> 32u64) == (GC_REF_TAG >> 32u64) && (v & 0xFFFF_FFFFu64) < handles && ((e >> 63u64) & 1u64) == 0u64
+
+// gcObj (src/vm_gc.clvr) with the handle count and the handle word read.
+inline fun w3gcRtObj(v: U64, handles: U64, e: U64): U64 =
+  if (!gcRefIs(v)) { 0u64 }
+  else if ((v & 0xFFFF_FFFFu64) >= handles) { 0u64 }
+  else if ((e & GH_FREE) != 0u64) { 0u64 }
+  else { e & 0xFFFF_FFFFu64 }
+
+// Where the runtime finds a live object (handle words hold non-zero offsets) the native check
+// passes with the same offset, and where it finds none the native check traps.
+law w3gc_obj_lowering(v: U64, handles: U64, e: U64):
+  (e & 0xFFFF_FFFFu64) == 0u64 ||
+    (w3gcNatObjOk(v, handles, e) == (w3gcRtObj(v, handles, e) != 0u64) &&
+     (!w3gcNatObjOk(v, handles, e) || w3gcRtObj(v, handles, e) == (e & 0xFFFF_FFFFu64)))
+  proof by bv
+
+// Null, i31 and exception references never pass the object check.
+law w3gc_obj_rejects_non_objects(x: U64, handles: U64, e: U64):
+  !w3gcNatObjOk(VM_NULL_REF, handles, e) && !w3gcNatObjOk(i31Make(x), handles, e) &&
+    !w3gcNatObjOk(EXN_REF_TAG | (x & 0xFFFF_FFFFu64), handles, e)
+  proof by bv
+
+// The bounds check compares the i32 index and length unsigned: a negative index always traps
+// and an admitted index zero-extends below the length.
+law w3gc_bounds_lowering(idx: U32, len: U32):
+  (idx < len) == (idx.toU64() < len.toU64()) && ((idx & 0x8000_0000u32) == 0u32 || len > 0x7FFF_FFFFu32 || !(idx < len))
+  proof by bv
+
+// ---- Packed fields and elements ----
+
+inline fun w3gcEc(i8: Bool, signed: Bool): U32 =
+  (if (i8) { EC_I8 } else { EC_I16 }) | (if (signed) { EC_SIGNED } else { 0u32 })
+
+// gWiden: i32.and with the lane mask, or i32.shl then i32.shr_s by 32 - bits.
+inline fun w3gcNatWiden(v: U32, i8: Bool, signed: Bool): U32 {
+  val bits = if (i8) { 8u32 } else { 16u32 }
+  if (signed) { i32ShrS(i32Shl(v, 32u32 -% bits), 32u32 -% bits) } else { v & ((1u32 << bits) -% 1u32) }
+}
+
+law w3gc_widen_lowering(v: U32, i8: Bool, signed: Bool):
+  w3gcNatWiden(v, i8, signed).toU64() == fieldWiden(w3gcEc(i8, signed), v.toU64())
+  proof by bv
+
+// gLane: word index i >> 3 (i8) or i >> 2 (i16), bit position (i & 7) << 3 or (i & 3) << 4.
+inline fun w3gcNatWord(i: U64, i8: Bool): U64 = i64ShrU(i, if (i8) { 3u64 } else { 2u64 })
+inline fun w3gcNatPos(i: U64, i8: Bool): U64 =
+  i64Shl(i & (if (i8) { 7u64 } else { 3u64 }), if (i8) { 3u64 } else { 4u64 })
+
+// array.get_s / get_u of a packed array: i64.shr_u of the word, i32.wrap_i64, gWiden.
+law w3gc_packed_get_lowering(word: U64, i: U64, i8: Bool, signed: Bool):
+  w3gcNatWord(i, i8) == (if (i8) { i >> 3u64 } else { i >> 2u64 }) &&
+    w3gcNatWiden(i32WrapI64(i64ShrU(word, w3gcNatPos(i, i8))), i8, signed).toU64() ==
+      fieldWiden(w3gcEc(i8, signed), packedGet(word, w3gcEc(i8, false), i))
+  proof by bv
+
+// array.set of a packed array: keep = (ones << pos) ^ ~0, the lane is extend_i32_u(v) & ones.
+law w3gc_packed_set_lowering(word: U64, i: U64, v: U32, i8: Bool):
+  {
+    val ones = if (i8) { 0xFFu64 } else { 0xFFFFu64 }
+    val pos = w3gcNatPos(i, i8)
+    val keep = i64Shl(ones, pos) ^ 0xFFFF_FFFF_FFFF_FFFFu64
+    ((word & keep) | i64Shl(v.toU64() & ones, pos)) == packedPut(word, w3gcEc(i8, false), i, v.toU64())
+  }
+  proof by bv
+
+// ---- Runtime-call words ----
+
+// The pc word of a runtime call keeps the pc and the roots, guard and homes flags apart.
+law w3gc_pc_word(pc: U64, roots: Bool, guarded: Bool, homes: Bool):
+  pc > 0xFFFF_FFFFu64 || {
+    val pcw = pc | (if (roots) { W3GC_ROOTS } else { 0u64 }) | (if (guarded) { W3GC_GUARDED } else { 0u64 }) |
+      (if (homes) { W3GC_HOMES } else { 0u64 })
+    (pcw & 0xFFFF_FFFFu64) == pc && ((pcw & W3GC_HOMES) != 0u64) == homes && ((pcw & W3GC_ROOTS) != 0u64) == roots && ((pcw & W3GC_GUARDED) != 0u64) == guarded
+  }
+  proof by bv
+
+// The budget register gives back the native frame's value-stack base and call depth.
+law w3gc_frame_decode(base: U64, depth: U64):
+  base > 0xF_FFFFu64 || depth > J_STACK_DEPTH_MASK || {
+    val budget = (base << J_STACK_SHIFT) | depth
+    w3gcFrameBase(budget).toU64() == base && w3gcFrameDepth(budget).toU64() == depth
+  }
+  proof by bv
+
+// OP_CONT aux3 carries the tag (12 bits) and the result count (saturated at CT_PUSH_MAX)
+// without disturbing the other fields of the instruction word.
+law w3gc_cont_aux3(sub: U32, n: U32, tag: U32, pushes: U32):
+  sub > 0xFFFFu32 || n > 0xFFFFu32 || {
+    val res = if (pushes < CT_PUSH_MAX) { pushes } else { CT_PUSH_MAX }
+    val w0 = packInsn0(OP_CONT, sub, n, (tag & 0xFFFu32) | (res << 12u32))
+    (insnAux3(w0) & 0xFFFu32) == (tag & 0xFFFu32) && ((insnAux3(w0) >> 12u32) & 0xFFFu32) == res &&
+      insnAux1(w0) == sub && insnAux2(w0) == n && (w0 & 0xFFu64) == OP_CONT.toU64()
+  }
+  proof by bv

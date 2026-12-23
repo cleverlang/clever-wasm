@@ -1,0 +1,414 @@
+package clever_wasm
+
+// Strength reduction of guest addresses, modulo 2^32.
+//
+// An address of an innermost loop is often a chain of i32 operations from
+// a counter i to the address, whose other operands are loop invariant:
+//     ((row * n + i) << 2)        ((i * n + col) << 2)
+// Each link maps v + d to its old result plus a delta that depends only
+// on d (lsNode, lsDelta), so the whole chain maps i + d to its old result
+// plus d * stride. That holds in wrapping arithmetic for every input, so
+// no range of i or of the operands is needed, unlike the native pointer
+// streams of ir_streams.clvr, which run first and are better where the
+// range is known. The address stays an i32 and every access keeps its
+// own check, offset and order.
+//
+// Unrolled copies compute the same chain from i + 1, i + 2, ... They form
+// one stream: a single phi, and one addition per copy.
+
+const LS_NODES: U64 = 8u64
+const LS_MEMBERS: U64 = 16u64
+const LS_STREAMS: U64 = 4u64
+
+// One link: varying operand v (on the left when `left`), invariant x.
+inline fun lsNode(op: U64, left: Bool, v: U32, x: U32): U32 =
+  if (op == 0x6Au64) { v +% x }
+  else if (op == 0x6Bu64) { if (left) { v -% x } else { x -% v } }
+  else if (op == 0x6Cu64) { v *% x }
+  else { v << (x & 31u32) }
+
+// The change of the link's result when its varying operand changes by d.
+inline fun lsDelta(op: U64, left: Bool, d: U32, x: U32): U32 =
+  if (op == 0x6Au64) { d }
+  else if (op == 0x6Bu64) { if (left) { d } else { 0u32 -% d } }
+  else if (op == 0x6Cu64) { d *% x }
+  else { d << (x & 31u32) }
+
+private inline fun lsConst(w: &Slice<U32>, v: U64): Bool = irOp(w, v) == IR_CONST
+
+// Defined before the loop, or a constant (rebuilt before the loop if needed).
+private inline fun lsFixed(w: &Slice<U32>, ir: &IrState, v: U64, pre: U64): Bool =
+  v < ir.nInsts && irTy(w, v) == IR_TY_I32 && (lsConst(w, v) || irDominates(w, ir, irBlock(w, v), pre))
+
+private inline fun lsLink(w: &Slice<U32>, v: U64): Bool {
+  val c = irC(w, v)
+  irOp(w, v) == IR_BINOP && irTy(w, v) == IR_TY_I32 && (c == 0x6Au64 || c == 0x6Bu64 || c == 0x6Cu64 || c == 0x74u64)
+}
+
+private fun lsImm(w: &mut Slice<U32>, ir: &mut IrState, b: U64, bits: U64): U64 =
+  irEmit(w, ir, b, IR_CONST, IR_TY_I32, IR_PURE, IR_NONE, IR_NONE, 0u64, bits & 0xFFFF_FFFFu64)
+
+// x op y at the end of block b. Folds constants and identities.
+private fun lsBin(w: &mut Slice<U32>, ir: &mut IrState, b: U64, op: U64, x: U64, y: U64): U64 {
+  if (lsConst(w, y)) {
+    val k = irImmLo(w, y)
+    if (lsConst(w, x)) {
+      return lsImm(w, ir, b, lsNode(op, true, irImmLo(w, x).truncU32(), k.truncU32()).toU64())
+    }
+    if (op == 0x6Cu64) { if (k == 1u64) { return x } }
+    else if (k == 0u64) { return x }
+  }
+  irEmit(w, ir, b, IR_BINOP, IR_TY_I32, IR_PURE, x, y, op, 0u64)
+}
+
+// The invariant operand x as a value usable in the preheader.
+private fun lsUse(w: &mut Slice<U32>, ir: &mut IrState, pre: U64, x: U64): U64 =
+  if (lsConst(w, x)) { lsImm(w, ir, pre, irImmLo(w, x)) } else { x }
+
+private inline fun lsSameOperand(w: &Slice<U32>, x: U64, y: U64): Bool =
+  x == y || (lsConst(w, x) && lsConst(w, y) && irImmLo(w, x) == irImmLo(w, y))
+
+// Walk from address v to a phi of h. Returns (phi, constant offset next to
+// the phi, links, saved operations) and the links in `path`, outermost
+// first. Bit 16 of a link is set when its varying operand is the left one.
+private fun lsWalk(w: &Slice<U32>, ir: &IrState, h: U64, pre: U64, addr: U64,
+                   path: &mut Array<U64, 8>): (U64, U64, U64, U64) {
+  var v = addr
+  var n = 0u64
+  var cost = 0u64
+  var scaled = false
+  for (k in 0u64 until 9u64) {
+    if (irOp(w, v) == IR_PHI) {
+      if (irBlock(w, v) != h || irTy(w, v) != IR_TY_I32 || irC(w, v) != 2u64) { break }
+      // Constants added to the phi itself are a distance along the stream.
+      var off = 0u64
+      for (j in 0u64 until LS_NODES) {
+        if (n == 0u64) { break }
+        val link = path[(n -% 1u64) & 7u64] & IR_NONE
+        val op = irC(w, link)
+        val x = irB(w, link)
+        if ((op != 0x6Au64 && op != 0x6Bu64) || !lsConst(w, x) || irA(w, link) == x) { break }
+        off = if (op == 0x6Au64) { off +% irImmLo(w, x) } else { off -% irImmLo(w, x) }
+        n = n -% 1u64
+      }
+      // A plain shift of a bounded index folds into the access instead.
+      if (n == 0u64 || (scaled && irIndexLimit(w, irA(w, path[(n -% 1u64) & 7u64] & IR_NONE)) != 0xFFFF_FFFFu64)) { break }
+      return (v, off & 0xFFFF_FFFFu64, n, cost)
+    }
+    if (n >= LS_NODES || !lsLink(w, v)) { break }
+    val a = irA(w, v)
+    val b = irB(w, v)
+    val fa = lsFixed(w, ir, a, pre)
+    val fb = lsFixed(w, ir, b, pre)
+    if (fa == fb || (irC(w, v) == 0x74u64 && !(fb && lsConst(w, b)))) { break }
+    if (irC(w, v) == 0x74u64) { scaled = true }
+    if (v == addr || irUses(w, v) == 1u64) { cost = cost +% 1u64 }
+    path[n & 7u64] = v | (if (fb) { 0x1_0000u64 } else { 0u64 })
+    if (irC(w, v) == 0x6Cu64) { scaled = false }
+    n = n +% 1u64
+    v = if (fb) { a } else { b }
+  }
+  (IR_NONE, 0u64, 0u64, 0u64)
+}
+
+private inline fun lsVarying(w: &Slice<U32>, link: U64): U64 =
+  if ((link & 0x1_0000u64) != 0u64) { irA(w, link & IR_NONE) } else { irB(w, link & IR_NONE) }
+private inline fun lsInvariant(w: &Slice<U32>, link: U64): U64 =
+  if ((link & 0x1_0000u64) != 0u64) { irB(w, link & IR_NONE) } else { irA(w, link & IR_NONE) }
+
+private fun lsSamePath(w: &Slice<U32>, p: &Array<U64, 8>, q: &Array<U64, 8>, n: U64): Bool {
+  for (k in 0u64 until LS_NODES) {
+    if (k >= n) { break }
+    val x = p[k & 7u64]
+    val y = q[k & 7u64]
+    if (irC(w, x & IR_NONE) != irC(w, y & IR_NONE) || (x >> 16u64) != (y >> 16u64) ||
+        !lsSameOperand(w, lsInvariant(w, x), lsInvariant(w, y))) { return false }
+  }
+  true
+}
+
+// The constant step of a phi of h: its back-edge value is the phi plus a
+// chain of constants. Returns (step, argument slot of the entry), or step 0.
+private fun lsStep(w: &Slice<U32>, phi: U64, pre: U64, latch: U64): (U64, U64) {
+  val args = irImmLo(w, phi)
+  val slot = if ((irArg(w, args) >> 16u64) == pre) { 0u64 } else { 1u64 }
+  if ((irArg(w, args +% slot) >> 16u64) != pre || (irArg(w, args +% (slot ^ 1u64)) >> 16u64) != latch) { return (0u64, 0u64) }
+  var v = irArg(w, args +% (slot ^ 1u64)) & IR_NONE
+  var step = 0u64
+  for (k in 0u64 until 9u64) {
+    if (v == phi) { return (step & 0xFFFF_FFFFu64, slot) }
+    if (!lsLink(w, v) || irC(w, v) != 0x6Au64 || !lsConst(w, irB(w, v))) { break }
+    step = step +% irImmLo(w, irB(w, v))
+    v = irA(w, v)
+  }
+  (0u64, 0u64)
+}
+
+// Reduce the stream of `count` members (instruction IDs in root, distances
+// in dist, both in program order), all with the links `path`.
+private fun lsRewrite(w: &mut Slice<U32>, ir: &mut IrState, h: U64, pre: U64, latch: U64, phi: U64, step: U64, slot: U64,
+                      path: &Array<U64, 8>, n: U64, root: &Array<U64, 16>, dist: &Array<U64, 16>, count: U64) {
+  val first = dist[0]
+  val origin = irArg(w, irImmLo(w, phi) +% slot) & IR_NONE
+  val start = lsUse(w, ir, pre, origin)
+  val bias = lsImm(w, ir, pre, first)
+  var value = lsBin(w, ir, pre, 0x6Au64, start, bias)
+  // stride = scale * factor, factor IR_NONE for one.
+  var scale = 1u32
+  var factor = IR_NONE
+  for (j in 0u64 until LS_NODES) {
+    if (j >= n) { break }
+    val link = path[(n -% 1u64 -% j) & 7u64]
+    val op = irC(w, link & IR_NONE)
+    val left = (link & 0x1_0000u64) != 0u64
+    val inv = lsInvariant(w, link)
+    val x = lsUse(w, ir, pre, inv)
+    value = if (op == 0x6Bu64 && !left) { lsBin(w, ir, pre, op, x, value) } else { lsBin(w, ir, pre, op, value, x) }
+    if (op == 0x6Cu64 && !lsConst(w, inv)) {
+      factor = if (factor == IR_NONE) { x } else { lsBin(w, ir, pre, op, factor, x) }
+    } else {
+      scale = lsDelta(op, left, scale, if (lsConst(w, inv)) { irImmLo(w, inv).truncU32() } else { 0u32 })
+    }
+  }
+  var stride = IR_NONE
+  if (factor != IR_NONE) {
+    val hop = if (count > 1u64) { dist[1] -% first } else { step }
+    val bits = (scale *% hop.truncU32()).toU64()
+    val pow = bits != 0u64 && (bits & (bits -% 1u64)) == 0u64
+    val k = lsImm(w, ir, pre, if (pow) { i64Ctz(bits) } else { bits })
+    stride = lsBin(w, ir, pre, if (pow) { 0x74u64 } else { 0x6Cu64 }, factor, k)
+  }
+  val at = irReserveArgs(ir, 2u64)
+  val stream = irEmit(w, ir, h, IR_PHI, IR_TY_I32, 0u64, IR_NONE, IR_NONE, 2u64, at)
+  if (ir.failed != 0u64) { return }
+  irUnlinkInst(w, stream)
+  irInsertBefore(w, h, irFirst(w, h), stream)
+  // With a constant stride every member is one addition away from the phi,
+  // so the recurrence stays one operation long. Otherwise one register
+  // holds the stride and the members form a chain.
+  var cur = stream
+  var pos = first
+  for (k in 0u64 until LS_MEMBERS +% 1u64) {
+    if (k > count) { break }
+    val last = k == count
+    val i = root[k & 15u64]
+    val b = if (last) { latch } else { irBlock(w, i) }
+    val to = if (last) { first +% step } else { dist[k & 15u64] }
+    val hop = (to -% pos) & 0xFFFF_FFFFu64
+    if (stride == IR_NONE) { cur = stream }
+    if (hop != 0u64) {
+      var d = stride
+      if (d == IR_NONE) {
+        d = lsImm(w, ir, b, (scale *% hop.truncU32()).toU64())
+        if (!last) { irUnlinkInst(w, d); irInsertBefore(w, b, i, d) }
+      }
+      val next = irEmit(w, ir, b, IR_BINOP, IR_TY_I32, IR_PURE, cur, d, 0x6Au64, 0u64)
+      if (ir.failed != 0u64) { return }
+      if (!last) { irUnlinkInst(w, next); irInsertBefore(w, b, i, next) }
+      cur = next
+      if (stride != IR_NONE) { pos = to }
+    }
+    if (!last) { irReplace(w, i, cur) }
+  }
+  irSetArg(w, at +% slot, irPair(value, pre))
+  irSetArg(w, at +% (slot ^ 1u64), irPair(cur, latch))
+}
+
+// The blocks of a loop h -> b1 -> ... -> h without inner branches: one
+// block, or unrolled copies that keep their exits. Returns their number,
+// 0 for any other shape.
+private fun lsChain(w: &Slice<U32>, h: U64, blocks: &mut Array<U64, 4>): U64 {
+  var b = h
+  for (k in 0u64 until 4u64) {
+    blocks[k] = b
+    val kind = irTermKind(w, b)
+    if (kind != TERM_JMP && kind != TERM_BR_IF) { return 0u64 }
+    val x = irSucc0(w, b)
+    val y = if (kind == TERM_BR_IF) { irSucc1(w, b) } else { IR_NO_BLK }
+    if (x == h || y == h) { return if (x == y) { 0u64 } else { k +% 1u64 } }
+    val inx = x != IR_NO_BLK && irLoopHeader(w, x) == h
+    val iny = y != IR_NO_BLK && irLoopHeader(w, y) == h
+    if (inx == iny) { return 0u64 }
+    b = if (inx) { x } else { y }
+    val e = irPredHead(w, b)
+    if (e == IR_NONE || irNextEdge(w, e) != IR_NONE) { return 0u64 }
+  }
+  0u64
+}
+
+private fun lsLoop(w: &mut Slice<U32>, ir: &mut IrState, h: U64, pre: U64): Bool {
+  var blocks = [IR_NO_BLK; 4]
+  val nb = lsChain(w, h, blocks)
+  if (nb == 0u64) { return false }
+  val latch = blocks[(nb -% 1u64) & 3u64]
+  // Address values of the loop's accesses.
+  var addr = [IR_NONE; 16]
+  var na = 0u64
+  var size = 0u64
+  var phis = 0u64
+  for (q in 0u64 until 4u64) {
+    if (q >= nb) { break }
+    var i = irFirst(w, blocks[q])
+    for (j in 0u64 until 161u64) {
+      if (i == IR_NONE) { break }
+      if (irOp(w, i) == IR_PHI) { phis = phis +% 1u64 }
+      if (irIsCall(irOp(w, i)) || size >= 160u64) { return false }
+      size = size +% 1u64
+      if (irRawMemory(w, i) && lsLink(w, irA(w, i))) {
+        val a = irA(w, i)
+        var seen = false
+        for (k in 0u64 until LS_MEMBERS) { if (addr[k] == a) { seen = true } }
+        if (!seen) {
+          if (na >= LS_MEMBERS) { return false }
+          addr[na & 15u64] = a
+          na = na +% 1u64
+        }
+      }
+      i = irNext(w, i)
+    }
+  }
+  if (na == 0u64) { return false }
+  var changed = false
+  for (stream in 0u64 until LS_STREAMS) {
+    // Every stream may add a phi and a stride. Leave room for the body.
+    if (phis +% stream *% 2u64 > 12u64 || ir.failed != 0u64) { break }
+    var path = [0u64; 8]
+    var other = [0u64; 8]
+    var root = [0u64; 16]
+    var dist = [0u64; 16]
+    var phi = IR_NONE
+    var n = 0u64
+    var saved = 0u64
+    var count = 0u64
+    // Collect one stream in program order.
+    for (q in 0u64 until 4u64) {
+      if (q >= nb) { break }
+      var i = irFirst(w, blocks[q])
+      for (j in 0u64 until 161u64) {
+        if (i == IR_NONE) { break }
+        if (lsLink(w, i)) {
+          for (k in 0u64 until LS_MEMBERS) {
+            if (addr[k] == i) {
+              if (phi == IR_NONE) {
+                val (p, off, len, cost) = lsWalk(w, ir, h, pre, i, path)
+                if (p == IR_NONE) { addr[k] = IR_NONE } else {
+                  phi = p
+                  n = len
+                  saved = cost
+                  root[0] = i
+                  dist[0] = off
+                  count = 1u64
+                  addr[k] = IR_NONE
+                }
+              } else {
+                val (p, off, len, cost) = lsWalk(w, ir, h, pre, i, other)
+                if (p == phi && len == n && lsSamePath(w, path, other, n)) {
+                  saved = saved +% cost
+                  root[count & 15u64] = i
+                  dist[count & 15u64] = off
+                  count = count +% 1u64
+                  addr[k] = IR_NONE
+                }
+              }
+              break
+            }
+          }
+        }
+        i = irNext(w, i)
+      }
+    }
+    if (phi == IR_NONE) { break }
+    val (step, slot) = lsStep(w, phi, pre, latch)
+    // Without a constant stride, one register must serve every hop.
+    var fixed = true
+    for (k in 0u64 until LS_NODES) {
+      if (k < n && irC(w, path[k] & IR_NONE) == 0x6Cu64 && !lsConst(w, lsInvariant(w, path[k]))) { fixed = false }
+    }
+    var hops = 0u64
+    var even = true
+    val hop = if (count > 1u64) { (dist[1] -% dist[0]) & 0xFFFF_FFFFu64 } else { step }
+    for (k in 1u64 until LS_MEMBERS +% 1u64) {
+      if (k > count) { break }
+      val to = if (k == count) { dist[0] +% step } else { dist[k & 15u64] }
+      val d = (to -% dist[(k -% 1u64) & 15u64]) & 0xFFFF_FFFFu64
+      if (d != hop) { even = false }
+      val used = if (fixed) { (to -% dist[0]) & 0xFFFF_FFFFu64 } else { d }
+      if (used != 0u64) { hops = hops +% 1u64 }
+    }
+    if (step != 0u64 && (fixed || even) && saved > hops && saved >= 2u64 &&
+        ir.nInsts +% 80u64 <= IR_EXPAND_LIMIT && ir.nArgs +% 2u64 <= IR_MAX_ARGS) {
+      lsRewrite(w, ir, h, pre, latch, phi, step, slot, path, n, root, dist, count)
+      changed = true
+    }
+  }
+  if (changed && ir.failed == 0u64) { lsOffsets(w, ir, h, pre, blocks, nb) }
+  changed
+}
+
+// The accesses of a reduced loop whose address changes on every iteration
+// and serves no other access add their memarg offset to one hoisted base,
+// memory + offset, instead of adding the memory base and the index first.
+// One base per loop: the offset of the first such access.
+private fun lsOffsets(w: &mut Slice<U32>, ir: &mut IrState, h: U64, pre: U64, blocks: &Array<U64, 4>, nb: U64) {
+  var base = IR_NONE
+  var disp = 0u64
+  for (q in 0u64 until 4u64) {
+    if (q >= nb) { break }
+    var i = irFirst(w, blocks[q])
+    for (j in 0u64 until 320u64) {
+      if (i == IR_NONE) { break }
+      if (irRawMemory(w, i)) {
+        val a = irResolve(w, irA(w, i))
+        val off = irImmLo(w, i)
+        if (a < ir.nInsts && off != 0u64 && off <= 0x7FFF_FFFFu64 && (base == IR_NONE || off == disp) &&
+            (lsLink(w, a) || irOp(w, a) == IR_PHI) && irLoopHeader(w, irBlock(w, a)) == h && lsOnce(w, blocks, nb, a)) {
+          if (base == IR_NONE) {
+            base = irEmit(w, ir, pre, IR_MEM_OFF, IR_TY_I64, IR_PURE, IR_NONE, IR_NONE, IR_NONE, off)
+            if (ir.failed != 0u64) { return }
+            disp = off
+          }
+          // Load(base, index, opcode), store(base, value, index, imm = opcode).
+          irSetA(w, i, base)
+          if (irOp(w, i) == IR_LOAD) {
+            irSetOp(w, i, IR_LOAD_OFF)
+            irSetB(w, i, a)
+            irSetImm(w, i, 0u64)
+          } else {
+            val op = irC(w, i)
+            irSetOp(w, i, IR_STORE_OFF)
+            irSetC(w, i, a)
+            irSetImm(w, i, op)
+          }
+        }
+      }
+      i = irNext(w, i)
+    }
+  }
+}
+
+// Is address a used by exactly one access of the loop?
+private fun lsOnce(w: &Slice<U32>, blocks: &Array<U64, 4>, nb: U64, a: U64): Bool {
+  var n = 0u64
+  for (q in 0u64 until 4u64) {
+    if (q >= nb) { break }
+    var i = irFirst(w, blocks[q])
+    for (j in 0u64 until 320u64) {
+      if (i == IR_NONE) { break }
+      if (irRawMemory(w, i) && irResolve(w, irA(w, i)) == a) { n = n +% 1u64 }
+      i = irNext(w, i)
+    }
+  }
+  n == 1u64
+}
+
+fun irModularSteps(w: &mut Slice<U32>, ir: &mut IrState): Bool {
+  if (ir.targetX86 || ir.hasLoops == 0u64 || ir.vectorHead > IR_NONE || ir.nInsts > IR_EXPAND_LIMIT) { return false }
+  irCountUses(w, ir)
+  var changed = false
+  for (h in 1u64 until IR_MAX_BLOCKS) {
+    if (h >= ir.nBlocks || ir.failed != 0u64) { break }
+    if (irLoopHeader(w, h) == h && irPreheader(w, h) != IR_NO_BLK && lsLoop(w, ir, h, irPreheader(w, h))) { changed = true }
+  }
+  if (changed) { irFlatten(w, ir) }
+  changed
+}

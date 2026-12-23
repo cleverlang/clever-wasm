@@ -82,14 +82,13 @@ extern void cw_fiber_switch(void **save_sp, void *new_sp);
 extern void cw_fiber_trampoline(void);
 #endif
 
-/* Interpreter call depth and value-stack base, saved per fiber. */
+/* Interpreter call depth and value-stack base (x86-64) and the native stack limit, saved per fiber. */
+#define CTX_LIMIT(c) ((c)->reserved[25])
 #if defined(__x86_64__)
 #define CTX_DEPTH(c) ((c)->depth)
 #define CTX_VFP(c) ((c)->vfp)
 #define IMAGE_USED(img) ((size_t)(img)->meta[CW_META_BYTES])
 #else
-#define CTX_DEPTH(c) ((c)->reserved[25])
-#define CTX_VFP(c) ((c)->reserved[26])
 #define IMAGE_USED(img) ((size_t)(img)->meta[CW_META_WORDS] * 4u)
 #endif
 
@@ -102,9 +101,9 @@ extern void cw_fiber_trampoline(void);
 #define VM_WORDS ((12ull << 20) - CW_JIT_CTX_WORDS) /* interpreter buffer: whole pages with its context */
 #define VM_MEM_PAGES 5u                  /* vm header words (src/vm_layout.clvr) */
 #define VM_TABLE_LEN 8u
-#define VM_GLOBALS 32u
-#define VM_TABLE 544u
-#define VM_FUNCS 16928u
+#define VM_GLOBALS 64u
+#define VM_TABLE 3104u
+#define VM_FUNCS 68640u
 #define WASM_PAGE 65536u
 #define CODE_MAP_BYTES (128ull << 20)    /* branch range: kernel code, then the kwemu arena */
 #define ALIGN_FILE 65536u                /* file sections map on any page size up to 64 KiB */
@@ -749,10 +748,13 @@ static void wasm_digest(Module *m, int dir, const struct stat *st) {
 }
 
 /* Both the file name and the checked image header distinguish the ISA
- * subset. A copied cache cannot enable SHA3 on a baseline AArch64 host. */
+ * subset. A copied cache cannot enable SHA3 or LSE atomics on a baseline AArch64 host. */
 static const char *cache_arch(void) {
 #if defined(__aarch64__)
-    if (cw_jit_arm_features() & 1u) return CW_UNK_ARCH "+sha3";
+    uint32_t f = cw_jit_arm_features() & 3u;
+    if (f == 3u) return CW_UNK_ARCH "+sha3+lse"; /* fits CacheHeader.arch[16] */
+    if (f == 1u) return CW_UNK_ARCH "+sha3";
+    if (f == 2u) return CW_UNK_ARCH "+lse";
 #endif
     return CW_UNK_ARCH;
 }
@@ -1435,8 +1437,14 @@ static void __attribute__((noreturn)) leave(Vcpu *v, uint32_t code, const char *
     abort();
 }
 
+/* Tell the engine which stack this thread is on (after every switch). */
+static void fiber_bounds(Vcpu *v) {
+    cw_jit_stack_bounds((uint8_t *)v->cur->base + FIBER_GUARD_SIZE, FIBER_STACK_SIZE);
+}
+
 static void fiber_main(void *arg) {
     Vcpu *v = arg;
+    fiber_bounds(v);
     uint64_t res[8] = {0};
     uint32_t n = 0;
     uint32_t rc = cw_jit_call_fn(&v->jit, &v->fn_entry, &v->entry_arg, v->fn_entry.nparams, res, &n);
@@ -1446,6 +1454,7 @@ static void fiber_main(void *arg) {
 static void fiber_fork(void *arg) {
     Vcpu *v = arg;
     fiber_reap(v);
+    fiber_bounds(v);
     uint64_t args[2] = {v->fork_prev, v->fork_next}, res[8] = {0};
     uint32_t n = 0;
 #if defined(__x86_64__)
@@ -1461,7 +1470,10 @@ static void switch_to(Vcpu *v, const uint64_t *args, uint64_t *results) {
     uint64_t prev = args[0], next = args[1];
     int is_new = (uint32_t)args[2] != 0, prev_dead = (uint32_t)args[3] != 0;
     CwJitCtx *ctx = v->jit.ctx;
-    uint64_t entry_sp = ctx->entry_sp, depth = CTX_DEPTH(ctx), vfp = CTX_VFP(ctx);
+    uint64_t entry_sp = ctx->entry_sp, limit = CTX_LIMIT(ctx);
+#if defined(__x86_64__)
+    uint64_t depth = CTX_DEPTH(ctx), vfp = CTX_VFP(ctx);
+#endif
     Fiber *from = v->cur, *to = map_take(v, next);
     if (is_new) {
         fiber_recycle(v, to); /* the stack of a task that was parked, or an older task's */
@@ -1480,8 +1492,12 @@ static void switch_to(Vcpu *v, const uint64_t *args, uint64_t *results) {
     cw_fiber_switch(prev_dead ? NULL : &from->sp, to->sp);
     fiber_reap(v);
     ctx->entry_sp = entry_sp;
+    CTX_LIMIT(ctx) = limit;
+#if defined(__x86_64__)
     CTX_DEPTH(ctx) = depth;
     CTX_VFP(ctx) = vfp;
+#endif
+    fiber_bounds(v);
     results[0] = v->switch_from;
 }
 

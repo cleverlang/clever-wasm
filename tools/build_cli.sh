@@ -4,6 +4,7 @@
 #   tools/build_cli.sh            native build for this host -> out/clever-wasm
 #                                  (Apple Silicon macOS, Linux / Android AArch64: ARM64 JIT;
 #                                  Linux x86_64: x86_64 JIT)
+#   tools/build_cli.sh --pure     Darwin ARM64, CleverLang 0.4 with guarded Jit -> out/clever-wasm-pure
 #   tools/build_cli.sh --asan     additionally out/clever-wasm-asan (host C under
 #                                  -fsanitize=address,undefined; verified generated C linked as is)
 #   tools/build_cli.sh --emit-x86 (macOS) regenerate out/jit_x86_64/{cw_jit_x86_64,cw_interp,cw_component}.{c,h}
@@ -17,7 +18,13 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
-: "${CLEVER_BIN:=/Users/betterclever/projects/clever/worktrees/cleverlang-031-flow-switch/.lake/build/bin/clever}"
+# Use the installed 0.4 toolchain unless the caller selects a local build.
+: "${CLEVER_BIN:=clever}"
+CLEVER_BIN="$(command -v "$CLEVER_BIN" || printf '%s' "$CLEVER_BIN")"
+if [[ $# == 1 && $1 == --pure ]]; then
+  mkdir -p out
+  exec "$CLEVER_BIN" c cli/src/cli_main.clvr --exe --llvm --cleverlibc --platform darwin-arm64 --release -o out/clever-wasm-pure
+fi
 export CLEVER_BIN CLEVER_TV=strict
 CC=${CC:-clang}
 asan=0
@@ -26,7 +33,7 @@ for a in "$@"; do
   case $a in
     --asan) asan=1 ;;
     --emit-x86) emit_x86=1 ;;
-    *) echo "usage: $0 [--asan] [--emit-x86]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--asan] [--emit-x86] | --pure" >&2; exit 2 ;;
   esac
 done
 WARN=(-Wall -Wextra -Werror)
@@ -92,11 +99,20 @@ fi
 
 # The verified C is large: rebuild a unit only when it or these flags changed. The JIT compiler unit is
 # built for size: an eighth of the binary and 0.4 MiB of resident code for 1% of compile time.
-gen_obj() { # $1 = unit, $2 = optimization level
-  [[ -s $O/$1.o && $O/$1.o -nt $GEN/$1.c && $O/$1.o -nt tools/build_cli.sh ]] ||
-    "$CC" "${FLAGS[@]}" "$2" "${GEN_WARN[@]}" -c "$GEN/$1.c" -o "$O/$1.o"
+gen_obj() { # $1 = unit, $2.. = its flags
+  local unit=$1; shift
+  [[ -s $O/$unit.o && $O/$unit.o -nt $GEN/$unit.c && $O/$unit.o -nt tools/build_cli.sh ]] ||
+    "$CC" "${FLAGS[@]}" "$@" "${GEN_WARN[@]}" -c "$GEN/$unit.c" -o "$O/$unit.o"
 }
-gen_obj cw_interp "$INTERP_OPT"
+# The interpreter's speed must not depend on what the linker puts in front of it (up to 20% on Zen 5,
+# 10% on Apple M5: docs/DETERMINISTIC_JIT.md). Start its functions on a cache line and, on x86_64, the
+# blocks that are only jumped to (the opcode handlers) on 32 bytes.
+INTERP_ALIGN=(-falign-functions=64)
+if [[ $(uname -m) == x86_64 ]]; then
+  if "$CC" -dM -E -x c /dev/null | grep -q __clang__; then INTERP_ALIGN+=(-mllvm -align-all-nofallthru-blocks=5)
+  else INTERP_ALIGN+=(-falign-jumps=32); fi
+fi
+gen_obj cw_interp "$INTERP_OPT" "${INTERP_ALIGN[@]}"
 gen_obj "$JIT_TU" -Os
 gen_obj cw_component -O2
 GEN_OBJS=("$O/cw_interp.o" "$O/$JIT_TU.o" "$O/cw_component.o")

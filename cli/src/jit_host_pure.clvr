@@ -1,0 +1,351 @@
+package clever_wasm_cli
+import clever_wasm.*
+
+// The ARM64 backend relies on a protected tail for unchecked widened wasm32
+// addresses. Never point x27 at the interpreter's ordinary heap buffer.
+const PURE_RESERVE: U64 = (8u64 << 30) +% WASM_PAGE_SIZE
+const PURE_PREFIX: U64 = 4096u64  // retain the image's ADRP alignment
+const PURE_STACK: U64 = 8u64 << 20
+const PURE_CALL: U64 = 256u64
+const PURE_GROW: U64 = 257u64
+const PURE_COPY: U64 = 258u64
+const PURE_FILL: U64 = 259u64
+const PURE_IMPORT: U64 = 260u64
+const PURE_EH: U64 = 261u64
+const PURE_GC: U64 = 262u64
+const PURE_GROWX: U64 = 263u64
+
+// AAPCS64 coroutine switch. The compiler-provided guarded entry calls
+// (ctx, stack, stack.len). The bottom of the private stack is a mailbox:
+// guest SP, host SP, three arguments, two results, top. x28 names the context
+// throughout guest code; ctx.host_ud names this mailbox. Native calls suspend
+// at a normal ABI boundary, so only callee saves and the link register live.
+private fun phEmit(b: &mut Buf<U8>, word: U64) {
+  val at = b.len
+  b.resize(at + 4, 0u8)
+  b.storeLe32(at, word.truncU32())
+}
+private fun phMov(b: &mut Buf<U8>, d: U64, src: U64) {
+  phEmit(b, jitEncAddSubImm(JO_ADD_I, true, d, src, 0, false))
+}
+private fun phLoad(b: &mut Buf<U8>, d: U64, base: U64, offset: U64) {
+  phEmit(b, jitEncLdStImm(JO_LDR_X, d, base, offset >> 3))
+}
+private fun phStore(b: &mut Buf<U8>, d: U64, base: U64, offset: U64) {
+  phEmit(b, jitEncLdStImm(JO_STR_X, d, base, offset >> 3))
+}
+private fun phRegs(b: &mut Buf<U8>, save: Bool) {
+  if (save) { phEmit(b, jitEncAddSubImm(JO_SUB_I, true, JR_SP, JR_SP, 160, false)) }
+  for (k in 0u64 until 6u64) {
+    phEmit(b, jitEncPair(if (save) JO_STP_X else JO_LDP_X, 19 + 2 * k, 20 + 2 * k, JR_SP, 2 * k))
+  }
+  for (k in 0u64 until 4u64) {
+    phEmit(b, jitEncPair(if (save) 0x6d000000u64 else 0x6d400000u64, 8 + 2 * k, 9 + 2 * k, JR_SP, 12 + 2 * k))
+  }
+  if (!save) { phEmit(b, jitEncAddSubImm(JO_ADD_I, true, JR_SP, JR_SP, 160, false)) }
+}
+private fun phBranch(b: &mut Buf<U8>, target: U64) {
+  phEmit(b, jitPatchField(JO_B, (target -% b.len) >> 2))
+}
+
+// The catch boundary is a fresh trampoline. Restore the outer trap target
+// and budget on either return path. Charge the full fast window here so a
+// nested trampoline always performs the exact stack check.
+private fun phGuardedCall(b: &mut Buf<U8>) {
+  phEmit(b, jitEncPair(0xa9800000u64, 29, 30, JR_SP, 124)) // stp fp,lr,[sp,#-32]!
+  phLoad(b, 9, JR_CTX, JCTX_ENTRY_SP)
+  phLoad(b, 10, JR_CTX, JCTX_BRIDGE_BUDGET)
+  phEmit(b, jitEncPair(JO_STP_X, 9, 10, JR_SP, 2))
+  phLoad(b, 11, JR_CTX, JCTX_BRIDGE_CHARGE)
+  phEmit(b, jitEncPair(0xa9800000u64, 11, JR_ZR, JR_SP, 126))
+  phStore(b, 2, JR_CTX, JCTX_BRIDGE_BUDGET)
+  phEmit(b, jitEncMovWide(JO_MOVZ, true, 11, J_STACK_FAST >> 16, 1))
+  phStore(b, 11, JR_CTX, JCTX_BRIDGE_CHARGE)
+  phMov(b, 1, 0); phMov(b, 0, JR_CTX)
+  phLoad(b, 9, JR_CTX, 208); phEmit(b, jitEncBlr(9))
+  phEmit(b, jitEncPair(0xa8c00000u64, 11, JR_ZR, JR_SP, 2))
+  phEmit(b, jitEncPair(JO_LDP_X, 9, 10, JR_SP, 2))
+  phStore(b, 9, JR_CTX, JCTX_ENTRY_SP); phStore(b, 10, JR_CTX, JCTX_BRIDGE_BUDGET)
+  phStore(b, 11, JR_CTX, JCTX_BRIDGE_CHARGE)
+  phEmit(b, jitEncPair(0xa8c00000u64, 29, 30, JR_SP, 4)); phEmit(b, JO_RET)
+}
+
+private fun phPrefix(ctx: &mut Slice<U64>): Bytes {
+  var b = Bytes()
+  phRegs(b, true)
+  phMov(b, 9, JR_SP); phStore(b, 9, 1, 8)
+  phStore(b, 1, 0, 504)
+  phLoad(b, 10, 1, 0)
+  val initial = b.len
+  phEmit(b, jitEncCbz(false, true, 10))
+  phMov(b, JR_SP, 10)
+  phLoad(b, 0, 1, 40); phLoad(b, 1, 1, 48)
+  phRegs(b, false); phEmit(b, JO_RET)
+  b.storeLe32(initial, jitPatchField(jitEncCbz(false, true, 10), (b.len - initial) >> 2).truncU32())
+  phMov(b, JR_CTX, 0)
+  phEmit(b, jitEncAddSubImm(JO_ADD_I, true, 9, 1, 16, true))
+  phStore(b, 9, JR_CTX, JCTX_STACK_LIMIT)
+  phEmit(b, jitEncRRR(JO_ADD_R, true, 10, 1, 2, 0, 0))
+  phEmit(b, 0x927ced4au64) // and x10,x10,#-16
+  phStore(b, 10, 1, 56); phMov(b, JR_SP, 10)
+  phLoad(b, 1, JR_CTX, 216); phLoad(b, 9, JR_CTX, 208)
+  phEmit(b, jitEncBlr(9))
+  val leave = b.len
+  phLoad(b, 9, JR_CTX, 504); phLoad(b, 10, 9, 8); phMov(b, JR_SP, 10)
+  phRegs(b, false); phEmit(b, JO_RET)
+  val suspendAt = b.len
+  phRegs(b, true)
+  phMov(b, 10, JR_SP); phLoad(b, 9, JR_CTX, 504)
+  phStore(b, 10, 9, 0); phStore(b, 0, 9, 16); phStore(b, 1, 9, 24); phStore(b, 2, 9, 32)
+  phMov(b, 0, 11); phBranch(b, leave)
+  val slots = [JCTX_H_CALL, JCTX_H_GROW, JCTX_H_COPY, JCTX_H_FILL, JCTX_H_HOST_CALL, JCTX_H_EH, W3GC_CTX_H_GC, JCTX_H_GROWX]
+  for (i in 0u64 until 8u64) {
+    ctx[slots[i] >> 3] = b.len
+    phEmit(b, jitEncMovWide(JO_MOVZ, true, 11, PURE_CALL + i, 0))
+    phBranch(b, suspendAt)
+  }
+  ctx[JCTX_H_EH_CALL >> 3] = b.len
+  phGuardedCall(b)
+  b.resize(PURE_PREFIX, 0u8)
+  b
+}
+
+private fun phCompile(vm: &Slice<U64>, meta: &mut Slice<U32>, image: &mut Buf<U8>): U32 {
+  var longest = 0u64
+  for (f in vm[HDR_NUM_IMPORTED_FUNCS] until vm[HDR_NUM_FUNCS]) {
+    val range = vm[OFF_FUNCS + 2 * f]
+    val n = (range >> 32) -% (range & 0xffffffffu64)
+    if (n > longest && n <= JIT_MAX_FN_INSNS) { longest = n }
+  }
+  var work = Buf<U32>()
+  work.resize(JW_TAIL + longest * JT_WORDS, 0u32)
+  var code = Buf<U32>()
+  val estimate = 8192u64 + vm[HDR_NUM_FUNCS] * 40 + vm[HDR_CODE_LEN] * 12
+  code.resize(if (estimate > JIT_MAX_CODE_WORDS - 1024) JIT_MAX_CODE_WORDS - 1024 else estimate, 0u32)
+  val rc = clever_wasm_jit_compile_loaded(vm, code, meta, work, 0u32)
+  if (rc != WASM_OK) { return rc }
+  val n = meta[1].toU64()
+  image.resize(PURE_PREFIX + n * 4, 0u8)
+  for (i in 0u64 until n) { image.storeLe32(PURE_PREFIX + i * 4, code[i]) }
+  WASM_OK
+}
+
+private fun phRoots(stack: &Bytes, ctx: &Slice<U64>): Buf<U64> {
+  var roots = Buf<U64>()
+  roots.append(ctx.sub(8, 16)); roots.append(ctx.sub(30, EH_BUF_WORDS))
+  val n = stack.loadLe64(56) - stack.loadLe64(0)
+  val at = stack.loadLe64(0) - ctx[63]
+  for (i in 0u64 until (n >> 3)) {
+    val word = stack.loadLe64(at + i * 8)
+    if ((word >> 32) == (GC_REF_TAG >> 32) || (word >> 32) == (EXN_REF_TAG >> 32)) { roots.push(word) }
+  }
+  roots
+}
+
+private fun phEh(block: &mut Slice<U64>, stack: &Bytes, kind: U64, arg: U64): U64 {
+  val n = block.len - JCTX_VMWORDS
+  var payload = [0u64; 9]
+  for (i in 0u64 until EH_BUF_WORDS) { payload[i] = block[30 + i] }
+  var rc = clever_wasm_eh_rt(block.sub(JCTX_VMWORDS, n), kind, arg, payload)
+  if (rc == TRAP_EXN_STORE_FULL.toU64() && (kind & 255) == JEH_THROW) {
+    val roots = phRoots(stack, block)
+    if (clever_wasm_eh_collect(block.sub(JCTX_VMWORDS, n), roots, 2) != 0) {
+      rc = clever_wasm_eh_rt(block.sub(JCTX_VMWORDS, n), kind, arg, payload)
+    }
+  }
+  for (i in 0u64 until EH_BUF_WORDS) { block[30 + i] = payload[i] }
+  rc
+}
+
+// Under native frames the interpreter cannot see all live references. When
+// it requests a collection, include the suspended callee saves and stack.
+private suspend fun phResume(w: &mut P1, block: &mut Slice<U64>, stack: &Bytes, mem: &mut Bytes,
+                             res: &mut Slice<U64>, initial: U32, out: &mut Out, err: &mut Out,
+                             inp: &mut In, fs: &mut Fs, clock: &mut Clock, rng: &mut Rng): U32 {
+  val n = block.len - JCTX_VMWORDS
+  var status = initial
+  while (status == ERR_UNSUPPORTED_RUNTIME) {
+    status = pureResume(w, block.sub(JCTX_VMWORDS, n), mem, res, status, out, err, inp, fs, clock, rng)
+    if (status != ERR_UNSUPPORTED_RUNTIME || block[JCTX_VMWORDS + HDR_HOST_FUNC] != HOST_EH_COLLECT + 1) { break }
+    val roots = phRoots(stack, block)
+    val free = clever_wasm_eh_collect(block.sub(JCTX_VMWORDS, n), roots, 3)
+    if (free == 0) { return TRAP_EXN_STORE_FULL }
+    if (free >> 32 != 0) { return (free >> 32).truncU32() }
+    status = clever_wasm_resume_host(block.sub(JCTX_VMWORDS, n), mem, res)
+  }
+  status
+}
+
+private suspend fun phFallback(w: &mut P1, block: &mut Slice<U64>, stack: &Bytes, mem: &mut Bytes, f: U64, fp: U64, depth: U64,
+                               out: &mut Out, err: &mut Out, inp: &mut In, fs: &mut Fs, clock: &mut Clock, rng: &mut Rng): U32 {
+  val n = block.len - JCTX_VMWORDS
+  val sig = block[JCTX_VMWORDS + OFF_FUNCS + 2 * f + 1]
+  val np = (sig >> 16) & 65535; val nr = sig >> 48
+  if (fp + np > VM_VSTACK_CAP.toU64() || fp + nr > VM_VSTACK_CAP.toU64()) { return TRAP_VALUE_STACK_OVERFLOW }
+  var args = Buf<U64>(); var res = Buf<U64>()
+  args.resize(np, 0u64); res.resize(nr, 0u64)
+  val at = JCTX_VMWORDS + OFF_VSTACK + fp
+  for (i in 0u64 until np) {
+    args[i] = block[if (np > JIT_MAX_PARAMS) at + i else if (i < 8) 8 + i else 64 + i - 8]
+  }
+  val rc = clever_wasm_jit_interp_call(block.sub(JCTX_VMWORDS, n), mem, f.truncU32(), args, np.truncU32(), fp.truncU32(), depth.truncU32(), res)
+  val status = phResume(w, block, stack, mem, res, rc, out, err, inp, fs, clock, rng)
+  if (status == WASM_OK) {
+    for (i in 0u64 until nr) { block[if (nr > 8) at + i else 16 + i] = res[i] }
+  }
+  status
+}
+
+// Fast paths avoid copying an entire guest heap for an 8-byte timestamp,
+// a random buffer, proc_exit, or the iovecs of a console write.
+private suspend fun phImport(w: &mut P1, m: &mut Bytes, f: U64, args: &Slice<U64>, base: U64,
+                             out: &mut Out, err: &mut Out, inp: &mut In, fs: &mut Fs, clock: &mut Clock,
+                             rng: &mut Rng, jit: &mut Jit): U64 {
+  val op = w.imports[f] & 255
+  var dst = 0u64; var len = m.len
+  if (op == 1) {
+    val p = args[1]; val count = args[2].truncU32()
+    dst = args[3]; len = 4
+    if (!p1IovOk(p, count, m.len)) { return P1_FAULT }
+    if (!jit.readGuarded(base, p, m.sub(p, count.toU64() * 8))) { return P1_IO }
+    for (i in 0u64 until count.toU64()) {
+      val at = p + i * 8
+      val ptr = m.loadLe32(at).toU64(); val size = m.loadLe32(at + 4).toU64()
+      if (!p1CopyOk(ptr, size, m.len)) { return P1_FAULT }
+      if (!jit.readGuarded(base, ptr, m.sub(ptr, size))) { return P1_IO }
+    }
+  } else if (op == 7 || op == 8) {
+    dst = if (op == 7) args[2] else args[1]; len = 8
+  } else if (op == 9) { dst = args[0]; len = args[1] }
+  else if (op == 10 || op == 255) { len = 0 }
+  else if (!jit.readGuarded(base, 0, m)) { return P1_IO }
+  val errno = p1Call(w, m, f, args, out, err, inp, fs, clock, rng)
+  if (errno == 0 && len != 0 && !jit.writeGuarded(base, dst, m.sub(dst, len))) { return P1_IO }
+  errno
+}
+
+// Only instructions requiring the runtime cross the capability boundary. A
+// callback sees precisely the committed prefix, never the protected tail.
+private suspend fun phRun(w: &mut P1, block: &mut Slice<U64>, mem: &mut Bytes, h: U64, stats: Bool,
+                          out: &mut Out, err: &mut Out, inp: &mut In, fs: &mut Fs, clock: &mut Clock, rng: &mut Rng, jit: &mut Jit): U32 {
+  val n = block.len - JCTX_VMWORDS
+  val base = block[0]
+  var stack = Bytes.zeros(PURE_STACK)
+  var calls = 0u64
+  var status = jit.callGuardedVm(h, block, stack)
+  while (status >= PURE_CALL && status <= PURE_GROWX) {
+    val a = stack.loadLe64(16); val b = stack.loadLe64(24); val c = stack.loadLe64(32)
+    val active = block[25]
+    var reply = 0u64
+    if (status == PURE_EH) { reply = phEh(block, stack, b, c) }
+    else if (status == PURE_GROW) {
+      val pages = active >> 16
+      val next = pages + a.truncU32().toU64()
+      reply = 0xffffffffu64
+      if (next <= block[JCTX_VMWORDS + HDR_MEM_MAX_PAGES] && next <= mem.len >> 16) {
+        if (next == pages || jit.growGuarded(base, active, next << 16)) {
+          block[JCTX_VMWORDS + HDR_MEM_PAGES] = next
+          block[25] = next << 16; block[1] = jitMemLim(block[25], mem.len)
+          reply = pages
+        }
+      }
+    } else if (status == PURE_COPY || status == PURE_FILL) {
+      val dst = a.truncU32().toU64(); val src = b.truncU32().toU64(); val len = c.truncU32().toU64()
+      if (!p1CopyOk(dst, len, active) || (status == PURE_COPY && !p1CopyOk(src, len, active))) { return TRAP_MEM_OOB }
+      if (status == PURE_COPY) {
+        if (!jit.readGuarded(base, src, mem.sub(0, len))) { return ERR_MEM_BUF_TOO_SMALL }
+      } else { for (i in 0u64 until len) { mem[i] = src.truncU8() } }
+      if (!jit.writeGuarded(base, dst, mem.sub(0, len))) { return ERR_MEM_BUF_TOO_SMALL }
+    } else if (status == PURE_IMPORT) {
+      val np = (w.imports[b] >> 8) & 255
+      val limit = pureMemBytes(block.sub(JCTX_VMWORDS, n))
+      val errno = phImport(w, mem.sub(0, limit), b, block.sub(if (np > 8) 64u64 else 8u64, np), base, out, err, inp, fs, clock, rng, jit)
+      if (w.exit < 256) { status = 0; break }
+      block[16] = errno
+    } else {
+      if (!jit.readGuarded(base, 0, mem.sub(0, active))) { return ERR_MEM_BUF_TOO_SMALL }
+      if (status == PURE_GROWX) {
+        reply = clever_wasm_jit_memx_grow(block.sub(JCTX_VMWORDS, n), mem, c.truncU32(), a)
+      } else if (status == PURE_CALL) {
+        calls = calls + 1
+        reply = phFallback(w, block, stack, mem, a, b, c, out, err, inp, fs, clock, rng).toU64()
+      } else {
+        reply = phGc(w, block, stack, mem, a, b, out, err, inp, fs, clock, rng).toU64()
+      }
+      if (w.exit < 256) { status = 0; break }
+      val next = phCommitted(block.sub(JCTX_VMWORDS, n), mem.len)
+      if (next > active && !jit.growGuarded(base, active, next)) { return ERR_MEM_BUF_TOO_SMALL }
+      block[25] = next; block[1] = jitMemLim(next, mem.len)
+      if (!jit.writeGuarded(base, 0, mem.sub(0, next))) { return ERR_MEM_BUF_TOO_SMALL }
+    }
+    stack.storeLe64(40, reply)
+    status = jit.callGuardedVm(h, block, stack)
+  }
+  if (stats) { err.println("interpreter_calls=$calls") }
+  status.truncU32()
+}
+
+private suspend fun phGc(w: &mut P1, block: &mut Slice<U64>, stack: &mut Bytes, mem: &mut Bytes, pc: U64, budget: U64,
+                         out: &mut Out, err: &mut Out, inp: &mut In, fs: &mut Fs, clock: &mut Clock, rng: &mut Rng): U32 {
+  val n = block.len - JCTX_VMWORDS
+  val homes = (pc & W3GC_HOMES) != 0
+  val count = if (homes) block[65] else JIT_MAX_PARAMS
+  val off = if (homes) block[64] -% block[63] else 0u64
+  if (homes && (count > stack.len / 8 || !p1CopyOk(off, count * 8, stack.len))) { return ERR_WORKSPACE_TOO_SMALL }
+  var args = Buf<U64>(); args.resize(count, 0u64)
+  for (i in 0u64 until count) { args[i] = if (homes) stack.loadLe64(off + 8 * i) else block[64 + i] }
+  var roots = Buf<U64>()
+  if ((pc & W3GC_ROOTS) != 0) { roots = phRoots(stack, block) }
+  var rc = clever_wasm_jit_gc_call(block.sub(JCTX_VMWORDS, n), mem, pc, budget, args, roots)
+  if ((pc & W3GC_ROOTS) != 0) {
+    rc = phResume(w, block, stack, mem, args, rc, out, err, inp, fs, clock, rng)
+    rc = clever_wasm_jit_gc_finish(block.sub(JCTX_VMWORDS, n), pc, budget, args, rc)
+  } else if (rc == TRAP_GC_HEAP_FULL) {
+    roots = phRoots(stack, block)
+    clever_wasm_jit_gc_collect(block.sub(JCTX_VMWORDS, n), pc, budget, roots)
+    rc = clever_wasm_jit_gc_call(block.sub(JCTX_VMWORDS, n), mem, pc, budget, args, roots)
+  }
+  if (rc == TRAP_UNCAUGHT_EXN && (pc & W3GC_GUARDED) != 0) { block[29] = rc.toU64(); args[0] = 0; rc = WASM_OK }
+  for (i in 0u64 until count) {
+    if (homes) { stack.storeLe64(off + 8 * i, args[i]) } else { block[64 + i] = args[i] }
+  }
+  stack.storeLe64(48, args[0])
+  rc
+}
+
+// Extended memories carry explicit per-memory checks and use a partitioned
+// backing buffer. Legacy wasm32 relies on a guard at exactly memory.size.
+private fun phCommitted(vm: &Slice<U64>, capacity: U64): U64 =
+  if (vmMemxLayout(vm)) capacity else pureMemBytes(vm)
+
+suspend fun pureJit(w: &mut P1, block: &mut Slice<U64>, mem: &mut Bytes, f: U32, stats: Bool, result: &mut Slice<U64>,
+                    out: &mut Out, err: &mut Out, inp: &mut In, fs: &mut Fs, clock: &mut Clock, rng: &mut Rng, jit: &mut Jit): U32 {
+  val n = block.len - JCTX_VMWORDS
+  var image = phPrefix(block)
+  var meta = Buf<U32>(); meta.resize(8 + 3 * JIT_MAX_FUNCS, 0u32)
+  val rc = phCompile(block.sub(JCTX_VMWORDS, n), meta, image)
+  if (rc != WASM_OK) { return rc }
+  if (stats) { err.println("mode=jit funcs=${meta[2]} imports=${w.imports.len} native=${meta[3]} code_bytes=${image.len}") }
+  val h = jit.allocExec(image)
+  if (h == 0) { return ERR_WORKSPACE_TOO_SMALL }
+  val code = jit.execAddr(h)
+  val active = phCommitted(block.sub(JCTX_VMWORDS, n), mem.len)
+  val base = jit.allocGuarded(PURE_RESERVE, active)
+  var status = ERR_MEM_BUF_TOO_SMALL
+  if (base != 0 && code != 0 && jit.writeGuarded(base, 0, mem.sub(0, active))) {
+    val slots = [JCTX_H_CALL, JCTX_H_GROW, JCTX_H_COPY, JCTX_H_FILL, JCTX_H_HOST_CALL, JCTX_H_EH, W3GC_CTX_H_GC, JCTX_H_GROWX, JCTX_H_EH_CALL]
+    for (i in 0u64 until 9u64) { val k = slots[i] >> 3; block[k] = block[k] + code }
+    block[0] = base; block[1] = jitMemLim(active, mem.len); block[2] = mem.len
+    block[24] = n; block[25] = active
+    block[26] = code + PURE_PREFIX + meta[7].toU64() * 4
+    block[27] = code + PURE_PREFIX + (meta[5].toU64() + f.toU64()) * 4
+    val none = [0u64]
+    val live = clever_wasm_eh_collect(block.sub(JCTX_VMWORDS, n), none, 1)
+    if (live != 0) { block[JCTX_VMWORDS + live] = 1 }
+    status = phRun(w, block, mem, h, stats, out, err, inp, fs, clock, rng, jit)
+    result[0] = block[16]
+  }
+  if (base != 0) { jit.freeGuarded(base, PURE_RESERVE) }
+  val ignored = jit.freeExec(h)
+  status
+}

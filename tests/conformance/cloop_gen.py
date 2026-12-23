@@ -89,6 +89,10 @@ class Gen:
             return f"({a} > {b} ? {a} : {b})" if r.random() < 0.5 else f"(({a} & 1u) ? {a} : {b})"
         if k < 0.42:
             return f"(({u})(({'int64_t' if bits == 64 else 'int32_t'}){a} >> {r.randrange(1, bits)}))"
+        if k < 0.5:  # a narrow signed value is a shift pair in Wasm 1.0
+            x = f"(({u})({r.choice(['int8_t', 'int16_t', 'int32_t'])}){a})"
+            s = "int64_t" if bits == 64 else "int32_t"
+            return x if r.random() < 0.4 else f"(({s}){x} {r.choice(['<', '>', '<=', '>='])} ({s}){b} ? {a} : {b})"
         op = r.choice(["+", "-", "*", "^", "&", "|", "+", "^"])
         return f"({a} {op} {b})"
 

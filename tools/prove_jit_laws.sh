@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Prove the ARM64 JIT laws (src/jit_laws.clvr), the interpreter laws (src/laws.clvr) and every Wasm 3.0
-# law file (src/wasm3*_laws.clvr), and check that no law is vacuous.
+# Prove the ARM64 JIT laws (src/jit_laws.clvr), the interpreter laws (src/laws.clvr), every Wasm 3.0
+# law file (src/wasm3*_laws.clvr), the native exception laws (src/jit_eh*_laws.clvr) and the native Wasm
+# 3.0 laws (src/jit_w3*_laws.clvr: calls and tables, memories and atomics) and the region laws (src/ir_region_laws.clvr), and check
+# that none is vacuous.
 #
 #   tools/prove_jit_laws.sh            prove every file (certificates cached in $PROVE_CACHE,
 #                                      default out/prove-cache; tools/build_jit.sh starts empty)
@@ -18,9 +20,10 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-: "${CLEVER_BIN:=/Users/betterclever/projects/clever/worktrees/evm-fastest/out/ecrecover-world-record/compiler/clever-05ebaffe}"
+: "${CLEVER_BIN:=clever}"
+CLEVER_BIN="$(command -v "$CLEVER_BIN" || printf '%s' "$CLEVER_BIN")"
 : "${CLEVER_TV:=strict}"
-: "${CLEVER_PROOF_AUDIT:=/Users/betterclever/projects/clever/cleverlang/tools/proof_audit.lean}"
+: "${CLEVER_PROOF_AUDIT:=$(dirname "$CLEVER_BIN")/../../../tools/proof_audit.lean}"
 export CLEVER_BIN CLEVER_TV CLEVER_PROOF_AUDIT
 export PATH="$HOME/.elan/bin:$PATH"
 
@@ -28,7 +31,7 @@ OUT="$ROOT/out/proofs"
 CACHE="${PROVE_CACHE:-$ROOT/out/prove-cache}"
 mkdir -p "$OUT" "$CACHE"
 
-files=(src/jit_laws.clvr src/laws.clvr src/wasm3*_laws.clvr)
+files=(src/jit_laws.clvr src/laws.clvr src/wasm3*_laws.clvr src/jit_eh*_laws.clvr src/jit_w3*_laws.clvr src/ir_region_laws.clvr cli/src/wasi_p1_pure_laws.clvr)
 if [[ "${1:-}" == "--jit-only" ]]; then files=(src/jit_laws.clvr); fi
 
 status=0

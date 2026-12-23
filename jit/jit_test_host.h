@@ -16,7 +16,7 @@ static size_t test_wasm_len;
 
 /* The interpreter keeps the frames below a host call in the VM image. A nested call starts at
  * their base, so an embedder that re-enters an interpreted instance has to preserve them. */
-enum { TEST_HDR = 12, TEST_HDR_WORDS = 12, TEST_STACK = 84000, TEST_STACK_WORDS = 102432 - 84000 };
+enum { TEST_HDR = 12, TEST_HDR_WORDS = 12, TEST_STACK = 159264, TEST_STACK_WORDS = 450080 - 159264 };
 
 /* Enter native code as embedders do: by a prepared handle, which takes pure leaves as plain C
  * calls, or by function index. The arguments pick one, so that a failing call replays alone. */

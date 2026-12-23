@@ -1,0 +1,111 @@
+package clever_wasm
+
+// NaN results of the interpreter: bit for bit those of the host's scalar and vector instructions, as in
+// the JIT and in Wasmtime on the same host.
+//
+//   * an operation on a NaN returns that operand with its quiet bit set, sign and payload kept;
+//   * of two NaNs, AArch64 prefers a signaling one, then the first; x86_64 always takes the first;
+//   * an operation that creates a NaN (0/0, inf - inf, sqrt(-1)) returns the host's default NaN,
+//     0x7FC0_0000 on AArch64 and 0xFFC0_0000 on x86_64 (0x7FF8.. and 0xFFF8.. for f64).
+//
+// F64.toBits() canonicalizes, so the bits are computed from the operands. The generated C is shared by
+// all hosts; one that wants the x86_64 rules stores VM_HOST_X86 in HDR_W3X before clever_wasm_load.
+// Everything here runs only when a result is a NaN.
+
+const F32_QUIET: U32 = 0x0040_0000u32
+const F64_QUIET: U64 = 0x0008_0000_0000_0000u64
+
+const VM_HOST_X86: U64 = 0x3638_5F4E_614E_5657u64
+const W3X_X86_NAN: U64 = 23u64 // 1 iff the host asked for x86_64 NaNs
+
+@noabort(strict)
+fun fpX86(vmBuf: &Slice<U64>): Bool = w3Get(vmBuf, W3X_X86_NAN) != 0u64
+
+@noabort(strict)
+inline fun f32DemoteNaN(a: U64): U32 =
+  ((a >> 32u64).truncU32() & 0x8000_0000u32) | F32_CANON_NAN | ((a >> 29u64).truncU32() & 0x003F_FFFFu32)
+
+@noabort(strict)
+inline fun f64PromoteNaN(a: U32): U64 =
+  ((a.toU64() & 0x8000_0000u64) << 32u64) | F64_CANON_NAN | ((a.toU64() & 0x003F_FFFFu64) << 29u64)
+
+// The NaN two operands propagate, at least one of which is a NaN.
+@noabort(strict)
+inline fun f32PickNaN(a: U32, b: U32, snanFirst: Bool): U32 =
+  if (!f32IsNaN(a) || (snanFirst && (a & F32_QUIET) != 0u32 && f32IsNaN(b) && (b & F32_QUIET) == 0u32)) { b | F32_QUIET }
+  else { a | F32_QUIET }
+
+@noabort(strict)
+inline fun f64PickNaN(a: U64, b: U64, snanFirst: Bool): U64 =
+  if (!f64IsNaN(a) || (snanFirst && (a & F64_QUIET) != 0u64 && f64IsNaN(b) && (b & F64_QUIET) == 0u64)) { b | F64_QUIET }
+  else { a | F64_QUIET }
+
+// min and max of a NaN in one lane of an x86_64 vector: the sequence of Wasmtime and V8 drops the
+// payload and leaves the sign set for min, the OR of both signs for max.
+@noabort(strict)
+inline fun f32PackedNaN(a: U32, b: U32, max: Bool): U32 =
+  F32_CANON_NAN | (if (max) { (a | b) & 0x8000_0000u32 } else { 0x8000_0000u32 })
+
+@noabort(strict)
+inline fun f64PackedNaN(a: U64, b: U64, max: Bool): U64 =
+  F64_CANON_NAN | (if (max) { (a | b) & 0x8000_0000_0000_0000u64 } else { 0x8000_0000_0000_0000u64 })
+
+// Operation k of a NaN result: 0 sqrt(a), 1 add / sub / mul / div, 2 min, 3 max. Scalar min and max
+// propagate like every other instruction on AArch64; on x86_64 Wasmtime adds the operands, b first.
+@noabort(strict)
+fun f32HostNaN(x86: Bool, lane: Bool, k: U32, a: U32, b: U32): U32 =
+  if (!f32IsNaN(a) && (k == 0u32 || !f32IsNaN(b))) { if (x86) { F32_CANON_NAN | 0x8000_0000u32 } else { F32_CANON_NAN } }
+  else if (k == 0u32) { a | F32_QUIET }
+  else if (!x86 || k == 1u32) { f32PickNaN(a, b, !x86) }
+  else if (lane) { f32PackedNaN(a, b, k == 3u32) }
+  else { f32PickNaN(b, a, false) }
+
+@noabort(strict)
+fun f64HostNaN(x86: Bool, lane: Bool, k: U32, a: U64, b: U64): U64 =
+  if (!f64IsNaN(a) && (k == 0u32 || !f64IsNaN(b))) { if (x86) { F64_CANON_NAN | 0x8000_0000_0000_0000u64 } else { F64_CANON_NAN } }
+  else if (k == 0u32) { a | F64_QUIET }
+  else if (!x86 || k == 1u32) { f64PickNaN(a, b, !x86) }
+  else if (lane) { f64PackedNaN(a, b, k == 3u32) }
+  else { f64PickNaN(b, a, false) }
+
+// NaN result r of the scalar f32 opcode 0x8B..0x98 or f64 opcode 0x99..0xA6. Sign operations and
+// rounding already returned the right bits.
+@noabort(strict)
+fun f32NaNResult(vmBuf: &Slice<U64>, op: U8, a: U32, b: U32, r: U32): U32 {
+  if (op < 0x91u8 || op > 0x97u8) { return r }
+  val k = if (op == 0x91u8) { 0u32 } else if (op <= 0x95u8) { 1u32 } else if (op == 0x96u8) { 2u32 } else { 3u32 }
+  f32HostNaN(fpX86(vmBuf), false, k, a, b)
+}
+
+@noabort(strict)
+fun f64NaNResult(vmBuf: &Slice<U64>, op: U8, a: U64, b: U64, r: U64): U64 {
+  if (op < 0x9Fu8 || op > 0xA5u8) { return r }
+  val k = if (op == 0x9Fu8) { 0u32 } else if (op <= 0xA3u8) { 1u32 } else if (op == 0xA4u8) { 2u32 } else { 3u32 }
+  f64HostNaN(fpX86(vmBuf), false, k, a, b)
+}
+
+// The same for the lanes of a vector result. `sub` is sqrt, add .. div, min or max of f32x4
+// (227..233) or f64x2 (239..245); every other instruction keeps r.
+@noabort(strict)
+fun simdNaNResult(vmBuf: &Slice<U64>, sub: U32, alo: U64, ahi: U64, blo: U64, bhi: U64, rlo: U64, rhi: U64): (U64, U64) {
+  val wide = sub >= 239u32
+  if (sub < 227u32 || sub > 245u32 || (sub > 233u32 && !wide)) { return (rlo, rhi) }
+  val j = if (wide) { sub -% 239u32 } else { sub -% 227u32 }
+  val k = if (j == 0u32) { 0u32 } else if (j <= 4u32) { 1u32 } else { j -% 3u32 }
+  if (wide) {
+    val x86 = (f64IsNaN(rlo) || f64IsNaN(rhi)) && fpX86(vmBuf)
+    return (if (f64IsNaN(rlo)) { f64HostNaN(x86, true, k, alo, blo) } else { rlo },
+            if (f64IsNaN(rhi)) { f64HostNaN(x86, true, k, ahi, bhi) } else { rhi })
+  }
+  val x86 = fpX86(vmBuf)
+  (simdNaNHalf(x86, k, alo, blo, rlo), simdNaNHalf(x86, k, ahi, bhi, rhi))
+}
+
+@noabort(strict)
+private inline fun simdNaNHalf(x86: Bool, k: U32, a: U64, b: U64, r: U64): U64 {
+  val r0 = r.truncU32()
+  val r1 = (r >> 32u64).truncU32()
+  val x = if (f32IsNaN(r0)) { f32HostNaN(x86, true, k, a.truncU32(), b.truncU32()) } else { r0 }
+  val y = if (f32IsNaN(r1)) { f32HostNaN(x86, true, k, (a >> 32u64).truncU32(), (b >> 32u64).truncU32()) } else { r1 }
+  x.toU64() | (y.toU64() << 32u64)
+}

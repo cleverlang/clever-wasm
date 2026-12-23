@@ -10,7 +10,7 @@ faster and stays smaller than Wasmtime and Node.js:
 | Peak RSS | 2.9 MiB | 22.6 MiB (7.7×) | 52.3 MiB (18×) |
 | Stripped binary | 2.9 MiB | 45.9 MiB (16×) | 62.6 MiB (22×) |
 
-The other side of the trade: 8 of the 25 features run only in the interpreter, and Wasmtime's baseline
+The other side of the trade: 4 of the 25 features run only in the interpreter, and Wasmtime's baseline
 compiler, Winch, compiles large modules about 2.7 times faster. Both are covered below.
 
 ## The 25 features
@@ -32,14 +32,14 @@ and exit status, including the trap a wrong program must get. A row passes only 
 | `relaxed-simd` | pass 14/14 | pass 14/14 | native | madd, swizzle, laneselect, dot products on implementation-independent inputs |
 | `tail-call` | pass 6/6 | pass 6/6 | 1 of 4 functions | return_call / return_call_indirect far beyond any call stack |
 | `extended-const` | pass 10/10 | pass 10/10 | native | arithmetic in global initializers and segment offsets |
-| `multi-memory` | pass 12/12 | pass 12/12 | interpreter | independent memories, cross-memory copy, per-memory bounds |
-| `memory64` | pass 14/14 | pass 14/14 | interpreter | i64 addresses, offsets and sizes; no 32-bit wrap-around |
+| `multi-memory` | pass 12/12 | pass 12/12 | native | independent memories, cross-memory copy, per-memory bounds |
+| `memory64` | pass 14/14 | pass 14/14 | native | i64 addresses, offsets and sizes; no 32-bit wrap-around |
 | `wide-arithmetic` | pass 8/8 | pass 8/8 | native | i64.{add128,sub128,mul_wide_s,mul_wide_u} |
-| `custom-page-sizes` | pass 18/18 | pass 18/18 | interpreter | a memory of 1-byte pages with byte-exact bounds |
+| `custom-page-sizes` | pass 18/18 | pass 18/18 | native | a memory of 1-byte pages with byte-exact bounds |
 | `branch-hinting` | pass 6/6 | pass 6/6 | native | metadata.code.branch_hint on br_if and if; hints never change results |
 | `exceptions` | pass 16/16 | pass 16/16 | interpreter | try_table, throw, throw_ref, exnref, tag payloads |
 | `legacy-exceptions` | pass 10/10 | pass 10/10 | interpreter | try / catch / catch_all / rethrow / delegate |
-| `threads` | pass 10/10 | pass 10/10 | interpreter | shared memory and 0xFE atomics, one agent |
+| `threads` | pass 10/10 | pass 10/10 | native | shared memory and 0xFE atomics, one agent |
 | `typed-function-references` | pass 12/12 | pass 12/12 | 3 of 8 functions | call_ref, return_call_ref, br_on_null, ref.as_non_null |
 | `gc` | pass 22/22 | pass 22/22 | interpreter | structs, arrays, i31, subtyping, casts, collection under pressure |
 | `stack-switching` | pass 14/14 | pass 14/14 | interpreter | cont.new, cont.bind, suspend, resume, resume_throw, switch |
@@ -49,7 +49,9 @@ and exit status, including the trap a wrong program must get. A row passes only 
 
 298 of 298 checks pass on both hosts. The "Runs as" column counts the probe functions compiled to
 machine code by the darwin/arm64 build at `8d63c14` (after the stack compilers were retired and SIMD128,
-relaxed SIMD and wide arithmetic moved into the SSA pipeline). The same modules were run through other engines to check the probes themselves:
+relaxed SIMD and wide arithmetic moved into the SSA pipeline); the `multi-memory`, `memory64`,
+`custom-page-sizes` and `threads` rows are from the native multi-memory / memory64 / atomics JIT
+(docs/WASM3_JIT_MEM64_ATOMICS.md), 25/25 features and 298/298 checks on darwin/arm64. The same modules were run through other engines to check the probes themselves:
 
 - **Wasmtime 48.0.11** agrees on all 144 checks it can run. It does not implement legacy exceptions.
 - **V8** agrees on all 117 checks it can run (Node.js 26.15 on Linux, 24.14 on macOS).
@@ -59,9 +61,8 @@ relaxed SIMD and wide arithmetic moved into the SSA pipeline). The same modules 
 
 ### What "pass" does not mean
 
-- **Runs as.** The JIT declines whole modules that use GC, exceptions, atomics, memory64, several
-  memories, 1-byte pages or stack switching. They run correctly in the interpreter, which is 40 to 85 times slower than
-  native code on the workloads below. Elsewhere the choice is per function: most tail calls, several
+- **Runs as.** The JIT declines whole modules that use GC, exceptions or stack switching. They run
+  correctly in the interpreter, which is 40 to 85 times slower than native code on the workloads below. Elsewhere the choice is per function: most tail calls, several
   reference and table instructions, and one of the bulk-memory probe functions are interpreted.
 - **`threads`** is shared memory and the atomic instructions with a single agent. Nothing can start a second
   thread. The adapter manifest says `partial`.

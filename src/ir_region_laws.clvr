@@ -1,0 +1,161 @@
+package clever_wasm
+
+// Machine-checked laws for compiling a function in regions (src/ir_region.clvr): the work-buffer
+// tail, the numbering of homes, long jump tables, wide signatures and far frame accesses. Verified
+// by `clever prove src/ir_region_laws.clvr` (bit-blasted, CaDiCaL refutation, LRAT certificate
+// re-checked by the Clever kernel) and `clever laws --vacuity`.
+
+// ---- The work buffer ----
+
+// The per-slot tables follow the module state without overlap, hold every frame slot, and the
+// control words lie past the last region variable.
+law ir_region_tables_disjoint(x: U64):
+  JW_SAVE_END == JW_WHY && JW_WHY +% JIT_MAX_FUNCS == JW_LSET && JW_LSET +% JIT_MAX_LOCALS == JW_LTY &&
+    JW_LTY +% JIT_MAX_LOCALS == JW_VSTAMP && JW_VSTAMP +% JIT_MAX_LOCALS == JW_VID &&
+    JW_VID +% JIT_MAX_LOCALS == JW_VHOME && JW_VHOME +% 512u64 == JW_TAIL &&
+    (x >= IR_MAX_VARS || (JW_VHOME +% x < JW_REGION_TABLES && JW_VHOME +% x < JW_VSERIAL)) &&
+    JW_REGION_TABLES < JW_LIVE_WORDS && JW_LIVE_WORDS < JW_VSERIAL && JW_VSERIAL < JW_TAIL && JW_ARM_FEATURES < JW_REGION_TEST &&
+    JW_REGION_TEST < JW_REASON && JW_REASON < JW_SAVE
+  proof by bv
+
+// When the tail fits, every word of every instruction of the function is inside the buffer.
+law ir_region_tail_in_buffer(words: U64, len: U64, i: U64, k: U64):
+  !jwTailFits(words, len) || i >= len || k >= JT_WORDS || (jwTail(i, k) >= JW_TAIL && jwTail(i, k) < words)
+  proof by bv
+
+law ir_region_tail_injective(i: U32, j: U32, k0: U8, m0: U8):
+  {
+    val k = k0.toU64() & (JT_WORDS -% 1u64)
+    val m = m0.toU64() & (JT_WORDS -% 1u64)
+    (jwTail(i.toU64(), k) == jwTail(j.toU64(), m)) == (i == j && k == m)
+  }
+  proof by bv
+
+// Heights and labels never share a word, near or far, for any two instructions.
+law ir_region_info_label_disjoint(i0: U64, j0: U64):
+  {
+    val i = i0 & (JIT_MAX_FN_INSNS -% 1u64)
+    val j = j0 & (JIT_MAX_FN_INSNS -% 1u64)
+    jwInfoAt(i) != jwLabelAt(j) && ((jwInfoAt(i) == jwInfoAt(j)) == (i == j)) && ((jwLabelAt(i) == jwLabelAt(j)) == (i == j))
+  }
+  proof by bv
+
+// A liveness set word lies in the pool words of the tail: never on a source range, a height, a
+// label or an ordinal.
+law ir_region_live_in_pool(j0: U32):
+  {
+    val j = j0.toU64() & 0xF_FFFFu64
+    val at = jwTail(j / JT_POOL_WORDS, JT_POOL +% j % JT_POOL_WORDS) -% JW_TAIL
+    (at & 7u64) >= JT_POOL && (at & 7u64) > JT_ORD && (at >> 3u64) == j / JT_POOL_WORDS && (at >> 3u64) <= j
+  }
+  proof by bv
+
+// ---- Numbering ----
+
+// A height at or above the region's floor and its variable name each other, and no operand
+// shares a number with a local.
+law ir_region_home_round_trip(h0: U16, floor0: U16, locals0: U16):
+  {
+    val h = h0.toU64()
+    val floor = floor0.toU64()
+    val locals = locals0.toU64() & 511u64
+    val bias = locals -% floor
+    h < floor || (h +% bias >= locals && (h +% bias) -% locals +% floor == h)
+  }
+  proof by bv
+
+// The word of a call in a region keeps the callee, the result count and the guard apart, and its
+// height has all 16 bits of operand B.
+law ir_region_call_site(callee0: U16, results: U64, guarded: Bool, h: U64):
+  results > JIT_MAX_ARGS || h > JI_HMASK || {
+    val callee = callee0.toU64()
+    val info = w3cCallInfo(callee, results, 0u64) | (if (guarded) { IR_CALL_GUARDED } else { 0u64 })
+    (info & IR_NONE) == callee && ((info >> 16u64) & 15u64) == results && (info >> 30u64) == 0u64 &&
+      ((info & IR_CALL_GUARDED) != 0u64) == guarded && h <= 0xFFFFu64
+  }
+  proof by bv
+
+// The bounds of a region are nonzero words, so zero still means a whole-function graph, and the
+// frame setup (start word zero) is never a region of instructions.
+law ir_region_bounds_nonzero(lo: U64, hi: U64):
+  hi > JIT_MAX_FN_INSNS || lo >= hi ||
+    (lo +% 1u64 != 0u64 && hi +% 1u64 != 0u64 && (lo +% 1u64) -% 1u64 == lo && (hi +% 1u64) -% 1u64 == hi)
+  proof by bv
+
+// Copying homes down in ascending order never writes a word that a later step reads.
+law ir_region_move_order(dst: U16, src: U16, k: U16, later: U16):
+  dst > src || later <= k || dst.toU64() +% k.toU64() != src.toU64() +% later.toU64()
+  proof by bv
+
+// ---- Jump tables ----
+
+// A table entry's patch keeps the entry and the block apart in 24 bits up to IR_TABLE_NEAR entries,
+// and the patch kinds of regions and long tables fit beside a 24-bit target.
+law ir_region_table_patch(k: U64, s: U64, t0: U64):
+  k > IR_TABLE_NEAR || s >= IR_MAX_BLOCKS || {
+    val near = s | (k << IR_BLOCK_BITS)
+    val t = t0 & 0xFF_FFFFu64
+    near <= 0xFF_FFFFu64 && (near & IR_BLOCK_MASK) == s && (near >> IR_BLOCK_BITS) == k &&
+      jitPatchKind(jitPatchPack(JP_REGION, t)) == JP_REGION && jitPatchTarget(jitPatchPack(JP_REGION, t)) == t &&
+      jitPatchKind(jitPatchPack(JP_TAB_FAR, s)) == JP_TAB_FAR && jitPatchTarget(jitPatchPack(JP_TAB_FAR, s)) == s &&
+      jitPatchKind(jitPatchPack(JP_TABLE, 0u64)) == JP_TABLE
+  }
+  proof by bv
+
+// A chain of tables selects what one table would: the link whose window holds the index uses the
+// entry at the same place, and only the last link can take its default edge.
+law ir_region_table_chain(index: U32, from0: U32, n0: U32):
+  {
+    val from = from0 & 0x3_FFFFu32
+    val n = n0 & 0x3_FFFFu32
+    val size = IR_TABLE_MAX.truncU32()
+    val inside = index < from +% size
+    index < from || n -% from <= size || from > n || !inside ||
+      (index -% from < size && from +% (index -% from) == index && index < n)
+  }
+  proof by bv
+
+// ---- Frames and the stack budget ----
+
+// A frame whose end the guard does not check fits the reserve below the limit of native frames with
+// room for the registers it saves, and the size of any other is an exact immediate for the check.
+law ir_region_frame_guard(maxH: U64, saved: U64):
+  maxH > JI_HMASK || saved > 512u64 || {
+    val bytes = (IR_FRAME_BASE +% maxH) *% 8u64
+    val round = (bytes +% saved +% 4095u64) & 0xFFFF_F000u64
+    (bytes > IR_FRAME_LARGE || bytes +% saved +% 32768u64 <= 65536u64) && round >= bytes +% saved && round <= 0xFF_F000u64
+  }
+  proof by bv
+
+// ---- Wide signatures ----
+
+// The ARM64 address of a value-stack word: the page part is an ADD immediate, the rest a scaled
+// load offset of either width, and together they reach the word of the interpreter's frame.
+law ir_region_vs_address(height: U64, locals: U64, base: U64):
+  height > JI_HMASK || locals > JI_HMASK || base > JIT_VSTACK_CAP || {
+    val at = jVmOff(OFF_VSTACK) +% (height -% locals) *% 8u64
+    val low = at & 4095u64
+    (at & 0xFF_F000u64) +% low == at && (low & 7u64) == 0u64 && low >> 2u64 < 4096u64 &&
+      (base +% locals) *% 8u64 +% at == jVmOff(OFF_VSTACK +% base +% height)
+  }
+  proof by bv
+
+// Whether results travel in the value stack depends on them alone, so a function and one it tail
+// calls agree with their caller about it.
+law ir_region_tail_results(p: U64, q: U64, nr: U64):
+  jWideSig(p, nr) == (jWideArgs(p) || jWideRes(nr)) && (jWideArgs(p) || jWideArgs(q) || jWideSig(p, nr) == jWideSig(q, nr))
+  proof by bv
+
+// Any signature that is not wide fits the registers and the context's overflow area.
+law ir_region_narrow_signature(np: U64, nr: U64):
+  jWideSig(np, nr) || (np <= JIT_MAX_PARAMS && nr <= JIT_MAX_ARGS &&
+    (np <= 8u64 || JCTX_XARGS +% (np -% 8u64) *% 8u64 <= JCTX_VMWORDS *% 8u64))
+  proof by bv
+
+// A budget that was cut recovers without passing the limit, and never stalls at zero.
+law ir_region_budget_grows(budget: U64, most: U64):
+  most == 0u64 || most > IR_REGION_INSNS || budget == 0u64 || budget > most || {
+    val next = if (budget >= most >> 1u64) { most } else { budget *% 2u64 }
+    next >= budget && next <= most
+  }
+  proof by bv

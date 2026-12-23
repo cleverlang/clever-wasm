@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Build the ARM64 JIT C translation units and the native drivers ($JIT_OUT/jit_test, $JIT_OUT/jit_bench).
+# Build the ARM64 JIT C translation units and the native drivers ($JIT_OUT/jit_test, $JIT_OUT/jit_bench,
+# $JIT_OUT/jit_determinism).
 #
 # Hosts: Darwin/arm64 (Apple Silicon macOS) and Linux/aarch64 (glibc, musl, Android/Termux).
 #   CLEVER_BIN   CleverLang compiler. Optional when $JIT_OUT/jit/cw_{interp,jit}.{c,h} already exist
@@ -26,19 +27,21 @@ gen=(-Wno-unused-function -Wno-unused-label -Wno-unused-variable -Wno-unused-but
 # CLEVER_BIN the existing generated C is compiled as-is.
 newer() { [[ ${JIT_REBUILD:-0} == 1 || ! -s $1 || -n $(find src -name '*.clvr' -newer "$1" | head -1) ]]; }
 stale() { [[ ! -s $1 || $2 -nt $1 ]]; }
-build_tu() { # build_tu <name> <clvr entry>
-  local name=$1 entry=$2
+build_tu() { # build_tu <name> <clvr entry> [C flags]
+  local name=$1 entry=$2; shift 2
   if [[ -n ${CLEVER_BIN:-} ]] && newer "$o/jit/$name.c"; then
     "$CLEVER_BIN" c "$entry" --require-noabort -o "$o/jit/$name.c"
     "$CLEVER_BIN" header "$entry" -o "$o/jit/$name.h"
   fi
   [[ -s $o/jit/$name.c && -s $o/jit/$name.h ]] ||
     { echo "build_jit_bin: $o/jit/$name.c missing; set CLEVER_BIN" >&2; exit 2; }
-  if stale "$o/jit/$name.o" "$o/jit/$name.c"; then
-    "$cc" "${flags[@]}" "${gen[@]}" -c "$o/jit/$name.c" -o "$o/jit/$name.o"
+  if stale "$o/jit/$name.o" "$o/jit/$name.c" || [[ tools/build_jit_bin.sh -nt $o/jit/$name.o ]]; then
+    "$cc" "${flags[@]}" "$@" "${gen[@]}" -c "$o/jit/$name.c" -o "$o/jit/$name.o"
   fi
 }
-build_tu cw_interp src/api.clvr
+# The interpreter's speed must not depend on what the linker puts in front of it
+# (docs/DETERMINISTIC_JIT.md): start its functions on a cache line.
+build_tu cw_interp src/api.clvr -falign-functions=64
 build_tu cw_jit src/jit_api.clvr
 for source in jit_host jit_cache; do
   "$cc" "${flags[@]}" -Wall -Wextra -Werror -c "jit/$source.c" -o "$o/jit/$source.o"
@@ -52,4 +55,5 @@ if "$cc" -dM -E -x c /dev/null 2>/dev/null | grep -q '__ANDROID__'; then
 fi
 "$cc" "${flags[@]}" "${drv[@]}" jit/jit_test.c "${objects[@]}" ${link_libs[@]+"${link_libs[@]}"} -o "$o/jit_test"
 "$cc" "${flags[@]}" "${drv[@]}" jit/jit_bench.c "${objects[@]}" ${link_libs[@]+"${link_libs[@]}"} -o "$o/jit_bench"
+"$cc" "${flags[@]}" "${drv[@]}" tests/conformance/jit_determinism.c "${objects[@]}" ${link_libs[@]+"${link_libs[@]}"} -o "$o/jit_determinism"
 echo "build_jit_bin: ok ($host)"

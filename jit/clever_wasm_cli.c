@@ -347,10 +347,14 @@ int main(int argc, char **argv) {
     }
     uint32_t nimp = (uint32_t)wasi_p1_num_func_imports(wasm, len);
     if (stats) {
-        uint32_t nfuncs = (uint32_t)jit.vm[2], native = 0;
-        for (uint32_t f = nimp; f < nfuncs; f++) native += cw_jit_native(&jit, f) ? 1u : 0u;
-        fprintf(stderr, "[clever-wasm] arch=%s mode=%s funcs=%u imports=%u native=%u vm_words=%" PRIu64 "\n",
-                CW_ARCH, mode, nfuncs - nimp, nimp, native, vm_words);
+        uint32_t nfuncs = (uint32_t)jit.vm[2], native = 0, inlined = 0;
+        for (uint32_t f = nimp; f < nfuncs; f++) {
+            if (cw_jit_native(&jit, f)) native++;
+            else if (cw_jit_why(&jit, f) == CW_WHY_MOVED) inlined++;
+        }
+        fprintf(stderr, "[clever-wasm] arch=%s mode=%s funcs=%u imports=%u native=%u inlined=%u interpreted=%u vm_words=%" PRIu64 "\n",
+                CW_ARCH, mode, nfuncs - nimp, nimp, native, inlined, nfuncs - nimp - native - inlined, vm_words);
+        cw_jit_print_interpreted(&jit, nimp, stderr);
     }
 
     /* Reactor modules: run _initialize before an --invoke. */
