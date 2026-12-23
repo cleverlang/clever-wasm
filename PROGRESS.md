@@ -1,0 +1,37 @@
+# `clever-wasm` Optimization Progress (`perf/ag-wasm`)
+
+Host: Apple M5 Max (`Darwin/arm64`, 18 logical CPUs).
+Baseline commit: `b5e466e` (`perf/c2-wasm`).
+Primary signal: `/usr/bin/time -l` retired instructions & cycles per call + interleaved A/B runs vs baseline (`out/jit_bench_base`) and Wasmtime 51.0.1 (`wasmtime-speed`, Cranelift).
+
+## Baseline (`b5e466e`) vs Wasmtime 51.0.1 (`wasmtime-speed`)
+
+| Workload | CW Insns/call | WT Insns/call | I Ratio | CW Cyc/call | WT Cyc/call | C Ratio | CW/WT Wall |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `fib(28)` | 17,578,711 | 23,784,561 | 0.74× | 2,655,272 | 4,762,214 | 0.56× | 0.54× |
+| `sieve(50000)` | 535,206 | 1,198,056 | 0.45× | 236,700 | 343,080 | 0.69× | 0.71× |
+| `sha256(64)` | 255,683 | 300,056 | 0.85× | 58,204 | 59,774 | 0.97× | 1.00× |
+| `crc32(16384)` | 1,212,877 | 1,372,312 | 0.88× | 500,787 | 1,480,940 | 0.34× | 0.34× |
+| `quicksort(4096)` | 652,912 | 671,731 | 0.97× | 419,518 | 473,031 | 0.89× | 0.88× |
+| `memscan(32768)` | 99,763 | 141,209 | 0.71× | 26,095 | 27,035 | 0.97× | 0.96× |
+| `bsearch(16384)` | 813,454 | 810,809 | 1.00× | 379,850 | 747,489 | 0.51× | 0.50× |
+| `chacha20(32)` | 38,076 | 114,066 | 0.33× | 11,053 | 25,432 | 0.43× | 0.45× |
+| `matmul_i32(24)` | 159,046 | 165,049 | 0.96× | 36,313 | 39,393 | 0.92× | 0.96× |
+| `json_scan(4897)` | 85,220 | 79,610 | 1.07× | 16,983 | 16,783 | 1.01× | 1.05× |
+| **Geomean** | | | **0.75×** | | | **0.68×** | **0.69×** |
+
+---
+
+## Round 1: Loop-invariant `IR_MEM_OFF` hoisting, accurate `IR_MEM_BASE` counting, and `irMultiAccLoop` preheader
+
+Changes (`src/ir_opt.clvr`, `src/ir_reductions.clvr`):
+- In `irMaterializeMemBases`: exclude out-of-range/unaligned `indexed` accesses from Pass 1's `IR_MEM_BASE` use-count so a single remaining `off=0` access uses `[x27, wIdx, uxtw]` directly instead of emitting a wasted `add xTmp, x27, wIdx, uxtw` (`memscan`: -8.3% instructions).
+- In `irMaterializeMemBases` on ARM64: materialize single-use loop-variant accesses with nonzero immediate offset via `IR_MEM_OFF(off)` so LICM + GVN hoist `x27 + off` once per loop (`sha256` `offset=512`, `matmul_i32` `offset=4096`).
+- In `irMultiAccLoop`: insert a dedicated `TERM_JMP` preheader block `pre` before `body` so `irDetectLoopsAndLICM` can hoist loop-invariant arithmetic (e.g. `row * n`) and `IR_MEM_OFF` out of the 4-way unrolled main loop.
+
+Interleaved A/B vs baseline (`b5e466e`) and Wasmtime 51.0.1:
+- `matmul_i32`: `158,857 -> 146,783` insns (**-7.6%**), `30,174 -> 25,677` cyc (**-14.9%**), **0.89× wall / 0.94× cyc** vs Wasmtime.
+- `sha256`: `255,706 -> 239,575` insns (**-6.3%**), `60,405 -> 55,708` cyc (**-7.8%**), **0.95× wall / 0.96× cyc** vs Wasmtime.
+- `memscan`: `99,717 -> 91,455` insns (**-8.3%**), `25,952 -> 25,781` cyc (**-0.7%**), **0.95× wall / 0.96× cyc** vs Wasmtime.
+- Geomean: **-2.3% insns**, **-3.8% cyc**, **0.65× wall / 0.66× cyc** vs Wasmtime.
+- Verification: `--require-noabort` + `0` trap sites (ARM64 + x86_64), `122,531 / 122,531` differential calls (0 disagreements).
