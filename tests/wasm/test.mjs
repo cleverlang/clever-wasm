@@ -5,7 +5,7 @@
 //   2. `dist/clever_wasm.wasm` validates guest `.wasm` modules (valid + invalid) INSIDE Wasm.
 //   3. `dist/clever_wasm.wasm` loads and executes guest `.wasm` modules INSIDE Wasm
 //      (fib, arithmetic, memory ops, INT_MIN/-1 trap, OOB memory trap, fuel exhaustion).
-//   4. Self-validation: `dist/clever_wasm.wasm` validates ITS OWN 200KB+ binary INSIDE Wasm!
+//   4. Self-validation: `dist/clever_wasm.wasm` validates ITS OWN own binary INSIDE Wasm!
 
 import fs from "node:fs";
 import path from "node:path";
@@ -34,7 +34,7 @@ assert.equal(typeof ex.clever_wasm_aot_emit_c, "function");
 // Grow linear memory so we have ample scratch space above __heap_base for guest binaries,
 // vmBuf (256 KiB), guest linear memory (128 KiB), and outRes.
 const heapBase = Number(ex.__heap_base ? ex.__heap_base.value : 1100000);
-const neededBytes = heapBase + 1024 * 1024;
+const neededBytes = heapBase + 8 * 1024 * 1024;
 const curBytes = ex.memory.buffer.byteLength;
 if (curBytes < neededBytes) {
   const growPages = Math.ceil((neededBytes - curBytes) / 65536);
@@ -76,7 +76,7 @@ function runOneInWasm(guestBytes, funcIdx, arg0, nArgs, fuel) {
   const pGuest = allocBytes(guestBytes.length);
   new Uint8Array(ex.memory.buffer, pGuest, guestBytes.length).set(guestBytes);
 
-  const vmWords = 32768; // 256 KiB
+  const vmWords = 712224 + 65536; // the documented minimum plus code
   const pVm = allocBytes(vmWords * 8);
   new Uint8Array(ex.memory.buffer, pVm, vmWords * 8).fill(0);
 

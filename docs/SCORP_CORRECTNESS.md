@@ -129,7 +129,7 @@ counts do not. Everything that was over 3% in the first pass was measured again 
 - A module that imports a table or a global is refused when compiled (status 24), as on main, instead of when instantiated
   without them. One real program does (`wren_try.wasm`).
 - A local without a default value (a non-null reference) must be among the first 4096 locals of its function.
-- The AOT-C backend keeps canonical NaNs and its own smaller limits. `dist/` was not regenerated.
+- The AOT-C backend keeps canonical NaNs and its own smaller limits. (`dist/` was regenerated for v0.2.0.)
 
 ## 7. The same bug in `lib/ssa`
 

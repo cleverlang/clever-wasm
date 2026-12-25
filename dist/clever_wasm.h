@@ -116,6 +116,48 @@ uint32_t clever_wasm_throw_host(uint64_t *vmBuf, uint64_t vmBuf_len, uint32_t ta
  */
 uint32_t clever_wasm_resume_host(uint64_t *vmBuf, uint64_t vmBuf_len, uint8_t *mem, uint64_t mem_len, uint64_t *outRes, uint64_t outRes_len);
 
+/* export clever_wasm_bridge_mark
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint32_t clever_wasm_bridge_mark(uint64_t *vmBuf, uint64_t vmBuf_len, uint32_t f);
+
+/* export clever_wasm_bridge_on
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint32_t clever_wasm_bridge_on(uint64_t *vmBuf, uint64_t vmBuf_len, uint32_t on);
+
+/* export clever_wasm_bridge_enter
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t clever_wasm_bridge_enter(uint64_t *vmBuf, uint64_t vmBuf_len, uint64_t *save, uint64_t save_len);
+
+/* export clever_wasm_bridge_leave
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint32_t clever_wasm_bridge_leave(uint64_t *vmBuf, uint64_t vmBuf_len, const uint64_t *save, uint64_t save_len, uint32_t rc);
+
+/* export clever_wasm_eh_rt
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t clever_wasm_eh_rt(uint64_t *vmBuf, uint64_t vmBuf_len, uint64_t kind, uint64_t arg, uint64_t *buf, uint64_t buf_len);
+
+/* export clever_wasm_eh_collect
+ * host obligations:
+ *   pointers: valid for the parameter's type, and the memory behind a `&mut` or result pointer overlaps no other argument
+ *   a trap ends the process (__builtin_trap); `&mut` memory is then unspecified
+ */
+uint64_t clever_wasm_eh_collect(uint64_t *vmBuf, uint64_t vmBuf_len, const uint64_t *roots, uint64_t roots_len, uint64_t mode);
+
 #ifdef __cplusplus
 }
 #endif

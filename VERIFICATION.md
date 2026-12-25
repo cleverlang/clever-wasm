@@ -4,6 +4,24 @@ Every release build of `clever-wasm` clears mechanical, formal, and differential
 
 ---
 
+## `v0.2.0`
+
+Run on the merged release sources, compiled with CleverLang 0.4.5. They also compile with the public 0.4.2.
+
+| Check | ARM64 (M5 Max) | x86_64 (Zen 5) |
+|---|---|---|
+| JIT against the interpreter (`--fuzz 1000 --seed 21`) | 126,156 calls, 0 disagreements | 137,082 calls, 0 disagreements |
+| Stress suite, four modes | 400 modules, 171,012 calls, 0 findings | not run |
+| Fresh `wasm-smith` modules, also against V8 | 10,000 modules, 0 findings | not run |
+| Recorded regressions | 14 modules, 8,430 calls, 0 failed | not run |
+| Determinism | 150 modules, 9 compilations each, all equal | not run |
+| Official spec suite | 63,583 pass, 0 fail, 1,844 skipped | not run |
+| WASI Preview 1 / Preview 2 | 72 of 72 / 261 of 261 (3 skipped) | not run |
+| Trap sites, `unsafe`, heap | 0 | 0 |
+| Laws | 1,792 of 1,792 proven from scratch in 38 files, 0 failed, 0 vacuous | the same laws |
+
+The tables below are from earlier versions unless they say otherwise.
+
 ## Gate Summary
 
 | Gate | Scope | Result |
@@ -237,7 +255,7 @@ module's memories), which is part of the multi-memory proposal and is not scored
 `clever check` ok (634 functions), `clever c --require-noabort` rc=0, `clever checks` 0 sites. It has not been run: only the ARM64
 refusal and fallback are exercised (the 30 `wasm3_fallback` calls).
 
-**Reproducing `run_conformance.py`.** `dist/clever_wasm.{c,h,wasm}` are release artifacts and are not regenerated here, so build the
+**Reproducing `run_conformance.py`.** `dist/clever_wasm.{c,h,wasm}` are release artifacts, regenerated for each release. To test other sources, build the
 CLI from the current sources: `clever c src/api.clvr --freestanding --require-noabort -o out/conf/cw.c && clever header src/api.clvr
 -o out/conf/clever_wasm.h`, compile `tests/conformance/cw_cli.c` (include path rewritten to `out/conf/clever_wasm.h`) with
 `out/conf/cw.c`, and pass `--cli` to the runner.

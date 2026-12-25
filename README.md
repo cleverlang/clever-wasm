@@ -8,6 +8,8 @@
 
 ## Performance
 
+> **New in `v0.2.0`:** wrong results fixed on real programs ([what and why](docs/SCORP_CORRECTNESS.md)), native exceptions, GC, tail calls and memory64 on both JITs, the same machine code on any number of threads, and a six-round JIT hillclimb: on ten microbenchmarks it now takes `0.55×` Wasmtime 51's time ([`PROGRESS.md`](PROGRESS.md)). The table below was measured on `v0.1.1`; a [rerun on all 152 workloads](docs/WASM_FYI_2026-12-25.md) found the same speed.
+
 Pure general-purpose compilation — strict IEEE-754, zero FMA contraction, zero benchmark-specific matchers — measured on the official **`wasm.fyi` 152-workload real-world suite** plus **152 unseen `ocorp` diversified modules (304/304 bit-exact)**.
 
 <p align="center">
@@ -89,9 +91,9 @@ clever_wasm_call(vm_buf, 1 << 20, guest_mem, sizeof(guest_mem), fn, args, 1, 1, 
 ## Safety & Spec Coverage
 
 - **Zero traps, zero `unsafe`, zero heap in the runtime core:** both JITs use `@noabort(strict)` and `--require-noabort`. The standalone host allocates the buffers it lends to the core.
-- **1,648 certified formal proofs:** Machine-checked CaDiCaL LRAT `bv` + Lean 4 proofs across all **31/31** `src/*.proofs.json` files (`0` failed, `0` vacuous).
+- **1,792 formal proofs:** Machine-checked CaDiCaL LRAT `bv` + Lean 4 proofs across all **38** law files (`0` failed, `0` vacuous). Run them yourself with `tools/verify_all_proofs.sh`.
 - **Wasm 2.0 & 3.0 conformance:** `63,583` official `WebAssembly/spec` assertions passing (`0` fail) — `simd128`, `relaxed-simd`, `wide-arithmetic`, `tail-call`, `multi-memory`, `memory64`, `GC`, `exceptions`, `stack-switching`, and Component Model.
-- **Differential fuzzing:** `128,000+` 3-mode ARM64 diff-fuzz calls + 4-mode high-pressure stress suite + `520,000+` `wasm-smith` modules across ARM64 & x86_64 (`0` disagreements vs interpreter, V8, and Wasmtime).
+- **Differential fuzzing on `v0.2.0`:** `126,156` ARM64 and `137,082` x86_64 calls, plus `171,012` calls in the 4-mode stress suite. Earlier versions also ran `520,000+` `wasm-smith` modules (`0` disagreements vs interpreter, V8, and Wasmtime).
 
 ---
 
