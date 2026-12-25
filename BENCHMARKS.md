@@ -36,6 +36,8 @@ P-core pinned (`5×10`, single-thread compiler per `wasm.fyi` rules, **`304/304`
 | `jsc-omg` *(JavaScriptCore)* | 152/152 | `202.28 µs` | `206.44 µs` | `0.26 ms` | `13.60 MiB` |
 | `wasm2c-clang` *(Apple LLVM 21 `-O3` AOT)* | 152/152 | `273.66 µs` | — | AOT | — |
 
+*2026-12-25 re-measurement on a loaded M5 Max, `release/wasm-next` (`74b8dc6`) against `v0.1.1`: no change on this suite (time ratio `0.998`, 95% CI `0.989` to `1.008`). Table and rivals: [`docs/WASM_FYI_2026-12-25.md`](docs/WASM_FYI_2026-12-25.md).*
+
 ### Compile & Instantiation Speed (`v0.1.1`, Apple M5 Max ARM64)
 `v0.1.1` fixes the `jit_cache` double-compile bug (`52×–173×` faster `instantiate` on large modules) and adds **lazy on-demand Tier-2 (`CW_JIT_LAZY=1`)** plus **parallel multi-threaded eager compilation** (`CW_JIT_THREADS=N`, default `min(cpus, 8)`):
 
